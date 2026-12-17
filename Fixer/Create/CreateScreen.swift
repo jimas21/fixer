@@ -80,7 +80,9 @@ struct CreateRecipe: Identifiable {
 enum CreateEvent {
     case status(String), progress(Double), preview(UIImage)
     /// A finished picture; `enhanced` is the prompt the computer wrote from the owner's words, when Enhance was on.
-    case image(UIImage, seed: Int, enhanced: String?)
+    /// 12-17: `words` is exactly what it was drawn from (the picture's one running description) and `how` the way a
+    /// change was made: edit, redraw or fresh. Both empty from an older computer.
+    case image(UIImage, seed: Int, enhanced: String?, words: String, how: String)
 }
 
 struct CreateResult: Identifiable {
@@ -98,6 +100,11 @@ struct CreateResult: Identifiable {
     var explicit: String?                   // a video's Explicit setting: off, on or auto
     var enhanced: String?                   // the prompt the computer wrote from my words (Enhance on)
     var loras: [LoraSetting] = []           // the add-ons it was made with (a redraw can reuse them)
+    var words: String?                      // 12-17: the exact words it was drawn from: the next change starts from them
+    var fromPhoto = false                   // it began as one of the owner's photos: a change never draws it from nothing
+
+    /// What this picture shows, in words: what it was drawn from, else what was typed.
+    var drawnWords: String { [words, enhanced, texts["prompt"]].compactMap { $0 }.first { !$0.isEmpty } ?? "" }
 
     // 11-22 (memory): a result holds only its metadata — NO pixels. The picture and its thumbnail live in `MakeMedia`,
     // which keeps resident RAM bounded (two fixed-size caches) no matter how many pictures a session has, and faults the
@@ -112,8 +119,10 @@ struct CreateResult: Identifiable {
     init(image: UIImage, seed: Int, recipeID: String = "", texts: [String: String] = [:],
          numbers: [String: Double] = [:], menus: [String: String] = [:], shape: String = "square",
          toggles: [String] = [], note: String? = nil, libraryID: UUID? = nil, videoURL: URL? = nil,
-         explicit: String? = nil, enhanced: String? = nil, loras: [LoraSetting] = []) {
+         explicit: String? = nil, enhanced: String? = nil, loras: [LoraSetting] = [],
+         words: String? = nil, fromPhoto: Bool = false) {
         self.seed = seed
+        self.words = words; self.fromPhoto = fromPhoto
         self.recipeID = recipeID; self.texts = texts; self.numbers = numbers; self.menus = menus
         self.shape = shape; self.toggles = toggles; self.note = note; self.libraryID = libraryID
         self.videoURL = videoURL; self.explicit = explicit; self.enhanced = enhanced; self.loras = loras
@@ -147,6 +156,7 @@ final class CreateStore: ObservableObject {
     /// 11-17: which task is the current one, so a replaced (older) task never clears the newer one's status when it ends.
     fileprivate var videoToken: UUID?
     fileprivate var reviseToken: UUID?
+    private var lastChange = ""             // the last change asked for: asking it again gets a new try, not the same picture
     /// 11-22: the recipe the Make form shows now (kept by the screen). A picture filed from the job inbox has no recipe of
     /// its own, so a change on it uses this one.
     var fallbackRecipeID = ""
@@ -239,14 +249,21 @@ final class CreateStore: ObservableObject {
             switch fr["t"] as? String {
             case "image":
                 guard let ui = UIImage(data: data), let cg = ui.cgImage else { continue }
-                if await ContentGate.blocks(cg, filter) { if myEpoch == epoch { noteBlocked() }; continue }
+                let fresh = fr["how"] as? String == "fresh"          // a change that was drawn anew is a new picture
+                if await ContentGate.blocks(cg, fresh ? Rules.shared.newFilter : filter) {
+                    if myEpoch == epoch { noteBlocked() }; continue
+                }
                 guard myEpoch == epoch else { return }
+                let drawn = (fr["words"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 let info = Made(source: .make, action: (kind == "edit" || kind == "change") ? "edit" : "make",
                                 words: words.isEmpty ? nil : words)
-                let id = LibraryStore.shared.add(picture: ui, meta: info.meta(kind: .picture, conversation: nil))
+                var meta = info.meta(kind: .picture, conversation: nil)
+                meta.enhanced = drawn == words ? nil : drawn
+                let id = LibraryStore.shared.add(picture: ui, meta: meta)
                 results.append(CreateResult(image: ui, seed: (fr["seed"] as? NSNumber)?.intValue ?? 0,
                                             recipeID: (fr["recipe"] as? String) ?? "",
-                                            texts: ["prompt": words], libraryID: id))
+                                            texts: ["prompt": words], libraryID: id, words: drawn,
+                                            fromPhoto: (kind == "edit" || kind == "change") && !fresh))
             case "video":
                 if await ContentGate.blocksVideo(data, filter) { if myEpoch == epoch { noteBlocked("video") }; continue }
                 await addVideo(data, words: words, explicit: "auto", parent: nil, action: "video", epoch: myEpoch)
@@ -283,8 +300,9 @@ final class CreateStore: ObservableObject {
     }
 
     /// Changes a picture from this session and adds the result next to the original. With a painted spot the picture's
-    /// own model redraws only that spot; without one, "edit" lets the photo editor change just what was asked and keep the
-    /// rest, and "redraw" has the picture's own model redraw it with the change added to its words. `explicit` is the
+    /// own model redraws only that spot. 12-17: otherwise the computer merges the change into the picture's one running
+    /// description (what it replaces goes, the rest stays) and "auto" edits it in place, or draws it again when the
+    /// camera moves; "edit" always keeps the rest and "redraw" always uses the picture's own model. `explicit` is the
     /// Explicit add-on switch to use for a Qwen-Image 2.1 edit (nil = the switch the picture was made with).
     func revise(baseID: UUID, change: String, mode requested: String, mask: CGImage?, strength: Double?,
                 editor: String = "auto", explicit: String? = nil, useLoras: Bool = true) {
@@ -302,7 +320,8 @@ final class CreateStore: ObservableObject {
             : results.last(where: { !$0.recipeID.isEmpty })?.recipeID ?? ""
         let change = change.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !change.isEmpty else { return }
-        let original = base.texts["prompt"] ?? ""
+        // An edited photo has only its instruction, not a description: the computer then describes what it sees.
+        let original = base.fromPhoto && (base.words ?? "").isEmpty ? "" : base.drawnWords
         let mode = mask != nil ? "paint" : requested
         var values: [String: Any] = ["image": jpeg, "count": 1, "shape": base.shape, "loras": [[String: Any]]()]
         if mode == "paint" {
@@ -316,29 +335,22 @@ final class CreateStore: ObservableObject {
             values["mask"] = data
             values["image_mode"] = "paint"
             if let strength { values["strength"] = strength }
-        } else if mode == "edit" {
-            // 11-22 (the owner: the edit "doesn't stick to the original make pic's requirements… lacks understanding"):
-            // carry the original make's words as CONTEXT the editor must preserve, and reuse the make's add-ons, so a
-            // "make it brighter" instruction is applied to a picture the model actually understands — not a bare delta
-            // sent to a literal instruction-editor with no idea what the picture is.
+        } else {
+            for (k, v) in base.texts where k != "prompt" { values[k] = v }   // keep "Leave out" and the like
+            for (k, v) in base.menus { values[k] = v }
+            for (k, v) in base.numbers where k != "count" { values[k] = v }
+            values["toggles"] = base.toggles
             values["prompt"] = change
             values["base_prompt"] = original
             values["image_mode"] = "edit"
+            values["refine"] = mode                                          // auto, edit or redraw
+            values["from_photo"] = base.fromPhoto
             values["editor"] = editor
             values["explicit"] = explicit ?? base.menus["explicit"] ?? "Auto"
-            if useLoras {
-                values["loras"] = base.loras.map { l -> [String: Any] in
-                    var d: [String: Any] = ["name": l.name, "strength": l.strength]
-                    if let t = l.triggers { d["triggers"] = t }
-                    return d
-                }
-            }
-        } else {
-            for (k, v) in base.texts where k != "prompt" { values[k] = v }   // keep "Leave out" and the like
-            values["toggles"] = base.toggles
-            values["prompt"] = original.isEmpty ? change : "\(original). \(change)"
-            values["image_mode"] = "start"
-            values["strength"] = 0.55
+            // The same seed keeps a fresh drawing close; asking the same change again means "another try", so not then.
+            let asked = "\(baseID)|\(mode)|\(change)"
+            if base.seed != 0, asked != lastChange { values["seed"] = base.seed }
+            lastChange = asked
             if useLoras {                                                     // the picture's own add-ons again
                 values["loras"] = base.loras.map { l -> [String: Any] in
                     var d: [String: Any] = ["name": l.name, "strength": l.strength]
@@ -346,18 +358,10 @@ final class CreateStore: ObservableObject {
                     return d
                 }
             }
-            for (k, v) in base.menus { values[k] = v }
-            for (k, v) in base.numbers where k != "count" { values[k] = v }
-        }
-        // "Enhance my prompt" for changes (off unless the owner turned it on beside the change box); a painted spot
-        // is described by its own few words and is never enhanced.
-        if mode != "paint", UserDefaults.standard.object(forKey: "make.enhanceEdits") as? Bool ?? false {
-            values["enhance"] = true
         }
         let payload = values
         let spot = mask
         let origForSpot: CGImage? = mask != nil ? cg : nil      // the untouched pixels outside a painted spot
-        let madePrompt = values["prompt"] as? String ?? original
         let myEpoch = epoch
         // 11-17: a new change from here replaces the unfinished one (the computer drops the old one itself).
         revising?.cancel()
@@ -376,9 +380,12 @@ final class CreateStore: ObservableObject {
                         case .status(let st): if myEpoch == self.epoch, self.reviseToken == mine { self.reviseStatus = st }
                         case .progress(let v): if myEpoch == self.epoch { self.reviseProgress = v }
                         case .preview(let ui): if myEpoch == self.epoch { self.revisePreview = ui }
-                        case .image(var ui, let seed, let enhanced):
+                        case .image(var ui, let seed, _, let sentWords, let how):
+                            // The next change, "Make another" and the words shown all start from this description.
+                            let described = sentWords.isEmpty
+                                ? (original.isEmpty ? change : "\(original). \(change)") : sentWords
                             var texts = base.texts
-                            if mode == "redraw" { texts["prompt"] = madePrompt }
+                            texts["prompt"] = described
                             if let spot, let patch = ui.cgImage, let orig = origForSpot {
                                 // Keep every pixel outside the spot exactly as it was (the copy sent was compressed).
                                 let wide = ImageKit.softened(spot, grow: 56, feather: 4)
@@ -386,7 +393,8 @@ final class CreateStore: ObservableObject {
                                     ui = UIImage(cgImage: kept)
                                 }
                             }
-                            if let cg = ui.cgImage, await ContentGate.blocks(cg, Rules.shared.editFilter) {
+                            if let cg = ui.cgImage, await ContentGate.blocks(cg, how == "fresh" ? Rules.shared.newFilter
+                                                                                             : Rules.shared.editFilter) {
                                 if myEpoch == self.epoch { self.reviseNote = "1 picture blocked by your content filter." }
                                 return
                             }
@@ -399,13 +407,15 @@ final class CreateStore: ObservableObject {
                             meta.menus = base.menus
                             meta.shape = base.shape
                             meta.toggles = base.toggles
-                            meta.imageMode = mode
-                            meta.enhanced = enhanced
+                            meta.loras = base.loras
+                            meta.imageMode = how.isEmpty ? mode : how
+                            meta.enhanced = described
                             let libraryID = LibraryStore.shared.add(picture: ui, meta: meta)
                             let made = CreateResult(image: ui, seed: seed, recipeID: recipeToUse, texts: texts,
                                                     numbers: base.numbers, menus: base.menus, shape: base.shape,
                                                     toggles: base.toggles, note: "Changed: \(change)", libraryID: libraryID,
-                                                    enhanced: enhanced, loras: mode == "redraw" && useLoras ? base.loras : [])
+                                                    loras: base.loras, words: described,
+                                                    fromPhoto: base.fromPhoto && how != "fresh")
                             self.results.append(made)
                             self.revisedResultID = made.id
                         }
@@ -422,11 +432,6 @@ final class CreateStore: ObservableObject {
         }
     }
 
-    /// How a change is made by default: the explicit-capable picture models redraw (so the change stays in their own
-    /// look); the others let the photo editor keep everything but what was asked.
-    static func defaultChangeMode(for recipeID: String) -> String {
-        ["juggernaut", "chroma"].contains(recipeID) ? "redraw" : "edit"
-    }
 }
 
 // MARK: - The screen
@@ -490,7 +495,8 @@ struct CreateScreen: View {
     @State var showVideoPhotos = false         // the Photos picker for a video's start photo (opened from the Photo tile's menu)
     @State var workingID: UUID?                // the picture the change bar works on (nil = the newest)
     @State var changeText = ""
-    @State var changeMode = "edit"             // edit: keep the rest. redraw: the picture's own model again
+    /// auto: whatever the change needs. edit: keep the rest. redraw: the picture's own model again. A saved choice.
+    @AppStorage("make.changeMode") var changeMode = "auto"
 
     // Make's compose sheet (11-18): recipes, quick picks and what has the keyboard.
     @ObservedObject var recipeStore = MakeRecipeStore.shared
@@ -561,7 +567,6 @@ struct CreateScreen: View {
             }
             // 11-18: no automatic jump to "Change this" after a Create; the sheet stays on New.
             .onChange(of: working?.id) { _, _ in
-                if let w = working { changeMode = CreateStore.defaultChangeMode(for: w.recipeID) }
                 if working == nil || working?.videoURL != nil { target = .new }
             }
             .onChange(of: morePick) { _, item in
@@ -703,6 +708,7 @@ struct CreateScreen: View {
         stylePrefix = ""; styleSuffix = ""; applied = nil
         if recipes.contains(where: { $0.id == res.recipeID }) { recipeID = res.recipeID }
         texts = res.texts
+        texts["prompt"] = res.drawnWords        // 12-17: the exact words it was drawn from, so the same seed redraws it
         numbers = res.numbers
         menus = res.menus
         shape = res.shape
@@ -745,6 +751,7 @@ struct CreateScreen: View {
         if let id { recipeID = id }
         texts = meta.texts ?? ["prompt": meta.words ?? ""]
         if texts["prompt"] == nil { texts["prompt"] = meta.words ?? "" }
+        if let drawn = meta.enhanced, !drawn.isEmpty { texts["prompt"] = drawn }       // 12-17: the exact words
         numbers = meta.numbers ?? [:]
         menus = meta.menus ?? [:]
         shape = meta.shape ?? "square"
@@ -772,7 +779,7 @@ struct CreateScreen: View {
         guard !words.isEmpty, w.videoURL == nil else { return }
         Self.hideKeyboard()
         store.revise(baseID: w.id, change: words, mode: changeMode, mask: nil, strength: nil, editor: editor,
-                     explicit: changeMode == "edit" && editor == "qwen21" ? addonValue : nil,
+                     explicit: changeMode != "redraw" && editor == "qwen21" ? addonValue : nil,
                      useLoras: useOriginalLoras)
         changeText = ""
     }
@@ -891,6 +898,8 @@ struct CreateScreen: View {
 
     /// Which Enhance switch the prompt box shows: a photo being edited or used as a reference follows the changes
     /// switch (off unless turned on); everything else follows the new-pictures switch (on unless turned off).
+    var exactWords: Bool { fixedSeed != nil && photo == nil }
+
     var promptEnhance: Binding<Bool> {
         photo != nil && photoMode != "start" ? $enhanceEdits : $enhanceNew
     }
@@ -1018,6 +1027,7 @@ struct CreateScreen: View {
     func clearForNewPrompt() {
         texts["prompt"] = ""
         texts["negative"] = nil
+        fixedSeed = nil                          // 12-17: new words, so not the last picture's seed (or "exact words")
         videoPrompt = ""
         chosen.removeAll()
         applied = nil
@@ -1059,7 +1069,8 @@ struct CreateScreen: View {
         if let applied, applied.kind == "picture" { values["style"] = applied.id }
         var explicitOverride: String?              // the photo editor's add-on switch, when it replaces the recipe's own
         // "Enhance my prompt": a photo being edited or used as a reference follows the changes switch.
-        let enhanceOn = (photo != nil && photoMode != "start") ? enhanceEdits : enhanceNew
+        // 12-17: with a picture's seed in the form its exact words are there too: they are drawn as they stand.
+        let enhanceOn = !exactWords && ((photo != nil && photoMode != "start") ? enhanceEdits : enhanceNew)
         if enhanceOn { values["enhance"] = true }
         if let photo, let cg = ImageKit.cgImage(photo), let jpeg = Desktop.jpeg(cg, longest: 1536, quality: 0.92) {
             values["image"] = jpeg
@@ -1115,7 +1126,7 @@ struct CreateScreen: View {
                         case .status(let s): status = s
                         case .progress(let p): progress = p
                         case .preview(let ui): preview = ui
-                        case .image(let ui, let seed, let enhanced):
+                        case .image(let ui, let seed, let enhanced, let sentWords, _):
                             preview = nil
                             let f = hasPhoto ? Rules.shared.editFilter : Rules.shared.newFilter
                             if let cg = ui.cgImage, await ContentGate.blocks(cg, f) {
@@ -1139,7 +1150,10 @@ struct CreateScreen: View {
                             store.results.append(CreateResult(image: ui, seed: seed, recipeID: r.id, texts: formTexts,
                                                               numbers: formNumbers, menus: formMenus, shape: formShape,
                                                               toggles: formToggles, libraryID: libraryID, enhanced: enhanced,
-                                                              loras: formLoras))
+                                                              loras: formLoras,
+                                                              words: formMode == "edit" || formMode == "reference"
+                                                                  ? nil : (sentWords.isEmpty ? enhanced : sentWords),
+                                                              fromPhoto: hasPhoto))
                         }
                     }
                 }
@@ -1174,7 +1188,7 @@ struct EnhanceChip: View {
         .buttonStyle(.borderless)
         .accessibilityLabel("Enhance my prompt")
         .accessibilityValue(isOn ? "On" : "Off")
-        .accessibilityHint("Your computer adds detail to your words before drawing. Nothing you asked for is removed.")
+        .accessibilityHint("Detailed words are drawn as you wrote them. Short ones stay as they are, with a little added after them.")
     }
 }
 
@@ -1241,6 +1255,7 @@ struct MakeMediaViewer: View {
     @State private var current: UUID
     @State private var note: String?
     @AppStorage("make.videoSeconds") private var videoSeconds = 5     // 11-18: same choice as the Make sheet's
+    @AppStorage("make.editor") private var editor = "auto"
 
     init(startID: UUID, chat: Chat, router: AppRouter, onTweak: @escaping (CreateResult) -> Void) {
         self.chat = chat
@@ -1256,14 +1271,15 @@ struct MakeMediaViewer: View {
                 return MediaItem(id: $0.id, kind: .video, source: .chatVideo(url), libraryID: $0.libraryID, note: $0.note)
             }
             return MediaItem(id: $0.id, kind: .picture, source: .sessionPicture($0.id), libraryID: $0.libraryID,
-                             recipeID: $0.recipeID, note: $0.note, enhanced: $0.enhanced)
+                             recipeID: $0.recipeID, note: $0.note, enhanced: $0.drawnWords)
         }
     }
 
     private var actions: MediaActions {
         var a = MediaActions()
         a.change = { item, words, mask, how in
-            store.revise(baseID: item.id, change: words, mode: how.mode, mask: mask, strength: how.strength)
+            store.revise(baseID: item.id, change: words, mode: how.mode, mask: mask, strength: how.strength,
+                         editor: editor)
         }
         a.cancel = { store.cancelRevise() }
         a.animate = { item, words in

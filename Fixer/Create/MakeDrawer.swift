@@ -733,18 +733,40 @@ extension CreateScreen {
     /// Changing the picture on the canvas: what the two ways do, and what the chosen editor is good at.
     @ViewBuilder var helpPage: some View {
         drawerSection(nil) {
-            Text(changeMode == "edit"
-                 ? "Keep the rest: only what you ask for changes."
-                 : "Redraw it: the picture's own model draws it again with your change; the layout mostly stays.")
-                .font(.footnote).foregroundStyle(Fx.secondaryText)
+            Text(changeHow).font(.footnote).foregroundStyle(Fx.secondaryText)
         }
         if canChange { drawerSection("How changes work") { changeHelp } }
+    }
+
+    private var changeHow: String {
+        switch changeMode {
+        case "edit": "Keep the rest: only what you ask for changes."
+        case "redraw": "Redraw it: the picture's own model draws it again with your change."
+        default: "Auto: changes are made in the picture. A new camera angle or distance is drawn again, so people and details "
+            + "can shift. To go back, pick an earlier picture above."
+        }
+    }
+
+    /// 12-17: the exact words the picture on the canvas was drawn from, to read or to change by hand.
+    @ViewBuilder var drawnFromCard: some View {
+        if let w = working, w.videoURL == nil, !w.drawnWords.isEmpty {
+            drawerSection("Drawn from these words") {
+                Text(w.drawnWords).font(.footnote).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button { fill(from: w) } label: {
+                    Label("Edit the words", systemImage: "pencil").font(.footnote.weight(.semibold))
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityHint("Puts them in the form with the same seed and settings")
+            }
+        }
     }
 
     var changeHelp: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(editorHelp).font(.caption).foregroundStyle(Fx.secondaryText)
-            if changeMode == "edit", editor == "qwen21" { explicitAddonPicker }
+            if changeMode != "redraw", editor == "qwen21" { explicitAddonPicker }
         }
     }
 }

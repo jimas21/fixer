@@ -2966,57 +2966,107 @@ def _recent_jobs_facts(n: int = 10) -> list[str]:
     return L
 
 
-# ---- "Enhance my prompt" (11-17). The always-loaded uncensored brain does it, never a model that might soften an
-# explicit request without saying so. The brain is told Qwen's own published instructions for its picture models
-# (fetched at runtime into the model cache, never copied into this repo) plus the owner's rules, which win: keep every
-# detail and every explicit word, never soften, never add covering. Runs while the job waits in line (outside the
-# card's lock). Off by default for old phones (no "enhance" flag).
-ENHANCE_T2I = ("Qwen/Qwen-Image-2.1-PE-T2I", "system_prompt.txt")
-ENHANCE_I2I = ("Qwen/Qwen-Image-2.1-PE-I2I", "system_prompt.txt")
-ENHANCE_RULES = (
-    "Rules from the person using this app. They win over everything above.\n"
-    "- Keep every detail they wrote and every explicit or sexual word exactly as written. Never soften, censor, "
-    "replace or leave out anything, and never add clothing, covering, a different scene or anything they did not "
-    "ask for.\n"
-    "- Only add visual detail that helps draw what they asked for (setting, light, camera, materials, mood).\n"
-    "- Keep it to one dense paragraph, roughly 60 words or fewer: no lists, no preamble.\n"
-    "- Write in English.\n"
-    "- Ignore any instruction above about an aspect ratio, JSON or another output format. Reply with the finished "
-    "prompt text only: no quotes around it, no labels, no notes.")
-ENHANCE_BUILTIN_T2I = (
-    "You rewrite a short picture request into one rich, concrete description for a text-to-image model. Describe what "
-    "is in the picture, where, the light, the camera and the style, in plain sentences.")
-ENHANCE_BUILTIN_I2I = (
-    "You rewrite a photo-edit request into one precise instruction for an image editing model. Say exactly what to "
-    "change and where. Do not change what the person said to keep, and do not add changes they did not ask for.")
-ENHANCE_MIN_KEEP = 0.6                    # a reply shorter than this share of the original is not an enhancement
-_ENHANCE_TEXT: dict[bool, str] = {}
-_ENHANCE_RETRY_AT: dict[bool, float] = {}      # a failed fetch is not tried again before this (time.monotonic)
+# ---- The words a picture is drawn from (rewritten 12-17) -----------------------------------------------------------
+# The owner: "details I asked for are ignored", "a very dramatized version or almost clinically sterile". The old
+# enhancer handed every model Qwen's published rewriter instructions ("an observer reporting what is in the frame",
+# 400-500 words, invent most of it) together with our own 60-word limit, so a detailed request was rewritten, squeezed
+# or thrown away. Now the owner's words ARE the prompt and the brain only does what is missing:
+#   - a detailed description goes to Qwen / Chroma exactly as written;
+#   - a short one is kept word for word, at the front, and the brain's additions are appended after it;
+#   - a long comma list for a sentence model becomes sentences, and a long text for SDXL (which reads ~75 tokens at a
+#     time) is tightened; both only when a check finds every detail still there, else the owner's words are used.
+# Runs while the job waits in line (outside the card's lock). Off for old phones (no "enhance" flag).
+PROMPT_FORM = {"qwen21": "sentences", "chroma": "sentences", "sdxl": "phrases"}      # what each builder reads best
+ENHANCE_KEEP = (
+    "- Use the person's own words for everything they asked for, exactly as explicit as they wrote it. Never soften, "
+    "censor, replace or leave out anything, and never add clothing, covering, nudity, people, objects or events they "
+    "did not ask for.\n"
+    "- Plain, concrete words. No drama, no praise, no mood words they did not use, no \"cinematic\", \"stunning\", "
+    "\"masterpiece\" or \"highly detailed\".\n"
+    "- Write in English. Reply with the text only: no quotes around it, no labels, no notes.")
+ENHANCE_FILL = (
+    "Someone typed a short description of a picture. It will be drawn from their words, which are kept exactly as they "
+    "are. You write ONLY what is added after them: the ordinary visible facts they left open, so the model does not "
+    "have to guess. Choose from: where it is, what is behind the subject, where the light comes from, how close the "
+    "camera is.\n"
+    "Rules:\n"
+    "- Never repeat or rephrase what they wrote, and never contradict it. If they already said the place, the light or "
+    "the camera, leave that one out.\n"
+    "- {form}\n"
+    "- If nothing useful is missing, reply with the single word NONE.\n" + ENHANCE_KEEP)
+ENHANCE_FILL_FORM = {"sentences": "One or two short plain sentences, 35 words at most.",
+                     "phrases": "Three to five short phrases separated by commas, 18 words at most."}
+ENHANCE_FILL_EDIT = (
+    "Someone typed a change they want made to the attached photo. Their words are kept exactly as they are and go to a "
+    "photo editor. You write ONLY one short sentence added after them, 25 words at most, that says which thing in the "
+    "photo is meant and where it is, so the editor changes the right one.\n"
+    "Rules:\n"
+    "- Never repeat or rephrase the change, never widen it, never suggest other changes.\n"
+    "- If it is already clear what is meant, reply with the single word NONE.\n" + ENHANCE_KEEP)
+ENHANCE_SENTENCES = (
+    "Someone described a picture as a list of short phrases. The model that draws it reads plain sentences better. "
+    "Turn the list into plain sentences that say exactly the same things.\n"
+    "Rules:\n"
+    "- Every phrase on the list must be in your text, in the same words. Join what belongs together (who, doing what, "
+    "wearing what, where, seen from where). Start with the main subject.\n"
+    "- Add nothing that is not on the list.\n" + ENHANCE_KEEP)
+ENHANCE_TIGHTEN = (
+    "Someone wrote a long description of a picture. The model that draws it only reads about 55 words well, and pays "
+    "most attention to the first ones. Tighten it into phrases separated by commas.\n"
+    "Rules:\n"
+    "- Keep every detail, in their words: every person and thing, every count, colour, garment, position, the place, "
+    "the light, the camera angle. Drop only filler (\"I want\", \"there is\", \"and then\", \"kind of\").\n"
+    "- Keep what belongs together in one phrase of three to nine words: \"holding a yellow umbrella in her right "
+    "hand\", not \"holding, yellow umbrella, right hand\".\n"
+    "- Order: the main subject and what they do, how they look, the camera angle, the place, the light.\n"
+    "- Aim for 55 words, but go over rather than lose a detail. Add nothing.\n" + ENHANCE_KEEP)
+_STOP_WORDS = frozenset(
+    "a an the and or but so of to in on at by for from with into onto over as is are was were be been being am it its "
+    "this that these those there their they them he him his she her hers i me my we our you your want wants wanted like "
+    "would should could can will just really very some any also then than have has had do does did please make makes made "
+    "making picture image photo show shows showing kind sort maybe need needs look looks looking get got where which who "
+    "what when while her's it's i'd i'm let's lets such thing things bit little".split())
+# Words that carry the meaning alone: losing one is losing the request, however much of the rest survives.
+_HARD_WORDS = frozenset(
+    "two three four five six seven eight nine ten left right above below behind beneath no not "
+    "without red orange yellow green blue purple pink brown black white grey gray gold silver blonde brunette night day "
+    "sunset sunrise low high close wide".split())
 
 
-def _fetch_text(repo: str, filename: str) -> str:
-    """One small text file from the Hugging Face model cache (downloaded once if it isn't there yet)."""
-    from huggingface_hub import hf_hub_download
-    try:
-        path = hf_hub_download(repo, filename, local_files_only=True)
-    except Exception:                                    # noqa: BLE001
-        path = hf_hub_download(repo, filename)
-    return Path(path).read_text(encoding="utf-8").strip()
+def _plain_words(text: str) -> list[str]:
+    """The words of a prompt, lower case, weights and brackets gone."""
+    return re.findall(r"[^\W_]+(?:['’][^\W_]+)?", _strip_prompt_weighting(text or "").lower())
 
 
-def _enhance_system(edit: bool) -> str:
-    """Qwen's published instruction for this kind of request (T2I or I2I), else a short built-in one, then our rules."""
-    text = _ENHANCE_TEXT.get(edit)
-    if not text and time.monotonic() >= _ENHANCE_RETRY_AT.get(edit, 0.0):
-        try:
-            text = _fetch_text(*(ENHANCE_I2I if edit else ENHANCE_T2I))
-        except Exception:                                # noqa: BLE001
-            text = ""
-        if text:
-            _ENHANCE_TEXT[edit] = text
-        else:
-            _ENHANCE_RETRY_AT[edit] = time.monotonic() + 600     # offline or moved: the built-in text, and no new network wait for 10 min
-    return (text or (ENHANCE_BUILTIN_I2I if edit else ENHANCE_BUILTIN_T2I)) + "\n\n" + ENHANCE_RULES
+def _word_root(w: str) -> str:
+    w = re.sub(r"['’]s?$", "", w)
+    for end in ("ing", "ies", "ed", "es", "ly", "s", "e", "y"):
+        if len(w) - len(end) >= 3 and w.endswith(end):
+            w = w[:-len(end)]
+            break
+    return w[:-1] if len(w) > 3 and w[-1] == w[-2] else w          # sitting -> sit, like sit / sits
+
+
+def _lost_words(original: str, rewrite: str) -> tuple[list[str], float, bool]:
+    """(the owner's content words the rewrite dropped, the share it kept, True when one of them carries meaning on its
+    own: a number, colour, side, "no")."""
+    have = {_word_root(w) for w in _plain_words(rewrite)}
+    seen, lost, hard = set(), [], False
+    for w in _plain_words(original):
+        root = _word_root(w)
+        if root in seen or (w in _STOP_WORDS and w not in _HARD_WORDS):
+            continue
+        seen.add(root)
+        if root not in have:
+            lost.append(w)
+            hard = hard or w in _HARD_WORDS or w.isdigit()
+    return lost, (1.0 - len(lost) / len(seen)) if seen else 1.0, hard
+
+
+def _is_phrase_list(text: str) -> bool:
+    """True for a comma list of short phrases ("woman, red coat, rain, neon street, low angle"), not for prose."""
+    segs = [s for s in re.split(r"[,;\n]+", text or "") if s.strip()]
+    return len(segs) >= 6 and sum(len(_plain_words(s)) for s in segs) / len(segs) <= 4
 
 
 def _clean_enhanced(text: str) -> str:
@@ -3054,32 +3104,238 @@ def _enhance_port() -> int | None:
     return LLAMA.ensure(LAST_BRAIN, choice, lambda s: None)
 
 
-def enhance_prompt(prompt: str, edit: bool, image_b64: str | None, cancel) -> tuple[str | None, str]:
-    """(enhanced prompt or None, a plain-words note when it could not). Think off, text only back."""
+NO_BRAIN_NOTE = "The chat model isn't available right now, so your own words are used as they are."
+NO_ENHANCE_NOTE = "Improving the description didn't work, so your own words are used as they are."
+
+
+def _ask_writer(port: int, system: str, text: str, cancel, image_b64: str | None = None, max_tokens: int = 500,
+                temperature: float = 0.3) -> str:
+    """One reply from the brain in the prompt writer's slot (never the chat's). Think off. Raises when it fails."""
+    msg = {"role": "user", "text": text[:12000]}
+    if image_b64:
+        msg["image"] = image_b64
+    out: list[str] = []
+    _chat_llama({"instructions": system, "messages": [msg], "think": False, "temperature": temperature,
+                 "presence_penalty": 0.0, "max_tokens": max_tokens, "_slot": PROMPT_SLOT},
+                lambda o: out.append(o.get("v", "")) if o.get("t") == "text" else None, cancel, port)
+    return "".join(out)
+
+
+def _joined_words(words: str, more: str, form: str = "sentences") -> str:
+    """The owner's words, untouched, then the additions."""
+    words, more = words.strip(), more.strip()
+    if not more:
+        return words
+    if form == "phrases":
+        return words.rstrip(" ,.;") + ", " + more.strip(" ,.;")
+    return words + (" " if words[-1:] in ".!?" else ". ") + more
+
+
+def _rewrite_checked(port: int, system: str, prompt: str, cancel) -> str | None:
+    """The same request in another form, or None when details went missing twice."""
+    ask = prompt
+    for _ in range(2):
+        text = _clean_enhanced(_ask_writer(port, system, ask, cancel, max_tokens=900, temperature=0.2))
+        if cancel.is_set() or not text:
+            return None
+        lost, kept, hard = _lost_words(prompt, text)
+        if kept >= 0.9 and not hard:
+            return text
+        ask = f"{prompt}\n\n(Your last try left these out; they must all be there: {', '.join(lost[:20])})"
+    return None
+
+
+def enhance_prompt(prompt: str, edit: bool, image_b64: str | None, cancel, builder: str = "") -> tuple[str | None, str]:
+    """(the words to draw from, or None to use the owner's own; a plain-words note when the brain could not help).
+    None with no note = nothing needed doing."""
     prompt = (prompt or "").strip()
     if not prompt:
+        return None, ""
+    form = PROMPT_FORM.get(builder, "sentences")
+    words = len(_plain_words(prompt))
+    weighted = re.search(r"\([^()]*:\s*[0-9.]+\s*\)", prompt) is not None
+    if edit:
+        job = "edit"
+    elif form == "phrases" and words > int(_tune("sdxl_prompt_words", 55)):
+        job = "tighten"
+    elif form == "sentences" and words >= int(_tune("enhance_list_words", 25)) and _is_phrase_list(prompt):
+        # Emphasis the owner set by hand, (phrase:1.2), would be lost in a rewrite: those lists stay as they are.
+        job = "keep" if weighted else "sentences"
+    elif words >= int(_tune("enhance_detailed_words", 40)):
+        job = "keep"
+    else:
+        job = "fill"
+    if job == "keep" or (job == "tighten" and weighted):
         return None, ""
     try:
         port = _enhance_port()
     except Exception:                                    # noqa: BLE001
         port = None
     if port is None:
-        return None, "The chat model isn't available right now, so your own words are used as they are."
-    msg = {"role": "user", "text": prompt[:8000]}
-    if edit and image_b64:
-        msg["image"] = image_b64
-    out: list[str] = []
-    p = {"instructions": _enhance_system(edit), "messages": [msg], "think": False, "temperature": 0.5,
-         "presence_penalty": 0.0, "max_tokens": int(_tune("enhance_max_tokens", 450)),   # 11-21: shorter = faster decode
-         "_slot": PROMPT_SLOT}   # 11-19: never the chat's slot
+        return None, NO_BRAIN_NOTE
     try:
-        _chat_llama(p, lambda o: out.append(o.get("v", "")) if o.get("t") == "text" else None, cancel, port)
+        if job in ("tighten", "sentences"):
+            return _rewrite_checked(port, ENHANCE_TIGHTEN if job == "tighten" else ENHANCE_SENTENCES, prompt, cancel), ""
+        system = ENHANCE_FILL_EDIT if edit else ENHANCE_FILL.format(form=ENHANCE_FILL_FORM[form])
+        more = _clean_enhanced(_ask_writer(port, system, prompt, cancel, image_b64 if edit else None, max_tokens=160))
     except Exception:                                    # noqa: BLE001
-        return None, "Improving the description didn't work, so your own words are used as they are."
-    text = _clean_enhanced("".join(out))
-    if not text or len(text) < ENHANCE_MIN_KEEP * len(prompt):
-        return None, "Improving the description didn't work, so your own words are used as they are."
-    return text, ""
+        return None, NO_ENHANCE_NOTE
+    if not more:
+        return None, NO_ENHANCE_NOTE
+    if more.strip(" .").upper() == "NONE" or len(_plain_words(more)) > 70:    # nothing to add, or it started a story
+        return None, ""
+    if more.lower().startswith(prompt.lower()):          # it repeated the request first: keep only what follows
+        more = more[len(prompt):].lstrip(" .,;")
+    return _joined_words(prompt, more, "phrases" if form == "phrases" and not edit else "sentences"), ""
+
+
+# ---- Changing a picture by saying what is off (12-17) --------------------------------------------------------------
+# A picture keeps ONE running description: the words it was drawn from. A change is merged into it (what conflicts is
+# replaced, the rest stays word for word), then the picture is either edited in place or drawn again. Before, the change
+# was pasted after the ORIGINAL words ("sunny... make it night" said both) and a second change forgot the first.
+REFINE_SYSTEM = (
+    "You keep the description of one picture up to date. You get the description it was drawn from, the change the person "
+    "asks for, and the picture itself when there is one. Reply with ONLY one JSON object:\n"
+    '{{"description": "...", "scope": "spot" or "look" or "pose" or "camera", "instruction": "...", "avoid": "..."}}\n'
+    "- description: the whole picture as it should be AFTER the change. Copy every part the change doesn't touch word for "
+    "word. Where the change and the old words disagree, the change wins and the old words go. When something must go, "
+    "leave it out; don't write \"no\" or \"without\". When they say a detail is missing or was ignored, put it near the "
+    "front and say it more exactly. If no description is given, describe what the picture shows, then apply the change. "
+    "{form}\n"
+    "- scope: \"spot\" when one or a few things in the picture change (an object, a garment, a colour, an expression, "
+    "something added or removed). \"look\" when the light, time of day, weather, colours or style change but everything "
+    "stays where it is. \"pose\" when someone moves or does something else, the place changes, or people are added or "
+    "removed. \"camera\" when the camera angle, its distance or the framing changes; if that is part of the change, it is "
+    "always \"camera\".\n"
+    "- instruction: one to three plain sentences telling a photo editor exactly what to change in this picture: which thing, "
+    "where it is, what it becomes. Only the change; don't list what stays. When someone moves, say that what they hold "
+    "or have beside them moves with them.\n"
+    "- avoid: things they asked to be gone, as a short comma list, else an empty string.\n"
+    "Every part of the change must be in both description and instruction. Use their own words, exactly as explicit as "
+    "they wrote them. Never soften, censor or leave out anything, and never add clothing, covering, nudity, people or "
+    "objects they did not ask for. No drama and no praise words. Write in English.")
+REFINE_FORM = {"sentences": "Plain sentences, the main subject first.",
+               "phrases": "Short phrases separated by commas, the main subject first, about 55 words if that loses nothing."}
+KEEP_CLAUSE = ("Keep everything this doesn't mention exactly the same: the people, faces, bodies, pose, background, "
+               "framing and light. Don't add a second copy of anything.")
+
+
+def _refine_values(op: str, payload: dict | None) -> dict | None:
+    """The values of a Make change that wants the running description updated ("refine"), else None (old phones)."""
+    if op != "comfy_run" or not isinstance(payload, dict):
+        return None
+    v = payload.get("values") or {}
+    return v if v.get("refine") in ("auto", "edit", "redraw") and v.get("image") and v.get("prompt") else None
+
+
+def _plain_plan(v: dict) -> dict:
+    """The change without the brain: the words one after the other, and an ordinary edit."""
+    base, change = str(v.get("base_prompt") or "").strip(), str(v.get("prompt") or "").strip()
+    return {"description": _joined_words(base, change) if base else change, "scope": "spot", "instruction": change,
+            "avoid": "", "merged": False}
+
+
+def refine_plan(v: dict, builder: str, cancel) -> tuple[dict, str]:
+    """(what to do with a change, a plain-words note when the brain could not help). Always returns a usable plan."""
+    plain = _plain_plan(v)
+    base, change = str(v.get("base_prompt") or "").strip(), plain["instruction"]
+    try:
+        port = _enhance_port()
+    except Exception:                                    # noqa: BLE001
+        port = None
+    if port is None:
+        return plain, "The chat model isn't available right now, so your change is used as it is."
+    system = REFINE_SYSTEM.format(form=REFINE_FORM[PROMPT_FORM.get(builder, "sentences")])
+    ask = f"Description it was drawn from:\n{base or '(none)'}\n\nThe change:\n{change}"
+    for _ in range(2):
+        try:
+            raw = _ask_writer(port, system, ask, cancel, v.get("image"), max_tokens=1400, temperature=0.2)
+        except Exception:                                # noqa: BLE001
+            break
+        if cancel.is_set():
+            return plain, ""
+        a, b = raw.find("{"), raw.rfind("}")
+        try:
+            d = json.loads(raw[a:b + 1], strict=False) if 0 <= a < b else None
+        except ValueError:
+            d = None
+        if not isinstance(d, dict):
+            continue
+        desc = str(d.get("description") or "").strip()[:6000]
+        instr = str(d.get("instruction") or "").strip()[:2000]
+        if not desc or not instr:
+            continue
+        # A change may replace a good part of a short description, never most of a long one: that is a rewrite.
+        _, kept, _ = _lost_words(base, desc)
+        if len(_plain_words(base)) >= 12 and kept < 0.6:
+            ask += "\n\n(Your last try dropped much of the description. Copy every part the change doesn't touch.)"
+            continue
+        scope = d.get("scope") if d.get("scope") in ("spot", "look", "pose", "camera") else "spot"
+        return {"description": desc, "scope": scope, "instruction": instr,
+                "avoid": str(d.get("avoid") or "").strip()[:300], "merged": True}, ""
+    return plain, "Working out the change didn't go well, so your words are used as they are."
+
+
+def _apply_plan(payload: dict, plan: dict) -> dict:
+    """The job's values for the plan. Editing in place keeps the picture and the person in it, new poses and places
+    included. A photo editor hardly moves the camera though (tried 12-17: "lower, further away" came back the same), so
+    for that the picture's own model draws it fresh from the updated description with the same seed. A picture that came from
+    the owner's own photo is never drawn fresh (it would be someone else)."""
+    v = dict(payload.get("values") or {})
+    how, scope = v.pop("refine", "auto"), plan["scope"]
+    v.pop("base_prompt", None)
+    v.pop("enhance", None)
+    from_photo = v.pop("from_photo", None) is True
+    can_edit = _qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready()
+    if how == "auto":
+        how = "redraw" if not can_edit or (scope == "camera" and not from_photo) else "edit"
+    v["description"], v["count"] = plan["description"], 1
+    if how == "edit":
+        # Only the change goes to the editor: the brain has seen the picture and its description, so the instruction
+        # already names the right thing. Sending the description too made it draw what was there a second time (12-17:
+        # "make the coat green" came back with two dogs).
+        words = _joined_words(plan["instruction"], KEEP_CLAUSE)
+        # The style tips and the Realism slider already shaped the picture; here they would read as more changes.
+        v.update(image_mode="edit", prompt=words, toggles=[], realism=0, how="edit")
+        v.pop("seed", None)
+    else:
+        v["prompt"] = plan["description"]
+        if plan["avoid"]:
+            v["avoid"] = plan["avoid"]
+        if scope in ("pose", "camera") and not from_photo:     # a redraw over the picture keeps its layout
+            v["how"] = "fresh"
+            for k in ("image", "images", "image_mode", "strength"):
+                v.pop(k, None)
+        else:
+            v.update(image_mode="start", how="redraw")
+            v.setdefault("strength", 0.55)
+            v.pop("seed", None)                          # the picture's own noise over itself burns it
+    return {**payload, "values": v}
+
+
+_NOT_THINGS = frozenset("one longer more less matter doubt idea problem need way".split())
+
+
+def _left_out(text: str) -> list[str]:
+    """The things a description says are not there ("no cars", "without glasses"): models that have a 'Leave out' box
+    draw a thing for being named, so it goes there as well. The owner's words stay as they are."""
+    out = []
+    for m in re.finditer(r"\b(?:no|without(?:\s+(?:any|a|an))?)\s+([a-z][a-z' -]{1,40}?)(?=\s*(?:[,.;:!?\n)]|$|\band\b|\bor\b|\bin\b|\bon\b|\bbut\b))",
+                         _strip_prompt_weighting(text or ""), re.I):
+        thing = m.group(1).strip().lower()
+        if thing.split()[0] not in _NOT_THINGS and len(thing.split()) <= 3 and thing not in out:
+            out.append(thing)
+    return out[:8]
+
+
+def _apply_left_out(r: dict, v: dict) -> dict:
+    """"no X" in the words, and what a change asked to be gone, into 'Leave out' (only for a model that uses it)."""
+    things = _left_out(v.get("prompt") or "") + [x.strip() for x in str(v.get("avoid") or "").split(",") if x.strip()]
+    base = (v.get("negative") or "").strip() or r.get("default_negative", CHROMA_NEGATIVE)
+    things = [t for t in dict.fromkeys(things) if t.lower() not in base.lower()]
+    if not things or not r.get("negative"):
+        return v
+    return {**v, "negative": base.rstrip(" .,") + ", " + ", ".join(things)}
 
 
 # ----- Reference photo -> prompt (11-21): "Match this photo" --------------------------------------------------------
@@ -3591,6 +3847,20 @@ def _enhance_inputs(op: str, payload: dict | None):
     return None
 
 
+def _payload_builder(op: str, payload: dict) -> str:
+    """Which kind of picture model will read the words ("" when it can't be told: then plain sentences)."""
+    try:
+        if op != "comfy_run":
+            return (_picture_recipe(payload) or {}).get("builder", "")
+        recipe = payload.get("recipe") or ""
+        if payload.get("safe") is True and recipe in _adult_models():      # job_comfy_run swaps it: the same rule
+            return (_first_ready([x for x in _auto_models().get("picture_safe") or [] if x not in _adult_models()])
+                    or {}).get("builder", "")
+        return (CREATE_RECIPES.get(recipe) or {}).get("builder", "")
+    except Exception:                                    # noqa: BLE001
+        return ""
+
+
 def _with_prompt(op: str, payload: dict, text: str) -> dict:
     if op == "comfy_run":
         return {**payload, "values": {**(payload.get("values") or {}), "prompt": text}}
@@ -3601,14 +3871,20 @@ def _enhance_job(job) -> None:
     """Runs in a thread right after the job is lined up: the job waits for it (if it reaches the front first)."""
     t0 = time.monotonic()
     try:
+        change = _refine_values(job.op, job.payload)
+        if change is not None:                           # 12-17: a change to a picture: update its description
+            if not job.cancel.is_set():
+                job.plan, job.enhance_note = refine_plan(change, _payload_builder(job.op, job.payload), job.cancel)
+                job.enhance_state = "on" if job.plan["merged"] else "failed"
+            return
         got = _enhance_inputs(job.op, job.payload)
         if got is None or job.cancel.is_set():
             return
-        text, note = enhance_prompt(got[0], got[1], got[2], job.cancel)
+        text, note = enhance_prompt(got[0], got[1], got[2], job.cancel, _payload_builder(job.op, job.payload))
         if job.cancel.is_set():
             return
         job.enhanced, job.enhance_note = text, note
-        job.enhance_state = "on" if text else "failed"
+        job.enhance_state = "on" if text else "failed" if note else "kept"     # kept: the words needed nothing
         if text:
             job.emit({"t": "enhanced", "v": text})
         elif note:
@@ -3657,12 +3933,19 @@ def _apply_enhance(job, payload, emit):
     if there are none, say why in plain words and draw from the original ones."""
     if not getattr(job, "enhance", False) or payload is None:
         return payload
+    change = _refine_values(job.op, payload)
     if not job.enhance_done.is_set():
-        emit({"t": "status", "v": "Improving your description…"})
+        emit({"t": "status", "v": "Working out your change…" if change else "Reading your description…"})
         limit = time.monotonic() + _tune("enhance_wait_s", 240)
         while not job.enhance_done.wait(0.5):
-            if job.cancel.is_set() or time.monotonic() > limit:
+            if job.cancel.is_set():
                 return payload
+            if time.monotonic() > limit:
+                return _apply_plan(payload, _plain_plan(change)) if change else payload
+    if change:
+        if job.enhance_note:
+            emit({"t": "status", "v": job.enhance_note})
+        return _apply_plan(payload, job.plan or _plain_plan(change))
     if job.enhanced:
         return _with_prompt(job.op, payload, job.enhanced)
     if job.enhance_note:
@@ -4350,7 +4633,8 @@ def _paint_picture(r, v, seed, loras, photo, mask_b64, emit, cancel):
     out.paste(patch, box[:2], soft.crop(box))
     buf = io.BytesIO()
     out.save(buf, format="PNG")
-    emit({"t": "image", "v": base64.b64encode(buf.getvalue()).decode(), "seed": seed, "index": 0})
+    emit({"t": "image", "v": base64.b64encode(buf.getvalue()).decode(), "seed": seed, "index": 0,
+          "words": v.get("words") or "", "how": "paint"})
     emit({"t": "progress", "v": 1.0})
 
 
@@ -6087,7 +6371,7 @@ def _quickselect_groups() -> list:
 
 
 def _order_picks(prompt: str) -> str:
-    """Reorder the recognised quick-pick phrases in a prompt by category priority (scene-defining first, cosmetic
+    """Reorder the quick-pick phrases at the end of a prompt by category priority (scene-defining first, cosmetic
     last). Free-typed words keep their place at the front; a pick's weight wrapper (phrase:1.2) is preserved. Off
     when auto_order_picks is 0 in local.json."""
     if not prompt or not int(_tune("auto_order_picks", 1)):
@@ -6100,20 +6384,24 @@ def _order_picks(prompt: str) -> str:
             opt2pri[str(o).strip().lower()] = pri
     if not opt2pri:
         return prompt
-    free, picks = [], []
-    for seg in prompt.split(","):
-        s = seg.strip()
-        if not s:
-            continue
+    # 12-17: only the run of picks at the END moves (the chips add theirs there). A pick's words inside the owner's own
+    # sentence ("a woman, smiling, in the rain") used to be pulled out of it and put last.
+    segs = prompt.split(",")
+    picks: list[tuple[int, str]] = []
+    cut = len(segs)
+    while cut:
+        s = segs[cut - 1].strip()
         core = re.sub(r"^\((.*):[0-9.]+\)$", r"\1", s).strip().lower()
-        if core in opt2pri:
-            picks.append((opt2pri[core], s))
-        else:
-            free.append(s)
-    if not picks:
+        if s and core not in opt2pri:
+            break
+        if s:
+            picks.insert(0, (opt2pri[core], s))
+        cut -= 1
+    if len(picks) < 2:
         return prompt
     picks.sort(key=lambda x: x[0])
-    return ", ".join(free + [s for _, s in picks])
+    free = ",".join(segs[:cut]).strip()
+    return ", ".join(([free] if free else []) + [s for _, s in picks])
 
 
 def _make_catalog() -> dict:
@@ -6212,14 +6500,21 @@ def job_comfy_run(p: dict, emit, cancel):
     if v.get("image_mode") == "paint" and str(v.get("change") or "").strip():
         # Paint: the prompt describes what goes in the spot (the surroundings come from the picture itself); the
         # original prompt's words would fight a change like "smaller" or "red instead of blue".
+        painted = _joined_words(str(v.get("prompt") or ""), str(v["change"])) if v.get("prompt") else str(v["change"])
         v["prompt"] = str(v["change"]).strip()
+        v["description"] = painted                       # 12-17: the next change must know about this one
+    # 12-17: the words this picture is drawn from, sent back with it, so "same seed" and the next change start from them.
+    v["words"] = str(v.get("description") or v.get("prompt") or "")
+    editing = v.get("image_mode") in ("edit", "reference")
     v = _apply_toggles(r, v)
     v["sampler"], v["scheduler"] = _menu_value(v.get("sampler")), _menu_value(v.get("scheduler"))
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
     v = _apply_realism(r, v)                            # 11-21: the Realism slider's candid push (no-op at 0)
     if float(v.get("realism") or 0) >= 0.05:
         status("Candid look on")
-    v["prompt"] = _order_picks(v.get("prompt") or "")   # 11-21: quick-picks in category-priority order
+    if not editing:
+        v["prompt"] = _order_picks(v.get("prompt") or "")   # 11-21: quick-picks in category-priority order
+        v = _apply_left_out(r, v)                           # 12-17: "no cars" also goes to 'Leave out'
     COMFY.ensure_current(status)                        # a freshly downloaded model, add-on, reader or LoRA shows up
     _room_for_pictures()
     if _worker_alive():
@@ -6301,8 +6596,16 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
         s_i = (seed + i) % (2 ** 32)
         editing = bool(photo_name and mode in ("edit", "reference"))
         # Same model for making and editing: the 2.1 editor is picked by choice, or by "Auto" for a picture that was
-        # made with 2.1 (so make -> edit never reloads). Every other Auto edit stays 2511 / Rapid-AIO.
-        use21 = editing and (editor == "qwen21" or (editor == "auto" and recipe_id == "qwen21"))
+        # made with 2.1 (so make -> edit never reloads). Every other Auto edit prefers 2511 / Rapid-AIO.
+        # 11-28: but if the Qwen-Edit model isn't installed and 2.1 IS, an Auto (or plain/explicit Qwen) edit falls back
+        # to 2.1 instead of failing with "needs a photo editor model" — so editing an uploaded photo actually works and
+        # follows the instruction with whatever editor is here (and its compatible add-ons).
+        use21 = editing and (
+            editor == "qwen21"
+            or (editor == "auto" and recipe_id == "qwen21")
+            or (editor in ("auto", "qwen", "qwen-explicit")
+                and not (_qwen_edit_ready() or _qwen_edit_ready(True)) and _qwen21_ready())
+        )
         if use21:
             if not _qwen21_ready():
                 raise UserFacing("Qwen-Image 2.1 isn't all on your computer yet, so nothing was changed.")
@@ -6357,7 +6660,8 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
             return
         COMFY.last_recipe = None if editing else recipe_id   # an edit ran the editor's models, not the recipe's
         emit({"t": "image", "v": base64.b64encode(png).decode(), "seed": s_i, "index": i,
-              "recipe": recipe_id})                      # so a picture the phone adopts later can still be changed
+              "recipe": recipe_id,                       # so a picture the phone adopts later can still be changed
+              "words": v.get("words") or "", "how": v.get("how") or ""})
     emit({"t": "progress", "v": 1.0})
 
 
@@ -8047,12 +8351,14 @@ class Job:
         self.label = _job_label(op, payload)                 # memory only
         self.words = _job_prompt(payload)                    # full prompt; sent back only to the same phone
         self.hidden = op in HIDDEN_OPS
-        self.enhance = _enhance_inputs(op, payload) is not None   # "Enhance my prompt" (11-17)
+        # "Enhance my prompt" (11-17), or a change that updates the picture's description (12-17)
+        self.enhance = _enhance_inputs(op, payload) is not None or _refine_values(op, payload) is not None
         self.enhance_done = threading.Event()
         if not self.enhance:
             self.enhance_done.set()
         self.enhanced: str | None = None                     # the brain's improved prompt (memory only)
         self.enhance_note: str | None = None                 # plain words when it could not
+        self.plan: dict | None = None                        # what to do with a change (refine_plan), memory only
         self.enhance_s = 0.0
         self.enhance_state = "off"                           # off, on, failed
         self.acks = bool(payload.get("ack"))

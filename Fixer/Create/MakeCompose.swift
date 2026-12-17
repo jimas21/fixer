@@ -161,6 +161,7 @@ extension CreateScreen {
         out.append(MakeSection("prompt", AnyView(promptBox)))
         if effectiveTarget == .change {
             if hasQuickPicks { out.append(MakeSection("quick", AnyView(quickSectionsCard(tips: [])))) }
+            out.append(MakeSection("drawnFrom", AnyView(drawnFromCard)))
             out.append(MakeSection("help", AnyView(helpPage)))
         } else if mode == "video" {
             if !activeTriggerWords.isEmpty { out.append(MakeSection("triggers", AnyView(triggerRow))) }

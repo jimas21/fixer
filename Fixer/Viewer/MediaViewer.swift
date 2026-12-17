@@ -28,7 +28,7 @@ struct MediaItem: Identifiable {
 
 /// How a "Change" should be made when the picture has a Make model behind it.
 struct MediaChange {
-    var mode = "edit"                   // edit: the photo editor keeps the rest. redraw: the picture's own model.
+    var mode = "auto"                   // auto: what the change needs. edit: keep the rest. redraw: its own model.
     var strength: Double?               // how much a painted spot may change (nil = the computer's choice)
 }
 
@@ -151,7 +151,7 @@ struct MediaViewer: View {
     @State private var strokes: [Stroke] = []
     @State private var paintOverlay: UIImage?
     @State private var words = ""
-    @State private var changeMode = "edit"
+    @AppStorage("make.changeMode") private var changeMode = "auto"     // 12-17: the same saved choice as Make's
     @State private var amount: Double?
     @State private var localNote: String?
     @State private var confirmDelete = false
@@ -254,7 +254,7 @@ struct MediaViewer: View {
                     ScrollView { Text(enhanced).font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                         .frame(maxHeight: 140)
                 } label: {
-                    Label("Enhanced prompt", systemImage: "sparkles").font(.footnote).foregroundStyle(.white.opacity(0.8))
+                    Label("Drawn from these words", systemImage: "text.quote").font(.footnote).foregroundStyle(.white.opacity(0.8))
                 }
                 .padding(.horizontal)
             }
@@ -295,6 +295,7 @@ struct MediaViewer: View {
             }
             if actions.change != nil, item?.recipeID != nil, strokes.isEmpty {
                 Picker("How", selection: $changeMode) {
+                    Text("Auto").tag("auto")
                     Text("Keep the rest").tag("edit")
                     Text("Its own model").tag("redraw")
                 }
@@ -310,7 +311,7 @@ struct MediaViewer: View {
                 }
             }
             HStack(spacing: 8) {
-                TextField(strokes.isEmpty ? "Change: describe it"
+                TextField(strokes.isEmpty ? "What’s off? Say it in your own words"
                                           : (actions.remove != nil ? "What goes here? Empty removes it" : "What goes here?"),
                           text: $words)
                     .textFieldStyle(.roundedBorder)

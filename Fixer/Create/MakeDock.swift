@@ -200,7 +200,7 @@ extension CreateScreen {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 if effectiveTarget == .change {
-                    TextField("Change something: “brighter”, “add a hat”…", text: $changeText, axis: .vertical)
+                    TextField("What’s off? “lower angle”, “bring back the street behind her”…", text: $changeText, axis: .vertical)
                         .lineLimit(2...5)
                         .submitLabel(.go)
                         .focused($focus, equals: .change)
@@ -397,11 +397,13 @@ extension CreateScreen {
             } label: { MakeTile(caption: "Pictures", value: String(pictureCount.wrappedValue)) }
                 .accessibilityLabel("Pictures: \(pictureCount.wrappedValue)")
             Button { promptEnhance.wrappedValue.toggle() } label: {
-                MakeTile(caption: "Enhance", value: enhanceOn ? "On" : "Off", systemImage: "sparkles", on: enhanceOn)
+                MakeTile(caption: "Enhance", value: exactWords ? "Exact" : enhanceOn ? "On" : "Off",
+                         systemImage: "sparkles", on: enhanceOn && !exactWords)
             }
             .buttonStyle(.plain)
+            .disabled(exactWords)                    // the same seed: the words in the box are drawn exactly as they are
             .accessibilityLabel("Enhance my prompt")
-            .accessibilityValue(enhanceOn ? "On" : "Off")
+            .accessibilityValue(exactWords ? "Exact words" : enhanceOn ? "On" : "Off")
             .accessibilityHint(enhanceHint)
         }
     }
@@ -545,7 +547,7 @@ extension CreateScreen {
 
     var enhanceHint: String {
         promptEnhance.wrappedValue
-            ? "Your computer adds detail to your words before drawing. Everything you asked for stays, exactly as explicit as you wrote it."
+            ? "Detailed words are drawn as you wrote them. Short ones stay word for word, with a little added after them."
             : "Your words go to the picture model exactly as you wrote them."
     }
 
@@ -603,8 +605,7 @@ extension CreateScreen {
 
     var changeTiles: some View {
         let redraw = changeMode == "redraw"
-        let enhanceOn = enhanceEdits
-        return TileRow(weights: redraw ? [1.6, 1, 1, 1] : [1.6, 1, 1]) {      // Redraw adds the Add-ons tile: four children
+        return TileRow(weights: [1.6, 1, 1]) {
             Menu {
                 Picker("Editor", selection: $editor) {
                     Text("Auto").tag("auto")
@@ -629,25 +630,26 @@ extension CreateScreen {
             .accessibilityHint(editorHelp)
             Menu {
                 Picker("How", selection: $changeMode) {
+                    Text("Auto").tag("auto")
                     Text("Keep the rest").tag("edit")
                     Text("Redraw it").tag("redraw")
                 }
-            } label: { MakeTile(caption: "How", value: redraw ? "Redraw it" : "Keep the rest") }
-                .accessibilityLabel("How: \(redraw ? "Redraw it" : "Keep the rest")")
-            if redraw {
-                Button { useOriginalLoras.toggle() } label: {
-                    MakeTile(caption: "Add-ons", value: useOriginalLoras ? "Original's" : "None", on: useOriginalLoras)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Use the original's add-ons")
-                .accessibilityValue(useOriginalLoras ? "On" : "Off")
-            }
-            Button { enhanceEdits.toggle() } label: {
-                MakeTile(caption: "Enhance", value: enhanceOn ? "On" : "Off", systemImage: "sparkles", on: enhanceOn)
+            } label: { MakeTile(caption: "How", value: howName) }
+                .accessibilityLabel("How: \(howName)")
+            Button { useOriginalLoras.toggle() } label: {
+                MakeTile(caption: "Add-ons", value: useOriginalLoras ? "Original's" : "None", on: useOriginalLoras)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Enhance my prompt for changes")
-            .accessibilityValue(enhanceOn ? "On" : "Off")
+            .accessibilityLabel("Use the original's add-ons")
+            .accessibilityValue(useOriginalLoras ? "On" : "Off")
+        }
+    }
+
+    var howName: String {
+        switch changeMode {
+        case "edit": "Keep the rest"
+        case "redraw": "Redraw it"
+        default: "Auto"
         }
     }
 

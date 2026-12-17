@@ -91,10 +91,18 @@ Pictures and photo edits run in ComfyUI (own venv, `127.0.0.1` only):
 - FLUX.2 klein and BigASP are removed; nothing downloads a removed model. The old helper path (diffusers) only runs a
   model that is already on disk.
 
-**Enhance my prompt**: when a request carries `enhance`, the brain rewrites the words (Qwen's own published prompt
-instructions for its picture models, fetched into the model cache at runtime, plus rules that keep every detail and
-every explicit word and add no covering) while the job waits in line. If the brain is off or paused, the original words
-are drawn and the phone is told.
+**The words a picture is drawn from** (12-17): the owner's words are the prompt. With `enhance`, a detailed
+description (40+ words) goes to Qwen / Chroma untouched; a short one is kept word for word and the brain's additions
+(place, light, camera distance) are appended after it; a long comma list becomes sentences for Qwen / Chroma, and a
+text over ~55 words is tightened into phrases for SDXL, both only when a check finds every detail still there. "no X"
+in the words also goes to 'Leave out'. Every picture frame carries `words` (exactly what it was drawn from) and `how`.
+Knobs in `local.json`: `enhance_detailed_words`, `enhance_list_words`, `sdxl_prompt_words`.
+
+**Changing a picture** (`refine`: auto / edit / redraw on a `comfy_run` with the picture, the change as `prompt` and
+the picture's words as `base_prompt`): the brain merges the change into the description (`refine_plan`) and says what
+kind of change it is. Auto edits in place (the editor gets only the change plus a keep clause; the whole description
+made it draw things twice) and draws fresh with the same seed only when the camera moves, which an editor barely does.
+A picture that began as the owner's photo is never drawn fresh. Without the brain the change is used as typed.
 
 **Real timings**: the last 100 finished jobs are kept in memory only (no prompt text): model, explicit on/off, size,
 steps, seconds loading vs drawing, and whether ComfyUI had to load a model. The Queue screen's Recent section and the

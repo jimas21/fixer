@@ -411,11 +411,18 @@ def _pictures():
         msg = raises_user_facing(fd._create_pictures, r21, {**v, "explicit": "On"}, 1024, 1024, 1, 1, [], None, None,
                                  "start", emit, cancel, lambda s: None, (), "qwen21")
         check(msg and len(run.graphs) == n, "On without the add-on file: plain words, nothing drawn")
-        # no editor at all
+        # 11-28: no Qwen-Edit but 2.1 is here: 2.1 edits it
         fd._qwen_edit_ready = lambda explicit=False: False
         install_21()
+        fd._create_pictures(rz, {**rz["defaults"], "image_mode": "edit", "prompt": "x"}, 1024, 1024, 1, 1, [], photo,
+                            "p.png", "edit", emit, cancel, lambda s: None, (), "juggernaut")
+        check("TextEncodeQwenImage21" in {n["class_type"] for n in run.graphs[-1].values()},
+              "no Qwen-Edit on the computer: Auto edits with 2.1")
+        # no editor at all
+        ready21, fd._qwen21_ready = fd._qwen21_ready, lambda: False
         msg = raises_user_facing(fd._create_pictures, rz, {**rz["defaults"], "image_mode": "edit", "prompt": "x"}, 1024,
                                  1024, 1, 1, [], photo, "p.png", "edit", emit, cancel, lambda s: None, (), "juggernaut")
+        fd._qwen21_ready = ready21
         check(msg and "photo editor model" in msg, "no photo editor model: plain words")
     finally:
         fd._comfy_run, fd._qwen_edit_ready, fd._qwen_explicit = saved
@@ -632,73 +639,75 @@ def case_enhance_text():
     check(c('<think>hmm</think>\n"A long plain prompt."') == "A long plain prompt.", "a think block and surrounding quotes go")
     check(c('{"rewritten_prompt": "cut off') == "", "a broken JSON wrapper gives nothing rather than half a prompt")
     check(c("Just the prompt.") == "Just the prompt.", "a plain reply passes")
-    # which instruction file is fetched, and the rules that always follow
-    asked = []
-    saved = fd._fetch_text
-    fd._ENHANCE_TEXT.clear()
-    fd._ENHANCE_RETRY_AT.clear()
-
-    def fetch(repo, name):
-        asked.append((repo, name))
-        return "QWEN INSTRUCTIONS " + repo
-    fd._fetch_text = fetch
-    try:
-        t = fd._enhance_system(False)
-        e = fd._enhance_system(True)
-        check(t.startswith("QWEN INSTRUCTIONS Qwen/Qwen-Image-2.1-PE-T2I") and e.startswith("QWEN INSTRUCTIONS Qwen/Qwen-Image-2.1-PE-I2I"),
-              "text-to-image and edit use their own published instruction file")
-        check(asked == [("Qwen/Qwen-Image-2.1-PE-T2I", "system_prompt.txt"), ("Qwen/Qwen-Image-2.1-PE-I2I", "system_prompt.txt")],
-              "fetched from the model cache by name (never copied into the repo)")
-        for s in (t, e):
-            check("Never soften" in s and "never add clothing" in s and "exactly as written" in s and "English" in s
-                  and "aspect ratio" in s, "the owner's rules follow, and win")
-        fd._enhance_system(False)
-        check(len(asked) == 2, "a fetched instruction is kept for next time")
-
-        fd._ENHANCE_TEXT.clear()
-        fd._ENHANCE_RETRY_AT.clear()
-        tries = []
-
-        def boom_counted(repo, name):
-            tries.append(name)
-            raise OSError("offline")
-        fd._fetch_text = boom_counted
-        b = fd._enhance_system(False)
-        check(b.startswith(fd.ENHANCE_BUILTIN_T2I) and fd.ENHANCE_RULES in b, "no fetch: a short built-in instruction plus the rules")
-        fd._enhance_system(False)
-        check(len(tries) == 1, "a failed fetch is remembered: no second network wait right after")
-        check(fd._enhance_system(True).startswith(fd.ENHANCE_BUILTIN_I2I), "the built-in edit instruction only sharpens the request")
-    finally:
-        fd._fetch_text = saved
-        fd._ENHANCE_TEXT.clear()
-        fd._ENHANCE_RETRY_AT.clear()
+    # what counts as a comma list, and what a rewrite lost
+    check(fd._is_phrase_list("woman, red coat, rain, neon street, low angle, night")
+          and not fd._is_phrase_list("A woman in a long red coat walks through heavy rain, smiling, on a neon street"),
+          "a list of short phrases is told apart from sentences")
+    lost, kept, hard = fd._lost_words("two women sitting by a blue door", "Two women sit beside a blue door.")
+    check(lost == [] and kept == 1.0 and not hard, "another form of the same word is not a loss")
+    lost, kept, hard = fd._lost_words("two women by a blue door", "women by a door")
+    check(set(lost) == {"two", "blue"} and hard, "a dropped count or colour is noticed")
 
 
 def case_enhance_run():
-    saved = (fd._enhance_port, fd._chat_llama, fd._fetch_text)
-    seen = {}
-    reply = {"text": "A woman in a red coat stands in heavy rain on a neon-lit street, shallow depth of field."}
+    saved = (fd._enhance_port, fd._chat_llama)
+    asked = []
+    reply = {"text": "Wet pavement and shop lights behind her. The light comes from the left."}
 
     def fake_llama(p, emit, cancel, port):
-        seen.update(p=p, port=port)
-        for piece in (reply["text"][:10], reply["text"][10:]):
+        asked.append(p)
+        t = reply["text"]
+        t = t.pop(0) if isinstance(t, list) else t
+        for piece in (t[:10], t[10:]):
             emit({"t": "text", "v": piece})
     fd._chat_llama = fake_llama
-    fd._fetch_text = lambda repo, name: ""
     fd._enhance_port = lambda: 4321
+    detailed = ("A woman in a long red coat stands on the left side of a narrow cobbled street at night, seen from a low "
+                "angle, holding a yellow umbrella in her right hand, with two bicycles leaning on a blue door behind her "
+                "and warm light from a bakery window")
+    tags = ("woman, long red coat, narrow street, night, low angle, yellow umbrella, right hand raised, two bicycles, "
+            "blue door, warm bakery window, wet cobbles, steam, reflections, shallow focus, film grain, rain jacket, "
+            "black boots, leather bag, street lamp")
     try:
         cancel = threading.Event()
         words = "woman in a red coat in the rain"
-        text, note = fd.enhance_prompt(words, False, None, cancel)
-        check(text == reply["text"] and note == "", "the brain's improved prompt comes back")
-        p = seen["p"]
-        check(seen["port"] == 4321 and p["think"] is False and p["messages"][0]["text"] == words
-              and "image" not in p["messages"][0], "Think off, the user's own words sent as they are")
-        text, note = fd.enhance_prompt("make it night", True, "B64PHOTO", cancel)
-        check(seen["p"]["messages"][0].get("image") == "B64PHOTO", "an edit sends the photo to the brain")
-        reply["text"] = "short"
-        text, note = fd.enhance_prompt("a woman in a long red coat in the rain at night", False, None, cancel)
-        check(text is None and "your own words" in note, "a reply that drops most of the request is not used")
+        for b in ("qwen21", "chroma"):
+            text, note = fd.enhance_prompt(words, False, None, cancel, b)
+            check(text == words + ". " + reply["text"] and note == "", f"{b}: a short prompt is kept word for word, additions after it")
+        p = asked[-1]
+        check(p["think"] is False and p["messages"][0]["text"] == words and "image" not in p["messages"][0]
+              and "Never soften" in p["instructions"] and "never add clothing" in p["instructions"],
+              "Think off, the owner's words as they are, and the rules")
+        reply["text"] = "wet street, shop lights behind"
+        text, _ = fd.enhance_prompt(words, False, None, cancel, "sdxl")
+        check(text == words + ", wet street, shop lights behind", "SDXL gets phrases")
+        n = len(asked)
+        for b in ("qwen21", "chroma", "sdxl", ""):
+            check(fd.enhance_prompt(detailed, False, None, cancel, b) == (None, "") and len(asked) == n,
+                  f"a detailed description is not touched, and costs nothing ({b or 'unknown model'})")
+        # a comma list becomes sentences for a sentence model, only when everything is still there
+        sentences = "Woman with " + tags.replace(", ", " and ") + "."
+        reply["text"] = sentences
+        check(fd.enhance_prompt(tags, False, None, cancel, "chroma")[0] == sentences, "a long comma list becomes sentences")
+        reply["text"] = "A woman on a street at night."
+        n = len(asked)
+        check(fd.enhance_prompt(tags, False, None, cancel, "chroma") == (None, "") and len(asked) == n + 2
+              and "left these out" in asked[-1]["messages"][0]["text"], "a rewrite that loses details is tried once more, then dropped")
+        n = len(asked)
+        check(fd.enhance_prompt(tags + ", (smile:1.3)", False, None, cancel, "chroma") == (None, "") and len(asked) == n,
+              "a list with emphasis set by hand is left alone")
+        # SDXL: a long text is tightened, checked the same way
+        long = detailed + ". The bakery sign reads OPEN, steam rises from a grate, and a small white dog watches her from the doorway"
+        reply["text"] = long.replace(" a ", " ").replace(" the ", " ")
+        check(fd.enhance_prompt(long, False, None, cancel, "sdxl")[0] == reply["text"], "SDXL: a long description is tightened")
+        reply["text"] = ["woman, red coat", "woman, coat"]
+        check(fd.enhance_prompt(long, False, None, cancel, "sdxl") == (None, ""), "SDXL: never at the price of a detail")
+        reply["text"] = "NONE"
+        check(fd.enhance_prompt(words, False, None, cancel, "qwen21") == (None, ""), "nothing missing: the words are used as they are")
+        reply["text"] = "The lamp on the left table is meant."
+        text, note = fd.enhance_prompt("turn on the lamp", True, "B64PHOTO", cancel)
+        check(asked[-1]["messages"][0].get("image") == "B64PHOTO" and text == "turn on the lamp. " + reply["text"],
+              "an edit sends the photo and keeps the instruction first")
         fd._enhance_port = lambda: None
         text, note = fd.enhance_prompt("a cat", False, None, cancel)
         check(text is None and "isn't available" in note and "your own words" in note, "brain off or paused: say so in plain words")
@@ -713,7 +722,100 @@ def case_enhance_run():
         text, note = fd.enhance_prompt("a cat", False, None, cancel)
         check(text is None and note, "a failing brain call is a plain note, not an error")
     finally:
-        fd._enhance_port, fd._chat_llama, fd._fetch_text = saved
+        fd._enhance_port, fd._chat_llama = saved
+
+
+def case_refine():
+    """12-17: a change updates the picture's one description, then edits in place or draws again."""
+    saved = (fd._enhance_port, fd._chat_llama, fd._qwen_edit_ready, fd._qwen21_ready)
+    asked, reply = [], {}
+
+    def fake_llama(p, emit, cancel, port):
+        asked.append(p)
+        emit({"t": "text", "v": reply["text"] if isinstance(reply["text"], str) else json.dumps(reply["text"])})
+    fd._chat_llama, fd._enhance_port = fake_llama, lambda: 1
+    fd._qwen_edit_ready = lambda explicit=False: True
+    fd._qwen21_ready = lambda: True
+    base = "A woman in a red coat stands in a sunny park with two dogs beside an old stone fountain"
+    vals = {"prompt": "make it night", "base_prompt": base, "image": "B64", "image_mode": "edit", "refine": "auto", "seed": 7,
+            "shape": "portrait", "toggles": ["t"], "realism": 0.5, "count": 3}
+    payload = {"recipe": "chroma", "slot": "s", "values": vals}
+    night = base.replace("sunny park", "dark park at night")
+    plan = {"description": night, "scope": "look", "instruction": "Change the daylight to night.", "avoid": ""}
+    cancel = threading.Event()
+    try:
+        check(fd._refine_values("comfy_run", payload) is vals and fd._refine_values("comfy_run", {"values": {"prompt": "x", "image": "B"}}) is None
+              and fd._refine_values("image", payload) is None, "only a Make change that asks for it (old phones keep the old way)")
+        reply["text"] = plan
+        got, note = fd.refine_plan(vals, "chroma", cancel)
+        check(got == {**plan, "merged": True} and note == "" and base in asked[-1]["messages"][0]["text"]
+              and "make it night" in asked[-1]["messages"][0]["text"] and asked[-1]["messages"][0]["image"] == "B64",
+              "the brain gets the description, the change and the picture")
+        v = fd._apply_plan(payload, got)["values"]
+        check(v["image_mode"] == "edit" and v["prompt"].startswith("Change the daylight to night. Keep everything")
+              and "fountain" not in v["prompt"] and "sunny" not in v["prompt"] and v["description"] == night and v["how"] == "edit"
+              and v["toggles"] == [] and "seed" not in v and v["count"] == 1 and "base_prompt" not in v and "refine" not in v,
+              "a change in place: only the change and what to keep (the whole description made the editor draw things twice)")
+        scene = {**got, "scope": "camera", "avoid": "fountain"}
+        v = fd._apply_plan(payload, scene)["values"]
+        check(v["how"] == "fresh" and "image" not in v and "image_mode" not in v and v["seed"] == 7 and v["prompt"] == night
+              and v["shape"] == "portrait" and v["toggles"] == ["t"] and v["avoid"] == "fountain",
+              "a new camera angle: drawn fresh, same seed and settings")
+        pose = {**got, "scope": "pose"}
+        check(fd._apply_plan(payload, pose)["values"]["how"] == "edit"
+              and fd._apply_plan({**payload, "values": {**vals, "refine": "redraw"}}, pose)["values"]["how"] == "fresh",
+              "a new pose keeps the picture and the person; with Redraw chosen it is drawn fresh")
+        v = fd._apply_plan({**payload, "values": {**vals, "from_photo": True}}, scene)["values"]
+        check(v["how"] == "edit" and v["image"] == "B64", "a picture from the owner's own photo is never drawn fresh")
+        v = fd._apply_plan({**payload, "values": {**vals, "refine": "redraw", "from_photo": True}}, scene)["values"]
+        check(v["how"] == "redraw" and v["image_mode"] == "start" and v["strength"] == 0.55 and "seed" not in v, "nor when Redraw is chosen")
+        v = fd._apply_plan({**payload, "values": {**vals, "refine": "edit"}}, scene)["values"]
+        check(v["how"] == "edit", "Keep the rest always edits")
+        fd._qwen_edit_ready = lambda explicit=False: False
+        fd._qwen21_ready = lambda: False
+        check(fd._apply_plan(payload, got)["values"]["how"] == "redraw", "no photo editor: its own model redraws it")
+        fd._qwen21_ready = lambda: True
+        # a brain that rewrites instead of updating, or answers rubbish
+        for bad in ({**plan, "description": "Night."}, "sorry, no"):
+            reply["text"] = bad
+            n = len(asked)
+            got, note = fd.refine_plan(vals, "chroma", cancel)
+            check(got["merged"] is False and note and got["description"] == base + ". make it night" and len(asked) == n + 2,
+                  "an unusable answer is asked once more, then the owner's words are used")
+        v = fd._apply_plan(payload, got)["values"]
+        check(v["prompt"] == "make it night. " + fd.KEEP_CLAUSE, "without the brain the editor gets the change, not two stories")
+        # through the job: the plan is made while it waits and applied when it starts
+        reply["text"] = plan
+        job = fd.Job("comfy_run", payload, "p")
+        job.loop = FakeLoop()
+        check(job.enhance and not job.enhance_done.is_set(), "a change waits for its plan")
+        fd._enhance_job(job)
+        out = fd._apply_enhance(job, payload, lambda o: None)
+        check(job.enhance_done.is_set() and out["values"]["description"] == night and payload["values"] is vals, "the job runs the plan")
+    finally:
+        fd._enhance_port, fd._chat_llama, fd._qwen_edit_ready, fd._qwen21_ready = saved
+
+
+def case_left_out():
+    f = fd._left_out
+    check(f("a street with no cars, no one around") == ["cars"] and f("portrait without glasses") == ["glasses"]
+          and f("a woman, no more than 30") == [] and f("a red door") == [], "what a description says is not there")
+    r = {"negative": True, "default_negative": "blurry"}
+    check(fd._apply_left_out(r, {"prompt": "a street with no cars", "avoid": "dog"})["negative"] == "blurry, cars, dog",
+          "also goes to Leave out")
+    check("negative" not in fd._apply_left_out({"negative": False}, {"prompt": "no cars"}), "not for a model without one")
+
+
+def case_order_picks():
+    saved = fd._quickselect_groups
+    fd._quickselect_groups = lambda: [{"id": "hair", "options": ["long hair"]}, {"id": "subject", "options": ["a woman"]},
+                                      {"id": "expression", "options": ["smiling"]}]
+    try:
+        check(fd._order_picks("in the rain, long hair, a woman") == "in the rain, a woman, long hair", "picks at the end are sorted")
+        prose = "A tall man, smiling, stands by the door"
+        check(fd._order_picks(prose) == prose, "a pick's words inside a sentence stay where the owner put them")
+    finally:
+        fd._quickselect_groups = saved
 
 
 def case_enhance_job():
@@ -728,10 +830,9 @@ def case_enhance_job():
     check(inp("image", {"prompt": "a", "enhance": True, "image": "P"}) == ("a", True, "P")
           and inp("image", {"prompt": "a", "enhance": True}) == ("a", False, None), "chat: edit vs new picture")
     check(inp("image", {"prompt": "a", "enhance": "yes"}) is None, "only a real true switches it on")
-    saved = (fd._enhance_port, fd._chat_llama, fd._fetch_text)
+    saved = (fd._enhance_port, fd._chat_llama)
     fd._enhance_port = lambda: 1
-    fd._fetch_text = lambda repo, name: ""
-    fd._chat_llama = lambda p, emit, cancel, port: emit({"t": "text", "v": "A much longer and richer description of a cat."})
+    fd._chat_llama = lambda p, emit, cancel, port: emit({"t": "text", "v": "It sits on a wooden step in daylight."})
     try:
         payload = {"slot": "s", "values": {"prompt": "a cat", "enhance": True, "shape": "square"}}
         job = fd.Job("comfy_run", payload, "p")
@@ -767,7 +868,7 @@ def case_enhance_job():
         job4.cancel.set()
         check(fd._apply_enhance(job4, job4.payload, got.append) is job4.payload, "a stopped job does not wait for the brain")
     finally:
-        fd._enhance_port, fd._chat_llama, fd._fetch_text = saved
+        fd._enhance_port, fd._chat_llama = saved
 
 
 # ------------------------------------------------------------------ ComfyUI start flags

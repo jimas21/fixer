@@ -52,10 +52,12 @@ final class Brain: ObservableObject {
     T = {"label": "what it is", "box": [x1, y1, x2, y2]} with coordinates from 0 to 1000 relative to the photo
     (0,0 top-left, 1000,1000 bottom-right). Box every matching thing separately.
     If the user has painted an area, targets may be [] and the painted area is used.
-    Write redraw/make/video prompts by starting with the user's own words for the picture, unchanged, then adding
-    visual detail (setting, light, camera, style; for video, the motion). Keep everything the user asked for, exactly
-    as explicit as they asked: never add clothing, covering or anything they didn't ask for, and never tone a request
-    down.
+    Write redraw/make/video prompts in the user's own words for the picture, complete and unchanged: every detail,
+    position, angle and place they gave, in their order. When they described it in detail, add nothing. Only when
+    they gave a few words may you add, after theirs, the plain facts they left open (where it is, the light, how
+    close the camera is; for video, the motion). No drama and no mood they didn't ask for. Keep everything exactly
+    as explicit as they asked: never add clothing, covering or anything they didn't ask for, and never tone a
+    request down.
     If the user is only asking about the photo or chatting, answer in plain text.
     """
 

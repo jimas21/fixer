@@ -8,7 +8,7 @@ import UIKit
 struct LoraEntry: Identifiable, Hashable {
     let file: String
     var name: String
-    var family: String          // sdxl, chroma, qwen21, qwen-edit, wan22 or unknown
+    var family: String          // sdxl, chroma, flux, qwen21, qwen-edit, wan22 or unknown
     var size: Double            // bytes (a pair: both files)
     var triggers: [String]
     var strength: Double        // the strength it is used at unless a run says otherwise
@@ -19,8 +19,8 @@ struct LoraEntry: Identifiable, Hashable {
     var role: String?           // "high" or "low" for a file of a pair
     var id: String { file }
 
-    /// The five model families a LoRA can be filed under.
-    static let families = ["sdxl", "chroma", "qwen21", "qwen-edit", "wan22"]
+    /// The model families a LoRA can be filed under.
+    static let families = ["sdxl", "chroma", "flux", "qwen21", "qwen-edit", "wan22"]
 
     /// The library as the rows to show. The second-half file of a video pair is left out: the first-half file
     /// stands for both, and the computer keeps the two in step.
@@ -76,6 +76,7 @@ struct LoraEntry: Identifiable, Hashable {
         switch family {
         case "sdxl": return "Juggernaut XL"
         case "chroma": return "Chroma1 HD"
+        case "flux": return "FLUX.1 dev"
         case "qwen21": return "Qwen-Image 2.1"
         case "qwen-edit": return "Qwen Edit"
         case "wan22": return "Wan 2.2 video"
@@ -118,6 +119,7 @@ struct LoraSearchResult: Identifiable, Hashable {
     var engineLabel: String {
         let b = base.lowercased()
         if b.contains("chroma") { return "Chroma" }
+        if b.contains("flux") { return "FLUX" }
         if b.contains("wan") { return "Wan 2.2" }
         if b.contains("qwen") { return "Qwen" }
         if ["sdxl", "pony", "illustrious", "noobai"].contains(where: b.contains) { return "SDXL" }
@@ -391,6 +393,7 @@ struct LoraBrowser: View {
         switch f {
         case "sdxl": return "SDXL"
         case "chroma": return "Chroma"
+        case "flux": return "FLUX"
         case "qwen21": return "Qwen"
         case "qwen-edit": return "Qwen Edit"
         case "wan22": return "Wan 2.2"

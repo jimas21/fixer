@@ -109,6 +109,10 @@ extension CreateScreen {
                 Button { useForVideo(r) } label: { Label("Make a video from it", systemImage: "film") }
             }
             Button { viewing = r } label: { Label("Open full screen", systemImage: "arrow.up.left.and.arrow.down.right") }
+            if r.videoURL == nil {
+                Button { moreLike(r, strong: false) } label: { Label("More like this (subtle)", systemImage: "square.on.square") }
+                Button { moreLike(r, strong: true) } label: { Label("More like this (strong)", systemImage: "square.on.square.dashed") }
+            }
         }
         .fxAnimation(Motion.pop, value: on)
         .accessibilityLabel("\(r.videoURL != nil ? "Video" : "Picture") \(index + 1) of \(count)")

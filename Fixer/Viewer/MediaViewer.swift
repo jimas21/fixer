@@ -40,6 +40,7 @@ struct MediaActions {
     var upscale: (@MainActor (MediaItem) -> Void)?
     var animate: (@MainActor (MediaItem, String) -> Void)?
     var makeAnother: (@MainActor (MediaItem) -> Void)?
+    var moreLike: (@MainActor (MediaItem, Bool) -> Void)?   // 12-17: variations of this picture; true = strong
     var toChat: (@MainActor (MediaItem) -> Void)?
     var delete: (@MainActor (MediaItem) -> Void)?
     var undo: (@MainActor () -> Void)?              // goes back one change (chat only)
@@ -359,6 +360,19 @@ struct MediaViewer: View {
                                 toChat(item); finish()
                             }
                         }
+                    }
+                    if item.kind == .picture, let more = actions.moreLike {
+                        Menu {
+                            Button("Subtle: nearly the same") { more(item, false); finish() }
+                            Button("Strong: same layout, new details") { more(item, true); finish() }
+                        } label: {
+                            Label("More like this", systemImage: "square.on.square")
+                                .font(.subheadline)
+                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .background(Color(.secondarySystemBackground))
+                                .clipShape(Capsule())
+                        }
+                        .accessibilityHint("Makes two variations of this picture")
                     }
                     if let again = actions.makeAnother {
                         ToolChip(title: "Make another", icon: "slider.horizontal.3", on: false) { again(item); finish() }

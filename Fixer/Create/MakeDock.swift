@@ -408,6 +408,35 @@ extension CreateScreen {
         }
     }
 
+    /// 12-17: the look afterwards, two saved switches for new pictures. Both off = nothing extra happens and no time
+    /// is added. Check compares the picture with your words and fixes one clear miss (you get both pictures); Faces
+    /// redraws faces that came out too small to be sharp.
+    var afterTiles: some View {
+        TileRow(weights: [1, 1]) {
+            Button { checkOn.toggle() } label: {
+                MakeTile(caption: "Check against my words", value: checkOn ? "On" : "Off", systemImage: "checkmark.seal",
+                         on: checkOn)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Check the picture against my words")
+            .accessibilityValue(checkOn ? "On" : "Off")
+            .accessibilityHint("Your computer looks at the finished picture and fixes one thing that is missing or wrong. Takes longer.")
+            Button { facesOn.toggle() } label: {
+                MakeTile(caption: "Sharpen small faces", value: facesOn ? "On" : "Off", systemImage: "face.smiling",
+                         on: facesOn)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Sharpen small faces")
+            .accessibilityValue(facesOn ? "On" : "Off")
+            .accessibilityHint("Faces too small to come out well are drawn again on their own. Takes longer when there is one.")
+        }
+    }
+
+    func moreLike(_ r: CreateResult, strong: Bool) {
+        store.revise(baseID: r.id, change: "More like this", mode: strong ? "vary-strong" : "vary-subtle",
+                     mask: nil, strength: nil)
+    }
+
     /// "Save as macro" needs the computer and something worth keeping: the user's words or an add-on.
     var canSaveMacro: Bool {
         guard desktop.isOn, mode == "picture" else { return false }

@@ -1155,7 +1155,8 @@ final class Desktop: ObservableObject {
             case "image":
                 guard let b = f["v"] as? String, let d = Data(base64Encoded: b), let ui = UIImage(data: d) else { throw PCError.bad }
                 onEvent(.image(ui, seed: (f["seed"] as? NSNumber)?.intValue ?? 0, enhanced: enhanced,
-                               words: f["words"] as? String ?? "", how: f["how"] as? String ?? ""))
+                               words: f["words"] as? String ?? "", how: f["how"] as? String ?? "",
+                               note: f["note"] as? String ?? ""))
             default: break
             }
         }

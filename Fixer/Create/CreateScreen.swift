@@ -82,7 +82,8 @@ enum CreateEvent {
     /// A finished picture; `enhanced` is the prompt the computer wrote from the owner's words, when Enhance was on.
     /// 12-17: `words` is exactly what it was drawn from (the picture's one running description) and `how` the way a
     /// change was made: edit, redraw or fresh. Both empty from an older computer.
-    case image(UIImage, seed: Int, enhanced: String?, words: String, how: String)
+    /// `note`: a line the computer wrote about this picture ("Checked: the dog"), usually empty.
+    case image(UIImage, seed: Int, enhanced: String?, words: String, how: String, note: String)
 }
 
 struct CreateResult: Identifiable {
@@ -323,6 +324,7 @@ final class CreateStore: ObservableObject {
         // An edited photo has only its instruction, not a description: the computer then describes what it sees.
         let original = base.fromPhoto && (base.words ?? "").isEmpty ? "" : base.drawnWords
         let mode = mask != nil ? "paint" : requested
+        let vary = mode == "vary-subtle" || mode == "vary-strong"
         var values: [String: Any] = ["image": jpeg, "count": 1, "shape": base.shape, "loras": [[String: Any]]()]
         if mode == "paint" {
             guard let mask, ImageKit.maskBounds(mask) != nil, let data = Desktop.png(mask) else { return }
@@ -335,6 +337,22 @@ final class CreateStore: ObservableObject {
             values["mask"] = data
             values["image_mode"] = "paint"
             if let strength { values["strength"] = strength }
+        } else if vary {
+            // 12-17 "More like this": the picture's own model draws over it with a new seed and the same words. Subtle
+            // keeps nearly everything; strong keeps the layout and lets the rest move. Two at a time, to choose from.
+            for (k, v) in base.texts where k != "prompt" { values[k] = v }
+            for (k, v) in base.menus { values[k] = v }
+            for (k, v) in base.numbers where k != "count" { values[k] = v }
+            values["toggles"] = base.toggles
+            values["prompt"] = base.drawnWords
+            values["image_mode"] = "start"
+            values["strength"] = mode == "vary-subtle" ? 0.35 : 0.6
+            values["count"] = 2
+            values["loras"] = base.loras.map { l -> [String: Any] in
+                var d: [String: Any] = ["name": l.name, "strength": l.strength]
+                if let t = l.triggers { d["triggers"] = t }
+                return d
+            }
         } else {
             for (k, v) in base.texts where k != "prompt" { values[k] = v }   // keep "Leave out" and the like
             for (k, v) in base.menus { values[k] = v }
@@ -367,7 +385,7 @@ final class CreateStore: ObservableObject {
         revising?.cancel()
         let mine = UUID()
         reviseToken = mine
-        reviseStatus = "Changing it…"
+        reviseStatus = vary ? "Making more like it…" : "Changing it…"
         reviseNote = nil
         reviseBaseID = baseID
         revisePreview = nil
@@ -380,10 +398,11 @@ final class CreateStore: ObservableObject {
                         case .status(let st): if myEpoch == self.epoch, self.reviseToken == mine { self.reviseStatus = st }
                         case .progress(let v): if myEpoch == self.epoch { self.reviseProgress = v }
                         case .preview(let ui): if myEpoch == self.epoch { self.revisePreview = ui }
-                        case .image(var ui, let seed, _, let sentWords, let how):
+                        case .image(var ui, let seed, _, let sentWords, let how, _):
                             // The next change, "Make another" and the words shown all start from this description.
-                            let described = sentWords.isEmpty
-                                ? (original.isEmpty ? change : "\(original). \(change)") : sentWords
+                            let described = !sentWords.isEmpty ? sentWords
+                                : vary ? base.drawnWords
+                                : (original.isEmpty ? change : "\(original). \(change)")
                             var texts = base.texts
                             texts["prompt"] = described
                             if let spot, let patch = ui.cgImage, let orig = origForSpot {
@@ -413,7 +432,8 @@ final class CreateStore: ObservableObject {
                             let libraryID = LibraryStore.shared.add(picture: ui, meta: meta)
                             let made = CreateResult(image: ui, seed: seed, recipeID: recipeToUse, texts: texts,
                                                     numbers: base.numbers, menus: base.menus, shape: base.shape,
-                                                    toggles: base.toggles, note: "Changed: \(change)", libraryID: libraryID,
+                                                    toggles: base.toggles, note: vary ? "More like this" : "Changed: \(change)",
+                                                    libraryID: libraryID,
                                                     loras: base.loras, words: described,
                                                     fromPhoto: base.fromPhoto && how != "fresh")
                             self.results.append(made)
@@ -475,6 +495,8 @@ struct CreateScreen: View {
     @AppStorage("make.videoSeconds") var videoSeconds = 5            // 11-18: video length: 5, 10, 20 or 30 s
     @AppStorage("make.enhance") var enhanceNew = true             // 11-17: Enhance my prompt, new pictures
     @AppStorage("make.enhanceEdits") var enhanceEdits = false      // ... and changes to a photo or picture
+    @AppStorage("make.check") var checkOn = false                  // 12-17: check a new picture against the words, fix one miss
+    @AppStorage("make.faces") var facesOn = false                  // 12-17: redraw faces too small to come out well
     @State var morePhotos: [UIImage] = []      // photos 2 and 3 for an edit that combines photos
     @State var morePick: PhotosPickerItem?
     @State var photoPicks: [PhotosPickerItem] = []   // 11-18: pick several at once to combine them into one scene
@@ -1072,6 +1094,11 @@ struct CreateScreen: View {
         // 12-17: with a picture's seed in the form its exact words are there too: they are drawn as they stand.
         let enhanceOn = !exactWords && ((photo != nil && photoMode != "start") ? enhanceEdits : enhanceNew)
         if enhanceOn { values["enhance"] = true }
+        // 12-17: the look afterwards, for new pictures only. Each is a saved switch on the form (the tiles under Model).
+        if photo == nil {
+            if checkOn { values["check"] = true }
+            if facesOn { values["faces"] = true }
+        }
         if let photo, let cg = ImageKit.cgImage(photo), let jpeg = Desktop.jpeg(cg, longest: 1536, quality: 0.92) {
             values["image"] = jpeg
             values["image_mode"] = photoMode
@@ -1126,7 +1153,7 @@ struct CreateScreen: View {
                         case .status(let s): status = s
                         case .progress(let p): progress = p
                         case .preview(let ui): preview = ui
-                        case .image(let ui, let seed, let enhanced, let sentWords, _):
+                        case .image(let ui, let seed, let enhanced, let sentWords, _, let sentNote):
                             preview = nil
                             let f = hasPhoto ? Rules.shared.editFilter : Rules.shared.newFilter
                             if let cg = ui.cgImage, await ContentGate.blocks(cg, f) {
@@ -1149,7 +1176,8 @@ struct CreateScreen: View {
                             let libraryID = LibraryStore.shared.add(picture: ui, meta: meta)
                             store.results.append(CreateResult(image: ui, seed: seed, recipeID: r.id, texts: formTexts,
                                                               numbers: formNumbers, menus: formMenus, shape: formShape,
-                                                              toggles: formToggles, libraryID: libraryID, enhanced: enhanced,
+                                                              toggles: formToggles, note: sentNote.isEmpty ? nil : sentNote,
+                                                              libraryID: libraryID, enhanced: enhanced,
                                                               loras: formLoras,
                                                               words: formMode == "edit" || formMode == "reference"
                                                                   ? nil : (sentWords.isEmpty ? enhanced : sentWords),
@@ -1280,6 +1308,10 @@ struct MakeMediaViewer: View {
         a.change = { item, words, mask, how in
             store.revise(baseID: item.id, change: words, mode: how.mode, mask: mask, strength: how.strength,
                          editor: editor)
+        }
+        a.moreLike = { item, strong in
+            store.revise(baseID: item.id, change: "More like this", mode: strong ? "vary-strong" : "vary-subtle",
+                         mask: nil, strength: nil)
         }
         a.cancel = { store.cancelRevise() }
         a.animate = { item, words in

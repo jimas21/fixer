@@ -143,7 +143,7 @@ try:
     finally:
         fd._toggle_library = orig_lib
     check(fd._qwen21_explicit("On", True, None) is None, "Qwen-Image 2.1: no explicit add-on even when asked")
-    check(fd._adult_models() == {"chroma", "juggernaut"}, "the 18+ models are Chroma and Juggernaut")
+    check(fd._adult_models() == {"chroma", "juggernaut", "flux-dev"}, "the 18+ models are Chroma, Juggernaut and FLUX.1 dev")
 
     # The chat's Auto model list: safe never takes the explicit list.
     seen = []

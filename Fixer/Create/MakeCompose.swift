@@ -141,6 +141,9 @@ extension CreateScreen {
         // 11-19 (the owner): the model / shape / pictures / enhance tiles sit right under the picture, before any
         // other setting, in every mode.
         if let tiles = composeTiles { out.append(MakeSection("tiles", tiles)) }
+        if effectiveTarget == .new, mode == "picture", recipe != nil, photo == nil {
+            out.append(MakeSection("afterTiles", AnyView(afterTiles)))
+        }
         if store.results.count > 1 { out.append(MakeSection("roll", AnyView(resultsRoll))) }
         out.append(contentsOf: composeSections)
         return out

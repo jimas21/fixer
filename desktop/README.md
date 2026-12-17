@@ -104,6 +104,19 @@ kind of change it is. Auto edits in place (the editor gets only the change plus 
 made it draw things twice) and draws fresh with the same seed only when the camera moves, which an editor barely does.
 A picture that began as the owner's photo is never drawn fresh. Without the brain the change is used as typed.
 
+A camera move (planner scope "camera") goes to fal's Multiple-Angles add-on on the 2511 editor (`ANGLE_REPO`,
+`_camera_picture`): the same picture from one of 96 positions, so the person stays. Redraw, or no add-on, draws fresh.
+
+**The look afterwards** (`check` / `faces` on a new picture, both off unless the phone's tiles are on): the running
+brain looks at the finished picture (`look_at_picture`, never started for this). Check: one plain miss against the
+words is fixed by the editor and both pictures are sent. Faces: a face under `face_small` (0.16 of the height) is
+redrawn on its own crop (`_fix_small_faces`, `face_strength` 0.4). "More like this" is the phone asking for a
+start-from-the-picture redraw at 0.35 or 0.6 with a new seed.
+
+**FLUX.1 dev** (`flux-dev`, 18+ only, never auto-picked): `Kijai/flux-fp8` `flux1-dev-fp8.safetensors` + `clip_l.safetensors`
+from `comfyanonymous/flux_text_encoders`; the T5 reader and `ae.safetensors` are Chroma's. Add-on family `flux`
+(Civitai "Flux.1 D"). BFL's non-commercial licence: personal use. Chroma1-HD's defaults are 40 steps at 3.0 since 12-17.
+
 **Real timings**: the last 100 finished jobs are kept in memory only (no prompt text): model, explicit on/off, size,
 steps, seconds loading vs drawing, and whether ComfyUI had to load a model. The Queue screen's Recent section and the
 brain's look-up tool read them.

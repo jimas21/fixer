@@ -742,8 +742,8 @@ extension CreateScreen {
         switch changeMode {
         case "edit": "Keep the rest: only what you ask for changes."
         case "redraw": "Redraw it: the picture's own model draws it again with your change."
-        default: "Auto: changes are made in the picture. A new camera angle or distance is drawn again, so people and details "
-            + "can shift. To go back, pick an earlier picture above."
+        default: "Auto: changes are made in the picture, and the camera can be moved around it. To go back, pick an "
+            + "earlier picture above."
         }
     }
 

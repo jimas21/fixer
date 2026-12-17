@@ -2763,6 +2763,7 @@ def _comfy_guard_proof(port: int):
 COMFY_RECIPES = {                                               # phone model id -> Create recipe
     "Kandoo/Juggernaut-XL-Ragnarok": "juggernaut",
     "lodestones/Chroma1-HD": "chroma",
+    "black-forest-labs/FLUX.1-dev": "flux-dev",        # 12-17: for testing, 18+ only
     "Comfy-Org/Qwen-Image-2.1": "qwen21",              # 11-17: Qwen-Image 2.1 Turbo (opt-in, makes and edits)
 }
 RETIRED_PICTURE_IDS = {   # old phone ids the app may still send -> the model that replaced them (NOT in COMFY_RECIPES)
@@ -2800,17 +2801,19 @@ def _comfy_paths_yaml() -> str:
     qe, qb, qa = _snapshot(QWEN_EDIT_REPO), _snapshot(QWEN_BASE_REPO), _snapshot(QWEN_AIO_REPO)
     jug = _snapshot("Kandoo/Juggernaut-XL-Ragnarok")
     song = _snapshot(SONG_REPO)
+    ang = _snapshot(ANGLE_REPO)
+    fx = _snapshot(FLUX_DEV_REPO)
     def block(paths):
         return "|\n" + "".join(f"    {Path(x).as_posix()}\n" for x in paths if x)
     _ensure_lora_store()
     COMFY_VAE.mkdir(parents=True, exist_ok=True)
     return ("fixer:\n"
-            f"  diffusion_models: {block([ch / 'split_files' / 'diffusion_models' if ch else None, wan / 'split_files' / 'diffusion_models' if wan else None, qe, q21 / 'diffusion_models' if q21 else None])}"
+            f"  diffusion_models: {block([ch / 'split_files' / 'diffusion_models' if ch else None, wan / 'split_files' / 'diffusion_models' if wan else None, qe, q21 / 'diffusion_models' if q21 else None, fx])}"
             f"  text_encoders: {block([t5, wan_te / 'split_files' / 'text_encoders' if wan_te else None, qb / 'split_files' / 'text_encoders' if qb else None, q21te, q21te_bf])}"
             f"  upscale_models: {block([up])}"
             f"  vae: {block([COMFY_VAE, wan / 'split_files' / 'vae' if wan else None, qb / 'split_files' / 'vae' if qb else None, q21 / 'vae' if q21 else None])}"
             f"  checkpoints: {block([qa / QWEN_AIO_DIR if qa else None, jug, song / 'checkpoints' if song else None])}"
-            f"  loras: {block([COMFY_LORAS, wan / 'split_files' / 'loras' if wan else None, wan_x, q21x])}")
+            f"  loras: {block([COMFY_LORAS, wan / 'split_files' / 'loras' if wan else None, wan_x, q21x, ang])}")
 
 
 # ---- Real timings, from real use (11-17). Memory only (never disk), no prompt text, the last 100 finished
@@ -2976,7 +2979,7 @@ def _recent_jobs_facts(n: int = 10) -> list[str]:
 #   - a long comma list for a sentence model becomes sentences, and a long text for SDXL (which reads ~75 tokens at a
 #     time) is tightened; both only when a check finds every detail still there, else the owner's words are used.
 # Runs while the job waits in line (outside the card's lock). Off for old phones (no "enhance" flag).
-PROMPT_FORM = {"qwen21": "sentences", "chroma": "sentences", "sdxl": "phrases"}      # what each builder reads best
+PROMPT_FORM = {"qwen21": "sentences", "chroma": "sentences", "flux": "sentences", "sdxl": "phrases"}      # what each builder reads best
 ENHANCE_KEEP = (
     "- Use the person's own words for everything they asked for, exactly as explicit as they wrote it. Never soften, "
     "censor, replace or leave out anything, and never add clothing, covering, nudity, people, objects or events they "
@@ -3189,6 +3192,36 @@ def enhance_prompt(prompt: str, edit: bool, image_b64: str | None, cancel, build
     return _joined_words(prompt, more, "phrases" if form == "phrases" and not edit else "sentences"), ""
 
 
+# ---- Moving the camera (12-17) -------------------------------------------------------------------------------------
+# A photo editor told "lower, further away" hands back the same picture, and drawing it again gives another person.
+# fal's Multiple-Angles add-on for Qwen-Image-Edit 2511 turns the picture itself to one of 96 camera positions; it reads
+# exactly "<sks> [view] [height] [distance]". Works on a picture from any model, since it is the editor that moves.
+ANGLE_REPO = "fal/Qwen-Image-Edit-2511-Multiple-Angles-LoRA"
+ANGLE_FILE = "qwen-image-edit-2511-multiple-angles-lora.safetensors"
+ANGLE_AZIMUTHS = ("front view", "front-right quarter view", "right side view", "back-right quarter view", "back view",
+                  "back-left quarter view", "left side view", "front-left quarter view")
+ANGLE_ELEVATIONS = ("low-angle shot", "eye-level shot", "elevated shot", "high-angle shot")
+ANGLE_DISTANCES = ("close-up", "medium shot", "wide shot")
+
+
+def _angle_lora() -> tuple[str, float] | None:
+    """(file, strength) of the camera add-on when its file and an editor it fits are on this computer."""
+    snap = _snapshot(ANGLE_REPO)
+    if snap is None or not (snap / ANGLE_FILE).is_file() or not (_qwen_edit_ready() or _qwen_edit_ready(True)):
+        return None
+    return ANGLE_FILE, max(0.0, min(1.5, _tune("angle_strength", 1.0)))
+
+
+def _camera_words(cam) -> str:
+    """The add-on's own words for a camera position, or "" when the brain's answer isn't one of its 96."""
+    if not isinstance(cam, dict):
+        return ""
+    pick = lambda val, options: next((o for o in options if o == str(val or "").strip().lower()), None)  # noqa: E731
+    view, height, dist = (pick(cam.get("view"), ANGLE_AZIMUTHS), pick(cam.get("height"), ANGLE_ELEVATIONS),
+                          pick(cam.get("distance"), ANGLE_DISTANCES))
+    return f"<sks> {view} {height} {dist}" if view and height and dist else ""
+
+
 # ---- Changing a picture by saying what is off (12-17) --------------------------------------------------------------
 # A picture keeps ONE running description: the words it was drawn from. A change is merged into it (what conflicts is
 # replaced, the rest stays word for word), then the picture is either edited in place or drawn again. Before, the change
@@ -3196,7 +3229,8 @@ def enhance_prompt(prompt: str, edit: bool, image_b64: str | None, cancel, build
 REFINE_SYSTEM = (
     "You keep the description of one picture up to date. You get the description it was drawn from, the change the person "
     "asks for, and the picture itself when there is one. Reply with ONLY one JSON object:\n"
-    '{{"description": "...", "scope": "spot" or "look" or "pose" or "camera", "instruction": "...", "avoid": "..."}}\n'
+    '{{"description": "...", "scope": "spot" or "look" or "pose" or "camera", "instruction": "...", "avoid": "...", '
+    '"camera": {{"view": "...", "height": "...", "distance": "..."}}, "also": "..."}}\n'
     "- description: the whole picture as it should be AFTER the change. Copy every part the change doesn't touch word for "
     "word. Where the change and the old words disagree, the change wins and the old words go. When something must go, "
     "leave it out; don't write \"no\" or \"without\". When they say a detail is missing or was ignored, put it near the "
@@ -3211,6 +3245,13 @@ REFINE_SYSTEM = (
     "where it is, what it becomes. Only the change; don't list what stays. When someone moves, say that what they hold "
     "or have beside them moves with them.\n"
     "- avoid: things they asked to be gone, as a short comma list, else an empty string.\n"
+    "- camera: only for scope \"camera\", else leave it out. Where the camera should be AFTER the change, judged from the "
+    "picture: view is which side of the main subject it sees, one of: " + ", ".join(ANGLE_AZIMUTHS) + ". height is one of: "
+    + ", ".join(ANGLE_ELEVATIONS) + " (low-angle = from below looking up, eye-level = level with the subject, elevated = "
+    "a little above, high-angle = from high up looking down). distance is one of: " + ", ".join(ANGLE_DISTANCES) + ". Keep "
+    "whichever of the three the change doesn't mention as the picture has it now.\n"
+    "- also: for scope \"camera\" only: the part of the change that is NOT about the camera, as an instruction for a "
+    "photo editor, else an empty string.\n"
     "Every part of the change must be in both description and instruction. Use their own words, exactly as explicit as "
     "they wrote them. Never soften, censor or leave out anything, and never add clothing, covering, nudity, people or "
     "objects they did not ask for. No drama and no praise words. Write in English.")
@@ -3232,7 +3273,7 @@ def _plain_plan(v: dict) -> dict:
     """The change without the brain: the words one after the other, and an ordinary edit."""
     base, change = str(v.get("base_prompt") or "").strip(), str(v.get("prompt") or "").strip()
     return {"description": _joined_words(base, change) if base else change, "scope": "spot", "instruction": change,
-            "avoid": "", "merged": False}
+            "avoid": "", "merged": False, "camera": "", "also": ""}
 
 
 def refine_plan(v: dict, builder: str, cancel) -> tuple[dict, str]:
@@ -3272,14 +3313,17 @@ def refine_plan(v: dict, builder: str, cancel) -> tuple[dict, str]:
             continue
         scope = d.get("scope") if d.get("scope") in ("spot", "look", "pose", "camera") else "spot"
         return {"description": desc, "scope": scope, "instruction": instr,
-                "avoid": str(d.get("avoid") or "").strip()[:300], "merged": True}, ""
+                "avoid": str(d.get("avoid") or "").strip()[:300], "merged": True,
+                "camera": _camera_words(d.get("camera")) if scope == "camera" else "",
+                "also": str(d.get("also") or "").strip()[:1500] if scope == "camera" else ""}, ""
     return plain, "Working out the change didn't go well, so your words are used as they are."
 
 
 def _apply_plan(payload: dict, plan: dict) -> dict:
     """The job's values for the plan. Editing in place keeps the picture and the person in it, new poses and places
     included. A photo editor hardly moves the camera though (tried 12-17: "lower, further away" came back the same), so
-    for that the picture's own model draws it fresh from the updated description with the same seed. A picture that came from
+    a camera move goes to the camera add-on when it is here (_angle_lora); without it, or when Redraw is chosen, the
+    picture's own model draws it fresh from the updated description with the same seed. A picture that came from
     the owner's own photo is never drawn fresh (it would be someone else)."""
     v = dict(payload.get("values") or {})
     how, scope = v.pop("refine", "auto"), plan["scope"]
@@ -3287,9 +3331,18 @@ def _apply_plan(payload: dict, plan: dict) -> dict:
     v.pop("enhance", None)
     from_photo = v.pop("from_photo", None) is True
     can_edit = _qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready()
+    v["description"], v["count"] = plan["description"], 1
+    for k in ("check", "faces"):                         # those are for a new picture, not for a change to one
+        v.pop(k, None)
+    if how == "auto" and scope == "camera" and plan.get("camera") and _angle_lora():
+        # The editor turns the picture itself: the same person and place from the new spot. Anything else asked in the
+        # same breath ("...and no bicycles") is edited in first.
+        v.update(image_mode="edit", prompt=_joined_words(plan["also"], KEEP_CLAUSE) if plan.get("also") else "",
+                 camera=plan["camera"], toggles=[], realism=0, how="camera")
+        v.pop("seed", None)
+        return {**payload, "values": v}
     if how == "auto":
         how = "redraw" if not can_edit or (scope == "camera" and not from_photo) else "edit"
-    v["description"], v["count"] = plan["description"], 1
     if how == "edit":
         # Only the change goes to the editor: the brain has seen the picture and its description, so the instruction
         # already names the right thing. Sending the description too made it draw what was there a second time (12-17:
@@ -4417,6 +4470,55 @@ def _chroma_workflow(prompt: str, negative: str, w: int, h: int, seed: int, step
     return wf
 
 
+# ---- FLUX.1 dev (12-17, the owner: "include flux.1 dev in the flame options for testing"). The fp8 file from Kijai's
+# repack plus clip_l beside the T5 reader Chroma already uses, and Chroma's VAE (ae.safetensors is FLUX's own). Its
+# licence is BFL's non-commercial one: personal use. The graph keeps Chroma's node ids (latent "13", guider "8",
+# scheduler "11"), so start-from-a-photo and paint work through the same code.
+FLUX_DEV_REPO = "Kijai/flux-fp8"
+FLUX_DEV_FILE = "flux1-dev-fp8.safetensors"
+FLUX_CLIP_L = "clip_l.safetensors"                      # in comfyanonymous/flux_text_encoders
+
+
+def _flux_ready() -> bool:
+    te = _snapshot("comfyanonymous/flux_text_encoders")
+    return bool(te and (te / FLUX_CLIP_L).is_file() and (te / "t5xxl_fp8_e4m3fn_scaled.safetensors").is_file()
+                and (COMFY_VAE / "ae.safetensors").is_file())
+
+
+def _flux_workflow(prompt: str, w: int, h: int, seed: int, steps: int = 20, guidance: float = 3.5,
+                   sampler: str = "euler", scheduler: str = "simple", loras: list | None = None) -> dict:
+    """FLUX.1 dev as ComfyUI's own template builds it: T5 + CLIP-L, FluxGuidance (its "guidance" is a number the model
+    was trained with, not CFG, so there is no negative prompt), 20 steps."""
+    wf = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": FLUX_DEV_FILE, "weight_dtype": "default"}},
+        "2": {"class_type": "DualCLIPLoader", "inputs": {"clip_name1": "t5xxl_fp8_e4m3fn_scaled.safetensors",
+                                                         "clip_name2": FLUX_CLIP_L, "type": "flux", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "ae.safetensors"}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "7": {"class_type": "FluxGuidance", "inputs": {"conditioning": ["5", 0], "guidance": float(guidance)}},
+        "8": {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["7", 0]}},
+        "9": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": sampler}},
+        "11": {"class_type": "BasicScheduler", "inputs": {"model": ["1", 0], "scheduler": scheduler,
+                                                          "steps": int(steps), "denoise": 1.0}},
+        "12": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
+        "13": {"class_type": "EmptySD3LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "14": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["12", 0], "guider": ["8", 0],
+                                                                 "sampler": ["9", 0], "sigmas": ["11", 0],
+                                                                 "latent_image": ["13", 0]}},
+        "15": {"class_type": "VAEDecode", "inputs": {"samples": ["14", 0], "vae": ["3", 0]}},
+        "10": {"class_type": "SaveImageWebsocket", "inputs": {"images": ["15", 0]}},
+    }
+    model = ["1", 0]
+    for i, (name, strength) in enumerate(loras or []):
+        nid = f"20{i}"
+        wf[nid] = {"class_type": "LoraLoaderModelOnly",
+                   "inputs": {"model": model, "lora_name": name, "strength_model": float(strength)}}
+        model = [nid, 0]
+    wf["8"]["inputs"]["model"] = model
+    wf["11"]["inputs"]["model"] = model
+    return wf
+
+
 def _sdxl_workflow(prompt: str, negative: str, w: int, h: int, seed: int, steps: int = 30, cfg: float = 5.0,
                    sampler: str = "dpmpp_2m_sde", scheduler: str = "karras", loras: list | None = None,
                    ckpt: str = "juggernautXL_ragnarok.safetensors") -> dict:
@@ -4503,10 +4605,24 @@ CREATE_RECIPES = {
         "needs": ["Comfy-Org/Chroma1-HD_repackaged", "comfyanonymous/flux_text_encoders"],
         "ready": lambda: (COMFY_VAE / "ae.safetensors").is_file(),   # ae.safetensors moved out of the Z-Image repo
         "file": ("Comfy-Org/Chroma1-HD_repackaged", "split_files/diffusion_models/Chroma1-HD-fp8mixed.safetensors"),
-        "defaults": {"steps": 26, "cfg": 4.5, "sampler": "euler", "scheduler": "beta", "shift": 1.0},
+        # 12-17 (the owner, to try): the author's own example settings, 40 steps at guidance 3.0 (was 26 at 4.5).
+        "defaults": {"steps": 40, "cfg": 3.0, "sampler": "euler", "scheduler": "beta", "shift": 1.0},
         "negative": True,
-        "detail_pass": False,                  # 26 steps already draw fine texture
+        "detail_pass": False,                  # its steps already draw fine texture
         "cfg_help": "Also how hard it avoids 'Leave out'. Too high (8+) looks harsh and over-cooked.",
+    },
+    "flux-dev": {
+        # 12-17: for testing, 18+ only (ADULT_MODELS_DEFAULT). Not in the auto lists: it is only used when picked.
+        "name": "FLUX.1 dev", "kind": "image", "builder": "flux", "lora_family": "flux",
+        "note": "For testing. Follows long, exact descriptions closely. It wasn't trained on explicit pictures, so for "
+                "those it leans on add-ons. No 'Leave out'. 20 steps. Personal use only (its licence).",
+        "needs": [FLUX_DEV_REPO, "comfyanonymous/flux_text_encoders"],
+        "ready": lambda: _flux_ready(),
+        "file": (FLUX_DEV_REPO, FLUX_DEV_FILE),
+        "defaults": {"steps": 20, "cfg": 3.5, "sampler": "euler", "scheduler": "simple", "shift": 1.0},
+        "negative": False, "detail_pass": False, "uses_shift": False,
+        "cfg_help": "How closely it follows your words. 3.5 is what it was made for; 2 to 3 looks more natural, "
+                    "above 5 gets harsh.",
     },
     "qwen21": {
         # 11-17: Qwen-Image 2.1 Turbo. Opt-in until the owner's real use (the Queue screen's timings) shows it is at
@@ -4527,6 +4643,7 @@ CREATE_RECIPES = {
 
 _START_POINTS = {   # builder -> (blank-canvas node, vae output, node whose denoise sets the strength)
     "chroma": ("13", ["3", 0], "11"),
+    "flux": ("13", ["3", 0], "11"),
     "sdxl": ("6", ["1", 2], "8"),
 }
 
@@ -4542,7 +4659,7 @@ def _start_from(wf: dict, builder: str, image: str, w: int, h: int, strength: fl
     wf[denoise_node]["inputs"]["denoise"] = max(0.05, min(1.0, float(strength)))
 
 
-PAINT_STRENGTH = {"chroma": 0.9, "qwen21": 1.0, "sdxl": 0.8}   # "Auto" on the phone's Change slider
+PAINT_STRENGTH = {"chroma": 0.9, "flux": 0.9, "qwen21": 1.0, "sdxl": 0.8}   # "Auto" on the phone's Change slider
 
 
 def _paint_crop(photo, mask_img):
@@ -4604,9 +4721,21 @@ def _paint_workflow(r: dict, v: dict, w: int, h: int, seed: int, loras: list, cr
 
 def _paint_picture(r, v, seed, loras, photo, mask_b64, emit, cancel):
     """Paint to change: the picture's own model redraws only the painted spot; every other pixel is kept."""
+    out = _paint_spot(r, v, seed, loras, photo, _image_in(mask_b64), emit, cancel)
+    if out is None:
+        return
+    buf = io.BytesIO()
+    out.save(buf, format="PNG")
+    emit({"t": "image", "v": base64.b64encode(buf.getvalue()).decode(), "seed": seed, "index": 0,
+          "words": v.get("words") or "", "how": "paint"})
+    emit({"t": "progress", "v": 1.0})
+
+
+def _paint_spot(r, v, seed, loras, photo, mask_img, emit, cancel):
+    """The picture with only the masked spot redrawn by its own model (None when stopped)."""
     import uuid
     from PIL import Image
-    crop, crop_mask, box, soft = _paint_crop(photo, _image_in(mask_b64))
+    crop, crop_mask, box, soft = _paint_crop(photo, mask_img)
     if r.get("builder") == "qwen21":                       # 2.1 reads in 32s: keep the crop and its mask lined up
         nw, nh = max(256, crop.width // 32 * 32), max(256, crop.height // 32 * 32)
         if (nw, nh) != crop.size:
@@ -4627,15 +4756,11 @@ def _paint_picture(r, v, seed, loras, photo, mask_b64, emit, cancel):
         (folder / crop_name).unlink(missing_ok=True)
         (folder / mask_name).unlink(missing_ok=True)
     if cancel.is_set() or not png:
-        return
+        return None
     patch = Image.open(io.BytesIO(png)).convert("RGB").resize((box[2] - box[0], box[3] - box[1]), Image.LANCZOS)
     out = photo.copy()
     out.paste(patch, box[:2], soft.crop(box))
-    buf = io.BytesIO()
-    out.save(buf, format="PNG")
-    emit({"t": "image", "v": base64.b64encode(buf.getvalue()).decode(), "seed": seed, "index": 0,
-          "words": v.get("words") or "", "how": "paint"})
-    emit({"t": "progress", "v": 1.0})
+    return out
 
 
 WAN14_REPO = "Comfy-Org/Wan_2.2_ComfyUI_Repackaged"
@@ -4689,7 +4814,7 @@ AUTO_MODELS_DEFAULT = {
 # 11-19 (the owner: "the sfw work models will be the non chroma or juggernaut models, so they should always be
 # safe"): the 18+ picture models. Every other model is an everyday one: it never loads an explicit add-on or an 18+
 # LoRA, whatever the switch says. phone_config "adult_models" may override the list.
-ADULT_MODELS_DEFAULT = ("chroma", "juggernaut")
+ADULT_MODELS_DEFAULT = ("chroma", "juggernaut", "flux-dev")
 
 
 def _adult_models() -> set:
@@ -6006,6 +6131,8 @@ def _recipe_workflow(r: dict, v: dict, w: int, h: int, seed: int, loras: list | 
     if builder == "chroma":
         return _chroma_workflow(prompt, negative or "", w, h, seed, v["steps"], v["cfg"], v["sampler"],
                                 v["scheduler"], v["shift"], loras)
+    if builder == "flux":
+        return _flux_workflow(prompt, w, h, seed, v["steps"], v["cfg"], v["sampler"], v["scheduler"], loras)
     if builder == "sdxl":
         return _sdxl_workflow(prompt, negative or r.get("default_negative", ""), w, h, seed, v["steps"],
                               v["cfg"], v["sampler"], v["scheduler"], loras, ckpt=r["ckpt"])
@@ -6062,6 +6189,7 @@ SCHEDULE_WORDS = {
 RECIPE_CHOICES = {   # builder -> (samplers, schedules), recommended first
     "chroma": (["euler", "res_multistep", "dpmpp_2m", "uni_pc"], ["beta", "simple", "sgm_uniform"]),
     "qwen21": (["euler"], ["simple"]),
+    "flux": (["euler", "dpmpp_2m", "uni_pc"], ["simple", "beta", "sgm_uniform"]),
     "sdxl": (["dpmpp_2m_sde", "dpmpp_2m", "euler_ancestral", "dpmpp_sde"], ["karras", "exponential", "normal"]),
 }
 
@@ -6109,7 +6237,7 @@ def _recipe_controls(r: dict) -> list[dict]:
          "help": "The starting point of a picture. Random gives a new picture each time; the same seed with the same "
                  "settings gives the same picture again, so you can change one thing and compare."},
     ]
-    if r.get("builder") in ("chroma", "sdxl", "qwen21"):   # 11-21: the Realism slider (candid <-> studio), main setting
+    if r.get("builder") in ("chroma", "sdxl", "qwen21", "flux"):   # 11-21: the Realism slider (candid <-> studio), main setting
         c.insert(next(i for i, x in enumerate(c) if x["key"] == "cfg") + 1,
                  {"key": "realism", "label": "Realism", "kind": "float", "min": 0.0, "max": 1.0, "step": 0.1,
                   "default": 0.0, "left": "Studio-clean", "right": "Candid, real",
@@ -6282,7 +6410,7 @@ def _apply_realism(r: dict, v: dict) -> dict:
     except (TypeError, ValueError):
         t = 0.0
     builder = r.get("builder", "")
-    if t < 0.05 or builder not in ("chroma", "sdxl", "qwen21"):
+    if t < 0.05 or builder not in ("chroma", "sdxl", "qwen21", "flux"):
         return v
     macro = _realism_macro()
     key = "z" if _prompt_style(r) == "zimage" else "p"   # qwen21 uses positive-only phrasing at guidance 1
@@ -6564,6 +6692,177 @@ def _recipe_id(r: dict) -> str | None:
     return next((k for k, x in CREATE_RECIPES.items() if x is r), None)
 
 
+def _camera_picture(v, seed, photo, photo_name, editor, recipe_id, emit, cancel):
+    """The picture from a new camera position (the 2511 editor with the camera add-on). When the change asked for more
+    than the camera, that is edited in first and the result is what gets turned."""
+    import uuid
+    lora = _angle_lora()
+    if lora is None:
+        raise UserFacing("The camera add-on isn't on your computer, so the camera wasn't moved.")
+    explicit = (not _qwen_edit_ready()) or (editor == "qwen-explicit" and _qwen_edit_ready(True)) or (
+        editor != "qwen" and _qwen_explicit(str(v.get("description") or ""), recipe_id))
+    qw, qh = _photo_size(photo)
+    eloras, etrig = _job_loras(v.get("loras"), "qwen-edit", allow_explicit=explicit)
+    also = str(v.get("prompt") or "").strip()
+    name, made = photo_name, None
+    _timing(model="Qwen Rapid-AIO" if explicit else "Qwen Edit 2511", recipe=recipe_id,
+            editor="qwen-explicit" if explicit else "qwen", explicit=explicit, mp=qw * qh / 1e6, steps=4, count=1)
+    half = lambda obj, k: emit({**obj, "v": round((k + obj["v"]) / (2 if also else 1), 3)}  # noqa: E731
+                               if obj.get("t") == "progress" else obj)
+    try:
+        if also:
+            eprompt, _ = _model_prompt_grammar("qwen-edit", _with_triggers(also, etrig), None)
+            first = asyncio.run(_comfy_run(_qwen_edit_workflow(eprompt, [photo_name], seed, qw, qh, explicit, loras=eloras),
+                                           lambda o: half(o, 0), cancel, previews=True))
+            if cancel.is_set() or not first:
+                return
+            made = f"cr_{uuid.uuid4().hex}.png"
+            (COMFY_PRIVATE / "input" / made).write_bytes(first)
+            name = made
+        # Only the camera add-on here: the picture's style add-ons were trained for other words and fight its trigger.
+        png = asyncio.run(_comfy_run(_qwen_edit_workflow(v["camera"], [name], seed + 1, qw, qh, explicit, loras=[lora]),
+                                     lambda o: half(o, 1 if also else 0), cancel, previews=True))
+    finally:
+        if made:
+            (COMFY_PRIVATE / "input" / made).unlink(missing_ok=True)
+    if cancel.is_set() or not png:
+        return
+    COMFY.last_recipe = None
+    emit({"t": "image", "v": base64.b64encode(png).decode(), "seed": seed, "index": 0, "recipe": recipe_id,
+          "words": v.get("words") or "", "how": "camera"})
+    emit({"t": "progress", "v": 1.0})
+
+
+# ---- The look afterwards (12-17): two switches on the Make form, each off unless the owner turns it on. ---------------
+# Check: the brain compares the finished picture with the words; when something asked for is plainly missing or wrong,
+# the photo editor fixes that one thing and BOTH pictures are sent (the untouched one first), so it can be judged.
+# Faces: a face too small for the model to draw well is redrawn on its own crop at full size and pasted back.
+LOOK_SYSTEM = (
+    "You get one picture and the words it was drawn from. Reply with ONLY one JSON object:\n"
+    '{"faces": [[x1, y1, x2, y2], ...], "missing": "...", "fix": "..."}\n'
+    "- faces: a box around every human face you can see, coordinates from 0 to 1000 relative to the picture (0,0 top-left, "
+    "1000,1000 bottom-right). [] when there is none.\n"
+    "- missing: the ONE most important thing the words ask for that the picture plainly does not show or shows wrong: a "
+    "person or thing that is not there, a wrong count, colour, garment, side (left/right), action or place. A few words. "
+    "Leave it empty when the picture matches, when you are not sure, and for anything about style, quality, mood or the "
+    "camera angle.\n"
+    "- fix: when missing is not empty, one or two plain sentences telling a photo editor exactly what to add or change "
+    "to make the picture match, in the words the description uses, exactly as explicit as they are. Else empty.")
+
+
+def look_at_picture(png: bytes, words: str, cancel) -> dict | None:
+    """What the brain sees: {"faces": [boxes 0..1 as (x1, y1, x2, y2)], "missing", "fix"}; None when it can't look.
+    Only a brain that is already running beside the picture engine is asked (never started or moved for this)."""
+    from PIL import Image
+    if not (LLAMA.running() and LLAMA.port and LLAMA.vision and not LLAMA.paused_for):
+        return None
+    img = Image.open(io.BytesIO(png)).convert("RGB")
+    px = max(256, min(2048, int(_tune("look_image_px", 1024))))
+    img.thumbnail((px, px))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=88)
+    try:
+        raw = _ask_writer(LLAMA.port, LOOK_SYSTEM, "The words it was drawn from:\n" + (words or "")[:6000], cancel,
+                          base64.b64encode(buf.getvalue()).decode(), max_tokens=500, temperature=0.1)
+        a, b = raw.find("{"), raw.rfind("}")
+        d = json.loads(raw[a:b + 1], strict=False) if 0 <= a < b else None
+    except Exception:                                    # noqa: BLE001
+        return None
+    if not isinstance(d, dict):
+        return None
+    faces = []
+    for box in d.get("faces") or []:
+        try:
+            x1, y1, x2, y2 = (max(0.0, min(1.0, float(n) / 1000)) for n in box)
+        except (TypeError, ValueError):
+            continue
+        if x2 - x1 > 0.005 and y2 - y1 > 0.005:
+            faces.append((x1, y1, x2, y2))
+    missing = str(d.get("missing") or "").strip()[:200]
+    return {"faces": faces[:12], "missing": missing, "fix": str(d.get("fix") or "").strip()[:1200] if missing else ""}
+
+
+FACE_WORDS = ("Redraw this face sharp and natural, with clear eyes. The same person, the same expression, the same "
+              "direction of gaze, the same hair and the same light.")
+
+
+def _fix_small_faces(r, v, png: bytes, faces: list, seed: int, loras, emit, cancel) -> bytes:
+    """Each face smaller than face_small (share of the picture's height) redrawn on its own crop; the rest untouched."""
+    from PIL import Image, ImageDraw
+    img = Image.open(io.BytesIO(png)).convert("RGB")
+    W, H = img.size
+    small = [f for f in faces if 0.015 <= f[3] - f[1] < _tune("face_small", 0.16)][:int(_tune("face_max", 3))]
+    if not small:
+        return png
+    builder = r.get("builder")
+    # 2.1 redraws a spot with its editor, which takes an instruction; the others redraw from the picture's own words,
+    # lightly, so the face keeps its look.
+    fv = {**v, "prompt": FACE_WORDS} if builder == "qwen21" else {**v, "strength": _tune("face_strength", 0.4)}
+    done = False
+    for k, (x1, y1, x2, y2) in enumerate(small):
+        if cancel.is_set():
+            break
+        mask = Image.new("L", (W, H), 0)
+        gx, gy = (x2 - x1) * W * 0.25, (y2 - y1) * H * 0.3          # hair, chin and a little neck
+        ImageDraw.Draw(mask).ellipse((x1 * W - gx, y1 * H - gy, x2 * W + gx, y2 * H + gy), fill=255)
+        out = _paint_spot(r, fv, seed + 101 + k, loras, img, mask, lambda o: None, cancel)
+        if out is not None:
+            img, done = out, True
+    if not done:
+        return png
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _after_draw(r, v, png: bytes, seed: int, loras, recipe_id, emit, cancel, status) -> list:
+    """[(picture, how, note)] to send for one new picture. Never fails the job: on any trouble the picture goes as it is."""
+    import uuid
+    plain = [(png, v.get("how") or "", "")]
+    try:
+        status("Checking it against your words…" if v.get("check") is True else "Looking at the faces…")
+        seen = look_at_picture(png, str(v.get("words") or ""), cancel)
+        if seen is None or cancel.is_set():
+            return plain
+        shots, final, how, note = [], png, v.get("how") or "", ""
+        can_edit = _qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready()
+        if v.get("check") is True and seen["fix"] and can_edit:
+            status("Fixing: " + seen["missing"])
+            name = f"cr_{uuid.uuid4().hex}.png"
+            folder = COMFY_PRIVATE / "input"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_bytes(png)
+            got: list = []
+            from PIL import Image
+            ev = {**v, "image_mode": "edit", "prompt": _joined_words(seen["fix"], KEEP_CLAUSE), "toggles": [], "realism": 0,
+                  "editor": "auto"}
+            for k in ("check", "faces", "camera", "base_prompt"):
+                ev.pop(k, None)
+            try:
+                _create_pictures(r, ev, 0, 0, 1, seed + 7, loras, Image.open(io.BytesIO(png)).convert("RGB"), name,
+                                 "edit", lambda o: got.append(o) if o.get("t") == "image" else
+                                 (emit(o) if o.get("t") in ("status", "preview") else None), cancel, status, (), recipe_id)
+            finally:
+                (folder / name).unlink(missing_ok=True)
+            if got and not cancel.is_set():
+                shots.append((png, how, ""))             # the untouched one first, to compare
+                final, how, note = base64.b64decode(got[-1]["v"]), "checked", "Checked: " + seen["missing"]
+        if v.get("faces") is True and not cancel.is_set():
+            faces = seen["faces"]
+            if final is not png:                         # the fix may have moved them: look again
+                again = look_at_picture(final, str(v.get("words") or ""), cancel)
+                faces = again["faces"] if again else []
+            if any(f[3] - f[1] < _tune("face_small", 0.16) for f in faces):
+                status("Sharpening small faces…")
+                final = _fix_small_faces(r, v, final, faces, seed, loras, emit, cancel)
+        return shots + [(final, how, note)]
+    except UserFacing:
+        return plain
+    except Exception as e:                               # noqa: BLE001
+        log.info("the look afterwards was skipped: %s", e.__class__.__name__)
+        return plain
+
+
 def _has_addon(wf: dict) -> bool:
     """True when a 2.1 graph carries the explicit add-on (node "5" is only ever that)."""
     return (wf.get("5") or {}).get("class_type") == "LoraLoaderModelOnly"
@@ -6592,6 +6891,9 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
     editor = str(v.get("editor") or "auto")             # Make's Editor menu (11-17): auto, qwen, qwen-explicit, qwen21
     if editor == "flux":
         editor = "auto"                                  # a phone build from before 11-17: FLUX klein is gone
+    if v.get("camera") and photo_name and mode == "edit":
+        _camera_picture(v, seed, photo, photo_name, editor, recipe_id, emit, cancel)
+        return
     for i in range(count):
         s_i = (seed + i) % (2 ** 32)
         editing = bool(photo_name and mode in ("edit", "reference"))
@@ -6659,9 +6961,15 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
         if cancel.is_set() or not png:
             return
         COMFY.last_recipe = None if editing else recipe_id   # an edit ran the editor's models, not the recipe's
-        emit({"t": "image", "v": base64.b64encode(png).decode(), "seed": s_i, "index": i,
-              "recipe": recipe_id,                       # so a picture the phone adopts later can still be changed
-              "words": v.get("words") or "", "how": v.get("how") or ""})
+        shots = [(png, v.get("how") or "", "")]
+        if not photo_name and (v.get("check") is True or v.get("faces") is True):
+            shots = _after_draw(r, v, png, s_i, loras, recipe_id, emit, cancel, status)   # 12-17: the look afterwards
+            if cancel.is_set():
+                return
+        for shot, how, note in shots:
+            emit({"t": "image", "v": base64.b64encode(shot).decode(), "seed": s_i, "index": i,
+                  "recipe": recipe_id,                   # so a picture the phone adopts later can still be changed
+                  "words": v.get("words") or "", "how": how, "note": note})
     emit({"t": "progress", "v": 1.0})
 
 
@@ -7018,10 +7326,11 @@ SAFE_HEADER_MAX = 16 * 1024 * 1024
 LORA_LOCK = threading.Lock()                            # one download at a time, off the picture queue
 CIVITAI_API = "https://civitai.com/api/v1"
 CIVITAI_TOKEN = ROOT / "civitai_token"
-LORA_FAMILIES = ("sdxl", "chroma", "qwen21", "qwen-edit", "wan22")
+LORA_FAMILIES = ("sdxl", "chroma", "flux", "qwen21", "qwen-edit", "wan22")
 LORA_CIVITAI_BASE = {                                   # family -> Civitai baseModel labels (a superset per engine, so the
     "sdxl": ["SDXL 1.0", "Pony", "Illustrious", "NoobAI"],   # filter scopes a search without starving it of results)
     "chroma": ["Chroma"],
+    "flux": ["Flux.1 D", "Flux.1 Krea", "Flux.1 S"],        # dev add-ons, and the close relatives that load on it
     "qwen21": ["Qwen", "Qwen 2.1"], "qwen-edit": ["Qwen", "Qwen 2.1"],   # Civitai labels Qwen LoRAs both ways
     "wan22": ["Wan Video 2.2 I2V-A14B", "Wan Video 2.2 T2V-A14B"],   # the 14B experts; the 5B model is not installed
 }
@@ -7514,6 +7823,10 @@ def _resolve_family(label: str, header: dict | None) -> tuple[str | None, str | 
             return "sdxl", LORA_WARN_RELATED
         if L == "chroma":
             return "chroma", None
+        if L == "flux.1 d":
+            return "flux", None
+        if L.startswith("flux.1 ") and L.split()[-1] in ("s", "krea"):
+            return "flux", LORA_WARN_RELATED
         if "wan" in L and "2.2" in L:
             if "5b" in L:
                 return None, LORA_WAN_5B
@@ -7531,6 +7844,8 @@ def _resolve_family(label: str, header: dict | None) -> tuple[str | None, str | 
         return "sdxl", None
     if "chroma" in arch or "chroma" in base:
         return "chroma", None
+    if "flux" in arch or "flux" in base:                 # after Chroma: its add-ons share FLUX's key names
+        return "flux", None
     if "qwen" in arch or "qwen" in base:
         return ("qwen21" if ("2.1" in base or "2.1" in arch) else "qwen-edit"), None
     if "wan" in arch or "wan" in base:

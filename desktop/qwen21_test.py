@@ -9,6 +9,8 @@ FIXER_HOME is pointed at a throwaway folder (made and deleted here) so no keys o
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import os
 import re
@@ -283,7 +285,8 @@ def case_recipe_and_lineup():
               for k, o in fd.CREATE_RECIPES.items() if k != "qwen21"), "other recipes have no add-on switch")
     # removed lineup
     check("flux-klein" not in fd.CREATE_RECIPES and "bigasp" not in fd.CREATE_RECIPES, "FLUX klein and bigASP recipes are gone")
-    check(set(fd.CREATE_RECIPES) == {"juggernaut", "chroma", "qwen21"}, "the lineup is Juggernaut, Chroma, 2.1")
+    check(set(fd.CREATE_RECIPES) == {"juggernaut", "chroma", "qwen21", "flux-dev"},
+          "the lineup is Juggernaut, Chroma, 2.1 and (12-17, 18+ only, for testing) FLUX.1 dev")
     check(all("bigasp" not in k.lower() and "flux.2" not in k.lower() for k in fd.COMFY_RECIPES), "no removed picture-model ids")
     check(fd.COMFY_RECIPES["Comfy-Org/Qwen-Image-2.1"] == "qwen21", "the phone's 2.1 model id maps to its recipe")
     check(fd.BRAIN_ALIASES[fd.DENSE_BRAIN] == fd.MOE_BRAIN, "the 27B maps to the MoE brain")
@@ -300,7 +303,7 @@ def case_recipe_and_lineup():
     live = [ln for ln in src.splitlines() if re.search(r"flux2|bigasp|flux-klein|FALLBACK_IMAGE|DEFAULT_IMAGE", ln)
             and not ln.lstrip().startswith("#")]
     check(not live, f"no code is left that points at removed models ({live[:3]})")
-    check(not re.search(r'"(black-forest-labs/FLUX|GraydientPlatformAPI)', src), "nothing names a removed model repo")
+    check(not re.search(r'"(black-forest-labs/FLUX\.2|GraydientPlatformAPI)', src), "nothing names a removed model repo")
     # the chat's saved choices that are gone fall through to Auto
     fd._recipe_ready_saved = fd._recipe_ready
     fd._recipe_ready = lambda r_: True
@@ -748,7 +751,7 @@ def case_refine():
               and fd._refine_values("image", payload) is None, "only a Make change that asks for it (old phones keep the old way)")
         reply["text"] = plan
         got, note = fd.refine_plan(vals, "chroma", cancel)
-        check(got == {**plan, "merged": True} and note == "" and base in asked[-1]["messages"][0]["text"]
+        check(got == {**plan, "merged": True, "camera": "", "also": ""} and note == "" and base in asked[-1]["messages"][0]["text"]
               and "make it night" in asked[-1]["messages"][0]["text"] and asked[-1]["messages"][0]["image"] == "B64",
               "the brain gets the description, the change and the picture")
         v = fd._apply_plan(payload, got)["values"]
@@ -761,6 +764,26 @@ def case_refine():
         check(v["how"] == "fresh" and "image" not in v and "image_mode" not in v and v["seed"] == 7 and v["prompt"] == night
               and v["shape"] == "portrait" and v["toggles"] == ["t"] and v["avoid"] == "fountain",
               "a new camera angle: drawn fresh, same seed and settings")
+        # with the camera add-on on the computer, the editor turns the picture itself (any model's picture)
+        saved_angle, fd._angle_lora = fd._angle_lora, lambda: ("angles.safetensors", 1.0)
+        cam = {**scene, "camera": "<sks> front view low-angle shot wide shot", "also": "Remove the two dogs."}
+        v = fd._apply_plan(payload, cam)["values"]
+        check(v["how"] == "camera" and v["camera"].startswith("<sks> ") and v["image"] == "B64" and v["image_mode"] == "edit"
+              and v["prompt"].startswith("Remove the two dogs. Keep everything") and "seed" not in v,
+              "a camera move keeps the picture: the add-on's own words, the rest of the change first")
+        check(fd._apply_plan({**payload, "values": {**vals, "from_photo": True}}, cam)["values"]["how"] == "camera"
+              and fd._apply_plan(payload, {**cam, "also": ""})["values"]["prompt"] == ""
+              and fd._apply_plan({**payload, "values": {**vals, "refine": "redraw"}}, cam)["values"]["how"] == "fresh"
+              and fd._apply_plan(payload, {**cam, "camera": ""})["values"]["how"] == "fresh",
+              "also for the owner's photo; Redraw, or no usable position, still draws fresh")
+        fd._angle_lora = saved_angle
+        cw = fd._camera_words
+        check(cw({"view": "Back view", "height": "low-angle shot", "distance": "wide shot"}) == "<sks> back view low-angle shot wide shot"
+              and cw({"view": "from behind", "height": "low-angle shot", "distance": "wide shot"}) == "" and cw(None) == "",
+              "only one of the add-on's 96 positions is ever sent")
+        reply["text"] = {**plan, "scope": "camera", "camera": {"view": "front view", "height": "elevated shot", "distance": "close-up"}, "also": ""}
+        check(fd.refine_plan(vals, "chroma", cancel)[0]["camera"] == "<sks> front view elevated shot close-up", "the brain names the position")
+        reply["text"] = plan
         pose = {**got, "scope": "pose"}
         check(fd._apply_plan(payload, pose)["values"]["how"] == "edit"
               and fd._apply_plan({**payload, "values": {**vals, "refine": "redraw"}}, pose)["values"]["how"] == "fresh",
@@ -794,6 +817,80 @@ def case_refine():
         check(job.enhance_done.is_set() and out["values"]["description"] == night and payload["values"] is vals, "the job runs the plan")
     finally:
         fd._enhance_port, fd._chat_llama, fd._qwen_edit_ready, fd._qwen21_ready = saved
+
+
+def case_look():
+    """12-17: the look afterwards (Check and Faces): never fails a picture, never starts the brain."""
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (512, 768), "white").save(buf, format="PNG")
+    png = buf.getvalue()
+    saved = (fd._chat_llama, fd._paint_spot, fd._create_pictures, fd.LLAMA.running, fd.LLAMA.port, fd.LLAMA.vision,
+             fd._qwen21_ready, fd.LLAMA.paused_for)
+    reply = {"text": json.dumps({"faces": [[400, 100, 460, 180], [0, 0, 900, 900], "x"], "missing": "the dog",
+                                 "fix": "Add a small white dog by her feet."})}
+    fd._chat_llama = lambda p, emit, cancel, port: emit({"t": "text", "v": reply["text"]})
+    cancel, r = threading.Event(), fd.CREATE_RECIPES["chroma"]
+    try:
+        fd.LLAMA.running = lambda: False
+        check(fd.look_at_picture(png, "w", cancel) is None, "a brain that isn't running is not started for a look")
+        v = {**r["defaults"], "prompt": "a woman", "words": "a woman", "check": True, "faces": True}
+        check(fd._after_draw(r, v, png, 1, [], "chroma", lambda o: None, cancel, lambda s: None) == [(png, "", "")],
+              "no brain: the picture goes out as it is")
+        fd.LLAMA.running, fd.LLAMA.port, fd.LLAMA.vision, fd.LLAMA.paused_for = (lambda: True), 1, True, None
+        seen = fd.look_at_picture(png, "w", cancel)
+        check(seen["faces"] == [(0.4, 0.1, 0.46, 0.18), (0.0, 0.0, 0.9, 0.9)] and seen["missing"] == "the dog", "boxes as shares of the picture")
+        painted, edits = [], []
+        fd._paint_spot = lambda r_, v_, seed, loras, photo, mask, emit, cancel_: (painted.append((v_, mask.getbbox())), photo)[1]
+
+        def fake_create(r_, v_, w, h, count, seed, loras, photo, name, mode, emit, cancel_, status, extra=(), rid=None):
+            edits.append((v_, mode))
+            emit({"t": "image", "v": base64.b64encode(b"FIXED" + png).decode()})
+        fd._create_pictures = fake_create
+        fd._qwen21_ready = lambda: True
+        out = fd._after_draw(r, {**v, "faces": False}, png, 1, [], "chroma", lambda o: None, cancel, lambda s: None)
+        check(len(out) == 2 and out[0] == (png, "", "") and out[1][1:] == ("checked", "Checked: the dog")
+              and edits[0][1] == "edit" and edits[0][0]["prompt"].startswith("Add a small white dog by her feet. Keep everything")
+              and "check" not in edits[0][0], "Check: the untouched picture first, then the fixed one, both sent")
+        out = fd._after_draw(r, {**v, "check": False}, png, 1, [], "chroma", lambda o: None, cancel, lambda s: None)
+        check(len(out) == 1 and len(edits) == 1 and len(painted) == 1 and painted[0][0]["strength"] == 0.4
+              and painted[0][1][0] < 205 < painted[0][1][2], "Faces: only the small face is redrawn, lightly, in place")
+        reply["text"] = json.dumps({"faces": [[100, 100, 600, 700]], "missing": "", "fix": ""})
+        out = fd._after_draw(r, v, png, 1, [], "chroma", lambda o: None, cancel, lambda s: None)
+        check(out == [(png, "", "")] and len(edits) == 1 and len(painted) == 1, "a picture that matches, with a big face, is left alone")
+        reply["text"] = "not json"
+        check(fd._after_draw(r, v, png, 1, [], "chroma", lambda o: None, cancel, lambda s: None) == [(png, "", "")], "an unusable look changes nothing")
+    finally:
+        (fd._chat_llama, fd._paint_spot, fd._create_pictures, fd.LLAMA.running, fd.LLAMA.port, fd.LLAMA.vision,
+         fd._qwen21_ready, fd.LLAMA.paused_for) = saved
+
+
+def case_flux():
+    """12-17: FLUX.1 dev, 18+ only, wired like the other picture models."""
+    r = fd.CREATE_RECIPES["flux-dev"]
+    check("flux-dev" in fd.ADULT_MODELS_DEFAULT and "flux-dev" not in sum(fd.AUTO_MODELS_DEFAULT.values(), [])
+          and r["lora_family"] == "flux" and "flux" in fd.LORA_FAMILIES and fd.LORA_CIVITAI_BASE["flux"][0] == "Flux.1 D",
+          "an 18+ model that is only used when picked, with its own add-on family")
+    v = {**r["defaults"], "prompt": "a red fox (in snow:1.2)", "negative": "x"}
+    wf = fd._recipe_workflow(r, v, 832, 1216, 5, [("a.safetensors", 0.8), ("b.safetensors", 1.0)])
+    kinds = {n["class_type"] for n in wf.values()}
+    check({"DualCLIPLoader", "FluxGuidance", "BasicGuider", "BasicScheduler"} <= kinds and "CFGGuider" not in kinds
+          and wf["7"]["inputs"]["guidance"] == 3.5 and wf["11"]["inputs"]["steps"] == 20
+          and wf["5"]["inputs"]["text"] == "a red fox (in snow:1.2)", "its own graph: guidance, no negative, the words as written")
+    check(wf["200"]["inputs"]["lora_name"] == "a.safetensors" and wf["201"]["inputs"]["model"] == ["200", 0]
+          and wf["8"]["inputs"]["model"] == ["201", 0] and wf["11"]["inputs"]["model"] == ["201", 0], "add-ons chain into the model")
+    fd._start_from(wf, "flux", "p.png", 832, 1216, 0.5)
+    check(wf["13"]["class_type"] == "VAEEncode" and wf["11"]["inputs"]["denoise"] == 0.5, "start from a photo / More like this")
+    pw = fd._paint_workflow(r, v, 512, 512, 1, [], "c.png", "m.png", 0.4)
+    check(pw["13"]["class_type"] == "SetLatentNoiseMask" and pw["8"]["inputs"]["model"] == ["44", 0]
+          and pw["11"]["inputs"]["denoise"] == 0.4, "paint a spot and the face pass")
+    rf = fd._resolve_family
+    check(rf("Flux.1 D", None) == ("flux", None) and rf("Flux.1 Krea", None) == ("flux", fd.LORA_WARN_RELATED)
+          and rf("", {"__metadata__": {"modelspec.architecture": "flux-1-dev/lora"}}) == ("flux", None)
+          and rf("", {"__metadata__": {"ss_base_model_version": "chroma"}}) == ("chroma", None)
+          and rf("Chroma", None) == ("chroma", None), "FLUX add-ons are filed as FLUX; Chroma's stay Chroma's")
+    check(fd.PROMPT_FORM["flux"] == "sentences" and fd._apply_left_out(r, {"prompt": "no cars"}).get("negative") is None,
+          "sentences, and nothing goes to a Leave out it doesn't have")
 
 
 def case_left_out():

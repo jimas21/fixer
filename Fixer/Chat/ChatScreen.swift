@@ -22,6 +22,8 @@ struct ChatScreen: View {
     @State private var showCamera = false
     @EnvironmentObject private var keyboard: KeyboardObserver
     @FocusState private var typing: Bool
+    @State private var atBottom = true      // 12-17: the newest line is in view (so a growing reply is followed)
+    @State private var handling = false     // a finger is on the list, or it is still gliding
 
     var body: some View {
         NavigationStack {
@@ -161,13 +163,34 @@ struct ChatScreen: View {
                 }
                 .padding()
             }
+            // 12-17 (the owner: while it works the reply "keeps dropping below and behind the keyboard… when I scroll
+            // down it rubber bands"). Every streamed word used to start a new ANIMATED scroll to the end; each one aimed
+            // at where the end was when it began, so the list kept landing short of a reply that had grown since, and a
+            // drag was pulled back by the next one. Now the list itself stays pinned to its end as the reply grows and
+            // as the keyboard changes its height, following is instant, and it never moves under a finger or while the
+            // owner has scrolled up to read.
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.bottom, for: .sizeChanges)
+            .onScrollGeometryChange(for: Bool.self) { g in
+                g.visibleRect.maxY >= g.contentSize.height - 120
+            } action: { _, now in
+                atBottom = now
+            }
+            .onScrollPhaseChange { _, phase in
+                handling = phase == .tracking || phase == .interacting || phase == .decelerating
+            }
             .scrollDismissesKeyboard(.interactively)
             .simultaneousGesture(TapGesture().onEnded { typing = false })
-            .onChange(of: keyboard.visible) { _, up in if up { scrollDown(proxy) } }
+            .onChange(of: keyboard.visible) { _, up in
+                guard up else { return }
+                scrollDown(proxy, force: true)
+                // once more when the keyboard has finished coming up and the list has its new height
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { scrollDown(proxy, force: true) }
+            }
             .onChange(of: chat.messages.last?.text) { _, _ in scrollDown(proxy) }
-            .onChange(of: chat.messages.count) { _, _ in scrollDown(proxy) }
+            .onChange(of: chat.messages.count) { _, _ in scrollDown(proxy, force: true) }
             .onChange(of: chat.busy) { _, _ in scrollDown(proxy) }
-            .onChange(of: chat.jobs.count) { _, _ in scrollDown(proxy) }
+            .onChange(of: chat.jobs.count) { _, _ in scrollDown(proxy, force: true) }
             .onChange(of: chat.jobs.filter { $0.preview != nil }.map(\.id)) { _, _ in scrollDown(proxy) }
         }
     }
@@ -216,9 +239,12 @@ struct ChatScreen: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func scrollDown(_ proxy: ScrollViewProxy) {
+    /// To the end of the conversation, at once (no animation: see the note on the list). `force`: something new
+    /// arrived or the keyboard came up; otherwise only when the end was already in view and nobody is scrolling.
+    private func scrollDown(_ proxy: ScrollViewProxy, force: Bool = false) {
+        guard force || (atBottom && !handling) else { return }
         // Everything that can be last (the reply being written, a job card) sits above this marker.
-        withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+        proxy.scrollTo("bottom", anchor: .bottom)
     }
 
     // MARK: input

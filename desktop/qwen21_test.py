@@ -286,7 +286,7 @@ def case_recipe_and_lineup():
     # removed lineup
     check("flux-klein" not in fd.CREATE_RECIPES and "bigasp" not in fd.CREATE_RECIPES, "FLUX klein and bigASP recipes are gone")
     check(set(fd.CREATE_RECIPES) == {"juggernaut", "chroma", "qwen21", "flux-dev"},
-          "the lineup is Juggernaut, Chroma, 2.1 and (12-17, 18+ only, for testing) FLUX.1 dev")
+          "the lineup is Juggernaut, Chroma, 2.1 and (12-17, for testing) FLUX.1 dev")
     check(all("bigasp" not in k.lower() and "flux.2" not in k.lower() for k in fd.COMFY_RECIPES), "no removed picture-model ids")
     check(fd.COMFY_RECIPES["Comfy-Org/Qwen-Image-2.1"] == "qwen21", "the phone's 2.1 model id maps to its recipe")
     check(fd.BRAIN_ALIASES[fd.DENSE_BRAIN] == fd.MOE_BRAIN, "the 27B maps to the MoE brain")
@@ -866,11 +866,11 @@ def case_look():
 
 
 def case_flux():
-    """12-17: FLUX.1 dev, 18+ only, wired like the other picture models."""
+    """12-17: FLUX.1 dev, an everyday model for testing, wired like the other picture models."""
     r = fd.CREATE_RECIPES["flux-dev"]
-    check("flux-dev" in fd.ADULT_MODELS_DEFAULT and "flux-dev" not in sum(fd.AUTO_MODELS_DEFAULT.values(), [])
+    check("flux-dev" not in fd.ADULT_MODELS_DEFAULT and "flux-dev" not in sum(fd.AUTO_MODELS_DEFAULT.values(), [])
           and r["lora_family"] == "flux" and "flux" in fd.LORA_FAMILIES and fd.LORA_CIVITAI_BASE["flux"][0] == "Flux.1 D",
-          "an 18+ model that is only used when picked, with its own add-on family")
+          "pickable with 18+ on or off, only used when picked, with its own add-on family")
     v = {**r["defaults"], "prompt": "a red fox (in snow:1.2)", "negative": "x"}
     wf = fd._recipe_workflow(r, v, 832, 1216, 5, [("a.safetensors", 0.8), ("b.safetensors", 1.0)])
     kinds = {n["class_type"] for n in wf.values()}
@@ -891,6 +891,39 @@ def case_flux():
           and rf("Chroma", None) == ("chroma", None), "FLUX add-ons are filed as FLUX; Chroma's stay Chroma's")
     check(fd.PROMPT_FORM["flux"] == "sentences" and fd._apply_left_out(r, {"prompt": "no cars"}).get("negative") is None,
           "sentences, and nothing goes to a Leave out it doesn't have")
+
+
+def case_chat_change():
+    """12-17: the chat changing its picture runs as a Make change, so it gets the same merge, camera and keep rules."""
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (832, 1216), "white").save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    saved = (fd.COMFY.available, fd._picture_recipe, fd._qwen_edit_ready)
+    fd.COMFY.available = lambda: True
+    fd._picture_recipe = lambda p: fd.CREATE_RECIPES["chroma"] if "image" not in p else None
+    fd._qwen_edit_ready = lambda explicit=False: True
+    try:
+        p = {"prompt": "lower angle", "image": b64, "refine": "auto", "base_prompt": "a woman by a door", "from_photo": False,
+             "slot": "chat:1", "safe": False, "model_choice": "auto", "explicit": True}
+        op, out = fd._chat_change("image", p)
+        v = out["values"]
+        check(op == "comfy_run" and out["recipe"] == "chroma" and out["slot"] == "chat:1" and out["safe"] is False
+              and v["refine"] == "auto" and v["prompt"] == "lower angle" and v["base_prompt"] == "a woman by a door"
+              and v["from_photo"] is False and v["shape"] == "portrait" and v["editor"] == "qwen-explicit" and v["count"] == 1
+              and fd._refine_values(op, out) is v, "a chat change becomes a Make change, with the picture's description")
+        check(fd._chat_change("image", {**p, "from_photo": None})[1]["values"]["from_photo"] is True,
+              "not said = the owner's own photo: never drawn from nothing")
+        op, out = fd._chat_change("image", {"image": b64, "vary": 0.6, "base_prompt": "a woman by a door", "prompt": "x"})
+        check(op == "comfy_run" and out["values"]["image_mode"] == "start" and out["values"]["strength"] == 0.6
+              and out["values"]["prompt"] == "a woman by a door" and "refine" not in out["values"], "More like this from the chat")
+        plain = {"prompt": "make it night", "image": b64}
+        check(fd._chat_change("image", plain) == ("image", plain) and fd._chat_change("image", {"prompt": "a cat", "refine": "auto"})[0] == "image"
+              and fd._chat_change("video", p)[0] == "video", "an old phone's edit, a new picture and other requests go on as they came")
+        fd._picture_recipe = lambda p: None
+        check(fd._chat_change("image", p) == ("image", p), "no picture model to use: the ordinary edit")
+    finally:
+        fd.COMFY.available, fd._picture_recipe, fd._qwen_edit_ready = saved
 
 
 def case_left_out():

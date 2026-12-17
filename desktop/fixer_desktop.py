@@ -2763,7 +2763,7 @@ def _comfy_guard_proof(port: int):
 COMFY_RECIPES = {                                               # phone model id -> Create recipe
     "Kandoo/Juggernaut-XL-Ragnarok": "juggernaut",
     "lodestones/Chroma1-HD": "chroma",
-    "black-forest-labs/FLUX.1-dev": "flux-dev",        # 12-17: for testing, 18+ only
+    "black-forest-labs/FLUX.1-dev": "flux-dev",        # 12-17: for testing
     "Comfy-Org/Qwen-Image-2.1": "qwen21",              # 11-17: Qwen-Image 2.1 Turbo (opt-in, makes and edits)
 }
 RETIRED_PICTURE_IDS = {   # old phone ids the app may still send -> the model that replaced them (NOT in COMFY_RECIPES)
@@ -4612,7 +4612,8 @@ CREATE_RECIPES = {
         "cfg_help": "Also how hard it avoids 'Leave out'. Too high (8+) looks harsh and over-cooked.",
     },
     "flux-dev": {
-        # 12-17: for testing, 18+ only (ADULT_MODELS_DEFAULT). Not in the auto lists: it is only used when picked.
+        # 12-17: for testing. An everyday model like Qwen (the owner: "normal for both"): it shows with 18+ on or off,
+        # and with 18+ off its 18+ add-ons are left out like everyone's. Not in the auto lists: only used when picked.
         "name": "FLUX.1 dev", "kind": "image", "builder": "flux", "lora_family": "flux",
         "note": "For testing. Follows long, exact descriptions closely. It wasn't trained on explicit pictures, so for "
                 "those it leans on add-ons. No 'Leave out'. 20 steps. Personal use only (its licence).",
@@ -4814,7 +4815,7 @@ AUTO_MODELS_DEFAULT = {
 # 11-19 (the owner: "the sfw work models will be the non chroma or juggernaut models, so they should always be
 # safe"): the 18+ picture models. Every other model is an everyday one: it never loads an explicit add-on or an 18+
 # LoRA, whatever the switch says. phone_config "adult_models" may override the list.
-ADULT_MODELS_DEFAULT = ("chroma", "juggernaut", "flux-dev")
+ADULT_MODELS_DEFAULT = ("chroma", "juggernaut")           # FLUX.1 dev is an everyday model: pickable with 18+ on or off
 
 
 def _adult_models() -> set:
@@ -7100,7 +7101,10 @@ def job_comfy_image(p: dict, emit, cancel):
     rid = _recipe_id(r)
     aloras, atrig = _job_loras(None, r.get("lora_family"))     # chat pictures: only the family's always-on LoRAs
     flag = p.get("explicit") if isinstance(p.get("explicit"), bool) else None     # the brain's own call (new phones)
-    v = {**r["defaults"], "prompt": _with_triggers(p.get("prompt"), atrig), "detail": "Off", "brain_explicit": flag}
+    v = {**r["defaults"], "prompt": _with_triggers(p.get("prompt"), atrig), "detail": "Off", "brain_explicit": flag,
+         "words": str(p.get("prompt") or ""),           # 12-17: sent back with the picture: its running description
+         "check": p.get("check") is True, "faces": p.get("faces") is True}
+    v = _apply_left_out(r, v)                           # "no cars" also goes to 'Leave out' where the model has one
     wf = _recipe_workflow(r, v, w // 16 * 16, h // 16 * 16, seed, aloras)
     on = _has_addon(wf) or rid in QWEN_EXPLICIT_RECIPES
     _timing(model=r["name"], recipe=rid, explicit=on, mp=(w // 16 * 16) * (h // 16 * 16) / 1e6,
@@ -7111,8 +7115,13 @@ def job_comfy_image(p: dict, emit, cancel):
     if cancel.is_set() or not png:
         return
     COMFY.last_recipe = rid
+    if v["check"] or v["faces"]:                       # 12-17: the look afterwards; the chat gets the finished one
+        png = _after_draw(r, v, png, seed, aloras, rid, emit, cancel, status)[-1][0]
+        if cancel.is_set():
+            return
     emit({"t": "progress", "v": 1.0})
-    emit({"t": "image", "v": base64.b64encode(png).decode(), "seed": seed, "recipe": rid, "explicit": on})
+    emit({"t": "image", "v": base64.b64encode(png).decode(), "seed": seed, "recipe": rid, "explicit": on,
+          "words": v["words"], "how": ""})
 
 
 def job_comfy_edit(p: dict, emit, cancel):
@@ -8957,6 +8966,43 @@ def _in_worker(op: str):
     return run
 
 
+def _chat_change(op: str, p):
+    """12-17: the chat changing its whole picture ("refine": merge the change into the picture's description, then
+    edit, turn the camera or draw again) or asking for "More like this" ("vary") is a Make change under the hood, so
+    the chat gets exactly what Make gets. Anything else, and anything this can't place, goes on as it came."""
+    if op != "image" or not isinstance(p, dict) or not p.get("image") or not (p.get("refine") or p.get("vary")):
+        return op, p
+    try:
+        if not COMFY.available():
+            return op, p
+        rid = _recipe_id(_picture_recipe({k: val for k, val in p.items() if k != "image"}) or {})
+        if not rid:
+            return op, p
+        img = _image_in(p["image"])
+        shape = _shape_name(f"{img.size[0]}x{img.size[1]}") or "square"
+    except Exception:                                    # noqa: BLE001
+        return op, p
+    base = str(p.get("base_prompt") or "").strip()
+    editor = "qwen21" if p.get("model_choice") == "qwen21" else "auto"
+    if editor == "auto" and p.get("explicit") is True and _qwen_edit_ready(True):
+        editor = "qwen-explicit"                         # the chat model's own call (dropped again when 18+ is off)
+    v = {"image": p["image"], "shape": shape, "count": 1, "editor": editor}
+    if p.get("vary"):
+        try:
+            strength = max(0.2, min(0.8, float(p["vary"])))
+        except (TypeError, ValueError):
+            strength = 0.35
+        v.update(prompt=base or "the same photo, natural and detailed", image_mode="start", strength=strength)
+    else:
+        v.update(prompt=str(p.get("prompt") or ""), base_prompt=base, image_mode="edit", refine="auto",
+                 from_photo=p.get("from_photo") is not False)
+    out = {"recipe": rid, "values": v}
+    for k in ("slot", "safe", "label", "ack"):
+        if k in p:
+            out[k] = p[k]
+    return "comfy_run", out
+
+
 def _target(op: str, payload: dict):
     """Which function runs this request (the routing that lived inside run_streaming)."""
     target = _in_worker(op) if op in WORKER_OPS else JOBS[op]
@@ -9542,6 +9588,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 await send({"t": "info", "warm": False})
                 await send({"t": "done"})
                 return resp
+            op, payload = _chat_change(op, payload)   # 12-17: a chat change / "More like this" runs as Make's does
             job = Job(op, payload, phone)
             payload = None                             # the Job owns it until it runs
             try:

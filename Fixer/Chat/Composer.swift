@@ -268,6 +268,8 @@ struct ComposerPlusMenu: View {
     @ObservedObject private var rules = Rules.shared
     @ObservedObject private var desktop = Desktop.shared
     @AppStorage("chat.enhance") private var chatEnhance = true
+    @AppStorage("make.check") private var checkOn = false      // 12-17: the same two saved switches as Make's tiles
+    @AppStorage("make.faces") private var facesOn = false
 
     var body: some View {
         Menu {
@@ -278,6 +280,8 @@ struct ComposerPlusMenu: View {
             if desktop.isOn {
                 Toggle(isOn: $rules.thinkMode) { Label("Think", systemImage: "brain") }
                 Toggle(isOn: $chatEnhance) { Label("Enhance my prompt", systemImage: "sparkles") }
+                Toggle(isOn: $checkOn) { Label("Check pictures against my words", systemImage: "checkmark.seal") }
+                Toggle(isOn: $facesOn) { Label("Sharpen small faces", systemImage: "face.smiling") }
                 Divider()
                 Button { onQueue() } label: { Label("Queue", systemImage: "list.number") }
             }

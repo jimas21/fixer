@@ -270,6 +270,9 @@ struct ChatMediaViewer: View {
         a.undo = { [chat] in chat.undo() }
         a.canUndo = !chat.undoStack.isEmpty
         a.change = { [chat] item, words, mask, _ in chat.apply(.redraw(words, []), to: item.id, mask: mask) }
+        a.moreLike = { [chat] item, strong in
+            chat.apply(.redraw(strong ? Plan.moreStrong : Plan.moreSubtle, []), to: item.id)
+        }
         a.remove = { [chat] item, mask in chat.apply(.remove([]), to: item.id, mask: mask) }
         a.cutOut = { [chat] item, mask in chat.apply(.cutout([]), to: item.id, mask: mask) }
         a.upscale = { [chat] item in chat.apply(.upscale, to: item.id) }

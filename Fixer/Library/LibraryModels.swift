@@ -54,6 +54,7 @@ struct Made {
     var source: LibrarySource = .chat
     var action: String
     var words: String?
+    var fromPhoto: Bool? = nil     // 12-17 (chat): it began as one of the owner's photos, not a picture made from words
     var model: String?
     var recipeID: String?
     var choice: String?

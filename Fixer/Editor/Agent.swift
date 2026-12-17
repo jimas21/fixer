@@ -102,7 +102,8 @@ enum Agent {
                                           enhanced: desktop.lastImageEnhanced)
             m.recipeID = got.recipe
             m.seed = got.seed
-            m.enhanced = got.enhanced
+            // The picture's running description: what the computer says it was drawn from, else what it wrote.
+            m.enhanced = (got.words?.isEmpty == false) ? got.words : got.enhanced
             m.model = got.recipe ?? rules.pcImageID
         } else if action == "make" || action == "edit" {
             m.model = rules.generatorID
@@ -132,6 +133,7 @@ enum Agent {
         // or paint again while the computer works.
         var photoNow = chat.cgImage
         let paintedNow = chat.mask
+        var infoNow = chat.photoInfo               // 12-17: the working picture's description, kept through the plan
         // `creative`: a make or redraw the owner asked for (the chat model's explicit call applies, and the prompt may be
         // enhanced); removing an object is neither. `enhance` only reaches the computer: the phone never rewrites.
         let settings = { (prompt: String, remote: Bool, creative: Bool, enhance: Bool) -> Generator.Settings in
@@ -177,8 +179,10 @@ enum Agent {
                     }
                 }
                 let done = out!
-                chat.commit(done, caption: "Removed \(names(targets) ?? "the selected area").",
-                            made: made("remove", words: names(targets), pc: got.info != nil, info: got.info, rules: rules),
+                var removed = made("remove", words: names(targets), pc: got.info != nil, info: got.info, rules: rules)
+                removed.enhanced = infoNow.words.isEmpty ? nil : infoNow.words     // the next change still knows the picture
+                removed.fromPhoto = infoNow.fromPhoto
+                chat.commit(done, caption: "Removed \(names(targets) ?? "the selected area").", made: removed,
                             into: job?.conversation)
                 photoNow = done
 
@@ -227,8 +231,10 @@ enum Agent {
                     }
                 }
                 let done = out!
-                chat.commit(done, caption: "Upscaled to \(done.width)×\(done.height).",
-                            made: made("upscale", words: nil, pc: false, rules: rules), into: job?.conversation)
+                var bigger = made("upscale", words: nil, pc: false, rules: rules)
+                bigger.enhanced = infoNow.words.isEmpty ? nil : infoNow.words
+                bigger.fromPhoto = infoNow.fromPhoto
+                chat.commit(done, caption: "Upscaled to \(done.width)×\(done.height).", made: bigger, into: job?.conversation)
                 photoNow = done
 
             case .redraw(let prompt, let targets):
@@ -236,14 +242,31 @@ enum Agent {
                 let m = await mask(for: targets, in: photo) ?? paintedNow
                 let text = prompt.isEmpty ? "high quality photo" : prompt
                 let got = Produced()
-                let out = try await generate(chat, job: job, r: r, pc: pc, label: "Editing…") { remote in
-                    try await Generator.shared.redraw(photo, mask: m,
-                                                      track(settings(text, remote, true, flag("make.enhanceEdits", false)), got),
-                                                      filter: rules.editFilter, progress: r.progress)
+                // 12-17: a change to the whole picture goes with its description, so the computer can merge the change
+                // into it, keep the person, and turn the camera when that is what was asked. "More like this" is the same
+                // road with no change. A painted or boxed area stays an ordinary spot edit.
+                let more = m == nil ? Plan.moreStrength(text) : nil
+                let whole = m == nil
+                let base = infoNow
+                let out = try await generate(chat, job: job, r: r, pc: pc, label: more == nil ? "Editing…" : "Making more like it…") { remote in
+                    var s = settings(text, remote, true, whole ? false : flag("make.enhanceEdits", false))
+                    if remote, whole {
+                        s.change = base
+                        s.vary = more
+                    }
+                    return try await Generator.shared.redraw(photo, mask: m, track(s, got),
+                                                             filter: rules.editFilter, progress: r.progress)
                 }
-                chat.commit(out, caption: "Edited \(names(targets) ?? (m == nil ? "the photo" : "the selected area")).",
-                            made: made("edit", words: text, pc: got.info != nil, info: got.info, rules: rules),
-                            into: job?.conversation)
+                var edited = made("edit", words: more == nil ? text : "More like this", pc: got.info != nil, info: got.info,
+                                  rules: rules)
+                if got.info?.words?.isEmpty != false {            // the computer sent no description: keep the one we had
+                    edited.enhanced = base.words.isEmpty ? nil : base.words
+                }
+                edited.fromPhoto = base.fromPhoto && got.info?.how != "fresh"
+                chat.commit(out, caption: more != nil ? "More like it." :
+                                "Edited \(names(targets) ?? (m == nil ? "the photo" : "the selected area")).",
+                            made: edited, into: job?.conversation)
+                infoNow = PCChange(words: edited.enhanced ?? "", fromPhoto: edited.fromPhoto ?? true)
                 photoNow = out
 
             case .search:
@@ -259,8 +282,11 @@ enum Agent {
                                                     filter: rules.newFilter, progress: r.progress)
                 }
                 // No caption: the words it was made from are kept in the picture's details (Library / viewer).
-                chat.commit(out, caption: "", made: made("make", words: prompt, pc: got.info != nil, info: got.info, rules: rules),
-                            into: job?.conversation)
+                var drawn = made("make", words: prompt, pc: got.info != nil, info: got.info, rules: rules)
+                if drawn.enhanced?.isEmpty != false { drawn.enhanced = prompt }
+                drawn.fromPhoto = false
+                chat.commit(out, caption: "", made: drawn, into: job?.conversation)
+                infoNow = PCChange(words: drawn.enhanced ?? prompt, fromPhoto: false)
                 photoNow = out
 
             case .video(let prompt, let fromPhoto):

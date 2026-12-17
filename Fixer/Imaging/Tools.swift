@@ -172,13 +172,16 @@ actor Generator {
         var enhance = false                                  // 11-17: ask the computer to enrich the prompt first
         var preview: @Sendable (Data) -> Void = { _ in }     // a half-drawn picture from the computer (JPEG), if it sends any
         var produced: @Sendable (PCImageInfo) -> Void = { _ in }   // called only when the computer itself drew the picture
+        var change: PCChange? = nil                          // 12-17: a change to the whole picture, by description
+        var vary: Double? = nil                              // 12-17: "More like this": how much may move (0.35 / 0.6)
     }
 
     /// One 512×512 image. `start` makes it an edit of that picture.
     private func render(_ s: Settings, start: CGImage?, progress: @escaping @Sendable (Double) -> Void) async throws -> CGImage {
         if s.remote {
             return try await Desktop.shared.image(prompt: s.prompt, start: start, slot: s.slot, explicit: s.explicit,
-                                                  enhance: s.enhance, queued: s.queued, status: s.status, progress: progress,
+                                                  enhance: s.enhance, change: start == nil ? nil : s.change,
+                                                  vary: start == nil ? nil : s.vary, queued: s.queued, status: s.status, progress: progress,
                                                   preview: s.preview, produced: s.produced)
         }
         if pipeline == nil {

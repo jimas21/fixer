@@ -45,6 +45,7 @@ final class Brain: ObservableObject {
     {"tool": "cutout",  "targets": [T, ...]}            keep only these, make the rest transparent ([] = main subject)
     {"tool": "redraw",  "prompt": "...", "targets": [T, ...], "explicit": false}  repaint these areas (or the whole photo if []) as described
     {"tool": "upscale"}                                 4x sharper, larger photo
+    {"tool": "more",    "strong": false}                another take on the current picture (strong true = bigger differences)
     {"tool": "make",    "prompt": "...", "explicit": false}            new image from a description
     {"tool": "video",   "prompt": "...", "from_photo": false, "explicit": false}  short video clip (from_photo true animates the current photo)
     Add "line_up": true to a make, redraw or video action only when I ask for it in addition to what this chat is already making; otherwise a new one replaces this chat's unfinished one.
@@ -58,6 +59,10 @@ final class Brain: ObservableObject {
     close the camera is; for video, the motion). No drama and no mood they didn't ask for. Keep everything exactly
     as explicit as they asked: never add clothing, covering or anything they didn't ask for, and never tone a
     request down.
+    When the user wants the current picture changed (anything from "make her coat green" to "lower angle" or "she
+    should be sitting"), use ONE redraw with targets [] and put only the change in its prompt, in their words. Do not
+    describe the whole picture again and do not use make: my computer keeps the picture's description, merges the
+    change into it, and keeps the same person and place. Use make only for a new, different picture.
     If the user is only asking about the photo or chatting, answer in plain text.
     """
 
@@ -199,6 +204,15 @@ final class Brain: ObservableObject {
 
 struct Plan {
     struct Target { var label: String; var box: CGRect? }   // box in 0...1 relative coordinates
+
+    /// 12-17 "More like this": carried as a redraw of the whole picture with one of these as its words (a new Action
+    /// case would touch every switch over actions for no gain).
+    static let moreSubtle = "\u{1}more-subtle"
+    static let moreStrong = "\u{1}more-strong"
+    /// How much of the picture may move for those words; nil for any other redraw.
+    static func moreStrength(_ words: String) -> Double? {
+        words == moreSubtle ? 0.35 : words == moreStrong ? 0.6 : nil
+    }
     enum Action {
         case remove([Target]), cutout([Target]), redraw(String, [Target]), upscale, make(String), search(String)
         case video(String, fromPhoto: Bool)
@@ -245,7 +259,7 @@ struct Plan {
         out.actions = actions.map { a in
             switch a {
             case .make(let p): return .make(fix(p))
-            case .redraw(let p, let t): return .redraw(fix(p), t)
+            case .redraw(let p, let t): return Plan.moreStrength(p) != nil ? a : .redraw(fix(p), t)
             case .video(let p, let photo): return .video(fix(p), fromPhoto: photo)
             default: return a
             }
@@ -317,6 +331,8 @@ struct Plan {
             case "cutout", "cut_out", "cut out": actions.append(.cutout(targets))
             case "redraw", "edit", "inpaint": actions.append(.redraw(prompt, targets))
             case "upscale", "enhance": actions.append(.upscale)
+            case "more", "more_like_this", "variation", "variations":
+                actions.append(.redraw((a["strong"] as? Bool ?? false) ? Plan.moreStrong : Plan.moreSubtle, []))
             case "make", "generate": if !prompt.isEmpty { actions.append(.make(prompt)) }
             case "video", "animate", "make_video":
                 let fromPhoto = a["from_photo"] as? Bool ?? (a["tool"] as? String == "animate")

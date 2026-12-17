@@ -392,6 +392,7 @@ final class Desktop: ObservableObject {
     /// One image from the PC: a new one from `prompt`, or an edit of `start`. `explicit` is the chat model's call on
     /// whether the request is nude or sexual (nil = it didn't say); `enhance` asks the computer to enrich the prompt.
     func image(prompt: String, start: CGImage?, slot: String? = nil, explicit: Bool? = nil, enhance: Bool = false,
+               change: PCChange? = nil, vary: Double? = nil,
                queued: @escaping @Sendable (String) -> Void = { _ in },
                status: @escaping @Sendable (String) -> Void,
                progress: @escaping @Sendable (Double) -> Void,
@@ -414,6 +415,18 @@ final class Desktop: ObservableObject {
         // 11-19: Explicit off this session -> the computer uses no explicit model, editor or add-on, whatever the words.
         payload["safe"] = !rules.explicitNow
         if enhance { payload["enhance"] = true }
+        if start == nil {
+            // 12-17: the same two saved switches as Make's tiles (the chat's + menu shows them too).
+            if UserDefaults.standard.bool(forKey: "make.check") { payload["check"] = true }
+            if UserDefaults.standard.bool(forKey: "make.faces") { payload["faces"] = true }
+        } else if let vary {
+            payload["vary"] = vary                      // "More like this"
+            payload["base_prompt"] = change?.words ?? ""
+        } else if let change {
+            payload["refine"] = "auto"
+            payload["base_prompt"] = change.words
+            payload["from_photo"] = change.fromPhoto
+        }
         if let start {
             guard var png = Self.png(start) else { throw PCError.bad }
             // A big noisy photo as PNG can pass the computer's upload limit: send it as a high-quality JPEG instead.
@@ -433,7 +446,8 @@ final class Desktop: ObservableObject {
                       let cg = UIImage(data: data)?.cgImage else { throw PCError.bad }
                 lastImageSeed = (f["seed"] as? NSNumber)?.intValue
                 lastImageRecipe = f["recipe"] as? String
-                produced(PCImageInfo(seed: lastImageSeed, recipe: lastImageRecipe, enhanced: enhancedHere))
+                produced(PCImageInfo(seed: lastImageSeed, recipe: lastImageRecipe, enhanced: enhancedHere,
+                                     words: f["words"] as? String, how: f["how"] as? String))
                 return cg
             default: break
             }
@@ -1583,6 +1597,15 @@ struct PCImageInfo: Sendable {
     var seed: Int?
     var recipe: String?
     var enhanced: String?
+    var words: String? = nil        // 12-17: exactly what it was drawn from (the picture's running description)
+    var how: String? = nil          // how a change was made: edit, camera, redraw or fresh
+}
+
+/// 12-17: a change to the picture in the chat. The computer merges the change into `words` (the picture's description)
+/// and edits it in place, turns the camera, or draws it again. `fromPhoto`: it began as one of the owner's own photos.
+struct PCChange: Sendable {
+    var words: String
+    var fromPhoto: Bool
 }
 
 /// One entry of the computer's line, as the computer reports it (11-17).

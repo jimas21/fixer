@@ -18,6 +18,7 @@ struct Message: Identifiable, Codable, Equatable {
     var thoughtSeconds: Double? = nil
     var queueLink: Bool? = nil    // 11-17: the error came from a paused chat: show "See what's running"
     var enhanced: String? = nil   // 11-17: the prompt the computer wrote from my words ("Enhance my prompt"), shown under the picture
+    var fromPhoto: Bool? = nil    // 12-17: false = made from words (nil / true: treat as the owner's own photo)
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -324,6 +325,15 @@ final class Chat: ObservableObject {
     }
 
     var cgImage: CGImage? { photo.flatMap(ImageKit.cgImage) }
+
+    /// 12-17: what is known about the picture being worked on: the words it was drawn from (its running description,
+    /// "" when unknown) and whether it began as one of the owner's own photos (assumed, unless it was made from words).
+    var photoInfo: PCChange {
+        guard let id = photoLibraryID, let m = conversation.messages.last(where: { $0.libraryID == id }) else {
+            return PCChange(words: "", fromPhoto: true)
+        }
+        return PCChange(words: m.enhanced ?? "", fromPhoto: m.fromPhoto ?? true)
+    }
     var messages: [Message] { conversation.messages }
 
     // MARK: conversations
@@ -505,6 +515,7 @@ final class Chat: ObservableObject {
             let ui = UIImage(cgImage: cg)
             var m = Message(role: .fixer, text: caption, image: History.store(ui, in: conv))
             m.enhanced = made?.enhanced
+            m.fromPhoto = made?.fromPhoto
             if let made {
                 m.libraryID = LibraryStore.shared.add(picture: ui, meta: made.meta(kind: .picture, conversation: conv))
             } else {
@@ -522,6 +533,7 @@ final class Chat: ObservableObject {
         photoUnseen = true
         var m = Message(role: .fixer, text: caption, image: History.store(ui, in: conversation.id))
         m.enhanced = made?.enhanced
+        m.fromPhoto = made?.fromPhoto
         if let made {
             var info = made
             info.parent = info.parent ?? photoLibraryID

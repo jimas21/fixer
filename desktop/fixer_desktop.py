@@ -2764,6 +2764,7 @@ COMFY_RECIPES = {                                               # phone model id
     "Kandoo/Juggernaut-XL-Ragnarok": "juggernaut",
     "lodestones/Chroma1-HD": "chroma",
     "black-forest-labs/FLUX.1-dev": "flux-dev",        # 12-17: for testing
+    "black-forest-labs/flux-3-image-klein": "klein",   # 12-17 (= KLEIN_PHONE_ID): FLUX 3 klein, makes and edits, both modes
     "Comfy-Org/Qwen-Image-2.1": "qwen21",              # 11-17: Qwen-Image 2.1 Turbo (opt-in, makes and edits)
 }
 RETIRED_PICTURE_IDS = {   # old phone ids the app may still send -> the model that replaced them (NOT in COMFY_RECIPES)
@@ -2803,15 +2804,16 @@ def _comfy_paths_yaml() -> str:
     song = _snapshot(SONG_REPO)
     ang = _snapshot(ANGLE_REPO)
     fx = _snapshot(FLUX_DEV_REPO)
+    kl = _snapshot(KLEIN_REPO)
     def block(paths):
         return "|\n" + "".join(f"    {Path(x).as_posix()}\n" for x in paths if x)
     _ensure_lora_store()
     COMFY_VAE.mkdir(parents=True, exist_ok=True)
     return ("fixer:\n"
-            f"  diffusion_models: {block([ch / 'split_files' / 'diffusion_models' if ch else None, wan / 'split_files' / 'diffusion_models' if wan else None, qe, q21 / 'diffusion_models' if q21 else None, fx])}"
-            f"  text_encoders: {block([t5, wan_te / 'split_files' / 'text_encoders' if wan_te else None, qb / 'split_files' / 'text_encoders' if qb else None, q21te, q21te_bf])}"
+            f"  diffusion_models: {block([ch / 'split_files' / 'diffusion_models' if ch else None, wan / 'split_files' / 'diffusion_models' if wan else None, qe, q21 / 'diffusion_models' if q21 else None, fx, kl / 'diffusion_models' if kl else None])}"
+            f"  text_encoders: {block([t5, wan_te / 'split_files' / 'text_encoders' if wan_te else None, qb / 'split_files' / 'text_encoders' if qb else None, q21te, q21te_bf, kl / 'text_encoders' if kl else None])}"
             f"  upscale_models: {block([up])}"
-            f"  vae: {block([COMFY_VAE, wan / 'split_files' / 'vae' if wan else None, qb / 'split_files' / 'vae' if qb else None, q21 / 'vae' if q21 else None])}"
+            f"  vae: {block([COMFY_VAE, wan / 'split_files' / 'vae' if wan else None, qb / 'split_files' / 'vae' if qb else None, q21 / 'vae' if q21 else None, kl / 'vae' if kl else None])}"
             f"  checkpoints: {block([qa / QWEN_AIO_DIR if qa else None, jug, song / 'checkpoints' if song else None])}"
             f"  loras: {block([COMFY_LORAS, wan / 'split_files' / 'loras' if wan else None, wan_x, q21x, ang])}")
 
@@ -2979,7 +2981,8 @@ def _recent_jobs_facts(n: int = 10) -> list[str]:
 #   - a long comma list for a sentence model becomes sentences, and a long text for SDXL (which reads ~75 tokens at a
 #     time) is tightened; both only when a check finds every detail still there, else the owner's words are used.
 # Runs while the job waits in line (outside the card's lock). Off for old phones (no "enhance" flag).
-PROMPT_FORM = {"qwen21": "sentences", "chroma": "sentences", "flux": "sentences", "sdxl": "phrases"}      # what each builder reads best
+PROMPT_FORM = {"qwen21": "sentences", "chroma": "sentences", "flux": "sentences", "klein": "sentences",
+               "sdxl": "phrases"}      # what each builder reads best
 ENHANCE_KEEP = (
     "- Use the person's own words for everything they asked for, exactly as explicit as they wrote it. Never soften, "
     "censor, replace or leave out anything, and never add clothing, covering, nudity, people, objects or events they "
@@ -4519,6 +4522,73 @@ def _flux_workflow(prompt: str, w: int, h: int, seed: int, steps: int = 20, guid
     return wf
 
 
+# ---- FLUX 3 klein (12-17, the owner: one model that makes and edits, in both modes, Make and chat). BFL's own ComfyUI
+# repack, int8: the 5.6B distilled model, its Qwen3-VL 4B reader and the FLUX.2 VAE (~11 GB). The graph is BFL's
+# published one (workflows/flux3_klein_int8_*.json): 16 steps, no CFG (cfg 1, empty negative), euler / simple, and
+# ModelSamplingFlux with both shifts at ln(alpha), alpha 16. BFL's 9B prompt upsampler is left out: the chat brain and
+# Make already write the full caption the model wants (base_prompt + the change). Node ids follow the SDXL layout
+# (blank canvas "6", VAE ["3", 0], sampler "8"), so start-from-a-photo and paint work through the same code. Edits put
+# the photos in as reference latents (ReferenceMultiLatent), which is how klein edits. Licence: FLUX Kommunity, personal.
+KLEIN_REPO = "black-forest-labs/flux-3-image-klein-comfy"
+KLEIN_FILES = {
+    "unet": "flux3-image-klein-int8-convrot.safetensors",
+    "te": "qwen3vl_4b_int8_convrot.safetensors",
+    "vae": "flux2-vae.safetensors",
+}
+KLEIN_DIRS = {"unet": "diffusion_models", "te": "text_encoders", "vae": "vae"}
+KLEIN_PHONE_ID = "black-forest-labs/flux-3-image-klein"
+KLEIN_NAME = "FLUX 3 klein"
+
+
+def _klein_ready() -> bool:
+    snap = _snapshot(KLEIN_REPO)
+    return bool(snap and all((snap / KLEIN_DIRS[k] / f).is_file() for k, f in KLEIN_FILES.items()))
+
+
+def _klein_workflow(prompt: str, w: int, h: int, seed: int, steps: int = 16, sampler: str = "euler",
+                    scheduler: str = "simple", loras: list | None = None, references: list | None = None,
+                    reference_mp: float = 1.0) -> dict:
+    """FLUX 3 klein as BFL's workflow builds it. `references` (ComfyUI input file names) turns it into an edit: each
+    photo goes in as a reference latent on both conditionings, and the picture is drawn at w x h."""
+    import math
+    alpha = math.log(max(1.0001, float(_tune("klein_alpha", 16.0))))
+    wf = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": KLEIN_FILES["unet"], "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": KLEIN_FILES["te"], "type": "flux3",
+                                                     "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": KLEIN_FILES["vae"]}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
+        "6": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "7": {"class_type": "ModelSamplingFlux", "inputs": {"model": ["1", 0], "max_shift": alpha, "base_shift": alpha,
+                                                            "width": w, "height": h}},
+        "8": {"class_type": "KSampler", "inputs": {"model": ["7", 0], "seed": seed, "steps": int(steps), "cfg": 1.0,
+                                                   "sampler_name": sampler, "scheduler": scheduler,
+                                                   "positive": ["4", 0], "negative": ["5", 0],
+                                                   "latent_image": ["6", 0], "denoise": 1.0}},
+        "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
+        "10": {"class_type": "SaveImageWebsocket", "inputs": {"images": ["9", 0]}},
+    }
+    model = ["1", 0]
+    for i, (name, strength) in enumerate(loras or []):
+        nid = f"20{i}"
+        wf[nid] = {"class_type": "LoraLoaderModelOnly",
+                   "inputs": {"model": model, "lora_name": name, "strength_model": float(strength)}}
+        model = [nid, 0]
+    wf["7"]["inputs"]["model"] = model
+    if references:
+        ref = {"class_type": "ReferenceMultiLatent",
+               "inputs": {"positive": ["4", 0], "negative": ["5", 0], "vae": ["3", 0],
+                          "resolution": "resize", "resolution.megapixels": float(reference_mp)}}
+        for i, name in enumerate(references[:10]):          # klein takes up to 10 references
+            wf[f"3{i}0"] = {"class_type": "LoadImage", "inputs": {"image": name}}
+            ref["inputs"][f"images.image{i}"] = [f"3{i}0", 0]
+        wf["31"] = ref
+        wf["8"]["inputs"]["positive"] = ["31", 0]
+        wf["8"]["inputs"]["negative"] = ["31", 1]
+    return wf
+
+
 def _sdxl_workflow(prompt: str, negative: str, w: int, h: int, seed: int, steps: int = 30, cfg: float = 5.0,
                    sampler: str = "dpmpp_2m_sde", scheduler: str = "karras", loras: list | None = None,
                    ckpt: str = "juggernautXL_ragnarok.safetensors") -> dict:
@@ -4625,6 +4695,17 @@ CREATE_RECIPES = {
         "cfg_help": "How closely it follows your words. 3.5 is what it was made for; 2 to 3 looks more natural, "
                     "above 5 gets harsh.",
     },
+    "klein": {
+        # 12-17 (the owner): an everyday model, pickable with 18+ on or off, that makes AND edits (Editor "FLUX 3
+        # klein", or Auto for a picture made with it), so make -> change never reloads. Not in the auto lists.
+        "name": KLEIN_NAME, "kind": "image", "builder": "klein", "lora_family": "klein",
+        "note": "Makes and edits photos with the same model, up to 10 photos at once. Follows long, exact "
+                "descriptions and lettering. No 'Leave out'. 16 steps. Personal use only (its licence).",
+        "needs": [KLEIN_REPO],
+        "ready": lambda: _klein_ready(),
+        "defaults": {"steps": 16, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "shift": 1.0},
+        "negative": False, "detail_pass": False, "uses_shift": False, "uses_cfg": False,
+    },
     "qwen21": {
         # 11-17: Qwen-Image 2.1 Turbo. Opt-in until the owner's real use (the Queue screen's timings) shows it is at
         # least as good: it is NOT in AUTO_MODELS_DEFAULT. Makes and edits with the same loaded model.
@@ -4646,6 +4727,7 @@ _START_POINTS = {   # builder -> (blank-canvas node, vae output, node whose deno
     "chroma": ("13", ["3", 0], "11"),
     "flux": ("13", ["3", 0], "11"),
     "sdxl": ("6", ["1", 2], "8"),
+    "klein": ("6", ["3", 0], "8"),
 }
 
 
@@ -4660,7 +4742,7 @@ def _start_from(wf: dict, builder: str, image: str, w: int, h: int, strength: fl
     wf[denoise_node]["inputs"]["denoise"] = max(0.05, min(1.0, float(strength)))
 
 
-PAINT_STRENGTH = {"chroma": 0.9, "flux": 0.9, "qwen21": 1.0, "sdxl": 0.8}   # "Auto" on the phone's Change slider
+PAINT_STRENGTH = {"chroma": 0.9, "flux": 0.9, "klein": 0.9, "qwen21": 1.0, "sdxl": 0.8}   # "Auto" on the phone's Change slider
 
 
 def _paint_crop(photo, mask_img):
@@ -6134,6 +6216,8 @@ def _recipe_workflow(r: dict, v: dict, w: int, h: int, seed: int, loras: list | 
                                 v["scheduler"], v["shift"], loras)
     if builder == "flux":
         return _flux_workflow(prompt, w, h, seed, v["steps"], v["cfg"], v["sampler"], v["scheduler"], loras)
+    if builder == "klein":
+        return _klein_workflow(prompt, w, h, seed, v["steps"], v["sampler"], v["scheduler"], loras)
     if builder == "sdxl":
         return _sdxl_workflow(prompt, negative or r.get("default_negative", ""), w, h, seed, v["steps"],
                               v["cfg"], v["sampler"], v["scheduler"], loras, ckpt=r["ckpt"])
@@ -6191,6 +6275,7 @@ RECIPE_CHOICES = {   # builder -> (samplers, schedules), recommended first
     "chroma": (["euler", "res_multistep", "dpmpp_2m", "uni_pc"], ["beta", "simple", "sgm_uniform"]),
     "qwen21": (["euler"], ["simple"]),
     "flux": (["euler", "dpmpp_2m", "uni_pc"], ["simple", "beta", "sgm_uniform"]),
+    "klein": (["euler"], ["simple", "beta"]),
     "sdxl": (["dpmpp_2m_sde", "dpmpp_2m", "euler_ancestral", "dpmpp_sde"], ["karras", "exponential", "normal"]),
 }
 
@@ -6238,7 +6323,7 @@ def _recipe_controls(r: dict) -> list[dict]:
          "help": "The starting point of a picture. Random gives a new picture each time; the same seed with the same "
                  "settings gives the same picture again, so you can change one thing and compare."},
     ]
-    if r.get("builder") in ("chroma", "sdxl", "qwen21", "flux"):   # 11-21: the Realism slider (candid <-> studio), main setting
+    if r.get("builder") in ("chroma", "sdxl", "qwen21", "flux", "klein"):   # 11-21: the Realism slider (candid <-> studio), main setting
         c.insert(next(i for i, x in enumerate(c) if x["key"] == "cfg") + 1,
                  {"key": "realism", "label": "Realism", "kind": "float", "min": 0.0, "max": 1.0, "step": 0.1,
                   "default": 0.0, "left": "Studio-clean", "right": "Candid, real",
@@ -6266,6 +6351,8 @@ def _recipe_controls(r: dict) -> list[dict]:
         c = [x for x in c if x["key"] != "steps"]
     if not r.get("uses_sampler", True):
         c = [x for x in c if x["key"] != "sampler"]
+    if not r.get("uses_cfg", True):                    # 12-17: FLUX 3 klein is distilled: no guidance to set
+        c = [x for x in c if x["key"] != "cfg"]
     return c
 
 
@@ -6411,7 +6498,7 @@ def _apply_realism(r: dict, v: dict) -> dict:
     except (TypeError, ValueError):
         t = 0.0
     builder = r.get("builder", "")
-    if t < 0.05 or builder not in ("chroma", "sdxl", "qwen21", "flux"):
+    if t < 0.05 or builder not in ("chroma", "sdxl", "qwen21", "flux", "klein"):
         return v
     macro = _realism_macro()
     key = "z" if _prompt_style(r) == "zimage" else "p"   # qwen21 uses positive-only phrasing at guidance 1
@@ -6909,7 +6996,20 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
             or (editor in ("auto", "qwen", "qwen-explicit")
                 and not (_qwen_edit_ready() or _qwen_edit_ready(True)) and _qwen21_ready())
         )
-        if use21:
+        # 12-17: FLUX 3 klein edits with the model that made the picture, the same way (Editor "klein", or Auto on a
+        # klein picture). The output keeps the photo's shape at ~1 MP ("reference": the chosen shape instead).
+        use_klein = editing and (editor == "klein" or (editor == "auto" and recipe_id == "klein"))
+        if use_klein:
+            if not _klein_ready():
+                raise UserFacing(f"{KLEIN_NAME} isn't all on your computer yet, so nothing was changed.")
+            eloras, etrig = _job_loras(v.get("loras"), "klein")
+            kw, kh = _photo_size(photo, float(_tune("klein_edit_mp", 1.0))) if mode == "edit" else (w, h)
+            wf = _klein_workflow(_with_triggers(prompt, etrig), kw, kh, s_i,
+                                 int(v.get("steps") or 16) if recipe_id == "klein" else 16,
+                                 loras=eloras, references=[photo_name, *extra_names])
+            _timing(model=KLEIN_NAME, recipe=recipe_id, editor="klein", explicit=False, steps=16,
+                    count=count, mp=kw * kh / 1e6)
+        elif use21:
             if not _qwen21_ready():
                 raise UserFacing("Qwen-Image 2.1 isn't all on your computer yet, so nothing was changed.")
             eloras, etrig = _job_loras(v.get("loras"), "qwen21")
@@ -7132,7 +7232,8 @@ def job_comfy_edit(p: dict, emit, cancel):
     import uuid
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
     want21 = p.get("model_choice") == "qwen21"
-    if want21:
+    want_klein = p.get("model_choice") in ("klein", KLEIN_PHONE_ID)     # 12-17: chat edits a klein picture in klein
+    if want21 or want_klein:
         COMFY.ensure_current(status)
     else:
         COMFY.ensure(status)
@@ -7151,7 +7252,16 @@ def job_comfy_edit(p: dict, emit, cancel):
     COMFY.last_recipe = None                           # 11-19: the editor's models replace the last recipe's
     try:
         status("Loading image model…")
-        if want21:
+        if want_klein:
+            if not _klein_ready():
+                raise UserFacing(f"{KLEIN_NAME} isn't all on your computer yet, so nothing was changed.")
+            aloras, atrig = _job_loras(None, "klein")
+            pw, ph = _photo_size(start, min(2.0, max(0.25, longest * longest / 1_000_000)))
+            wf = _klein_workflow(_with_triggers(words, atrig), pw, ph, seed, 16, loras=aloras, references=[name])
+            _timing(model=KLEIN_NAME, recipe="klein", editor="klein", explicit=False, steps=16, count=1,
+                    mp=pw * ph / 1e6)
+            explicit = flag is True
+        elif want21:
             if not _qwen21_ready():
                 raise UserFacing("Qwen-Image 2.1 isn't all on your computer yet, so nothing was changed.")
             aloras, atrig = _job_loras(None, "qwen21")
@@ -7181,7 +7291,7 @@ def job_comfy_edit(p: dict, emit, cancel):
 
 
 def _comfy_edits_ready() -> bool:
-    return COMFY.available() and (_qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready())
+    return COMFY.available() and (_qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready() or _klein_ready())
 
 
 def _warmup_workflow(recipe: str) -> dict:
@@ -7335,11 +7445,12 @@ SAFE_HEADER_MAX = 16 * 1024 * 1024
 LORA_LOCK = threading.Lock()                            # one download at a time, off the picture queue
 CIVITAI_API = "https://civitai.com/api/v1"
 CIVITAI_TOKEN = ROOT / "civitai_token"
-LORA_FAMILIES = ("sdxl", "chroma", "flux", "qwen21", "qwen-edit", "wan22")
+LORA_FAMILIES = ("sdxl", "chroma", "flux", "klein", "qwen21", "qwen-edit", "wan22")
 LORA_CIVITAI_BASE = {                                   # family -> Civitai baseModel labels (a superset per engine, so the
     "sdxl": ["SDXL 1.0", "Pony", "Illustrious", "NoobAI"],   # filter scopes a search without starving it of results)
     "chroma": ["Chroma"],
     "flux": ["Flux.1 D", "Flux.1 Krea", "Flux.1 S"],        # dev add-ons, and the close relatives that load on it
+    "klein": ["Flux.3 Klein", "Flux.3 Klein-base"],          # add-ons trained on Base load on the distilled model
     "qwen21": ["Qwen", "Qwen 2.1"], "qwen-edit": ["Qwen", "Qwen 2.1"],   # Civitai labels Qwen LoRAs both ways
     "wan22": ["Wan Video 2.2 I2V-A14B", "Wan Video 2.2 T2V-A14B"],   # the 14B experts; the 5B model is not installed
 }
@@ -7834,6 +7945,8 @@ def _resolve_family(label: str, header: dict | None) -> tuple[str | None, str | 
             return "chroma", None
         if L == "flux.1 d":
             return "flux", None
+        if L.startswith("flux.3 klein"):
+            return "klein", None
         if L.startswith("flux.1 ") and L.split()[-1] in ("s", "krea"):
             return "flux", LORA_WARN_RELATED
         if "wan" in L and "2.2" in L:
@@ -7853,6 +7966,8 @@ def _resolve_family(label: str, header: dict | None) -> tuple[str | None, str | 
         return "sdxl", None
     if "chroma" in arch or "chroma" in base:
         return "chroma", None
+    if any(s in arch or s in base for s in ("flux.3", "flux3", "flux-3", "flux 3")):   # before FLUX.1: "flux" in both
+        return "klein", None
     if "flux" in arch or "flux" in base:                 # after Chroma: its add-ons share FLUX's key names
         return "flux", None
     if "qwen" in arch or "qwen" in base:
@@ -8983,7 +9098,7 @@ def _chat_change(op: str, p):
     except Exception:                                    # noqa: BLE001
         return op, p
     base = str(p.get("base_prompt") or "").strip()
-    editor = "qwen21" if p.get("model_choice") == "qwen21" else "auto"
+    editor = "qwen21" if p.get("model_choice") == "qwen21" else "klein" if rid == "klein" else "auto"
     if editor == "auto" and p.get("explicit") is True and _qwen_edit_ready(True):
         editor = "qwen-explicit"                         # the chat model's own call (dropped again when 18+ is off)
     v = {"image": p["image"], "shape": shape, "count": 1, "editor": editor}

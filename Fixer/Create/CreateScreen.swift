@@ -895,6 +895,7 @@ struct CreateScreen: View {
                     Text("Qwen Edit").tag("qwen")
                     if makeExplicit { Text("Qwen Edit Explicit").tag("qwen-explicit") }
                     if hasQwen21 { Text("Qwen-Image 2.1").tag("qwen21") }
+                    if hasKlein { Text("FLUX 3 klein").tag("klein") }
                 }
                 Section("Redraw it with") {
                     ForEach(shownRecipes) { r in Text(r.name).tag("recipe:" + r.id) }
@@ -912,6 +913,9 @@ struct CreateScreen: View {
 
     /// Whether the computer has Qwen-Image 2.1 (the editor choice and its Explicit add-on only show then).
     var hasQwen21: Bool { recipes.contains { $0.id == "qwen21" } }
+
+    /// 12-17: whether the computer has FLUX 3 klein, which makes and edits with one model (its editor shows only then).
+    var hasKlein: Bool { recipes.contains { $0.id == "klein" } }
 
     /// 11-19: Qwen-Image 2.1 is an everyday model, always safe, so the computer no longer offers its add-on menu.
     var qwen21HasAddon: Bool {
@@ -964,6 +968,7 @@ struct CreateScreen: View {
                 Text("Qwen Edit").tag("qwen")
                 if makeExplicit { Text("Qwen Edit Explicit").tag("qwen-explicit") }
                 if hasQwen21 { Text("Qwen-Image 2.1").tag("qwen21") }
+                if hasKlein { Text("FLUX 3 klein").tag("klein") }
             }
             .pickerStyle(.menu)
             Text(editorHelp).font(.caption).foregroundStyle(.secondary)
@@ -976,9 +981,10 @@ struct CreateScreen: View {
         case "qwen": "Best at following you: poses, clothes, backgrounds, and combining up to 3 photos. About 20-40 s."
         case "qwen-explicit": "The same editor trained on explicit content: nudity and adult changes come out as asked."
         case "qwen21": "The new Qwen-Image 2.1: the same model as its pictures, so it starts at once after one. An everyday model: always safe."
+        case "klein": "FLUX 3 klein: the same model as its pictures, so making and changing stay in one model. Up to 10 photos at once."
         default: makeExplicit
-            ? "Picks for you: Qwen-Image 2.1 for pictures made with it, Qwen Edit Explicit when your words are explicit or you're on an explicit model, otherwise Qwen Edit."
-            : "Picks for you: Qwen-Image 2.1 for pictures made with it, otherwise Qwen Edit. 18+ is off for this session."
+            ? "Picks for you: FLUX 3 klein or Qwen-Image 2.1 for pictures made with them, Qwen Edit Explicit when your words are explicit or you're on an explicit model, otherwise Qwen Edit."
+            : "Picks for you: FLUX 3 klein or Qwen-Image 2.1 for pictures made with them, otherwise Qwen Edit. 18+ is off for this session."
         }
     }
 
@@ -1071,6 +1077,7 @@ struct CreateScreen: View {
         if recipe == nil { recipeID = shownRecipes.first?.id ?? "" }
         alignModelToExplicit(turnedOn: false)
         if editor == "qwen21", !hasQwen21 { editor = "auto" }      // this computer doesn't have it
+        if editor == "klein", !hasKlein { editor = "auto" }
     }
 
     func generate(_ r: CreateRecipe) {

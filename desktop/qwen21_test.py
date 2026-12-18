@@ -285,8 +285,8 @@ def case_recipe_and_lineup():
               for k, o in fd.CREATE_RECIPES.items() if k != "qwen21"), "other recipes have no add-on switch")
     # removed lineup
     check("flux-klein" not in fd.CREATE_RECIPES and "bigasp" not in fd.CREATE_RECIPES, "FLUX klein and bigASP recipes are gone")
-    check(set(fd.CREATE_RECIPES) == {"juggernaut", "chroma", "qwen21", "flux-dev", "klein"},
-          "the lineup is Juggernaut, Chroma, 2.1, (12-17, for testing) FLUX.1 dev and (12-17) FLUX 3 klein")
+    check(set(fd.CREATE_RECIPES) == {"juggernaut", "chroma", "qwen21"},
+          "the lineup is Juggernaut, Chroma and 2.1 (12-17: FLUX.1 dev and FLUX 3 klein tried and removed)")
     check(all("bigasp" not in k.lower() and "flux.2" not in k.lower() for k in fd.COMFY_RECIPES), "no removed picture-model ids")
     check(fd.COMFY_RECIPES["Comfy-Org/Qwen-Image-2.1"] == "qwen21", "the phone's 2.1 model id maps to its recipe")
     check(fd.BRAIN_ALIASES[fd.DENSE_BRAIN] == fd.MOE_BRAIN, "the 27B maps to the MoE brain")
@@ -301,8 +301,7 @@ def case_recipe_and_lineup():
           and 'never changes the words' in cfg["photo_tools"], "photo_tools describes the explicit flag on make, redraw, video")
     src = Path(fd.__file__).read_text(encoding="utf-8")
     live = [ln for ln in src.splitlines() if re.search(r"flux2|bigasp|flux-klein|FALLBACK_IMAGE|DEFAULT_IMAGE", ln)
-            and not ln.lstrip().startswith("#")
-            and "flux2-vae.safetensors" not in ln]          # 12-17: FLUX 3 klein's own VAE file is named flux2-vae
+            and not ln.lstrip().startswith("#")]
     check(not live, f"no code is left that points at removed models ({live[:3]})")
     check(not re.search(r'"(black-forest-labs/FLUX\.2|GraydientPlatformAPI)', src), "nothing names a removed model repo")
     # the chat's saved choices that are gone fall through to Auto
@@ -864,95 +863,6 @@ def case_look():
     finally:
         (fd._chat_llama, fd._paint_spot, fd._create_pictures, fd.LLAMA.running, fd.LLAMA.port, fd.LLAMA.vision,
          fd._qwen21_ready, fd.LLAMA.paused_for) = saved
-
-
-def case_flux():
-    """12-17: FLUX.1 dev, an everyday model for testing, wired like the other picture models."""
-    r = fd.CREATE_RECIPES["flux-dev"]
-    check("flux-dev" not in fd.ADULT_MODELS_DEFAULT and "flux-dev" not in sum(fd.AUTO_MODELS_DEFAULT.values(), [])
-          and r["lora_family"] == "flux" and "flux" in fd.LORA_FAMILIES and fd.LORA_CIVITAI_BASE["flux"][0] == "Flux.1 D",
-          "pickable with 18+ on or off, only used when picked, with its own add-on family")
-    v = {**r["defaults"], "prompt": "a red fox (in snow:1.2)", "negative": "x"}
-    wf = fd._recipe_workflow(r, v, 832, 1216, 5, [("a.safetensors", 0.8), ("b.safetensors", 1.0)])
-    kinds = {n["class_type"] for n in wf.values()}
-    check({"DualCLIPLoader", "FluxGuidance", "BasicGuider", "BasicScheduler"} <= kinds and "CFGGuider" not in kinds
-          and wf["7"]["inputs"]["guidance"] == 3.5 and wf["11"]["inputs"]["steps"] == 20
-          and wf["5"]["inputs"]["text"] == "a red fox (in snow:1.2)", "its own graph: guidance, no negative, the words as written")
-    check(wf["200"]["inputs"]["lora_name"] == "a.safetensors" and wf["201"]["inputs"]["model"] == ["200", 0]
-          and wf["8"]["inputs"]["model"] == ["201", 0] and wf["11"]["inputs"]["model"] == ["201", 0], "add-ons chain into the model")
-    fd._start_from(wf, "flux", "p.png", 832, 1216, 0.5)
-    check(wf["13"]["class_type"] == "VAEEncode" and wf["11"]["inputs"]["denoise"] == 0.5, "start from a photo / More like this")
-    pw = fd._paint_workflow(r, v, 512, 512, 1, [], "c.png", "m.png", 0.4)
-    check(pw["13"]["class_type"] == "SetLatentNoiseMask" and pw["8"]["inputs"]["model"] == ["44", 0]
-          and pw["11"]["inputs"]["denoise"] == 0.4, "paint a spot and the face pass")
-    rf = fd._resolve_family
-    check(rf("Flux.1 D", None) == ("flux", None) and rf("Flux.1 Krea", None) == ("flux", fd.LORA_WARN_RELATED)
-          and rf("", {"__metadata__": {"modelspec.architecture": "flux-1-dev/lora"}}) == ("flux", None)
-          and rf("", {"__metadata__": {"ss_base_model_version": "chroma"}}) == ("chroma", None)
-          and rf("Chroma", None) == ("chroma", None), "FLUX add-ons are filed as FLUX; Chroma's stay Chroma's")
-    check(fd.PROMPT_FORM["flux"] == "sentences" and fd._apply_left_out(r, {"prompt": "no cars"}).get("negative") is None,
-          "sentences, and nothing goes to a Leave out it doesn't have")
-
-
-def case_klein():
-    """12-17: FLUX 3 klein, an everyday model that makes and edits with one model, BFL's own graph."""
-    r = fd.CREATE_RECIPES["klein"]
-    check("klein" not in fd.ADULT_MODELS_DEFAULT and "klein" not in sum(fd.AUTO_MODELS_DEFAULT.values(), [])
-          and r["lora_family"] == "klein" and "klein" in fd.LORA_FAMILIES and fd.COMFY_RECIPES[fd.KLEIN_PHONE_ID] == "klein",
-          "pickable with 18+ on or off, only used when picked, its own add-on family, a phone id for the chat")
-    v = {**r["defaults"], "prompt": "a red fox in snow"}
-    wf = fd._recipe_workflow(r, v, 832, 1216, 5, [("a.safetensors", 0.8), ("b.safetensors", 1.0)])
-    import math
-    k = wf["8"]["inputs"]
-    check(wf["2"]["inputs"]["type"] == "flux3" and wf["2"]["inputs"]["clip_name"] == fd.KLEIN_FILES["te"]
-          and wf["6"]["class_type"] == "EmptyFlux2LatentImage" and k["steps"] == 16 and k["cfg"] == 1.0
-          and k["sampler_name"] == "euler" and k["scheduler"] == "simple" and wf["5"]["inputs"]["text"] == ""
-          and abs(wf["7"]["inputs"]["max_shift"] - math.log(16)) < 1e-6
-          and abs(wf["7"]["inputs"]["base_shift"] - math.log(16)) < 1e-6,
-          "BFL's graph: 16 steps, no CFG, ln(16) shift")
-    check(wf["201"]["inputs"]["model"] == ["200", 0] and wf["7"]["inputs"]["model"] == ["201", 0] and k["model"] == ["7", 0],
-          "add-ons chain in before the shift")
-    e = fd._klein_workflow("the same fox at night", 1024, 768, 1, references=["a.png", "b.png"])
-    ref = e["31"]["inputs"]
-    check(e["300"]["inputs"]["image"] == "a.png" and ref["images.image1"] == ["310", 0] and ref["resolution"] == "resize"
-          and e["8"]["inputs"]["positive"] == ["31", 0] and e["8"]["inputs"]["negative"] == ["31", 1],
-          "an edit puts the photos in as reference latents")
-    fd._start_from(wf, "klein", "p.png", 832, 1216, 0.5)
-    check(wf["6"]["class_type"] == "VAEEncode" and wf["6"]["inputs"]["vae"] == ["3", 0] and wf["8"]["inputs"]["denoise"] == 0.5,
-          "start from a photo / More like this")
-    pw = fd._paint_workflow(r, v, 512, 512, 1, [], "c.png", "m.png", 0.4)
-    check(pw["6"]["class_type"] == "SetLatentNoiseMask" and pw["8"]["inputs"]["model"] == ["44", 0]
-          and pw["8"]["inputs"]["denoise"] == 0.4, "paint a spot and the face pass")
-    keys = {c["key"] for c in fd._recipe_controls(r)}
-    check("cfg" not in keys and "shift" not in keys and "negative" not in keys and "steps" in keys, "no guidance, shift or Leave out")
-    rf = fd._resolve_family
-    check(rf("Flux.3 Klein", None) == ("klein", None) and rf("Flux.3 Klein-base", None) == ("klein", None)
-          and rf("", {"__metadata__": {"modelspec.architecture": "flux3-image-klein/lora"}}) == ("klein", None)
-          and rf("Flux.1 D", None) == ("flux", None), "klein add-ons are filed as klein, FLUX.1's stay FLUX.1's")
-    check(fd.PROMPT_FORM["klein"] == "sentences" and fd.PAINT_STRENGTH["klein"] == 0.9, "sentences, the usual paint strength")
-    check(r.get("both_modes") is True and fd.CREATE_RECIPES["flux-dev"].get("both_modes") is True
-          and not any(v.get("both_modes") for k, v in fd.CREATE_RECIPES.items() if k not in ("klein", "flux-dev")),
-          "the two FLUX models are listed under 18+ too and stay picked when 18+ goes on")
-
-
-def case_klein_edits():
-    """12-17: a klein picture is changed by klein, in Make (Auto or its editor) and from the chat."""
-    from PIL import Image
-    buf = io.BytesIO()
-    Image.new("RGB", (832, 1216), "white").save(buf, format="PNG")
-    b64 = base64.b64encode(buf.getvalue()).decode()
-    saved = (fd.COMFY.available, fd._picture_recipe, fd._qwen_edit_ready)
-    fd.COMFY.available = lambda: True
-    fd._picture_recipe = lambda p: fd.CREATE_RECIPES["klein"]
-    fd._qwen_edit_ready = lambda explicit=False: True
-    try:
-        p = {"prompt": "make it night", "image": b64, "refine": "auto", "base_prompt": "a fox", "model_choice": "klein",
-             "explicit": True}
-        op, out = fd._chat_change("image", p)
-        check(op == "comfy_run" and out["recipe"] == "klein" and out["values"]["editor"] == "klein",
-              "the chat's change to a klein picture stays in klein")
-    finally:
-        fd.COMFY.available, fd._picture_recipe, fd._qwen_edit_ready = saved
 
 
 def case_chat_change():

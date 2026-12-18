@@ -315,7 +315,7 @@ extension CreateScreen {
     func alignModelToExplicit(turnedOn: Bool) {
         guard !recipes.isEmpty else { return }
         if makeExplicit {
-            if turnedOn, recipe?.adult != true, recipe?.both != true,      // 12-17: a both-modes model stays
+            if turnedOn, recipe?.adult != true,
                let r = recipes.first(where: { $0.adult && $0.id == "chroma" }) ?? recipes.first(where: \.adult) {
                 swapModel(to: r.id)
             }

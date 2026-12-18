@@ -180,8 +180,7 @@ final class Rules: ObservableObject {
             // one when 18+ goes on, goes back to Auto (which picks 18+ models while 18+ is on, everyday ones off).
             guard explicitNow != oldValue, chatModelChoice != "auto" else { return }
             // Unknown model (the list isn't fetched yet): back to Auto too, so it can't stay on the wrong kind.
-            if let r = Desktop.shared.recipeCache?.first(where: { $0.id == chatModelChoice }),
-               r.adult == explicitNow || r.both {                      // 12-17: FLUX.1 dev / klein stay in both modes
+            if let r = Desktop.shared.recipeCache?.first(where: { $0.id == chatModelChoice }), r.adult == explicitNow {
                 return
             }
             chatModelChoice = "auto"

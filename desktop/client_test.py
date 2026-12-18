@@ -132,6 +132,8 @@ def main():
             payload["reference_keep_value"] = a.keepv
     else:
         op, payload = "image", {"prompt": a.text, "model": a.model, "steps": a.steps, "guidance": 1.0}
+        if a.model:
+            payload["model_choice"] = a.model           # the picture / edit jobs pick their model from this
         if a.op == "edit":
             payload["image"] = b64file(a.image)
 

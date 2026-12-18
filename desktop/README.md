@@ -117,6 +117,16 @@ start-from-the-picture redraw at 0.35 or 0.6 with a new seed.
 from `comfyanonymous/flux_text_encoders`; the T5 reader and `ae.safetensors` are Chroma's. Add-on family `flux`
 (Civitai "Flux.1 D"). BFL's non-commercial licence: personal use. Chroma1-HD's defaults are 40 steps at 3.0 since 12-17.
 
+**FLUX 3 klein** (`klein`, everyday: 18+ on or off, never auto-picked; phone id `black-forest-labs/flux-3-image-klein`):
+makes AND edits with one model. Files from `black-forest-labs/flux-3-image-klein-comfy` (gated: accept the FLUX Kommunity
+licence on HF first), downloaded by hand into the cache: `diffusion_models/flux3-image-klein-int8-convrot.safetensors`,
+`text_encoders/qwen3vl_4b_int8_convrot.safetensors`, `vae/flux2-vae.safetensors` (~11 GB). BFL's own graph: 16 steps,
+no guidance, `ModelSamplingFlux` at ln(`klein_alpha`, 16); edits pass the photos as `ReferenceMultiLatent` references
+(up to 10). Editor `klein` in Make, or Auto on a klein picture; a chat change to a klein picture stays in klein. Add-on
+family `klein` (Civitai "Flux.3 Klein" / "Flux.3 Klein-base"). Measured 12-17 on the 5080: a 1 MP picture 15.6 s, an
+edit 24.6 s (first run, models loading). AtomicChat's "uncensored" klein text reader was not used: its own card measures
+no change to what klein draws.
+
 **Real timings**: the last 100 finished jobs are kept in memory only (no prompt text): model, explicit on/off, size,
 steps, seconds loading vs drawing, and whether ComfyUI had to load a model. The Queue screen's Recent section and the
 brain's look-up tool read them.

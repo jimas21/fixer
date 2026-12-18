@@ -930,6 +930,9 @@ def case_klein():
           and rf("", {"__metadata__": {"modelspec.architecture": "flux3-image-klein/lora"}}) == ("klein", None)
           and rf("Flux.1 D", None) == ("flux", None), "klein add-ons are filed as klein, FLUX.1's stay FLUX.1's")
     check(fd.PROMPT_FORM["klein"] == "sentences" and fd.PAINT_STRENGTH["klein"] == 0.9, "sentences, the usual paint strength")
+    check(r.get("both_modes") is True and fd.CREATE_RECIPES["flux-dev"].get("both_modes") is True
+          and not any(v.get("both_modes") for k, v in fd.CREATE_RECIPES.items() if k not in ("klein", "flux-dev")),
+          "the two FLUX models are listed under 18+ too and stay picked when 18+ goes on")
 
 
 def case_klein_edits():

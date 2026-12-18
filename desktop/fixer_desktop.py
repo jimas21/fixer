@@ -4695,7 +4695,7 @@ CREATE_RECIPES = {
         "ready": lambda: _flux_ready(),
         "file": (FLUX_DEV_REPO, FLUX_DEV_FILE),
         "defaults": {"steps": 20, "cfg": 3.5, "sampler": "euler", "scheduler": "simple", "shift": 1.0},
-        "negative": False, "detail_pass": False, "uses_shift": False,
+        "negative": False, "detail_pass": False, "uses_shift": False, "both_modes": True,
         "cfg_help": "How closely it follows your words. 3.5 is what it was made for; 2 to 3 looks more natural, "
                     "above 5 gets harsh.",
     },
@@ -4709,6 +4709,7 @@ CREATE_RECIPES = {
         "ready": lambda: _klein_ready(),
         "defaults": {"steps": 16, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "shift": 1.0},
         "negative": False, "detail_pass": False, "uses_shift": False, "uses_cfg": False,
+        "both_modes": True,                    # 12-17 (the owner): shown under 18+ too, and kept when 18+ goes on
     },
     "qwen21": {
         # 11-17: Qwen-Image 2.1 Turbo. Opt-in until the owner's real use (the Queue screen's timings) shows it is at
@@ -6548,7 +6549,8 @@ def job_comfy_recipes(p: dict, emit, cancel):
     adult = _adult_models()
     recipes = [{"id": k, "name": r["name"], "kind": r["kind"], "note": r.get("note"),
                 "lora_family": r.get("lora_family"), "controls": _recipe_controls(r),
-                "toggles": _recipe_toggles(r), "adult": k in adult}          # 11-19: an 18+ model
+                "toggles": _recipe_toggles(r), "adult": k in adult,          # 11-19: an 18+ model
+                "both": bool(r.get("both_modes")) and k not in adult}         # 12-17: everyday AND listed under 18+
                for k, r in CREATE_RECIPES.items() if _recipe_ready(r)]
     loras = sorted(f.name for f in COMFY_LORAS.glob("*.safetensors")) if COMFY_LORAS.is_dir() else []
     threading.Thread(target=_lora_nsfw_backfill, daemon=True, name="lora-nsfw").start()   # 11-19: Make opened

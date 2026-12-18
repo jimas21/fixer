@@ -55,11 +55,13 @@ struct CreateRecipe: Identifiable {
     let note: String?
     let loraFamily: String?     // which LoRAs fit this model (sdxl, chroma, qwen21); nil from an older computer
     let adult: Bool             // 11-19: an 18+ model (Chroma, Juggernaut): only offered while 18+ is on
+    let both: Bool              // 12-17: an everyday model that is also listed under 18+ (FLUX.1 dev, FLUX 3 klein)
 
     init?(_ d: [String: Any]) {
         guard let id = d["id"] as? String else { return nil }
         self.id = id
         adult = d["adult"] as? Bool ?? false
+        both = d["both"] as? Bool ?? false
         model = d["model"] as? String
         note = d["note"] as? String
         loraFamily = d["lora_family"] as? String
@@ -1237,8 +1239,10 @@ struct MakeModelSheet: View {
         NavigationStack {
             List {
                 // 11-19: the 18+ models (listed only while 18+ is on) in their own flame section.
-                Section { ForEach(recipes.filter { !$0.adult }) { r in row(r) } }
-                let adult = recipes.filter(\.adult)
+                // 12-17: a both-modes model sits under 18+ while 18+ is on, and with the everyday ones otherwise.
+                let on = Rules.shared.explicitNow
+                Section { ForEach(recipes.filter { !$0.adult && !($0.both && on) }) { r in row(r) } }
+                let adult = recipes.filter { $0.adult || ($0.both && on) }
                 if !adult.isEmpty {
                     Section {
                         ForEach(adult) { r in row(r) }

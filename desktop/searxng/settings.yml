@@ -15,3 +15,33 @@ search:
     - json                # Fixer reads results as JSON
 ui:
   query_in_title: false
+outgoing:
+  request_timeout: 6.0      # 12-19: a few engines answer in 3-5 s from the NAS
+  max_request_timeout: 10.0
+# 12-19: only Brave and DuckDuckGo were on for web results, and both refused the NAS (rate limit, CAPTCHA), so web
+# searches came back empty. More engines on, so one engine pushing back never leaves the brain with nothing.
+engines:
+  - name: google
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: startpage
+    disabled: false
+  - name: mojeek
+    disabled: false
+  - name: qwant
+    disabled: false
+  - name: wikipedia
+    disabled: false
+  - name: google images
+    disabled: false
+  - name: bing images
+    disabled: false
+  - name: qwant images
+    disabled: false
+  - name: flickr
+    disabled: false
+  - name: openverse
+    disabled: false
+  - name: unsplash
+    disabled: false

@@ -821,6 +821,15 @@ def _brain_slots() -> int:
     return 2 if _tune("brain_slots", 2) >= 2 else 1
 
 
+def _brain_opts(repo: str) -> dict:
+    """12-19: local.json "brain_opts" {repo: {...}}: per-brain extras for trying a model without a code change.
+    "draft": a file in the repo for MTP / speculative drafting (-md), "lora": an add-on file in the repo,
+    "lora_scale" (default 1.0), "n_cpu_moe": expert layers kept in RAM (overrides brain_ncmoe), "mtp": 0/1
+    (overrides brain_mtp), "draft_n_max": tokens to draft (default 3)."""
+    o = (LOCAL.get("brain_opts") or {}).get(repo)
+    return o if isinstance(o, dict) else {}
+
+
 def _llama_args(repo: str, path: Path, weights: str, proj: str | None, gpu: bool, port: int,
                 keyed: bool = False) -> list[str]:
     """The llama-server command line (split out so it can be checked without starting anything). Never the key:
@@ -838,11 +847,18 @@ def _llama_args(repo: str, path: Path, weights: str, proj: str | None, gpu: bool
     if moe:
         # 11-17: experts in RAM, the rest on the card. --fit stays on (it fills only what is unset: if ComfyUI holds
         # more of the card than expected, fewer layers go up instead of the start failing).
-        n = int(_tune("brain_ncmoe", -1))
+        opts = _brain_opts(repo)
+        n = int(opts.get("n_cpu_moe", _tune("brain_ncmoe", -1)))
         args += ["--fit", "on", *(["--cpu-moe"] if n < 0 else ["--n-cpu-moe", str(n)]),
                  "-t", str(int(_tune("brain_threads", 7))), "-b", "2048", "-ub", str(int(_tune("brain_ubatch", 1024)))]
-        if _tune("brain_mtp", 0) >= 1:
-            args += ["--spec-type", "draft-mtp"]
+        if float(opts.get("mtp", _tune("brain_mtp", 0))) >= 1:
+            args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(int(opts.get("draft_n_max", 3)))]
+            draft = str(opts.get("draft") or "")
+            if draft and (path / draft).is_file():      # a separate MTP head (Qwen4 Heretic ships it beside the weights)
+                args += ["-md", str(path / draft)]
+        lora = str(opts.get("lora") or "")
+        if lora and (path / lora).is_file():
+            args += ["--lora-scaled", f"{path / lora}:{float(opts.get('lora_scale', 1.0))}"]
         if _tune("brain_moe_cache_mib", 0) > 0:
             args += ["--moe-cache-mib", str(int(_tune("brain_moe_cache_mib", 0)))]
     else:

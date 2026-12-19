@@ -45,3 +45,10 @@ engines:
     disabled: false
   - name: unsplash
     disabled: false
+  # 12-19: Brave's official Search API (the owner's own key, free tier ~2,000 searches/month). Off until
+  # set_brave_key.py on the PC writes the key into the NAS copy; the key never goes into this repo.
+  - name: braveapi
+    engine: braveapi
+    api_key: "__BRAVE_KEY__"
+    results_per_page: 20
+    inactive: true

@@ -140,10 +140,18 @@ CLOCK_SKEW = 120          # seconds a request's timestamp may be off
 # expert weights live in system RAM (--cpu-moe) and only attention/shared parts sit on the card (~4-6 GB): ComfyUI
 # keeps the rest, and the chat answers while pictures are made.
 # 11-17 (slimmer lineup): the dense 27B is gone (its files were deleted); a phone that still asks for it gets the MoE brain.
-MOE_BRAIN = "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF"
+# 12-19 (the owner: "Yes"): Qwen4-35B-A3B Heretic (synthetic0x, SMX4_L + its V2 add-on at 1.5: 0/288 refusals) replaces
+# Qwen3.6. Same shape (35B, 3B active, sees photos); measured on the 5080 with 8 expert layers on the card: 138-236
+# chars/s vs 125-212, pictures and edits unaffected, better formatting, reasoning and writing. Its 20B n-gram table
+# stays on disk (llama.cpp's --lazy-mode auto). MTP with experts in RAM was slower, so it is off.
+MOE_BRAIN = "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF"
+QWEN36_BRAIN = "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF"   # the brain before 12-19
 DENSE_BRAIN = "llmfan46/Qwen3.6-27B-uncensored-heretic-v2-GGUF"    # retired: only the alias below (and the checks) use it
 DEFAULT_BRAIN = MOE_BRAIN
-BRAIN_PINS = {MOE_BRAIN: ("q4_k_s", "bf16")}      # weights quant, projector: the files already downloaded
+BRAIN_PINS = {MOE_BRAIN: ("smx4_l", "bf16"),      # weights quant, projector: the files already downloaded
+              QWEN36_BRAIN: ("q4_k_s", "bf16")}
+BRAIN_OPTS_DEFAULT = {MOE_BRAIN: {"lora": "Qwen4-35B-A3B-Heretic-V2-DenseOnly.gguf", "lora_scale": 1.5,
+                                  "n_cpu_moe": 32, "mtp": 0, "draft": "mtp-Qwen4-35B-A3B-Heretic-Q8_0.gguf"}}
 # 12-19: local.json "brain_pins" {repo: [weights, projector]} picks a brain's exact files (e.g. a dense model to try)
 # without a code change. Only the file choice: unlike BRAIN_PINS these do not mark a brain as mixture-of-experts.
 BRAIN_FILE_PINS = {**BRAIN_PINS, **{str(k): (str(v[0]).lower(), str(v[1]).lower())
@@ -162,6 +170,7 @@ PAUSED_TEXT = ("The chat is paused while your computer makes a video: it needs t
 # Older phone builds send the original (safetensors) repo ids; run their GGUF builds on llama.cpp instead.
 BRAIN_ALIASES = {
     DENSE_BRAIN: DEFAULT_BRAIN,                  # 11-17: removed from the lineup (files deleted)
+    QWEN36_BRAIN: DEFAULT_BRAIN,                 # 12-19: Qwen4 replaced it
     "DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP-GGUF": DEFAULT_BRAIN,   # 11-17 upgrade
     "huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated": DEFAULT_BRAIN,
     "Qwen/Qwen3-VL-8B-Instruct": "Qwen/Qwen3-VL-8B-Instruct-GGUF",
@@ -830,6 +839,19 @@ def _brain_opts(repo: str) -> dict:
     return o if isinstance(o, dict) else {}
 
 
+def _brain_opt(repo: str, key: str, knob: str | None = None, unset=None):
+    """One brain setting: local.json "brain_opts" for this brain, then the global knob when it was set on purpose
+    (not at `unset`), then this brain's built-in default (BRAIN_OPTS_DEFAULT)."""
+    o = _brain_opts(repo)
+    if key in o:
+        return o[key]
+    if knob is not None:
+        v = _tune(knob, unset)
+        if v != unset:
+            return v
+    return BRAIN_OPTS_DEFAULT.get(repo, {}).get(key, unset)
+
+
 def _llama_args(repo: str, path: Path, weights: str, proj: str | None, gpu: bool, port: int,
                 keyed: bool = False) -> list[str]:
     """The llama-server command line (split out so it can be checked without starting anything). Never the key:
@@ -847,20 +869,19 @@ def _llama_args(repo: str, path: Path, weights: str, proj: str | None, gpu: bool
     if moe:
         # 11-17: experts in RAM, the rest on the card. --fit stays on (it fills only what is unset: if ComfyUI holds
         # more of the card than expected, fewer layers go up instead of the start failing).
-        opts = _brain_opts(repo)
-        n = int(opts.get("n_cpu_moe", _tune("brain_ncmoe", -1)))
+        n = int(_brain_opt(repo, "n_cpu_moe", "brain_ncmoe", -1))
         args += ["--fit", "on", *(["--cpu-moe"] if n < 0 else ["--n-cpu-moe", str(n)]),
                  "-t", str(int(_tune("brain_threads", 7))), "-b", "2048", "-ub", str(int(_tune("brain_ubatch", 1024)))]
-        if float(opts.get("mtp", _tune("brain_mtp", 0))) >= 1:
-            args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(int(opts.get("draft_n_max", 3)))]
-            draft = str(opts.get("draft") or "")
+        if float(_brain_opt(repo, "mtp", "brain_mtp", 0)) >= 1:
+            args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(int(_brain_opt(repo, "draft_n_max", None, 3)))]
+            draft = str(_brain_opt(repo, "draft", None, "") or "")
             if draft and (path / draft).is_file():      # a separate MTP head (Qwen4 Heretic ships it beside the weights)
                 args += ["-md", str(path / draft)]
-        lora = str(opts.get("lora") or "")
+        lora = str(_brain_opt(repo, "lora", None, "") or "")
         if lora and (path / lora).is_file():
             # The name only: llama.cpp splits FNAME:SCALE at the first colon, so "C:\..." refused to start (12-19).
             # The brain is started with its model folder as the working directory (LlamaBrain.start).
-            args += ["--lora-scaled", f"{lora}:{float(opts.get('lora_scale', 1.0))}"]
+            args += ["--lora-scaled", f"{lora}:{float(_brain_opt(repo, 'lora_scale', None, 1.0))}"]
         if _tune("brain_moe_cache_mib", 0) > 0:
             args += ["--moe-cache-mib", str(int(_tune("brain_moe_cache_mib", 0)))]
     else:

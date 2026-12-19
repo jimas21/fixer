@@ -63,7 +63,7 @@ enum ModelSlot: String, CaseIterable, Identifiable {
             ModelEntry(id: "mlx-community/Qwen3-VL-2B-Instruct-4bit", name: "Qwen3-VL 2B", size: 1.8e9, note: "Half the size: starts and answers faster, but noticeably less clever.")]
         case .desktopChat: [
             // 11-17: mixture of experts (3B active): experts in the computer's memory, the rest on the card.
-            ModelEntry(id: "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF", name: "Qwen3.6 35B Uncensored", size: 19.8e9, note: "The computer's chat brain: quick, sees photos, plans picture and video jobs, and keeps answering while pictures are made (most of it runs from the computer's memory). Won't refuse or water things down.")]
+            ModelEntry(id: "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF", name: "Qwen4 35B Uncensored", size: 41.3e9, note: "The computer's chat brain: quick, sees photos, plans picture and video jobs, and keeps answering while pictures are made. Won't refuse or water things down."),
         case .phoneImage: [
             ModelEntry(id: ModelStore.defaultGenerator, name: "Stable Diffusion 1.5", size: 1.0e9, note: "Draws pictures on this iPhone when the computer isn't reachable. Small and simple; the computer's models are far better.")]
         case .desktopImage: [
@@ -132,10 +132,12 @@ final class Favorites: ObservableObject {
     /// Built-ins that came after the first builds; everything else counts as already offered.
     private static let addedLater: Set<String> = ["lodestones/Chroma1-HD", "Kandoo/Juggernaut-XL-Ragnarok",
                                                   "Comfy-Org/Qwen-Image-2.1",
-                                                  "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF"]
+                                                  "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF",
+                                                  "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF"]
     /// 11-17: models the computer no longer keeps. A saved list drops them, so nothing offers a removed model.
     private static let removedIDs: Set<String> = ["black-forest-labs/FLUX.2-klein-9B", "GraydientPlatformAPI/bigasp2lustify",
                                                   "llmfan46/Qwen3.6-27B-uncensored-heretic-v2-GGUF",
+                                                  "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF",
                                                   "Tongyi-MAI/Z-Image-Turbo", "tewea/z_image_turbo_bf16_nsfw"]
     @Published private(set) var lists: [String: [String]] = [:]
 

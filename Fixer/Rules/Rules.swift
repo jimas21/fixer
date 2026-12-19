@@ -97,11 +97,12 @@ final class Rules: ObservableObject {
     struct PCImageChoice: Identifiable, Hashable {
         let id: String, label: String, note: String, steps: Int, guidance: Double
     }
-    static let defaultPCBrain = "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF"
+    static let defaultPCBrain = "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF"     // 12-19: Qwen4 replaced Qwen3.6
     static let densePCBrain = "llmfan46/Qwen3.6-27B-uncensored-heretic-v2-GGUF"
     /// Chat models the computer no longer keeps: a saved one moves to the current default.
     static let retiredPCBrains: Set<String> = [
         Rules.densePCBrain,                 // 11-17: the 27B was removed from the computer; one brain, the 35B mixture-of-experts
+        "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF",   // 12-19: replaced by Qwen4
         "huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated", "mradermacher/Huihui-Qwen3-VL-8B-Instruct-abliterated-GGUF",
         "unsloth/Qwen3-VL-8B-Instruct-GGUF", "Qwen/Qwen3-VL-8B-Instruct",
         "DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP-GGUF"]

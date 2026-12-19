@@ -432,7 +432,10 @@ def case_brain():
     folder.mkdir(exist_ok=True)
     (folder / "w.gguf").write_bytes(b"x" * 1000)
     a = fd._llama_args(fd.MOE_BRAIN, folder, "w.gguf", "p.gguf", True, 1234)
-    check("--cpu-moe" in a and "--no-mmproj-offload" not in a and a[a.index("--fit") + 1] == "on", f"MoE args {a}")
+    check("--cpu-moe" not in a and a[a.index("--n-cpu-moe") + 1] == "32" and "--no-mmproj-offload" not in a
+          and a[a.index("--fit") + 1] == "on", f"MoE args (12-19: Qwen4 keeps 8 expert layers on the card) {a}")
+    q36 = fd._llama_args(fd.QWEN36_BRAIN, folder, "w.gguf", "p.gguf", True, 1234)
+    check("--cpu-moe" in q36, "a brain with no built-in split keeps every expert in RAM")
     check("--spec-type" not in a and "-ngl" not in a and a[a.index("-t") + 1] == "7", "MoE defaults")
     os.environ["FIXER_BRAIN_NCMOE"] = "10"
     os.environ["FIXER_BRAIN_MTP"] = "1"

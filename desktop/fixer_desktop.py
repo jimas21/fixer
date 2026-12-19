@@ -144,6 +144,11 @@ MOE_BRAIN = "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GG
 DENSE_BRAIN = "llmfan46/Qwen3.6-27B-uncensored-heretic-v2-GGUF"    # retired: only the alias below (and the checks) use it
 DEFAULT_BRAIN = MOE_BRAIN
 BRAIN_PINS = {MOE_BRAIN: ("q4_k_s", "bf16")}      # weights quant, projector: the files already downloaded
+# 12-19: local.json "brain_pins" {repo: [weights, projector]} picks a brain's exact files (e.g. a dense model to try)
+# without a code change. Only the file choice: unlike BRAIN_PINS these do not mark a brain as mixture-of-experts.
+BRAIN_FILE_PINS = {**BRAIN_PINS, **{str(k): (str(v[0]).lower(), str(v[1]).lower())
+                                    for k, v in (LOCAL.get("brain_pins") or {}).items()
+                                    if isinstance(v, (list, tuple)) and len(v) == 2}}
 _MOE_NAME = re.compile(r"\d+(\.\d+)?B-A\d+(\.\d+)?B", re.I)
 
 
@@ -454,7 +459,7 @@ def gguf_choice(repo: str):
     for want in ("q8_0", "f16", "bf16"):
         proj = proj or next((x for x in projs if want in x[0].lower()), None)
     proj = proj or (min(projs, key=lambda x: x[1]) if projs else None)
-    pin = BRAIN_PINS.get(repo)
+    pin = BRAIN_FILE_PINS.get(repo)
     if pin:
         # 11-17: the MoE file (19 GB) is bigger than the card budget below, which would fall through to the smallest
         # quant and download it; the pinned weights and projector are the files already downloaded.

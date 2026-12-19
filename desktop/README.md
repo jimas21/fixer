@@ -116,6 +116,18 @@ start-from-the-picture redraw at 0.35 or 0.6 with a new seed.
 Chroma1-HD's defaults are 40 steps at 3.0 since 12-17. FLUX.1 dev and FLUX 3 klein were tried on 12-17 and removed
 (not good enough in use).
 
+**MOSS-Image / Kromoss / Krea 2** (12-19; ComfyUI 0.49.0 with PyTorch 2.14.1 cu130, the 0.45.5 install kept as
+`comfyui-v0455`): `Comfy-Org/MOSS-Image` (SFT int8, Qwen3.5-9B int8 reader, FLUX.2 VAE, edit LoRA), `lodestones/Kromoss`
+(int8 OPD-priming + its 8-step turbo LoRA), `Comfy-Org/Krea-2` (Turbo NVFP4, FP8 fallback via "krea2_precision"). All three
+"both modes" (listed under 18+ too). Graphs are ComfyUI's own templates. MOSS-Image / Kromoss pictures are edited by
+MOSS's own editor ("MOSS edit"). Measured 12-19 on the 5080, warm: MOSS 9.1 s, Kromoss 1.9 s, Krea 2 6.5 s, MOSS edit
+16 s. Rapid-AIO NSFW v23 is the explicit editor ("aio_version": "v19" switches back), 11 s warm.
+
+**Brain options** (local.json): "brain_pins" {repo: [weights, projector]} and "brain_opts" {repo: {draft, lora,
+lora_scale, n_cpu_moe, mtp, draft_n_max}}. Qwen4-35B-A3B Heretic (synthetic0x, SMX4_L + V2 add-on 1.5) measured 12-19:
+n_cpu_moe 32 (8 expert layers on the card, 9.2 GB) is best, 138-236 chars/s, pictures and edits unaffected; MTP with
+experts in RAM is slower. llama.cpp is b13368 (v1.2.0); b12443 kept as `llama-b12443`.
+
 **Real timings**: the last 100 finished jobs are kept in memory only (no prompt text): model, explicit on/off, size,
 steps, seconds loading vs drawing, and whether ComfyUI had to load a model. The Queue screen's Recent section and the
 brain's look-up tool read them.

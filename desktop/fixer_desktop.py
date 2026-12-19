@@ -4631,8 +4631,8 @@ def _moss_edit_workflow(prompt: str, negative: str, images: list, w: int, h: int
         "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
         "10": {"class_type": "SaveImageWebsocket", "inputs": {"images": ["9", 0]}},
     }
-    pos = {"clip": ["2", 0], "vae": ["3", 0], "prompt": prompt, "system_prompt": "Moss-Image-Edit", "repeat": 1}
-    negn = {"clip": ["2", 0], "vae": ["3", 0], "prompt": neg, "system_prompt": "Moss-Image-Edit", "repeat": 1}
+    pos = {"clip": ["2", 0], "vae": ["3", 0], "prompt": prompt, "edit_format": "Moss-Image-Edit", "image_strength": 1.0}
+    negn = {"clip": ["2", 0], "vae": ["3", 0], "prompt": neg, "edit_format": "Moss-Image-Edit", "image_strength": 1.0}
     for i, name in enumerate(images[:4]):
         wf[f"3{i}0"] = {"class_type": "LoadImage", "inputs": {"image": name}}
         wf[f"3{i}1"] = {"class_type": "ImageScaleToTotalPixels",

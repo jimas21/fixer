@@ -645,7 +645,7 @@ class LlamaBrain:
                     before = 0.0
                 self.key = key
                 proc = self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                                    stderr=subprocess.DEVNULL, env=_llama_env(key),
+                                                    stderr=subprocess.DEVNULL, env=_llama_env(key), cwd=str(path),
                                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 _JOB.add(proc)
             deadline = time.time() + 300                     # the wait for the model to load: no lock held
@@ -858,7 +858,9 @@ def _llama_args(repo: str, path: Path, weights: str, proj: str | None, gpu: bool
                 args += ["-md", str(path / draft)]
         lora = str(opts.get("lora") or "")
         if lora and (path / lora).is_file():
-            args += ["--lora-scaled", f"{path / lora}:{float(opts.get('lora_scale', 1.0))}"]
+            # The name only: llama.cpp splits FNAME:SCALE at the first colon, so "C:\..." refused to start (12-19).
+            # The brain is started with its model folder as the working directory (LlamaBrain.start).
+            args += ["--lora-scaled", f"{lora}:{float(opts.get('lora_scale', 1.0))}"]
         if _tune("brain_moe_cache_mib", 0) > 0:
             args += ["--moe-cache-mib", str(int(_tune("brain_moe_cache_mib", 0)))]
     else:

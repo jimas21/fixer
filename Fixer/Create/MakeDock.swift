@@ -641,6 +641,7 @@ extension CreateScreen {
                     Text("Qwen Edit").tag("qwen")
                     if makeExplicit { Text("Qwen Edit Explicit").tag("qwen-explicit") }
                     if hasQwen21 { Text("Qwen-Image 2.1").tag("qwen21") }
+                    if hasMossEdit { Text("MOSS edit").tag("moss") }
                 }
                 if editor == "qwen21", makeExplicit, qwen21HasAddon {
                     if addonOptions.count > 1 {
@@ -687,6 +688,7 @@ extension CreateScreen {
         case "qwen": "Qwen Edit"
         case "qwen-explicit": "Qwen Edit Explicit"
         case "qwen21": "Qwen-Image 2.1"
+        case "moss": "MOSS edit"
         default: "Auto"
         }
     }

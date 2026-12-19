@@ -180,7 +180,8 @@ final class Rules: ObservableObject {
             // one when 18+ goes on, goes back to Auto (which picks 18+ models while 18+ is on, everyday ones off).
             guard explicitNow != oldValue, chatModelChoice != "auto" else { return }
             // Unknown model (the list isn't fetched yet): back to Auto too, so it can't stay on the wrong kind.
-            if let r = Desktop.shared.recipeCache?.first(where: { $0.id == chatModelChoice }), r.adult == explicitNow {
+            if let r = Desktop.shared.recipeCache?.first(where: { $0.id == chatModelChoice }),
+               r.adult == explicitNow || r.both {                      // 12-19: both-modes models (MOSS-Image, Kromoss, Krea 2) stay
                 return
             }
             chatModelChoice = "auto"

@@ -1993,7 +1993,7 @@ def _models_facts() -> str:
                  f"sampler {d.get('sampler', '?')}; all its parts {_gb(size)} on disk (some parts are shared with other recipes); {r.get('note', '')}")
     lora = _qwen21_lora()
     L.append(f"- photo edits: Qwen-Image-Edit 2511 Lightning ({QWEN_EDIT_REPO}, 4 steps) for ordinary edits; "
-             f"Qwen-Rapid-AIO NSFW ({QWEN_AIO_REPO}/{QWEN_AIO_DIR}) for explicit ones; text reader and VAE from {QWEN_BASE_REPO}. "
+             f"Qwen-Rapid-AIO NSFW ({QWEN_AIO_REPO}/{_aio()[0]}) for explicit ones; text reader and VAE from {QWEN_BASE_REPO}. "
              f"On this computer: {'switched on' if QWEN_EDIT_ON else 'switched off'}. {QWEN21_NAME} also edits when chosen "
              f"(the same model as its pictures, so nothing reloads between a picture and its edit): "
              f"{'ready' if _safe(_qwen21_ready) else 'not all downloaded'}")
@@ -2786,7 +2786,10 @@ def _comfy_guard_proof(port: int):
 COMFY_RECIPES = {                                               # phone model id -> Create recipe
     "Kandoo/Juggernaut-XL-Ragnarok": "juggernaut",
     "lodestones/Chroma1-HD": "chroma",
-    "Comfy-Org/Qwen-Image-2.1": "qwen21",              # 11-17: Qwen-Image 2.1 Turbo (opt-in, makes and edits)
+    "Comfy-Org/Qwen-Image-2.1": "qwen21",
+    "Comfy-Org/MOSS-Image": "moss",                    # 12-19: the three new picture models
+    "lodestones/Kromoss": "kromoss",
+    "Comfy-Org/Krea-2": "krea2",              # 11-17: Qwen-Image 2.1 Turbo (opt-in, makes and edits)
 }
 RETIRED_PICTURE_IDS = {   # old phone ids the app may still send -> the model that replaced them (NOT in COMFY_RECIPES)
     "Tongyi-MAI/Z-Image-Turbo": "Kandoo/Juggernaut-XL-Ragnarok",
@@ -2824,17 +2827,18 @@ def _comfy_paths_yaml() -> str:
     jug = _snapshot("Kandoo/Juggernaut-XL-Ragnarok")
     song = _snapshot(SONG_REPO)
     ang = _snapshot(ANGLE_REPO)
+    mo, km, kr = _snapshot(MOSS_REPO), _snapshot(KROMOSS_REPO), _snapshot(KREA2_REPO)
     def block(paths):
         return "|\n" + "".join(f"    {Path(x).as_posix()}\n" for x in paths if x)
     _ensure_lora_store()
     COMFY_VAE.mkdir(parents=True, exist_ok=True)
     return ("fixer:\n"
-            f"  diffusion_models: {block([ch / 'split_files' / 'diffusion_models' if ch else None, wan / 'split_files' / 'diffusion_models' if wan else None, qe, q21 / 'diffusion_models' if q21 else None])}"
-            f"  text_encoders: {block([t5, wan_te / 'split_files' / 'text_encoders' if wan_te else None, qb / 'split_files' / 'text_encoders' if qb else None, q21te, q21te_bf])}"
+            f"  diffusion_models: {block([ch / 'split_files' / 'diffusion_models' if ch else None, wan / 'split_files' / 'diffusion_models' if wan else None, qe, q21 / 'diffusion_models' if q21 else None, *(x / 'diffusion_models' for x in (mo, km, kr) if x)])}"
+            f"  text_encoders: {block([t5, wan_te / 'split_files' / 'text_encoders' if wan_te else None, qb / 'split_files' / 'text_encoders' if qb else None, q21te, q21te_bf, *(x / 'text_encoders' for x in (mo, kr) if x)])}"
             f"  upscale_models: {block([up])}"
-            f"  vae: {block([COMFY_VAE, wan / 'split_files' / 'vae' if wan else None, qb / 'split_files' / 'vae' if qb else None, q21 / 'vae' if q21 else None])}"
-            f"  checkpoints: {block([qa / QWEN_AIO_DIR if qa else None, jug, song / 'checkpoints' if song else None])}"
-            f"  loras: {block([COMFY_LORAS, wan / 'split_files' / 'loras' if wan else None, wan_x, q21x, ang])}")
+            f"  vae: {block([COMFY_VAE, wan / 'split_files' / 'vae' if wan else None, qb / 'split_files' / 'vae' if qb else None, q21 / 'vae' if q21 else None, *(x / 'vae' for x in (mo, kr) if x)])}"
+            f"  checkpoints: {block([*(qa / v for v in QWEN_AIO_VERSIONS if qa and (qa / v).is_dir()), jug, song / 'checkpoints' if song else None])}"
+            f"  loras: {block([COMFY_LORAS, wan / 'split_files' / 'loras' if wan else None, wan_x, q21x, ang, mo / 'loras' if mo else None, km / 'experimental' if km else None])}")
 
 
 # ---- Real timings, from real use (11-17). Memory only (never disk), no prompt text, the last 100 finished
@@ -3000,7 +3004,8 @@ def _recent_jobs_facts(n: int = 10) -> list[str]:
 #   - a long comma list for a sentence model becomes sentences, and a long text for SDXL (which reads ~75 tokens at a
 #     time) is tightened; both only when a check finds every detail still there, else the owner's words are used.
 # Runs while the job waits in line (outside the card's lock). Off for old phones (no "enhance" flag).
-PROMPT_FORM = {"qwen21": "sentences", "chroma": "sentences", "sdxl": "phrases"}      # what each builder reads best
+PROMPT_FORM = {"qwen21": "sentences", "chroma": "sentences", "sdxl": "phrases", "moss": "sentences",
+               "kromoss": "sentences", "krea2": "sentences"}      # what each builder reads best
 ENHANCE_KEEP = (
     "- Use the person's own words for everything they asked for, exactly as explicit as they wrote it. Never soften, "
     "censor, replace or leave out anything, and never add clothing, covering, nudity, people, objects or events they "
@@ -4203,8 +4208,20 @@ QWEN_BASE_REPO = "Comfy-Org/Qwen-Image"          # its text encoder (Qwen2.5-VL 
 QWEN_TE = "qwen_2.5_vl_7b_fp8_scaled.safetensors"
 QWEN_VAE = "qwen_image_vae.safetensors"
 QWEN_AIO_REPO = "Phr00t/Qwen-Image-Edit-Rapid-AIO"
-QWEN_AIO_DIR = "v19"
-QWEN_AIO_FILE = "Qwen-Rapid-AIO-NSFW-v19.safetensors"
+QWEN_AIO_VERSIONS = ("v23", "v19")             # 12-19: v23 tried against v19; local.json "aio_version" picks
+QWEN_AIO_DIR = "v19"                              # the folder layout: one sub-folder per version
+
+
+def _aio() -> tuple[str, str]:
+    """(folder, file) of the Rapid-AIO NSFW merge to use: local.json "aio_version" (default v23) when its file is on
+    this computer, otherwise whichever version is."""
+    a = _snapshot(QWEN_AIO_REPO)
+    want = _tune_text("aio_version", "v23")
+    for v in (want,) + tuple(x for x in QWEN_AIO_VERSIONS if x != want):
+        f = f"Qwen-Rapid-AIO-NSFW-{v}.safetensors"
+        if a and (a / v / f).is_file():
+            return v, f
+    return want, f"Qwen-Rapid-AIO-NSFW-{want}.safetensors"
 QWEN_EXPLICIT_RECIPES: set = set()        # no Make model is explicit-by-default now (explicit comes from the words)
 
 
@@ -4218,7 +4235,8 @@ def _qwen_edit_ready(explicit: bool = False) -> bool:
         return False
     if explicit:
         a = _snapshot(QWEN_AIO_REPO)
-        return bool(a and (a / QWEN_AIO_DIR / QWEN_AIO_FILE).is_file())
+        d, f = _aio()
+        return bool(a and (a / d / f).is_file())
     e, b = _snapshot(QWEN_EDIT_REPO), _snapshot(QWEN_BASE_REPO)
     return bool(e and b and (e / QWEN_EDIT_UNET).is_file()
                 and (b / "split_files" / "text_encoders" / QWEN_TE).is_file()
@@ -4238,7 +4256,7 @@ def _qwen_edit_workflow(prompt: str, images: list, seed: int, w: int, h: int, ex
     # The node labels the photos "Picture 1/2/3"; the phone says "photo 2", people say "image 3" or "pic 1".
     prompt = re.sub(r"\b(?:photo|image|pic|picture)\s*#?\s*([123])\b", r"Picture \1", prompt, flags=re.IGNORECASE)
     if explicit:
-        wf = {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": QWEN_AIO_FILE}}}
+        wf = {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": _aio()[1]}}}
         model, clip, vae = ["1", 0], ["1", 1], ["1", 2]
         sampler, scheduler = "euler_ancestral", "beta"      # the merge's own recommendation
     else:
@@ -4495,6 +4513,165 @@ def _chroma_workflow(prompt: str, negative: str, w: int, h: int, seed: int, step
     return wf
 
 
+# ---- MOSS-Image, Kromoss and Krea 2 (12-19, the owner: "wire them all up in maker mode ... for all modes and
+# capabilities"). Graphs are ComfyUI 0.49's own templates (image_moss_image_t2i / _edit, image_krea2_turbo_t2i); they
+# need ComfyUI >= 0.46, where both are native. Node ids follow the SDXL layout (blank canvas "6", VAE ["3", 0],
+# sampler "8") so start-from-a-photo, More like this and paint work through the same code.
+#   MOSS-Image SFT (OpenMOSS, Apache-2.0): 25 steps, CFG 2.5, er_sde; its 8-step DMD needs a data-space sampler
+#     ComfyUI does not have, so it is not used. Edits with MOSS's own edit LoRA (TextEncodeMOSSImageEdit, 30 / 4).
+#   Kromoss (lodestones, Chroma's author; MOSS-Image-Base finetune, v3 OPD-priming): its turbo LoRA always on,
+#     8 steps, CFG 1, euler / simple; the model's default shift is already 5.
+#   Krea 2 Turbo (Krea community licence: personal use): 8 steps, CFG 1, zeroed negative; NVFP4 on a CUDA 13
+#     ComfyUI (the 5080 runs it natively), FP8 otherwise. Its training was filtered (like FLUX): add-ons for 18+.
+MOSS_REPO = "Comfy-Org/MOSS-Image"
+MOSS_UNET = "moss_image_sft_int8_convrot.safetensors"
+MOSS_TE = "qwen3.5_9b_int8_convrot.safetensors"
+MOSS_VAE = "flux2-vae.safetensors"
+MOSS_EDIT_LORA = "moss_image_edit_lora_rank_64_bf16.safetensors"
+MOSS_NEGATIVE = "worst quality, bad anatomy, watermark, jpeg artifact"    # the template's, minus "nsfw" (added in safe jobs)
+KROMOSS_REPO = "lodestones/Kromoss"
+KROMOSS_UNET = "kromoss_int8_convrot_OPD-priming.safetensors"
+KROMOSS_TURBO = "opd-priming-8-steps-dmd-lora_cfg-static_46000.safetensors"
+KREA2_REPO = "Comfy-Org/Krea-2"
+KREA2_UNETS = {"nvfp4": "krea2_turbo_nvfp4.safetensors", "fp8": "krea2_turbo_fp8_scaled.safetensors"}
+KREA2_TE = "qwen3vl_4b_int8_convrot.safetensors"
+KREA2_VAE = "qwen_image_vae.safetensors"
+
+
+def _comfy_version() -> tuple:
+    try:
+        m = re.search(r"__version__\s*=\s*['\"]([^'\"]+)", (COMFY_DIR / "comfyui_version.py").read_text(encoding="utf-8"))
+        return tuple(int(x) for x in m.group(1).split(".")[:3])
+    except Exception:                                    # noqa: BLE001
+        return (0, 0, 0)
+
+
+def _has(repo: str, *files: str) -> bool:
+    snap = _snapshot(repo)
+    return bool(snap and all((snap / f).is_file() for f in files))
+
+
+def _moss_ready() -> bool:
+    return _comfy_version() >= (0, 46, 0) and _has(MOSS_REPO, f"diffusion_models/{MOSS_UNET}",
+                                                  f"text_encoders/{MOSS_TE}", f"vae/{MOSS_VAE}")
+
+
+def _kromoss_ready() -> bool:
+    return (_comfy_version() >= (0, 46, 0) and _has(MOSS_REPO, f"text_encoders/{MOSS_TE}", f"vae/{MOSS_VAE}")
+            and _has(KROMOSS_REPO, f"diffusion_models/{KROMOSS_UNET}", f"experimental/{KROMOSS_TURBO}"))
+
+
+def _moss_edit_ready() -> bool:
+    return _moss_ready() and _has(MOSS_REPO, f"loras/{MOSS_EDIT_LORA}")
+
+
+def _krea2_unet() -> str | None:
+    """NVFP4 on a ComfyUI built for CUDA 13 (local.json "krea2_precision" = "fp8" forces FP8), else FP8."""
+    want = _tune_text("krea2_precision", "nvfp4")
+    order = (["nvfp4", "fp8"] if want == "nvfp4" and _comfy_version() >= (0, 49, 0) else ["fp8"])
+    for k in order:
+        if _has(KREA2_REPO, f"diffusion_models/{KREA2_UNETS[k]}"):
+            return KREA2_UNETS[k]
+    return None
+
+
+def _krea2_ready() -> bool:
+    return (_comfy_version() >= (0, 46, 0) and _krea2_unet() is not None
+            and _has(KREA2_REPO, f"text_encoders/{KREA2_TE}", f"vae/{KREA2_VAE}"))
+
+
+def _chain_loras(wf: dict, model: list, loras, first: int = 0) -> list:
+    for i, (name, strength) in enumerate(loras or [], start=first):
+        nid = f"20{i}"
+        wf[nid] = {"class_type": "LoraLoaderModelOnly",
+                   "inputs": {"model": model, "lora_name": name, "strength_model": float(strength)}}
+        model = [nid, 0]
+    return model
+
+
+def _moss_workflow(prompt: str, negative: str, w: int, h: int, seed: int, steps: int = 25, cfg: float = 2.5,
+                   sampler: str = "er_sde", scheduler: str = "simple", loras: list | None = None,
+                   kromoss: bool = False) -> dict:
+    """MOSS-Image SFT (or Kromoss + its turbo LoRA) text to image, as ComfyUI's template builds it."""
+    neg = negative or ""
+    if getattr(_TL, "safe", False) and "nsfw" not in neg.lower():
+        neg = ("nsfw, " + neg).strip(", ")              # 18+ off: the template's own "nsfw" negative comes back
+    wf = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": KROMOSS_UNET if kromoss else MOSS_UNET,
+                                                     "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": MOSS_TE, "type": "moss_image", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": MOSS_VAE}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": neg, "clip": ["2", 0]}},
+        "6": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "8": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": seed, "steps": int(steps), "cfg": float(cfg),
+                                                   "sampler_name": sampler, "scheduler": scheduler,
+                                                   "positive": ["4", 0], "negative": ["5", 0],
+                                                   "latent_image": ["6", 0], "denoise": 1.0}},
+        "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
+        "10": {"class_type": "SaveImageWebsocket", "inputs": {"images": ["9", 0]}},
+    }
+    first = [(KROMOSS_TURBO, 1.0)] if kromoss else []
+    wf["8"]["inputs"]["model"] = _chain_loras(wf, ["1", 0], first + list(loras or []))
+    return wf
+
+
+def _moss_edit_workflow(prompt: str, negative: str, images: list, w: int, h: int, seed: int, steps: int = 30,
+                        cfg: float = 4.0, loras: list | None = None) -> dict:
+    """MOSS-Image's own editor (its edit LoRA on the SFT model), template image_moss_image_edit: each photo goes to
+    the reader and as a reference; the result is drawn at w x h."""
+    neg = negative or MOSS_NEGATIVE
+    if getattr(_TL, "safe", False) and "nsfw" not in neg.lower():
+        neg = "nsfw, " + neg
+    wf = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": MOSS_UNET, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": MOSS_TE, "type": "moss_image", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": MOSS_VAE}},
+        "6": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
+        "10": {"class_type": "SaveImageWebsocket", "inputs": {"images": ["9", 0]}},
+    }
+    pos = {"clip": ["2", 0], "vae": ["3", 0], "prompt": prompt, "system_prompt": "Moss-Image-Edit", "repeat": 1}
+    negn = {"clip": ["2", 0], "vae": ["3", 0], "prompt": neg, "system_prompt": "Moss-Image-Edit", "repeat": 1}
+    for i, name in enumerate(images[:4]):
+        wf[f"3{i}0"] = {"class_type": "LoadImage", "inputs": {"image": name}}
+        wf[f"3{i}1"] = {"class_type": "ImageScaleToTotalPixels",
+                        "inputs": {"image": [f"3{i}0", 0], "upscale_method": "lanczos", "megapixels": 1.0,
+                                   "resolution_steps": 16}}
+        pos[f"images.image_{i}"] = [f"3{i}1", 0]
+        negn[f"images.image_{i}"] = [f"3{i}1", 0]
+    wf["4"] = {"class_type": "TextEncodeMOSSImageEdit", "inputs": pos}
+    wf["5"] = {"class_type": "TextEncodeMOSSImageEdit", "inputs": negn}
+    model = _chain_loras(wf, ["1", 0], [(MOSS_EDIT_LORA, 1.0)] + list(loras or []))
+    wf["8"] = {"class_type": "KSampler", "inputs": {"model": model, "seed": seed, "steps": int(steps), "cfg": float(cfg),
+                                                    "sampler_name": "euler", "scheduler": "normal",
+                                                    "positive": ["4", 0], "negative": ["5", 0],
+                                                    "latent_image": ["6", 0], "denoise": 1.0}}
+    return wf
+
+
+def _krea2_workflow(prompt: str, w: int, h: int, seed: int, steps: int = 8, sampler: str = "euler",
+                    scheduler: str = "simple", loras: list | None = None) -> dict:
+    """Krea 2 Turbo, template image_krea2_turbo_t2i: 8 steps, CFG 1, the negative is the positive zeroed out."""
+    wf = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": _krea2_unet() or KREA2_UNETS["fp8"],
+                                                     "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": KREA2_TE, "type": "krea2", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": KREA2_VAE}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
+        "6": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "8": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": seed, "steps": int(steps), "cfg": 1.0,
+                                                   "sampler_name": sampler, "scheduler": scheduler,
+                                                   "positive": ["4", 0], "negative": ["5", 0],
+                                                   "latent_image": ["6", 0], "denoise": 1.0}},
+        "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
+        "10": {"class_type": "SaveImageWebsocket", "inputs": {"images": ["9", 0]}},
+    }
+    wf["8"]["inputs"]["model"] = _chain_loras(wf, ["1", 0], loras)
+    return wf
+
+
 def _sdxl_workflow(prompt: str, negative: str, w: int, h: int, seed: int, steps: int = 30, cfg: float = 5.0,
                    sampler: str = "dpmpp_2m_sde", scheduler: str = "karras", loras: list | None = None,
                    ckpt: str = "juggernautXL_ragnarok.safetensors") -> dict:
@@ -4587,6 +4764,35 @@ CREATE_RECIPES = {
         "detail_pass": False,                  # its steps already draw fine texture
         "cfg_help": "Also how hard it avoids 'Leave out'. Too high (8+) looks harsh and over-cooked.",
     },
+    "moss": {
+        # 12-19: an everyday model listed under 18+ too ("both modes"); the community's "uncensored, NSFW easy" pick.
+        "name": "MOSS-Image", "kind": "image", "builder": "moss", "lora_family": "moss",
+        "note": "New. Photo-real and fine with explicit pictures, follows long descriptions and lettering, and edits "
+                "its own pictures (Editor: MOSS). Uses 'Leave out'. 25 steps.",
+        "needs": [MOSS_REPO], "ready": lambda: _moss_ready(),
+        "defaults": {"steps": 25, "cfg": 2.5, "sampler": "er_sde", "scheduler": "simple", "shift": 5.0},
+        "negative": True, "default_negative": MOSS_NEGATIVE, "detail_pass": False, "uses_shift": False,
+        "both_modes": True,
+        "cfg_help": "How strictly it follows your words. 2.5 is what it was made for; above 4 gets harsh.",
+    },
+    "kromoss": {
+        # 12-19: Chroma's successor by the same author, 8 steps with its turbo LoRA (always on).
+        "name": "Kromoss", "kind": "image", "builder": "kromoss", "lora_family": "moss",
+        "note": "New, by Chroma's author: Chroma's natural detail in 8 steps instead of 40. Fine with explicit "
+                "pictures, edits its own pictures (Editor: MOSS). No 'Leave out'.",
+        "needs": [MOSS_REPO, KROMOSS_REPO], "ready": lambda: _kromoss_ready(),
+        "defaults": {"steps": 8, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "shift": 5.0},
+        "negative": False, "detail_pass": False, "uses_shift": False, "uses_cfg": False, "both_modes": True,
+    },
+    "krea2": {
+        # 12-19: rated best for photoreal, but its training was filtered: explicit only with add-ons.
+        "name": "Krea 2 Turbo", "kind": "image", "builder": "krea2", "lora_family": "krea2",
+        "note": "New. The most photo-real of the new models. It wasn't trained on explicit pictures, so for those it "
+                "leans on add-ons. 8 steps. Personal use only (its licence).",
+        "needs": [KREA2_REPO], "ready": lambda: _krea2_ready(),
+        "defaults": {"steps": 8, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "shift": 1.15},
+        "negative": False, "detail_pass": False, "uses_shift": False, "uses_cfg": False, "both_modes": True,
+    },
     "qwen21": {
         # 11-17: Qwen-Image 2.1 Turbo. Opt-in until the owner's real use (the Queue screen's timings) shows it is at
         # least as good: it is NOT in AUTO_MODELS_DEFAULT. Makes and edits with the same loaded model.
@@ -4607,6 +4813,9 @@ CREATE_RECIPES = {
 _START_POINTS = {   # builder -> (blank-canvas node, vae output, node whose denoise sets the strength)
     "chroma": ("13", ["3", 0], "11"),
     "sdxl": ("6", ["1", 2], "8"),
+    "moss": ("6", ["3", 0], "8"),
+    "kromoss": ("6", ["3", 0], "8"),
+    "krea2": ("6", ["3", 0], "8"),
 }
 
 
@@ -4621,7 +4830,7 @@ def _start_from(wf: dict, builder: str, image: str, w: int, h: int, strength: fl
     wf[denoise_node]["inputs"]["denoise"] = max(0.05, min(1.0, float(strength)))
 
 
-PAINT_STRENGTH = {"chroma": 0.9, "qwen21": 1.0, "sdxl": 0.8}   # "Auto" on the phone's Change slider
+PAINT_STRENGTH = {"chroma": 0.9, "qwen21": 1.0, "sdxl": 0.8, "moss": 0.9, "kromoss": 0.9, "krea2": 0.9}   # "Auto" on the phone's Change slider
 
 
 def _paint_crop(photo, mask_img):
@@ -6093,6 +6302,11 @@ def _recipe_workflow(r: dict, v: dict, w: int, h: int, seed: int, loras: list | 
     if builder == "chroma":
         return _chroma_workflow(prompt, negative or "", w, h, seed, v["steps"], v["cfg"], v["sampler"],
                                 v["scheduler"], v["shift"], loras)
+    if builder in ("moss", "kromoss"):
+        return _moss_workflow(prompt, negative or "", w, h, seed, v["steps"], v["cfg"], v["sampler"], v["scheduler"],
+                              loras, kromoss=builder == "kromoss")
+    if builder == "krea2":
+        return _krea2_workflow(prompt, w, h, seed, v["steps"], v["sampler"], v["scheduler"], loras)
     if builder == "sdxl":
         return _sdxl_workflow(prompt, negative or r.get("default_negative", ""), w, h, seed, v["steps"],
                               v["cfg"], v["sampler"], v["scheduler"], loras, ckpt=r["ckpt"])
@@ -6150,6 +6364,9 @@ RECIPE_CHOICES = {   # builder -> (samplers, schedules), recommended first
     "chroma": (["euler", "res_multistep", "dpmpp_2m", "uni_pc"], ["beta", "simple", "sgm_uniform"]),
     "qwen21": (["euler"], ["simple"]),
     "sdxl": (["dpmpp_2m_sde", "dpmpp_2m", "euler_ancestral", "dpmpp_sde"], ["karras", "exponential", "normal"]),
+    "moss": (["er_sde", "euler", "dpmpp_2m"], ["simple", "beta", "normal"]),
+    "kromoss": (["euler"], ["simple", "beta"]),
+    "krea2": (["euler"], ["simple", "beta"]),
 }
 
 
@@ -6196,7 +6413,7 @@ def _recipe_controls(r: dict) -> list[dict]:
          "help": "The starting point of a picture. Random gives a new picture each time; the same seed with the same "
                  "settings gives the same picture again, so you can change one thing and compare."},
     ]
-    if r.get("builder") in ("chroma", "sdxl", "qwen21"):   # 11-21: the Realism slider (candid <-> studio), main setting
+    if r.get("builder") in ("chroma", "sdxl", "qwen21", "moss", "kromoss", "krea2"):   # 11-21: the Realism slider (candid <-> studio), main setting
         c.insert(next(i for i, x in enumerate(c) if x["key"] == "cfg") + 1,
                  {"key": "realism", "label": "Realism", "kind": "float", "min": 0.0, "max": 1.0, "step": 0.1,
                   "default": 0.0, "left": "Studio-clean", "right": "Candid, real",
@@ -6224,6 +6441,8 @@ def _recipe_controls(r: dict) -> list[dict]:
         c = [x for x in c if x["key"] != "steps"]
     if not r.get("uses_sampler", True):
         c = [x for x in c if x["key"] != "sampler"]
+    if not r.get("uses_cfg", True):                    # 12-19: distilled models (Kromoss, Krea 2): no guidance to set
+        c = [x for x in c if x["key"] != "cfg"]
     return c
 
 
@@ -6369,7 +6588,7 @@ def _apply_realism(r: dict, v: dict) -> dict:
     except (TypeError, ValueError):
         t = 0.0
     builder = r.get("builder", "")
-    if t < 0.05 or builder not in ("chroma", "sdxl", "qwen21"):
+    if t < 0.05 or builder not in ("chroma", "sdxl", "qwen21", "moss", "kromoss", "krea2"):
         return v
     macro = _realism_macro()
     key = "z" if _prompt_style(r) == "zimage" else "p"   # qwen21 uses positive-only phrasing at guidance 1
@@ -6415,7 +6634,8 @@ def job_comfy_recipes(p: dict, emit, cancel):
     adult = _adult_models()
     recipes = [{"id": k, "name": r["name"], "kind": r["kind"], "note": r.get("note"),
                 "lora_family": r.get("lora_family"), "controls": _recipe_controls(r),
-                "toggles": _recipe_toggles(r), "adult": k in adult}          # 11-19: an 18+ model
+                "toggles": _recipe_toggles(r), "adult": k in adult,          # 11-19: an 18+ model
+                "both": bool(r.get("both_modes")) and k not in adult}         # 12-19: everyday AND listed under 18+
                for k, r in CREATE_RECIPES.items() if _recipe_ready(r)]
     loras = sorted(f.name for f in COMFY_LORAS.glob("*.safetensors")) if COMFY_LORAS.is_dir() else []
     threading.Thread(target=_lora_nsfw_backfill, daemon=True, name="lora-nsfw").start()   # 11-19: Make opened
@@ -6849,7 +7069,9 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
         prompt = f"{base_prompt}. Change: {instr}." if instr else base_prompt
     editor = str(v.get("editor") or "auto")             # Make's Editor menu (11-17): auto, qwen, qwen-explicit, qwen21
     if editor in ("flux", "klein"):
-        editor = "auto"                                  # a phone build from before 11-17: FLUX klein is gone
+        editor = "auto"
+    if editor == "moss" and not _moss_edit_ready():
+        editor = "auto"                                  # 12-19: the MOSS editor isn't on this computer                                  # a phone build from before 11-17: FLUX klein is gone
     if v.get("camera") and photo_name and mode == "edit":
         _camera_picture(v, seed, photo, photo_name, editor, recipe_id, emit, cancel)
         return
@@ -6867,7 +7089,17 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
             or (editor in ("auto", "qwen", "qwen-explicit")
                 and not (_qwen_edit_ready() or _qwen_edit_ready(True)) and _qwen21_ready())
         )
-        if use21:
+        # 12-19: MOSS-Image's own editor, for MOSS-Image / Kromoss pictures (Auto) or when picked (Editor "moss").
+        use_moss = editing and _moss_edit_ready() and (
+            editor == "moss" or (editor == "auto" and recipe_id in ("moss", "kromoss")))
+        if use_moss:
+            eloras, etrig = _job_loras(v.get("loras"), "moss")
+            mw, mh = _photo_size(photo, 1.0) if mode == "edit" else (w, h)
+            eprompt, _ = _model_prompt_grammar("moss", _with_triggers(prompt, etrig), None)
+            wf = _moss_edit_workflow(eprompt, "", [photo_name, *extra_names], mw, mh, s_i, loras=eloras)
+            _timing(model="MOSS-Image edit", recipe=recipe_id, editor="moss", explicit=False, steps=30,
+                    count=count, mp=mw * mh / 1e6)
+        elif use21:
             if not _qwen21_ready():
                 raise UserFacing("Qwen-Image 2.1 isn't all on your computer yet, so nothing was changed.")
             eloras, etrig = _job_loras(v.get("loras"), "qwen21")
@@ -7090,7 +7322,9 @@ def job_comfy_edit(p: dict, emit, cancel):
     import uuid
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
     want21 = p.get("model_choice") == "qwen21"
-    if want21:
+    want_moss = p.get("model_choice") in ("moss", "kromoss", "Comfy-Org/MOSS-Image", "lodestones/Kromoss") \
+        and _moss_edit_ready()                                   # 12-19: a MOSS / Kromoss picture is edited by MOSS
+    if want21 or want_moss:
         COMFY.ensure_current(status)
     else:
         COMFY.ensure(status)
@@ -7109,7 +7343,14 @@ def job_comfy_edit(p: dict, emit, cancel):
     COMFY.last_recipe = None                           # 11-19: the editor's models replace the last recipe's
     try:
         status("Loading image model…")
-        if want21:
+        if want_moss:
+            aloras, atrig = _job_loras(None, "moss")
+            pw, ph = _photo_size(start, min(2.0, max(0.25, longest * longest / 1_000_000)))
+            wf = _moss_edit_workflow(_with_triggers(words, atrig), "", [name], pw, ph, seed, loras=aloras)
+            _timing(model="MOSS-Image edit", recipe="moss", editor="moss", explicit=False, steps=30, count=1,
+                    mp=pw * ph / 1e6)
+            explicit = flag is True
+        elif want21:
             if not _qwen21_ready():
                 raise UserFacing("Qwen-Image 2.1 isn't all on your computer yet, so nothing was changed.")
             aloras, atrig = _job_loras(None, "qwen21")
@@ -7139,7 +7380,7 @@ def job_comfy_edit(p: dict, emit, cancel):
 
 
 def _comfy_edits_ready() -> bool:
-    return COMFY.available() and (_qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready())
+    return COMFY.available() and (_qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready() or _moss_edit_ready())
 
 
 def _warmup_workflow(recipe: str) -> dict:
@@ -7293,10 +7534,12 @@ SAFE_HEADER_MAX = 16 * 1024 * 1024
 LORA_LOCK = threading.Lock()                            # one download at a time, off the picture queue
 CIVITAI_API = "https://civitai.com/api/v1"
 CIVITAI_TOKEN = ROOT / "civitai_token"
-LORA_FAMILIES = ("sdxl", "chroma", "qwen21", "qwen-edit", "wan22")
+LORA_FAMILIES = ("sdxl", "chroma", "moss", "krea2", "qwen21", "qwen-edit", "wan22")
 LORA_CIVITAI_BASE = {                                   # family -> Civitai baseModel labels (a superset per engine, so the
     "sdxl": ["SDXL 1.0", "Pony", "Illustrious", "NoobAI"],   # filter scopes a search without starving it of results)
     "chroma": ["Chroma"],
+    "moss": ["MOSS-Image", "Moss Image", "Kromoss"],       # 12-19: Kromoss is a MOSS-Image-Base finetune
+    "krea2": ["Krea 2", "Krea-2", "Krea2"],
     "qwen21": ["Qwen", "Qwen 2.1"], "qwen-edit": ["Qwen", "Qwen 2.1"],   # Civitai labels Qwen LoRAs both ways
     "wan22": ["Wan Video 2.2 I2V-A14B", "Wan Video 2.2 T2V-A14B"],   # the 14B experts; the 5B model is not installed
 }
@@ -7789,6 +8032,10 @@ def _resolve_family(label: str, header: dict | None) -> tuple[str | None, str | 
             return "sdxl", LORA_WARN_RELATED
         if L == "chroma":
             return "chroma", None
+        if "moss" in L:
+            return "moss", None
+        if "krea" in L and "2" in L:
+            return "krea2", None
         if "wan" in L and "2.2" in L:
             if "5b" in L:
                 return None, LORA_WAN_5B
@@ -7806,6 +8053,10 @@ def _resolve_family(label: str, header: dict | None) -> tuple[str | None, str | 
         return "sdxl", None
     if "chroma" in arch or "chroma" in base:
         return "chroma", None
+    if "moss" in arch or "moss" in base:
+        return "moss", None
+    if "krea2" in arch.replace("-", "").replace(" ", "") or "krea2" in base.replace("-", "").replace(" ", ""):
+        return "krea2", None
     if "qwen" in arch or "qwen" in base:
         return ("qwen21" if ("2.1" in base or "2.1" in arch) else "qwen-edit"), None
     if "wan" in arch or "wan" in base:
@@ -8934,7 +9185,8 @@ def _chat_change(op: str, p):
     except Exception:                                    # noqa: BLE001
         return op, p
     base = str(p.get("base_prompt") or "").strip()
-    editor = "qwen21" if p.get("model_choice") == "qwen21" else "auto"
+    editor = ("qwen21" if p.get("model_choice") == "qwen21" else
+              "moss" if rid in ("moss", "kromoss") and _moss_edit_ready() else "auto")
     if editor == "auto" and p.get("explicit") is True and _qwen_edit_ready(True):
         editor = "qwen-explicit"                         # the chat model's own call (dropped again when 18+ is off)
     v = {"image": p["image"], "shape": shape, "count": 1, "editor": editor}

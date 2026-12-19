@@ -285,8 +285,8 @@ def case_recipe_and_lineup():
               for k, o in fd.CREATE_RECIPES.items() if k != "qwen21"), "other recipes have no add-on switch")
     # removed lineup
     check("flux-klein" not in fd.CREATE_RECIPES and "bigasp" not in fd.CREATE_RECIPES, "FLUX klein and bigASP recipes are gone")
-    check(set(fd.CREATE_RECIPES) == {"juggernaut", "chroma", "qwen21"},
-          "the lineup is Juggernaut, Chroma and 2.1 (12-17: FLUX.1 dev and FLUX 3 klein tried and removed)")
+    check(set(fd.CREATE_RECIPES) == {"juggernaut", "chroma", "qwen21", "moss", "kromoss", "krea2"},
+          "the lineup is Juggernaut, Chroma, 2.1 and (12-19) MOSS-Image, Kromoss and Krea 2")
     check(all("bigasp" not in k.lower() and "flux.2" not in k.lower() for k in fd.COMFY_RECIPES), "no removed picture-model ids")
     check(fd.COMFY_RECIPES["Comfy-Org/Qwen-Image-2.1"] == "qwen21", "the phone's 2.1 model id maps to its recipe")
     check(fd.BRAIN_ALIASES[fd.DENSE_BRAIN] == fd.MOE_BRAIN, "the 27B maps to the MoE brain")
@@ -301,7 +301,8 @@ def case_recipe_and_lineup():
           and 'never changes the words' in cfg["photo_tools"], "photo_tools describes the explicit flag on make, redraw, video")
     src = Path(fd.__file__).read_text(encoding="utf-8")
     live = [ln for ln in src.splitlines() if re.search(r"flux2|bigasp|flux-klein|FALLBACK_IMAGE|DEFAULT_IMAGE", ln)
-            and not ln.lstrip().startswith("#")]
+            and not ln.lstrip().startswith("#")
+            and "flux2-vae.safetensors" not in ln]          # 12-19: MOSS-Image's own VAE file is named flux2-vae
     check(not live, f"no code is left that points at removed models ({live[:3]})")
     check(not re.search(r'"(black-forest-labs/FLUX\.2|GraydientPlatformAPI)', src), "nothing names a removed model repo")
     # the chat's saved choices that are gone fall through to Auto
@@ -863,6 +864,72 @@ def case_look():
     finally:
         (fd._chat_llama, fd._paint_spot, fd._create_pictures, fd.LLAMA.running, fd.LLAMA.port, fd.LLAMA.vision,
          fd._qwen21_ready, fd.LLAMA.paused_for) = saved
+
+
+def case_new_models():
+    """12-19: MOSS-Image, Kromoss and Krea 2: ComfyUI's own template graphs, every Make path, both modes."""
+    for rid in ("moss", "kromoss", "krea2"):
+        r = fd.CREATE_RECIPES[rid]
+        check(rid not in fd.ADULT_MODELS_DEFAULT and r.get("both_modes") is True and rid in fd.COMFY_RECIPES.values()
+              and r["lora_family"] in fd.LORA_FAMILIES and fd.PROMPT_FORM[r["builder"]] == "sentences",
+              f"{rid}: listed in both modes, a phone id for the chat, an add-on family")
+        v = {**r["defaults"], "prompt": "a red fox in snow", "negative": "blurry"}
+        wf = fd._recipe_workflow(r, v, 832, 1216, 5, [("a.safetensors", 0.8)])
+        k = wf["8"]["inputs"]
+        check(wf["6"]["inputs"]["width"] == 832 and k["steps"] == r["defaults"]["steps"] and wf["10"]["class_type"]
+              == "SaveImageWebsocket" and k["model"][0].startswith("20"), f"{rid}: its graph, steps and add-ons")
+        fd._start_from(wf, r["builder"], "p.png", 832, 1216, 0.5)
+        check(wf["6"]["class_type"] == "VAEEncode" and wf["8"]["inputs"]["denoise"] == 0.5, f"{rid}: start from a photo")
+        pw = fd._paint_workflow(r, v, 512, 512, 1, [], "c.png", "m.png", 0.4)
+        check(pw["6"]["class_type"] == "SetLatentNoiseMask" and pw["8"]["inputs"]["model"] == ["44", 0], f"{rid}: paint")
+    m = fd._recipe_workflow(fd.CREATE_RECIPES["moss"], {**fd.CREATE_RECIPES["moss"]["defaults"], "prompt": "x",
+                                                        "negative": "blurry"}, 1024, 1024, 1)
+    check(m["2"]["inputs"]["type"] == "moss_image" and m["8"]["inputs"]["cfg"] == 2.5 and m["5"]["inputs"]["text"] == "blurry",
+          "MOSS-Image: its reader, CFG 2.5, the 'Leave out' words as they are with 18+ on")
+    fd._TL.safe = True
+    try:
+        m = fd._recipe_workflow(fd.CREATE_RECIPES["moss"], {**fd.CREATE_RECIPES["moss"]["defaults"], "prompt": "x",
+                                                            "negative": "blurry"}, 1024, 1024, 1)
+        check(m["5"]["inputs"]["text"].startswith("nsfw"), "18+ off: the template's own 'nsfw' negative comes back")
+    finally:
+        fd._TL.safe = False
+    kr = fd._recipe_workflow(fd.CREATE_RECIPES["kromoss"], {**fd.CREATE_RECIPES["kromoss"]["defaults"], "prompt": "x"},
+                             1024, 1024, 1)
+    check(kr["1"]["inputs"]["unet_name"] == fd.KROMOSS_UNET and kr["200"]["inputs"]["lora_name"] == fd.KROMOSS_TURBO
+          and kr["8"]["inputs"]["cfg"] == 1.0 and kr["8"]["inputs"]["steps"] == 8, "Kromoss: its turbo add-on always on, 8 steps, CFG 1")
+    k2 = fd._recipe_workflow(fd.CREATE_RECIPES["krea2"], {**fd.CREATE_RECIPES["krea2"]["defaults"], "prompt": "x"},
+                             1024, 1024, 1)
+    check(k2["2"]["inputs"]["type"] == "krea2" and k2["5"]["class_type"] == "ConditioningZeroOut"
+          and k2["6"]["class_type"] == "EmptyLatentImage", "Krea 2: its reader, zeroed negative, plain latent")
+    e = fd._moss_edit_workflow("make it night", "", ["a.png", "b.png"], 1024, 768, 3)
+    check(e["4"]["class_type"] == "TextEncodeMOSSImageEdit" and e["4"]["inputs"]["images.image_1"] == ["311", 0]
+          and e["200"]["inputs"]["lora_name"] == fd.MOSS_EDIT_LORA and e["8"]["inputs"]["steps"] == 30,
+          "the MOSS editor: photos as references, its edit add-on, 30 steps")
+    for rid in ("kromoss", "krea2"):
+        check("cfg" not in {c["key"] for c in fd._recipe_controls(fd.CREATE_RECIPES[rid])}, f"{rid}: no guidance slider")
+    rf = fd._resolve_family
+    check(rf("MOSS-Image", None) == ("moss", None) and rf("Krea 2", None) == ("krea2", None)
+          and rf("", {"__metadata__": {"ss_base_model_version": "moss_image"}}) == ("moss", None), "add-on families")
+
+
+def case_aio_version():
+    """12-19: Rapid-AIO v23 is the default when it's here; local.json "aio_version" switches back to v19."""
+    import tempfile
+    root = Path(tempfile.mkdtemp())
+    for v in ("v19", "v23"):
+        (root / v).mkdir()
+        (root / v / f"Qwen-Rapid-AIO-NSFW-{v}.safetensors").write_bytes(b"x")
+    saved = (fd._snapshot, fd._tune_text)
+    fd._snapshot = lambda repo: root
+    try:
+        fd._tune_text = lambda k, d: d
+        check(fd._aio() == ("v23", "Qwen-Rapid-AIO-NSFW-v23.safetensors"), "v23 by default")
+        fd._tune_text = lambda k, d: "v19" if k == "aio_version" else d
+        check(fd._aio() == ("v19", "Qwen-Rapid-AIO-NSFW-v19.safetensors"), "v19 when asked")
+        (root / "v19" / "Qwen-Rapid-AIO-NSFW-v19.safetensors").unlink()
+        check(fd._aio()[0] == "v23", "an asked-for version that isn't here falls back to the one that is")
+    finally:
+        fd._snapshot, fd._tune_text = saved
 
 
 def case_chat_change():

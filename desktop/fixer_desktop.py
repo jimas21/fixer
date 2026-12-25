@@ -1271,6 +1271,20 @@ def _shares_card(repo: str | None = None) -> bool:
         return False
 
 
+def _loading_line(pack: Path) -> str:
+    """12-25: what the chat shows while a model loads, with an honest time. It said "about a minute" for every model;
+    Mistral's 59 GB take 133 s from this disk and the chat looked dead for the second minute. A load is the file read
+    from the disk, measured here at about 0.45 GB a second (Qwen4's 36 GB: 64 s)."""
+    try:
+        secs = pack.stat().st_size / 1e9 / max(0.05, float(_tune("model_load_gb_s", 0.45)))
+    except OSError:
+        return "Loading model…"
+    name = _pack_name(pack).replace("-", " ")
+    if secs < 45:
+        return f"Loading {name}…"
+    return f"Loading {name}… about {max(1, round(secs / 60))} min"
+
+
 def _chat_ctx(repo: str | None = None) -> int:
     """The context window the chat engine runs with: the model's own setting."""
     return int(_model_settings(repo)["start"]["context"])
@@ -1524,7 +1538,7 @@ class LlamaBrain:
             with self.lock:
                 self._cancelled(gen)
                 self._stop()
-                status("Loading model… (about a minute)")
+                status(_loading_line(pack))
                 port = _free_port()
                 key = secrets.token_urlsafe(32)
                 # It sizes its share of the card from what is free now and can't grow past it later: picture models

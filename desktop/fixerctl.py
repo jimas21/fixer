@@ -1012,6 +1012,24 @@ def cmd_open_up(args) -> int:
     return 0
 
 
+def _family(rows: list[dict], root=ROOT) -> set[int]:
+    """Every program of this install and everything those started, at any depth. (The chat model's own server is a Python
+    started by the engine: nothing on its command line says Fixer, only who started it.)"""
+    mine = {d["pid"] for d in find_leftovers(root, rows=rows)}
+    while True:
+        more = {d["pid"] for d in rows if d["ppid"] in mine} - mine
+        if not more:
+            return mine
+        mine |= more
+
+
+def _listening(pids: set[int]) -> list[int]:
+    out = _ps("Get-NetTCPConnection -State Listen -ErrorAction Stop | ForEach-Object { \"$($_.OwningProcess) $($_.LocalPort)\" }",
+              timeout=30, strict=True)
+    pairs = [x.split() for x in out.splitlines() if x.strip()]
+    return sorted({int(port) for pid, port in pairs if int(pid) in pids})
+
+
 def _visible(folder: Path) -> int | None:
     """How many names an ordinary listing shows under `folder`, as `dir /s` would. None = it is not there."""
     if not folder.is_dir():
@@ -1052,15 +1070,16 @@ def cmd_private(args) -> int:
     lines = [x for x in log.read_bytes().split(b"\n") if x.strip()] if log.is_file() else []
     say(all(x.startswith(sec.LOG_MARK) for x in lines), "server.log")
     try:
-        import psutil
-        mine = {d["pid"] for d in find_leftovers()}
-        ports = sorted({c.laddr.port for c in psutil.net_connections("tcp") if c.status == "LISTEN" and c.pid in mine})
+        ports = _listening(_family(process_rows() or []))
     except Exception as ex:
         ports = []
         say(False, f"the open ports could not be listed ({type(ex).__name__})")
     for p in ports:
-        tell = [x for x in ("/local/state", "/queue", "/history", "/v1/models", "/api/logs", "/render") if _answers_keyless(p, x)]
-        say(not tell, f"port {p}: " + ("needs a key" if not tell else "answers without a key on " + ", ".join(tell)))
+        tell = [x for x in ("/local/state", "/queue", "/history", "/v1/models", "/api/logs", "/metrics", "/render") if _answers_keyless(p, x)]
+        status = " (its status page, whether a model is loaded, answers without one)" if _answers_keyless(p, "/health") else ""
+        say(not tell, f"port {p}: " + ("needs a key" + status if not tell else "answers without a key on " + ", ".join(tell)))
+    if state(PORT) is not None and PORT not in ports:
+        say(False, f"port {PORT} answers but was not among the ports found, so this check is not complete")
     print("Not covered: Fixer's program code, the names of the chat models in the basalt folder, and anything outside "
           f"{ROOT} (the source folder, Claude's session logs).")
     return 1 if bad else 0

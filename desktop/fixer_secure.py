@@ -32,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -201,7 +202,8 @@ def confined() -> bool:
 # ComfyUI opens, a model) sits in a folder with a random name, inside one that refuses to be listed: whoever knows the name
 # works in it as usual, everything else sees nothing. This stops commands, searches and browsing. It does not stop a program
 # written to get in under the owner's own account: that one can lift the lock or ask Windows to unseal, as Fixer does.
-STYLE = 3                                  # 2: this version reads sealed settings and hidden folders. 3: skills have their own
+STYLE = 4                                  # 2: this version reads sealed settings and hidden folders. 3: skills have their own.
+                                           # 4: an add-on's file has a random name (cover_addons)
 SETTINGS = ("recipes.json", "recipes.example.json", "prompt_toggles.json", "phone_config.json", "local.json",
             "model_settings.json", "scan_memory.json")
 HIDDEN = ("models", ".fixer-private", "skills")   # folders that last (the picture models, the add-ons, my skills); see tuck()
@@ -474,6 +476,10 @@ def open_up(root: str | os.PathLike) -> None:
     left = []
     with file_lock(Path(root) / "hidden.json", timeout=60):
         try:
+            uncover_addons(at(root, ".fixer-private"))
+        except Exception:                                  # noqa: BLE001
+            left.append("the add-ons' names")
+        try:
             _move_skills(at(root, SKILLS), at(root, SKILLS_BEFORE))
         except Exception:                                  # noqa: BLE001
             left.append("my skills")
@@ -494,6 +500,158 @@ def open_up(root: str | os.PathLike) -> None:
         left.append(str(e))
     if left:
         raise RuntimeError("not laid open: " + "; ".join(left))
+
+
+# -- the add-ons' names (the owner, 12-24: never to be seen as plain text)
+# Everything in Fixer and on the phone goes on calling an add-on by its name ("<name>-<sha8>.safetensors"). Only its file is
+# called something random; which is which is in names.json beside them, sealed. That is a file of its own, not part of
+# library.json, because going back to an earlier version puts an older library.json back. The maker's notes inside a file say
+# its name and its training words too: they are blanked, and kept sealed in "<random name>.inside".
+ADDON = ".safetensors"
+_NOTES_KEPT = ("format", "ss_base_model_version", "modelspec.architecture")   # what tells which model an add-on is for
+_HEADER_MAX = 16 * 1024 * 1024
+
+
+def _addon_names(store: Path) -> dict:
+    """{an add-on's name: its file's name}. Raises when the list is there but can't be read, so it is never written over."""
+    p = Path(store) / "names.json"
+    d = load_settings(p) if p.is_file() else {}
+    if not isinstance(d, dict):
+        raise ConfigUnreadable("names.json")
+    return d
+
+
+def addon_file(store: str | os.PathLike, name: str) -> Path:
+    """Where the add-on called `name` really is. One without a random name (yet) is under its own."""
+    store = Path(store)
+    try:
+        there = _addon_names(store).get(name)
+    except Exception:                                      # noqa: BLE001
+        there = None
+    return store / there if there and (store / there).is_file() else store / name
+
+
+def addons(store: str | os.PathLike) -> list[str]:
+    """The names of the add-ons that are here."""
+    store = Path(store)
+    if not store.is_dir():
+        return []
+    try:
+        called = {f: n for n, f in _addon_names(store).items()}
+    except Exception:                                      # noqa: BLE001
+        called = {}
+    return sorted({called.get(f.name, f.name) for f in store.glob("*" + ADDON)})
+
+
+def addon_new(store: str | os.PathLike, name: str) -> Path:
+    """The random file name for the add-on `name`, written down before anything is put there."""
+    names = Path(store) / "names.json"
+    with file_lock(names):
+        d = _addon_names(store)
+        if name not in d:
+            d = {**d, name: os.urandom(16).hex() + ADDON}
+            write_text(names, json.dumps(d))
+    return Path(store) / d[name]
+
+
+def addon_gone(store: str | os.PathLike, name: str) -> None:
+    """Its file was removed: its name and its notes go too."""
+    names = Path(store) / "names.json"
+    with file_lock(names):
+        d = dict(_addon_names(store))
+        there = d.pop(name, None)
+        if there and not (Path(store) / there).exists():
+            (Path(store) / there).with_suffix(".inside").unlink(missing_ok=True)
+            write_text(names, json.dumps(d))
+
+
+def _header(path: Path) -> bytes:
+    with open(path, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        if not 0 < n <= _HEADER_MAX:
+            raise ValueError("not a safetensors file")
+        return f.read(n)
+
+
+def _put_header(path: Path, head: bytes) -> None:
+    with open(path, "r+b") as f:                           # the same length, so nothing after it moves
+        if struct.unpack("<Q", f.read(8))[0] != len(head):
+            raise ValueError("another length")
+        f.write(head)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def blank_notes(path: str | os.PathLike) -> None:
+    """Blanks the maker's notes in an add-on's file in place. What was there is kept sealed first, so a stop half-way loses
+    nothing (the next call starts from the kept copy) and uncover_addons can put it back."""
+    path = Path(path)
+    kept = path.with_suffix(".inside")
+    was = _header(path)
+    try:
+        d = json.loads(was)
+    except ValueError:
+        text = read_text(kept)
+        if text is None:
+            raise
+        was, d = text.encode("utf-8"), json.loads(text)
+    notes = d.get("__metadata__")
+    if not isinstance(notes, dict) or not set(notes) - set(_NOTES_KEPT):
+        return
+    head = json.dumps({**d, "__metadata__": {k: v for k, v in notes.items() if k in _NOTES_KEPT}},
+                      separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(head) > len(was):
+        raise ValueError("it would not fit")
+    write_text(kept, was.decode("utf-8"))
+    _put_header(path, head.ljust(len(was)))
+
+
+def cover_addons(store: str | os.PathLike) -> int:
+    """Gives every add-on's file a random name and blanks its notes, those put in the folder by hand too. Only while nothing
+    has them open (the server's start). Returns how many could not be; they work as they are and are tried again."""
+    store, left = Path(store), 0
+    if not store.is_dir():
+        return 0
+    known = set(_addon_names(store).values())              # unreadable: raises, and nothing is touched
+    for f in sorted(store.glob("*" + ADDON)):
+        try:
+            if f.name not in known:
+                name, k = f.name, 2
+                while addon_file(store, name).exists() and addon_file(store, name) != f:   # another one has this name
+                    name, k = f"{f.stem}-{k}{ADDON}", k + 1
+                to = addon_new(store, name)
+                os.rename(f, to)
+                f = to
+            blank_notes(f)
+        except Exception:                                  # noqa: BLE001
+            left += 1
+    return left
+
+
+def uncover_addons(store: str | os.PathLike) -> None:
+    """For a version before STYLE 4: every add-on under its own name again, its notes back. Raises when one could not be;
+    nothing is lost, and it can be called again."""
+    store = Path(store)
+    names = store / "names.json"
+    if not names.is_file():
+        return
+    left = 0
+    for name, there in _addon_names(store).items():
+        f, kept = store / there, (store / there).with_suffix(".inside")
+        try:
+            if f.is_file():
+                text = read_text(kept)
+                if text is not None:
+                    _put_header(f, text.encode("utf-8"))
+                if (store / name).exists():
+                    raise FileExistsError
+                os.rename(f, store / name)
+            kept.unlink(missing_ok=True)
+        except Exception:                                  # noqa: BLE001
+            left += 1
+    if left:
+        raise RuntimeError(f"{left} add-ons keep their random names")
+    names.unlink()
 
 
 # -- the key for this PC's own pages, and the log

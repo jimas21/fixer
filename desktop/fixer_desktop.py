@@ -5902,7 +5902,7 @@ def _qwen21_lora() -> tuple[str, float] | None:
     name = _tune_text("qwen21_explicit_lora", QWEN21_LORA_FILE)
     strength = max(0.0, min(2.0, _tune("qwen21_explicit_strength", 1.0)))
     snap = _snapshot(_tune_text("qwen21_explicit_repo", QWEN21_LORA_REPO))
-    found = (COMFY_LORAS / name).is_file() or bool(snap is not None and (snap / name).is_file())
+    found = sec.addon_file(COMFY_LORAS, name).is_file() or bool(snap is not None and (snap / name).is_file())
     return (name, strength) if found else None
 
 
@@ -8119,7 +8119,7 @@ def job_comfy_recipes(p: dict, emit, cancel):
                 "toggles": _recipe_toggles(r), "adult": k in adult,          # 11-19: an 18+ model
                 "both": bool(r.get("both_modes")) and k not in adult}         # 12-19: everyday AND listed under 18+
                for k, r in CREATE_RECIPES.items() if _recipe_ready(r)]
-    loras = sorted(f.name for f in COMFY_LORAS.glob("*.safetensors")) if COMFY_LORAS.is_dir() else []
+    loras = sec.addons(COMFY_LORAS)
     threading.Thread(target=_lora_nsfw_backfill, daemon=True, name="lora-nsfw").start()   # 11-19: Make opened
     emit({"t": "info", "recipes": recipes, "loras": loras, "lora_library": _lora_entries()})
 
@@ -8684,7 +8684,7 @@ async def _comfy_run(workflow: dict, emit, cancel, previews: bool = False, frame
     async with aiohttp.ClientSession(headers={"X-Fixer-Key": COMFY.key}) as s, _comfy_forgets(s):
         async with s.ws_connect(f"ws://127.0.0.1:{COMFY_PORT}/ws?clientId={cid}", max_msg_size=0) as ws:
             async with s.post(f"http://127.0.0.1:{COMFY_PORT}/prompt",
-                              json={"prompt": workflow, "client_id": cid}) as r:
+                              json={"prompt": _addons_as_files(workflow), "client_id": cid}) as r:
                 body = await r.json(content_type=None)
                 if r.status != 200 or "prompt_id" not in body:
                     raise UserFacing("The picture engine refused the job: " + str(body.get("error", body))[:200])
@@ -9048,7 +9048,9 @@ def job_forget(p: dict, emit, cancel):
 
 
 # ---------------------------------------------------------------- LoRA library (add-ons)
-# LoRAs live in COMFY_LORAS as "<clean-name>-<sha8>.safetensors"; their details in COMFY_LORAS/library.json. All of
+# An add-on is called "<clean-name>-<sha8>.safetensors" everywhere here and on the phone; its details are in
+# COMFY_LORAS/library.json. 12-24: its file has a random name instead (sec.addon_file finds it), and ComfyUI is only ever
+# told that one (_addons_as_files). All of
 # this runs on the PC; the phone only ever sees results. Nothing about a search (words, links, thumbnails) is written
 # to disk, links are never logged, and the Civitai key is sent only to civitai.com / civitai.red.
 
@@ -9178,9 +9180,9 @@ def _lora_path(fn) -> Path | None:
     if any(c in fn for c in "/\\:\0") or ".." in fn or Path(fn).is_absolute() or Path(fn).name != fn:
         return None
     try:
-        f = COMFY_LORAS / fn
-        if f.resolve().parent != COMFY_LORAS.resolve():
+        if (COMFY_LORAS / fn).resolve().parent != COMFY_LORAS.resolve():
             return None
+        f = sec.addon_file(COMFY_LORAS, fn)
     except (OSError, ValueError):
         return None
     return f
@@ -9232,7 +9234,7 @@ def _macros_defaults() -> dict:
     file/strength (so the Settings role editor shows it filled in), every other built-in role present but unset."""
     roles = {r: {"file": "", "strength": 1.0, "enabled": False} for r in BUILTIN_ROLES}
     qf = _tune_text("qwen21_explicit_lora", QWEN21_LORA_FILE)
-    if qf and (qf in (_lora_lib() or {}) or (COMFY_LORAS / qf).is_file()):   # 11-21: only pre-fill when it's actually installed
+    if qf and (qf in (_lora_lib() or {}) or sec.addon_file(COMFY_LORAS, qf).is_file()):   # 11-21: only pre-fill when it's actually installed
         roles["qwen-explicit-addon"] = {"file": qf,
                                         "strength": max(0.0, min(2.0, _tune("qwen21_explicit_strength", 1.0))),
                                         "enabled": True}
@@ -9318,19 +9320,18 @@ def _lora_entries() -> list[dict]:
     """The library: one row per .safetensors file. A file with no record is listed with family 'unknown'."""
     lib = _lora_lib()
     out = []
-    files = sorted(f.name for f in COMFY_LORAS.glob("*.safetensors")) if COMFY_LORAS.is_dir() else []
-    for fn in files:
+    for fn in sec.addons(COMFY_LORAS):
         e = lib.get(fn)
         if e:
             out.append({"file": fn, "name": e.get("name") or fn, "family": e.get("family") or "unknown",
                         "triggers": e.get("triggers") or [], "strength": e.get("strength", 1.0),
                         "always_on": bool(e.get("always_on")), "pair": e.get("pair"), "role": e.get("role"),
-                        "source": e.get("source", ""), "size": e.get("size") or (COMFY_LORAS / fn).stat().st_size,
+                        "source": e.get("source", ""), "size": e.get("size") or sec.addon_file(COMFY_LORAS, fn).stat().st_size,
                         "explicit": _lora_is_explicit(fn, e)})
         else:
             out.append({"file": fn, "name": re.sub(r"\.safetensors$", "", fn), "family": "unknown", "triggers": [],
                         "strength": 1.0, "always_on": False, "pair": None, "role": None, "source": "",
-                        "size": (COMFY_LORAS / fn).stat().st_size, "explicit": _lora_is_explicit(fn, None)})
+                        "size": sec.addon_file(COMFY_LORAS, fn).stat().st_size, "explicit": _lora_is_explicit(fn, None)})
     return out
 
 
@@ -9522,7 +9523,7 @@ def _resort_qwen_loras() -> None:
             for fn, e in lib.items():
                 if not isinstance(e, dict) or e.get("family") != "qwen-edit" or "family_checked" in e:
                     continue
-                path = COMFY_LORAS / fn
+                path = sec.addon_file(COMFY_LORAS, fn)
                 if not path.is_file():
                     continue
                 if _header_is_qwen21(_read_lora_header(path)):
@@ -10032,6 +10033,7 @@ def job_lora_remove(p: dict, emit, cancel):
                 COMFY.stop()
                 stopped = True
             f.unlink(missing_ok=True)
+        sec.addon_gone(COMFY_LORAS, t)
         freed += size
     with LIB_LOCK:                                   # 31: drop the entries from a fresh read, so a concurrent edit stays
         lib = _lora_lib_for_update()
@@ -10194,6 +10196,29 @@ def job_lora_inspect(p: dict, emit, cancel):
         "strength": plan.get("strength")}})
 
 
+def _addons_covered() -> bool:
+    """May add-ons have random file names? Only when going back to an older version can undo it."""
+    return sec._AVAILABLE and sec.recovery_knows(ROOT, 4)
+
+
+def _addons_away(names: list) -> None:
+    """Takes back add-ons that were just put in place."""
+    for name in names:
+        sec.addon_file(COMFY_LORAS, name).unlink(missing_ok=True)
+        sec.addon_gone(COMFY_LORAS, name)
+
+
+def _addons_as_files(workflow: dict) -> dict:
+    """The workflow with each of my add-ons under its file's name, which is all ComfyUI knows. Others stay as they are."""
+    out = {}
+    for k, n in workflow.items():
+        name = ((n or {}).get("inputs") or {}).get("lora_name")
+        if isinstance(name, str):
+            n = {**n, "inputs": {**n["inputs"], "lora_name": sec.addon_file(COMFY_LORAS, name).name}}
+        out[k] = n
+    return out
+
+
 def job_lora_add(p: dict, emit, cancel):
     """Download and install a LoRA. One at a time (its own lock), off the picture queue, streaming progress."""
     with LORA_LOCK:
@@ -10224,10 +10249,10 @@ def job_lora_add(p: dict, emit, cancel):
                 raise UserFacing("That add-on is too large (over 2 GB).")
             if not str(f["name"]).lower().endswith(".safetensors"):
                 raise UserFacing("Only .safetensors add-ons are allowed.")
-        staged = []                                      # (part file, final name, row, family, sha, size): nothing is
+        staged = []                                      # (part file, the add-on's name, row, family, sha, size): nothing is
         for f in files:                                  # installed until every file of the add-on has arrived
             clean = _clean_lora_name(f["name"])
-            part = COMFY_LORAS / (clean + ".part" if not staged else f"{clean}.{len(staged)}.part")
+            part = COMFY_LORAS / f"{secrets.token_hex(16)}.part"
             try:
                 emit({"t": "status", "v": "Downloading the add-on…"})
                 header, sha, size = _stream_lora(f["url"], part, emit, cancel)
@@ -10241,8 +10266,7 @@ def job_lora_add(p: dict, emit, cancel):
                     part.unlink(missing_ok=True)
                     raise UserFacing(fam_warn or "Pick the model this add-on is for, then add it again.")
                 warn_out = warn_out or fam_warn
-                final = COMFY_LORAS / f"{clean}-{sha[:8]}.safetensors"
-                staged.append((part, final, f, fam, sha, size))
+                staged.append((part, f"{clean}-{sha[:8]}.safetensors", f, fam, sha, size))
             except BaseException:
                 part.unlink(missing_ok=True)
                 for sp in staged:                        # a later file failed: the earlier halves go too
@@ -10250,37 +10274,47 @@ def job_lora_add(p: dict, emit, cancel):
                 raise
         placed = []
         try:
-            for part, final, f, fam, sha, size in staged:
+            for part, name, f, fam, sha, size in staged:
+                final = sec.addon_file(COMFY_LORAS, name)
                 existed = final.exists()
-                part.replace(final)
+                if _addons_covered() and not (existed and final.name == name):   # 12-24: a random file name, nothing
+                    if not existed:                                              # readable inside (one still under its
+                        final = sec.addon_new(COMFY_LORAS, name)                 # own name gets both at the next start)
+                    try:
+                        sec.blank_notes(part)
+                        kept = part.with_suffix(".inside")
+                        if kept.is_file():
+                            kept.replace(final.with_suffix(".inside"))
+                    except Exception as e:               # noqa: BLE001
+                        log.warning("an add-on's notes could not be blanked: %s; tried again at the next start", e.__class__.__name__)
                 if not existed:
-                    placed.append(final)
+                    placed.append(name)
+                part.replace(final)
         except BaseException:
             for sp in staged:
                 sp[0].unlink(missing_ok=True)
-            for fp in placed:
-                fp.unlink(missing_ok=True)
+                sp[0].with_suffix(".inside").unlink(missing_ok=True)
+            _addons_away(placed)
             raise
         new_rows = {}
-        for part, final, f, fam, sha, size in staged:
+        for part, name, f, fam, sha, size in staged:
             role = _wan_role(f["name"]) if fam == "wan22" and is_pair else None
             seed = plan.get("strength")                  # a weight guessed from the Civitai description, if any
-            new_rows[final.name] = {"name": plan["name"], "family": fam, "source": plan["source"],
+            new_rows[name] = {"name": plan["name"], "family": fam, "source": plan["source"],
                                     "source_id": plan.get("source_id", ""), "sha256": sha, "size": size,
                                     "triggers": plan.get("triggers") or [],
                                     "strength": float(seed) if seed else 1.0, "pair": pair_id,
                                     "role": role, "always_on": False}
             if plan["source"] == "civitai":
-                new_rows[final.name]["nsfw"] = bool(plan.get("nsfw"))
-            added.append({"file": final.name, "family": fam})
+                new_rows[name]["nsfw"] = bool(plan.get("nsfw"))
+            added.append({"file": name, "family": fam})
         try:
             with LIB_LOCK:                               # 31: merge into the current library, so an edit or a removal
                 lib = _lora_lib_for_update()             # made while this downloaded is kept
                 lib.update(new_rows)
                 _lora_lib_write(lib)
         except BaseException:                            # the list can't be saved: don't leave files it doesn't know
-            for fp in placed:
-                fp.unlink(missing_ok=True)
+            _addons_away(placed)
             raise
         if not QUEUE.busy():                             # never under a picture or video that is being drawn
             COMFY.stop()                                 # so the next job's ComfyUI sees the new file
@@ -12121,6 +12155,12 @@ def main():
     for old in ("comfy-private", "hand-tmp", "scan-tmp", "basalt-private"):   # where versions before 12-24 kept a job's files
         shutil.rmtree(ROOT / old, ignore_errors=True)
     _seal_configs_at_rest()                            # 11-22: seal keys.json / macros.json / library.json at rest
+    if _addons_covered():                              # 12-24: before ComfyUI starts and opens them
+        try:
+            if n := sec.cover_addons(COMFY_LORAS):
+                log.warning("%d add-ons could not get a random file name; tried again at the next start", n)
+        except Exception as e:                         # noqa: BLE001
+            log.warning("the add-ons' file names could not be hidden: %s", e.__class__.__name__)
     global LAST_BRAIN                                  # here, not at import: the first run writes the slots
     LAST_BRAIN = _chat_model() or MOE_BRAIN
     if not KEYS.exists():

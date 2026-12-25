@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -367,6 +368,60 @@ with mock.patch.object(fd.subprocess, "Popen", lambda *a, **k: child), mock.patc
         check(child.killed and br.proc is None, "an impostor on the port: not used")
 check(len(got) == 1 and not any(br.key in str(x) or "secret" in str(x) for x in got), "and it saw neither the key nor the address")
 srv.shutdown()
+
+# ---- an add-on's name is nowhere to be read (12-24)
+def addon(path: Path, notes: dict | None, body: bytes = b"\1" * 8) -> bytes:
+    head = json.dumps({**({"__metadata__": notes} if notes is not None else {}), "t": {"dtype": "U8", "shape": [8], "data_offsets": [0, 8]}}).encode()
+    path.write_bytes(struct.pack("<Q", len(head)) + head + body)
+    return path.read_bytes()
+
+
+def shows(folder: Path) -> bool:
+    return any(WORD in p.name or WORD.encode() in p.read_bytes() for p in folder.rglob("*"))
+
+
+st = TMP / "addons"
+st.mkdir()
+A, B = f"{WORD}-a1b2c3d4.safetensors", f"{WORD}-b1b2c3d4.safetensors"
+raw_a = addon(st / A, {"ss_output_name": WORD, "ss_tag_frequency": WORD * 50, "ss_base_model_version": "qwen 2.1"})
+raw_b = addon(st / B, None, b"\2" * 8)
+check(sec.addons(st) == [A, B] and sec.addon_file(st, A) == st / A, "before: found under their own names")
+check(shows(st) and sec.cover_addons(st) == 0 and not shows(st), "after: no file name and no content says the name")
+fa = sec.addon_file(st, A)
+check(re.fullmatch(r"[0-9a-f]{32}[.]safetensors", fa.name) and sec.addons(st) == [A, B], "Fixer still calls them by name")
+new = fa.read_bytes()
+n = struct.unpack("<Q", new[:8])[0]
+check(len(new) == len(raw_a) and new[8 + n:] == raw_a[8 + n:] and json.loads(new[8:8 + n])["t"] == json.loads(raw_a[8:8 + n])["t"],
+      "the weights are untouched, at the same place")
+check(json.loads(new[8:8 + n])["__metadata__"] == {"ss_base_model_version": "qwen 2.1"}, "which model it is for can still be told")
+was = tree(st)
+check(sec.cover_addons(st) == 0 and tree(st) == was, "a second start changes nothing")
+addon(st / A, None, b"\3" * 8)                          # another one of the same name, put in by hand
+check(sec.cover_addons(st) == 0 and len(sec.addons(st)) == 3 and sec.addon_file(st, A) == fa and fa.read_bytes() == new,
+      "the same name twice: both are kept, neither is written over")
+third = next(x for x in sec.addons(st) if x not in (A, B))
+sec.addon_file(st, third).unlink()
+sec.addon_gone(st, third)
+check(sec.addons(st) == [A, B], "one that was removed is forgotten")
+fa.write_bytes(new[:8] + b"{ cut off".ljust(n) + new[8 + n:])   # the power went while the notes were being blanked
+check(sec.cover_addons(st) == 0 and fa.read_bytes() == new, "a half-written one is mended from the kept copy")
+sealed = (st / "names.json").read_bytes()
+(st / "names.json").write_bytes(b"damaged")
+was = tree(st)
+try:
+    sec.cover_addons(st)
+    check(False, "a list that can't be read must stop it")
+except Exception:                                        # noqa: BLE001
+    check(tree(st) == was, "a list that can't be read: nothing is touched")
+(st / "names.json").write_bytes(sealed)
+sec._PLAIN.clear()
+sec.uncover_addons(st)
+check({p.name: p.read_bytes() for p in st.glob("*.*") if p.suffix != ".lock"} == {A: raw_a, B: raw_b}, "going back: names and files byte for byte as before")
+sec.cover_addons(st)
+with mock.patch.object(sec, "at", lambda r, rel: st if rel == ".fixer-private" else Path(r) / rel):
+    (TMP / "addons-home").mkdir()
+    sec.open_up(TMP / "addons-home")
+check(sec.addon_file(st, A) == st / A and (st / A).read_bytes() == raw_a, "open_up does it for an older version")
 
 # ---- `fixerctl.py private` looks at every program Fixer started, the chat model's own server too
 import fixerctl as fx  # noqa: E402

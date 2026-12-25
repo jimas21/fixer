@@ -1066,6 +1066,10 @@ def cmd_private(args) -> int:
     names += [p for n in sec.SETTINGS for p in ROOT.glob(n + ".bak*")]
     plain = [p.name for p in names if p.is_file() and not sec.is_sealed(p)]
     say(not plain, "settings, styles, keys and their old copies: " + ("sealed" if not plain else "readable: " + ", ".join(plain)))
+    store = sec.at(ROOT, ".fixer-private")
+    named = [p for p in store.iterdir() if p.suffix in (".safetensors", ".inside", ".part") and not re.fullmatch(r"[0-9a-f]{32}", p.stem)] \
+        if store.is_dir() else []
+    say(not named, "add-on files: " + ("random names" if not named else f"{len(named)} under their own name"))
     log = ROOT / "server.log"
     lines = [x for x in log.read_bytes().split(b"\n") if x.strip()] if log.is_file() else []
     say(all(x.startswith(sec.LOG_MARK) for x in lines), "server.log")

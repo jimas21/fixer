@@ -507,6 +507,37 @@ try:
     check(lib["keep.safetensors"]["strength"] == 0.4, "a strength change made during the download is kept")
     check("other.safetensors" in lib and any(k.startswith("dl-") for k in lib), "the new add-on is merged in, others stay")
 
+    # 12-24: an add-on's name is only in the sealed list; its file, and what ComfyUI is told, say nothing
+    plan3 = {"files": [{"name": "Tell-Tale.safetensors", "url": "https://x/q"}], "source": "link", "name": "Tell Tale", "base": ""}
+    fd._plan_from_descriptor = lambda d: plan3
+
+    def named_stream(url, dest, emit, cancel):
+        check("Tell" not in dest.name, "not even while it downloads")
+        st_file(dest, {"__metadata__": {"ss_output_name": "Tell-Tale"}, "t": {}})
+        return ({"t": {}}, "ef" * 32, 1)
+    fd._stream_lora = named_stream
+    out = []
+    fd.job_lora_add({"link": "x", "family": "krea2"}, out.append, threading.Event())
+    fd.job_lora_add({"link": "x", "family": "krea2"}, out.append, threading.Event())       # the same one again: still one
+    nm = out[-1]["added"][0]["file"]
+    row = [e for e in out[-1]["library"] if e["file"] == nm]
+    check(nm == "Tell-Tale-efefefef.safetensors" and len(row) == 1 and row[0]["name"] == "Tell Tale", "the phone still gets its name")
+    check(not any("Tell" in f.name or b"Tell" in f.read_bytes() for f in fd.COMFY_LORAS.iterdir()), "nothing in the folder says it")
+    used, _ = fd._job_loras([{"name": nm, "strength": 0.7}], "krea2")
+    check(used == [(nm, 0.7)], "a job finds it by name")
+    wf = {"1": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["2", 0], "lora_name": nm, "strength_model": 0.7}},
+          "2": {"class_type": "UNETLoader", "inputs": {}},
+          "3": {"class_type": "LoraLoaderModelOnly", "inputs": {"lora_name": "not-mine.safetensors"}}}
+    sent = fd._addons_as_files(wf)
+    check((fd.COMFY_LORAS / sent["1"]["inputs"]["lora_name"]).is_file() and "Tell" not in json.dumps(sent)
+          and sent["1"]["inputs"]["strength_model"] == 0.7 and wf["1"]["inputs"]["lora_name"] == nm, "ComfyUI gets the file's name")
+    check(sent["3"] == wf["3"] and sent["2"] == wf["2"], "a model's own add-on stays as it is")
+    fd.job_macros_set({"roles": {"realism": {"file": nm, "strength": 0.5, "enabled": True}}, "macros": []}, lambda m: None, threading.Event())
+    check(fd._role_lora("realism") == (nm, 0.5), "a role finds it by name")
+    fd.job_lora_remove({"file": nm}, out.append, threading.Event())
+    check(nm not in fd._lora_lib() and not any(e["file"] == nm for e in fd._lora_entries())
+          and not list(fd.COMFY_LORAS.glob("*.inside")), "removed: file, notes and name are gone")
+
     # 31: concurrent edits from several threads are all applied
     lib_with({f"t{i}.safetensors": {"family": "sdxl"} for i in range(8)})
     ths = [threading.Thread(target=fd.job_lora_set, args=({"file": f"t{i}.safetensors", "strength": 0.1 * (i + 1)},

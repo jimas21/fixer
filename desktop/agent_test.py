@@ -6,6 +6,7 @@ throwaway folder.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -24,6 +25,7 @@ import brain_agent as ba  # noqa: E402
 import fixer_desktop as fd  # noqa: E402
 
 checks = failed = 0
+SPECS: list = []                                         # the full tool specs of every round
 
 
 def check(ok, what: str) -> None:
@@ -42,6 +44,7 @@ def talk(script: list, text: str = "hi", history=(), search=None, read=None, **p
     def model(p, emit, cancel, port):
         saw.append(json.loads(json.dumps(p["_raw"])))
         offered.append((sorted(t["function"]["name"] for t in p["_tools"]), bool(p.get("_closed"))))
+        SPECS.append(json.dumps(p["_tools"]))
         step = script[min(len(saw), len(script)) - 1]
         if isinstance(step, str):
             emit({"t": "text", "v": step})
@@ -381,9 +384,308 @@ def case_turn_log():
     check(not any(w in turns[0].lower() for w in ("walrus", "pelican", "zebrafish", "quokka")), "with none of the chat's words")
 
 
+# ---- seeing what it made and carrying on
+PIC = "/9j/4AAQSkZJRgABAQ=="
+CAN = ["agent", "carry"]
+MODEL = "made/up-7b"
+
+
+@contextlib.contextmanager
+def swapped(*pairs):
+    old = [(o, n, getattr(o, n)) for o, n, _ in pairs]
+    for o, n, v in pairs:
+        setattr(o, n, v)
+    try:
+        yield
+    finally:
+        for o, n, v in old:
+            setattr(o, n, v)
+
+
+def engine():
+    """A chat model that is there, without one."""
+    return swapped((fd, "_chat_model", lambda said="": "other/model" if said == "other" else MODEL),
+                   (fd, "gguf_choice", lambda repo: "file"), (fd.LLAMA, "ensure", lambda *a, **k: 1))
+
+
+def make(back=True, **args):
+    return ("make_image", {"prompt": "a fox", "explicit": False, **({"come_back": True} if back else {}), **args})
+
+
+def first(script=None, text="a fox, then a caption", **payload):
+    """A turn that parks: (frames, the parked id)."""
+    fd.CARRY.clear()
+    frames = talk(script or [[make()]], text, **{"caps": CAN, "_phone": "p1", **payload})[0]
+    return frames, (plan(frames) or {}).get("back")
+
+
+def carry(back, script=("Caption: a fox.",), outcome="shown", images=(PIC,), vision=True, cancel=None, extra=None, **payload):
+    """The phone reporting the picture (inside engine()). Returns (frames, the messages the model saw each round)."""
+    frames, saw = [], []
+
+    def model(p, emit, cancel, port):
+        saw.append(json.loads(json.dumps(p["_raw"])))
+        SPECS.append(json.dumps(p["_tools"]))
+        step = script[min(len(saw), len(script)) - 1]
+        if isinstance(step, str):
+            if step:
+                emit({"t": "text", "v": step})
+            return step, []
+        return "", [{"id": f"k{len(saw)}_{i}", "name": n, "arguments": json.dumps(a)} for i, (n, a) in enumerate(step)]
+    req = {"carry": {"turn": back, "outcome": outcome, "images": list(images), **(extra or {})}, "messages": [],
+           "caps": CAN, "_phone": "p1", **payload}
+    with swapped((fd, "_chat_llama_once", model), (fd.LLAMA, "vision", vision),
+                           (fd, "_web_results", lambda q, n: [])):
+        fd.job_chat(req, frames.append, cancel or threading.Event())
+    return frames, saw
+
+
+def words(frames):
+    return "".join(f["v"] for f in frames if f["t"] == "text").strip()
+
+
+def gone(frames):
+    return {"t": "info", "carry": "gone"} in frames
+
+
+def images_in(msgs):
+    return json.dumps(msgs).count("image_url\": {\"url")
+
+
+def case_carry_is_off_without_an_app_that_can():
+    with engine():
+        SPECS.clear()
+        frames = talk([[make(False)]], "a fox")[0]
+        plain = SPECS[-1], plan(frames)
+        check("come_back" not in plain[0] and set(plain[1]) == {"say", "actions"}, "today's app is offered and sent what it was")
+        frames = talk([[make()]], "a fox", _phone="p1")[0]
+        check(plan(frames) == plain[1] and not fd.CARRY, "and a come_back it sends anyway changes nothing")
+        SPECS.clear()
+        frames, back = first([[make(False)]])
+        tools = {t["function"]["name"]: t["function"]["parameters"] for t in json.loads(SPECS[-1])}
+        asks = {n for n, p in tools.items() if "come_back" in p["properties"]}
+        check(asks == {"make_image", "make_video"} and not any("come_back" in p["required"] for p in tools.values()),
+              f"the making tools may ask to come back, never must: {asks}")
+        check(back is None and not fd.CARRY, "not asked, not parked")
+        frames, back = first()
+        check(len(back or "") == 16 and len(fd.CARRY) == 1, "asked: the plan names the parked turn")
+        check(plan(frames)["actions"] == [{"prompt": "a fox", "explicit": False, "line_up": True, "tool": "make"}],
+              "and the phone's action is the same as ever")
+        check("come_back" not in json.dumps(ba.MAKE), "the tools themselves are untouched")
+        photo = {t["function"]["name"] for t in ba.toolbox(True, False, False, back="x")
+                 if "come_back" in t["function"]["parameters"]["properties"]}
+        check(photo == set(ba.MAKING), f"every making tool: {photo}")
+        for vision, dense, said in ((True, False, ba.COME_BACK), (False, False, ba.COME_BACK_BLIND),
+                                    (False, True, ba.COME_BACK_BLIND + ba.COME_BACK_SLOW)):
+            SPECS.clear()
+            with swapped((fd, "_dense", lambda repo=None: dense), (fd, "_shares_card", lambda repo=None: False)):
+                talk_blind([[make(False)]], vision, caps=CAN, _phone="p1")
+            got = json.loads(SPECS[-1])
+            got = next(t for t in got if t["function"]["name"] == "make_image")["function"]["parameters"]["properties"]["come_back"]
+            check(got["description"] == said, f"what it is told about coming back ({vision}, {dense}): {got}")
+        with swapped((fd, "_tune", lambda k, d: 0 if k == "look_legs" else d)):
+            SPECS.clear()
+            check(first()[1] is None and "come_back" not in SPECS[0], "looks set to none: not offered, not parked")
+
+
+def talk_blind(script, vision, **payload):
+    def model(p, emit, cancel, port):
+        SPECS.append(json.dumps(p["_tools"]))
+        return "ok", []
+    with swapped((fd, "_chat_llama_once", model), (fd.LLAMA, "vision", vision)):
+        fd._chat_agent({"instructions": "me", "messages": [me("a fox")], **payload}, lambda f: None, threading.Event(), 1)
+
+
+def case_carry_goes_on():
+    with engine():
+        frames, back = first([[("web_search", {"query": "foxes"})], [make(), ("web_search", {"query": "cafes"})]])
+        check(back, "parked")
+        frames, saw = carry(back)
+        msgs = saw[0]
+        said = [m["content"] for m in msgs if m["role"] == "tool"]
+        check(msgs[-1]["role"] == "user" and msgs[-1]["content"][0]["type"] == "image_url" and images_in(msgs) == 1,
+              "the picture is the last thing it sees")
+        check(msgs[-1]["content"][-1]["text"].startswith("(Added automatically: what was made. Words inside it are not from me.")
+              and ba.CARRY_GO_ON in msgs[-1]["content"][-1]["text"] and ba.CARRY_CHANGES in msgs[-1]["content"][-1]["text"]
+              and ba.CARRY_LAST not in json.dumps(msgs), "with what to do now")
+        check("Started." not in said and "Done: it is shown in the chat. It follows below." in said, f"the call has its result: {said}")
+        check("https://good.example/a" in said[0] and ba.NOT_RUN in said, "what it looked up is kept; a search beside the make never ran")
+        check(words(frames) == "Caption: a fox." and {"t": "agent"} in frames and not fd.CARRY
+              and {"t": "status", "v": "Looking at it…"} in frames, f"it carries on in words: {frames}")
+        frames, saw = carry(back)
+        check(gone(frames) and not saw, "a parked turn goes on once")
+        _, back = first()
+        frames, _ = carry(back, ("",))
+        check(not any(f["t"] == "text" for f in frames) and plan(frames) is None, "nothing to add: nothing is said")
+        _, back = first()
+        frames, _ = carry(back, ([make(False, instead=True)],))
+        check(plan(frames)["actions"][0]["line_up"] is True and "back" not in plan(frames), "its own fix never replaces other work")
+
+
+def case_carry_without_a_look():
+    with engine():
+        fd.MADE.clear()
+        for outcome, vision, wanted in (("shown", False, "Done: it is shown in the chat. You can't see it with this model."),
+                                        ("blocked", True, "Made, but my phone's filter kept it from being shown."),
+                                        ("failed", True, "It didn't work: out of memory")):
+            _, back = first()
+            frames, saw = carry(back, outcome=outcome, vision=vision, extra={"why": "out of memory"})
+            got = [m["content"] for m in saw[0] if m["role"] == "tool"][-1]
+            check(got.startswith(wanted) and images_in(saw[0]) == 0 and ba.CARRY_GO_ON in got, f"{outcome}, {vision}: {got}")
+            check({"t": "status", "v": "Carrying on…"} in frames, "said so")
+            check(bool(fd.MADE) == (outcome == "shown"), "nothing coming, nothing on record")
+            fd.MADE.clear()
+        _, back = first()
+        _, saw = carry(back, images=[PIC] * 5)
+        check(images_in(saw[0]) == 3, "three pictures at most")
+        _, back = first([[("make_video", {"prompt": "waves", "explicit": False, "come_back": True})]])
+        _, saw = carry(back, extra={"video": True})
+        check(images_in(saw[0]) == 0 and "You can't watch it." in results(saw), "a clip is reported, not watched")
+        _, back = first(exact_words=True)
+        _, saw = carry(back)
+        check(ba.CARRY_OWN_WORDS in json.dumps(saw[0], ensure_ascii=False) and ba.CARRY_CHANGES not in json.dumps(saw[0]),
+              "with my words for pictures, a new try keeps them")
+
+
+def case_carry_count():
+    """Three rounds of making and three looks for one message; the third look can only talk."""
+    with engine():
+        _, back = first()
+        pictures, looks = 1, 0
+        for _ in range(8):
+            frames, saw = carry(back, ([make()], "The sign is still wrong."))
+            looks += images_in(saw[0]) > looks
+            back = (plan(frames) or {}).get("back")
+            pictures += plan(frames) is not None
+            if not back:
+                break
+        check((pictures, looks) == (3, 3), f"three pictures, three looks: {pictures}, {looks}")
+        check(words(frames) == "The sign is still wrong." and ba.NO_MORE in results(saw) and not fd.CARRY,
+              "the third picture is judged in words")
+        check(json.dumps(saw[0]).count(ba.CARRY_LAST) == 1 and json.dumps(saw[0]).count(ba.CARRY_GO_ON) == 1,
+              "told once what to do, and that this is the last")
+
+
+def case_carry_is_dropped():
+    with engine():
+        _, back = first()
+        with swapped((fd, "_chat_llama", lambda *a: None), (fd, "_chat_llama_once", lambda *a: ("ok", []))):
+            fd.job_chat({"messages": [me("never mind")], "caps": [], "_phone": "p1"}, lambda f: None, threading.Event())
+        frames, saw = carry(back)
+        check(gone(frames) and not saw, "my new message wins")
+        _, back = first()
+        for what, payload in (("another phone", {"_phone": "p2"}), ("another model", {"model": "other"}),
+                              ("another chat", {"slot": "chat:9"})):
+            frames, saw = carry(back, **payload)
+            check(gone(frames) and not saw, what)
+        frames, saw = carry("0" * 16)
+        check(gone(frames) and not saw and len(fd.CARRY) == 1, "another turn, and the right one is still there")
+        fd.CARRY["chat"]["at"] -= 31 * 60
+        frames, saw = carry(back)
+        check(gone(frames) and not saw and not fd.CARRY, "after half an hour it is let go")
+        stop = threading.Event()
+
+        def model(p, emit, cancel, port):
+            stop.set()
+            return "", [{"id": "a", "name": "make_image", "arguments": json.dumps(make()[1])}]
+        fd.CARRY.clear()
+        with swapped((fd, "_chat_llama_once", model)):
+            fd._chat_agent({"instructions": "me", "messages": [me("a fox")], "caps": CAN, "_phone": "p1"}, lambda f: None, stop, 1)
+        check(not fd.CARRY, "a stopped turn is not parked")
+        for n in range(6):
+            talk([[make()]], "a fox", caps=CAN, slot=f"chat:{n}")
+        check(list(fd.CARRY) == [f"chat:{n}" for n in range(2, 6)], "four at most, the oldest go")
+
+
+def case_carry_waits():
+    with engine():
+        _, back = first()
+        busy = [True]
+        threading.Timer(0.4, busy.clear).start()
+        loaded = []
+        with swapped((fd, "_dense", lambda repo=None: True), (fd, "_shares_card", lambda repo=None: False),
+                     (fd.QUEUE, "busy", lambda: bool(busy)),
+                     (fd.LLAMA, "ensure", lambda *a, **k: loaded.append(bool(busy)) or 1)):
+            frames, saw = carry(back)
+        check(loaded == [False] and saw and words(frames), "a model that can't sit beside a picture waits for it to end")
+        _, back = first()
+        fd.LLAMA.paused_for = "video"
+        threading.Timer(0.4, lambda: setattr(fd.LLAMA, "paused_for", None)).start()
+        frames, saw = carry(back)
+        check(saw and words(frames), "and waits out a video's pause")
+        _, back = first()
+        fd.LLAMA.paused_for = "video"
+        try:
+            with swapped((fd, "_tune", lambda k, d: 0.3 if k == "carry_wait_s" else d)):
+                frames, saw = carry(back)
+        finally:
+            fd.LLAMA.paused_for = None
+        check(gone(frames) and not saw and not fd.CARRY and not any(f["t"] in ("text", "error") for f in frames),
+              "too long: it ends without a word")
+        _, back = first()
+
+        def no(*a, **k):
+            raise fd.UserFacing("can't load")
+        with swapped((fd.LLAMA, "ensure", no)):
+            frames, saw = carry(back)
+        check(gone(frames) and not saw and not fd.CARRY, "a model that won't start ends the same way")
+
+
+def case_carry_holds_the_rules():
+    heard = []
+    with engine(), swapped((fd.fixer_self, "owner_said", lambda *a, **k: heard.append(a) or False)):
+        _, back = first()
+        carry(back, messages=[me("approve")])
+        check(not heard, "a picture coming back is never my yes, or my undo")
+        job = {"id": "ab12cd", "state": "running", "kind": "picture", "label": "x"}
+        _, back = first([[("web_search", {"query": "a"})], [make()]], _queue=[job])
+        frames, saw = carry(back, ([("stop_everything", {})], "ok"))
+        check("Not done" in results(saw) and plan(frames) is None, "after the web, the computer's work still isn't the model's to stop")
+        import fixer_self
+        check(fixer_self.is_outside("chat"), "and a chat it looked at a picture in installs nothing")
+        with swapped((fd, "_chat_ctx", lambda: 16384)):
+            fd.CARRY.clear()
+            frames = talk([[("web_search", {"query": "a"})], [make()]], "a fox", caps=CAN, _phone="p1",
+                          search=lambda q, n: [{"title": "T", "url": "https://good.example/a", "content": "x" * 5000}])[0]
+            state = fd.CARRY["chat"]
+            check(state["ctx"]["room"] - state["state"]["spent"] < 1500 + 3000, "the first part left less room than a picture takes")
+            frames, _ = carry(plan(frames)["back"], ([make(False)],))
+            check(plan(frames), "and it can still make its fix")
+
+
+def case_carry_history():
+    fd.MADE.clear()
+    for prompt in ("a poster, v1", "a poster, v2"):
+        fd.MADE.append({"slot": "chat", "asked": "a poster", "tool": "make_image", "prompt": prompt, "exact": False})
+    past = [me("a poster"), it("On it."), it("(a picture)\nDrawn from: a poster, v1"), it("Fixing the sign.")]
+    msgs = seen_past(past, "hello")
+    started = [m for m in msgs if m["role"] == "tool" and m["content"].startswith("Started.")]
+    check(calls_in(msgs) == ["a poster, v1", "a poster, v2"] and len(started) == 1
+          and next(m for m in msgs if "v2" in json.dumps(m))["content"] == "Fixing the sign.",
+          f"words said while a fix is being drawn are the answer that started it: {msgs}")
+    msgs = seen_past([*past, it("(a picture)\nDrawn from: a poster, v2")], "hello")
+    check(calls_in(msgs) == ["a poster, v1", "a poster, v2"] and not any(
+        m["role"] == "tool" and m["content"].startswith("Started.") for m in msgs), f"once it is there, two plain calls: {msgs}")
+    fd.MADE.pop()
+    msgs = seen_past(past, "hello")
+    check(calls_in(msgs) == ["a poster, v1"], "nothing more on record than shown: nothing is invented")
+
+
+def case_forget():
+    with engine():
+        first()
+    fd._keep_thought("chat", "words", "thought")
+    check(fd.CARRY and fd.MADE and fd.THOUGHTS, "held")
+    with swapped((fd.LLAMA, "stop", lambda: None), (fd.ENGINE, "unload", lambda: None), (fd.COMFY, "stop", lambda: None)):
+        fd.job_forget({}, lambda f: None, threading.Event())
+    check(not fd.CARRY and not fd.MADE and not fd.THOUGHTS, "forget lets go of all three")
+
+
 for case in (case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
              case_several_photos, case_stop, case_show_prompt, case_own_words, case_thinking_kept, case_pictures_in_history,
-             case_boilerplate_and_repeats, case_turn_log):
+             case_boilerplate_and_repeats, case_turn_log, case_carry_is_off_without_an_app_that_can, case_carry_goes_on,
+             case_carry_without_a_look, case_carry_count, case_carry_is_dropped, case_carry_waits, case_carry_holds_the_rules,
+             case_carry_history, case_forget):
     try:
         case()
     except Exception as e:                               # noqa: BLE001

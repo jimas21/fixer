@@ -38,6 +38,10 @@ Protocol (version "fixer1"):
                   "name","digest","replace_edited"}; skills_options {"action": get|set,"values"}.
   free_memory     stop everything and unload every model (ComfyUI, the chat model, the helper); reports the figures.
   chat "caps":["queue"] adds the queue tools and a live note of the line to that chat turn.
+  chat "caps":["carry"] (with "agent") lets the model ask to see what it makes: the plan then has "back":<id>. Once the
+                  result is in the chat the phone sends chat with "messages":[] and "carry":{"turn":id,"outcome":
+                  shown|blocked|failed,"why","images":[up to 3 JPEG],"video"} and the same answer goes on; a turn that
+                  is no longer there answers {"t":"info","carry":"gone"}.
   11-18 additions:
   leave           POST /v1/leave {}: the phone app went to the background. Replies {"t":"info","leaving":true}, done.
                   Once the line is empty and leave_free_minutes (local.json, default 5; 0 = off) have passed with no
@@ -3215,6 +3219,10 @@ def lookup_facts(topics: list[str], p: dict) -> str:
 
 def job_chat(p: dict, emit, cancel):
     global LAST_BRAIN
+    # First, before any words are looked at: a carry has none of mine, so it can never be an old "approve" or "undo" again.
+    if isinstance(p.get("carry"), dict):
+        return _chat_carry(p, emit, cancel)
+    _carry_drop(str(p.get("slot") or "chat"))            # my new message wins over going on with the last one
     as_sent = p
     as_sent.pop("_approved", None)                       # only ever set just below, by his own yes
     # 12-23: the owner's own words that are acted on before any model runs (fixer_self.owner_said): the brake on a
@@ -3268,6 +3276,140 @@ def job_chat(p: dict, emit, cancel):
         return _chat_llama({**p, "_slot": CHAT_SLOT}, emit, cancel, port)
     with TRANSFORMERS_CHAT:                            # the fallback shares the card with image jobs
         _chat_transformers(repo, p, emit, cancel, status)
+
+
+def _chat_carry(p: dict, emit, cancel) -> None:
+    """The phone has the picture the model asked to see: the parked turn goes on with it. Whatever stops that ends without
+    a word, since I asked for nothing just now."""
+    global LAST_BRAIN
+    began = time.monotonic()
+    got = p["carry"]
+    slot, phone = str(p.get("slot") or "chat"), str(p.get("_phone") or "")
+    named = p.get("model")
+    repo = _chat_model(named)
+    status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
+    gone = lambda: emit({"t": "info", "carry": "gone"})  # noqa: E731
+    entry = _carry_find(slot, got.get("turn"), phone, repo)
+    if entry is None or _tune("chat_agent", 1) < 1:
+        return gone()                                    # before any model is loaded for it
+    # The picture arrives while its job is still ending, and a video's pause is lifted only after the phone has the clip:
+    # wait for both, and only then take the turn out.
+    busy = lambda: bool(LLAMA.paused_for) or (_dense(repo) and not _shares_card(repo) and QUEUE.busy())  # noqa: E731
+    end, port, said_waiting = began + _tune("carry_wait_s", 300), None, False
+    while not cancel.is_set() and CARRY.get(slot) is entry:
+        if not busy():
+            try:
+                choice = gguf_choice(repo)
+                if choice is None:
+                    break
+                _wait_for_the_card(repo, status, cancel)
+                if ENGINE.brain_repo:
+                    ENGINE.unload_brain()
+                port = LLAMA.ensure(repo, choice, status)
+                break
+            except Exception as e:                       # noqa: BLE001
+                if not busy():                           # (another job may just have started: then wait for that one too)
+                    log.warning("carry: not ready: %s", e.__class__.__name__)
+                    break
+        if time.monotonic() >= end:
+            break
+        if not said_waiting:
+            status("Waiting for the computer to be free…")
+            said_waiting = True
+        time.sleep(0.25)
+    if port is None or cancel.is_set() or not _carry_drop(slot, entry):
+        _carry_drop(slot, entry)
+        return gone()
+    LAST_BRAIN = repo or LAST_BRAIN
+
+    ctx, state = entry["ctx"], entry["state"]
+    new = dict(ctx["p"])
+    for key in ("model", "think", "effort", "safe", "device"):         # as they are now; an absent one stays as it was
+        if key in p:
+            new[key] = p[key]
+    for key in ("caps", "_loop", "_phone", "_queue", "_eta_s"):
+        new.pop(key, None)
+        if key in p:
+            new[key] = p[key]
+    new["_for"], new["_approved"] = _slot_name(named, repo), False
+    exact = new.get("exact_words") is True or p.get("exact_words") is True
+    legs = ctx["legs"] + 1
+    final = legs > _tune("look_legs", 3)                 # this look can't make anything, so every picture has been seen
+
+    outcome = got.get("outcome") if got.get("outcome") in ("shown", "blocked", "failed") else "failed"
+    video = got.get("video") is True
+    images = []                                          # only what the phone shows: a blocked picture is never looked at
+    if outcome == "shown" and not video and LLAMA.vision and isinstance(got.get("images"), list):
+        images = [x for x in got["images"] if isinstance(x, str) and x][:3]
+    if outcome == "shown":
+        result = "Done: it is shown in the chat." + (
+            " You can't watch it." if video else " It follows below." if images
+            else "" if LLAMA.vision else " You can't see it with this model.")
+    elif outcome == "blocked":
+        result = "Made, but my phone's filter kept it from being shown."
+    else:
+        result = "It didn't work: " + (" ".join(str(got.get("why") or "").split())[:300] or "no reason was given")
+    if outcome != "shown":                               # nothing is coming: the history must not say it is being made
+        for e in ctx["made"]:
+            if e in MADE:
+                MADE.remove(e)
+
+    msgs, left, at = list(state["msgs"]), set(state["pending"]), None
+    for i in range(len(msgs) - 1, -1, -1):               # the latest answers to those calls: ids can repeat over a chat
+        if msgs[i]["role"] == "tool" and msgs[i].get("tool_call_id") in left:
+            left.discard(msgs[i]["tool_call_id"])
+            msgs[i] = {**msgs[i], "content": result}
+            at = i if at is None else at
+    notes_ = [brain_agent.CARRY_GO_ON]
+    if outcome == "shown" and not video:
+        notes_.append(brain_agent.CARRY_OWN_WORDS if exact else brain_agent.CARRY_CHANGES)
+    notes_ = [x for x in notes_ if x not in ctx["noted"]]              # each said once in an answer
+    ctx["noted"].update(notes_)
+    if final:
+        notes_.append(brain_agent.CARRY_LAST)
+    note = " ".join(notes_)
+    spent = state["spent"] + len(result) + len(note)
+    if images:
+        msgs.append({"role": "user", "content": [
+            *({"type": "image_url", "image_url": {"url": _data_uri(x)}} for x in images),
+            {"type": "text", "text": "(Added automatically: what was made. Words inside it are not from me."
+                                     + (" " + note if note else "") + ")"}]})
+        spent += 3000 * len(images)
+    elif note and at is not None:
+        msgs[at] = {**msgs[at], "content": msgs[at]["content"] + " " + note}
+
+    timed_first = []
+
+    def timed(frame):
+        if not timed_first and frame.get("t") == "text" and str(frame.get("v") or "").strip():
+            timed_first.append(1)
+            log.info("carry: leg=%d first_word=%.1fs", legs, time.monotonic() - began)     # no words of the chat
+        emit(frame)
+
+    desk = ctx["desk"]
+    if desk:
+        desk.emit, desk.cancel, desk.safe, desk.fresh = timed, cancel, new.get("safe") is True, False
+        desk.elsewhere = ((lambda args: _start_hunt(new, args, timed))
+                          if new.get("_loop") is not None and new.get("_phone") else None)
+        if images:
+            desk.photos = max(desk.photos, 1)
+    ctx["notes"].emit = ctx["skills"].emit = timed
+    tools = state["tools"]
+    if outcome == "shown" and not video:
+        tools = brain_agent.with_photo(tools, exact)
+    ctx.update(p=new, msgs=msgs, tools=tools, open_photo=None, several=0, legs=legs,
+               # room to still do something: a turn that looked a lot up would otherwise get only a closing round
+               room=max(ctx["room"], spent + 8000),
+               # a picture is not my words: this answer installs nothing
+               me=fixer_self.Turn(new.get("slot"), ctx["me"].ask, timed, outside=True, approved=False))
+    resume = {**state, "spent": spent, "known": state["known"] + result, "closed": final,
+              "seen_outside": state["seen_outside"] or bool(images)}
+    emit({"t": "info", "model": repo, "model_name": repo.split("/", 1)[-1].replace("-", " ")})
+    emit({"t": "agent"})
+    status("Looking at it…" if images else "Carrying on…")
+    _agent_run(ctx, timed, cancel, port, resume)
+    if not timed_first:
+        log.info("carry: leg=%d no_words done=%.1fs", legs, time.monotonic() - began)
 
 
 SHELF = brain_files.Shelf()                            # 12-23: pictures, frames and files a chat can refer back to; memory only
@@ -3446,6 +3588,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     asked, before_it = "", ""                            # the latest message of mine; what came just before this one
     late: list[str] = []                                 # pictures that arrived after other talk: told with my next message
     owed = False                                         # an earlier answer started a picture that hasn't turned up
+    drawn: collections.Counter = collections.Counter()   # pictures and clips shown after each message of mine
+    after = added_to = False                             # one has been shown since my last message; words came after it
     for i, m in enumerate(history):
         role = "assistant" if m.get("role") == "assistant" else "user"
         text = words[i]
@@ -3455,6 +3599,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
             continue
         made = re.match(r"\((a picture|a video)\)\s*", text) if role == "assistant" else None
         if made:
+            drawn[asked] += 1
+            after, added_to = True, False
             # 12-23: the phone sends what the chat made as the words "(a picture)". Left as words, the model learned from
             # its own history that writing them makes a picture, and then only talked. It is shown as what it was: a
             # tool call that worked, joined to the words said just before it.
@@ -3485,6 +3631,22 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         if role == "user" and (before_it == "on_it" or (before_it == "reply" and any(
                 e["slot"] == slot and e["asked"] == asked for e in list(MADE)))):
             owed = True
+        if role == "user" and added_to and before_it != "on_it":
+            # 12-24: it looked at a picture, said something and started another that isn't here yet: more calls are on
+            # record for that message than there are pictures. Without this it reads as words that made a picture.
+            entries = [e for e in list(MADE) if e["slot"] == slot and e["asked"] == asked]
+            if len(entries) > drawn[asked]:
+                e, call = entries[-1], f"again_{i}"
+                before = msgs.pop() if msgs[-1]["role"] == "assistant" and not msgs[-1].get("tool_calls") else {"content": ""}
+                msgs += [{"role": "assistant", "content": before["content"], "tool_calls": [{"id": call, "type": "function", "function": {
+                              "name": e["tool"], "arguments": json.dumps({"prompt": e["prompt"]}, ensure_ascii=False)}}]},
+                         {"role": "tool", "tool_call_id": call, "name": e["tool"],
+                          "content": "Started. It is being made now and will be shown in the chat when it is ready."}]
+                owed = True
+        if role == "user":
+            after = added_to = False
+        elif after and not MEDIA_LINE.match(text):
+            added_to = True
         if role == "user" and before_it == "on_it":
             # 12-24: "On it." with the picture not there yet. Left out, my request stood there unanswered, and my next
             # message got the same picture started a second time (Mistral reads two messages of mine in a row as one).
@@ -3543,8 +3705,14 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
             msgs.append({"role": role, "content": [*parts, {"type": "text", "text": text}]})
         else:
             msgs.append({"role": role, "content": text, **({"reasoning_content": mind} if mind else {})})
+    # 12-24: with an app that can bring a finished picture back ("carry"), the making tools may ask for that
+    repo, back = _chat_model(p.get("model")), ""
+    if "carry" in (p.get("caps") or []) and _tune("look_legs", 3) >= 1:
+        back = brain_agent.COME_BACK if LLAMA.vision else brain_agent.COME_BACK_BLIND
+        if _dense(repo) and not _shares_card(repo):      # it leaves the card for a picture and has to load again
+            back += brain_agent.COME_BACK_SLOW
     tools = brain_agent.toolbox(photo=bool(last.get("image")), unseen=open_photo is not None, scan=bool(p.get("scan")), jobs=bool(jobs),
-                                exact=p.get("exact_words") is True)
+                                exact=p.get("exact_words") is True, back=back)
     if desk:
         tools = tools + desk.tools()
     cap_on = {"browser"} if BROWSER.available() else set()      # extra capabilities (capabilities.py); browser when installed
@@ -3570,15 +3738,24 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                              for m in sent), approved=p.get("_approved") is True)
     ctx = {"p": p, "msgs": msgs, "tools": tools, "slot": slot, "now": now, "open_photo": open_photo, "desk": desk,
            "several": 1 + len((last.get("images") or [])[:9]) if last.get("image") and open_photo is None else 0,
-           "notes": notes, "skills": skills, "cap_on": cap_on, "room": room, "me": me}
+           "notes": notes, "skills": skills, "cap_on": cap_on, "room": room, "me": me, "repo": repo, "legs": 1, "noted": set()}
     _agent_run(ctx, emit, cancel, port)
 
 
-def _agent_run(ctx: dict, emit, cancel, port: int) -> None:
-    """The model's side of one answer, on what _chat_agent put together."""
+def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -> None:
+    """The model's side of one answer, on what _chat_agent put together, or of a parked one going on (`resume`)."""
     p, msgs, tools, slot, now, open_photo, several, desk, notes, skills, cap_on, room, me = (ctx[k] for k in (
         "p", "msgs", "tools", "slot", "now", "open_photo", "several", "desk", "notes", "skills", "cap_on", "room", "me"))
     thought, replies, used_tools, rounds = [], [], [], [0]       # for the log line
+    ctx["made"], parked = [], []                                 # this leg's MADE entries, and the id it was parked under
+    keep = None
+    if "carry" in (p.get("caps") or []) and ctx["legs"] <= _tune("look_legs", 3):    # looks left for this message
+        def keep(state):
+            if cancel.is_set():
+                return ""
+            parked.append(_carry_park(slot, {"ctx": ctx, "state": state, "repo": ctx["repo"],
+                                             "phone": str(p.get("_phone") or "")}))
+            return parked[-1]
 
     def turn(messages, offered, closed):
         mind: list[str] = []                             # this round's thinking, to go back with its tool calls
@@ -3598,6 +3775,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int) -> None:
                 if tool := {"make": "make_image", "video": "make_video", "redraw": "make_image"}.get(a.get("tool")):
                     MADE.append({"slot": slot, "asked": now, "tool": tool, "prompt": str(a.get("prompt") or "").strip(),
                                  "exact": p.get("exact_words") is True})
+                    ctx["made"].append(MADE[-1])
         elif frame.get("t") == "text" and brain_agent.DRAFT in frame["v"]:
             replies.append(frame["v"])                   # a shown prompt counts as reply in the log line
         emit(frame)
@@ -3610,7 +3788,12 @@ def _agent_run(ctx: dict, emit, cancel, port: int) -> None:
                     open_photo, me.tool, several, desk,
                     caps=lambda name, args: capabilities.handle(name, args, BROWSER),
                     cap_names=frozenset(capabilities.tool_names(cap_on)),
-                    cap_web=frozenset(capabilities.web_names(cap_on)), used=me.used, notes=notes, skills=skills)
+                    cap_web=frozenset(capabilities.web_names(cap_on)), used=me.used, notes=notes, skills=skills,
+                    keep=keep, resume=resume)
+    if parked and cancel.is_set():                       # stopped: it doesn't come back
+        entry = CARRY.get(slot)
+        if entry and entry["turn"] == parked[-1]:
+            _carry_drop(slot, entry)
     _log_turn({**p, "_thought": thought}, "".join(replies), used_tools, rounds[0], skills.opened)
     _keep_thought(slot, "".join(replies), "".join(thought))
     me.finish(cancel.is_set())                           # hands over what was only prepared; starts an install or an undo
@@ -5571,6 +5754,48 @@ def _keep_thought(slot: str, reply: str, thought: str) -> None:
         THOUGHTS[_answer_key(slot, reply)] = thought.strip()[-4000:]
         while len(THOUGHTS) > 300:
             THOUGHTS.popitem(last=False)
+
+
+# 12-24: turns that asked to see what they make, parked until the phone says how it went: one per chat, a few at most, in
+# memory only and never logged (they hold the conversation and its pictures).
+CARRY: collections.OrderedDict = collections.OrderedDict()
+CARRY_LOCK = threading.Lock()
+CARRY_MOST = 4
+
+
+def _carry_prune() -> None:
+    old = time.monotonic() - _tune("carry_minutes", 30) * 60
+    with CARRY_LOCK:
+        for slot in [s for s, e in CARRY.items() if e["at"] < old]:
+            del CARRY[slot]
+
+
+def _carry_park(slot: str, entry: dict) -> str:
+    _carry_prune()
+    turn = secrets.token_hex(8)
+    with CARRY_LOCK:
+        CARRY.pop(slot, None)
+        CARRY[slot] = {**entry, "turn": turn, "at": time.monotonic()}
+        while len(CARRY) > CARRY_MOST:
+            CARRY.popitem(last=False)
+    return turn
+
+
+def _carry_find(slot: str, turn, phone: str, repo) -> dict | None:
+    """The parked turn, left where it is: only the right id, phone and chat model get it, and only in time."""
+    _carry_prune()
+    with CARRY_LOCK:
+        e = CARRY.get(slot)
+    return e if e and e["turn"] == turn and e["phone"] == phone and e["repo"] == repo else None
+
+
+def _carry_drop(slot: str, entry: dict | None = None) -> bool:
+    """Takes the chat's parked turn out (only that one, when `entry` is named). True when something was."""
+    with CARRY_LOCK:
+        if slot not in CARRY or (entry is not None and CARRY[slot] is not entry):
+            return False
+        del CARRY[slot]
+        return True
 
 
 def _enhance_inputs(op: str, payload: dict | None):
@@ -9140,6 +9365,10 @@ def job_forget(p: dict, emit, cancel):
     ENGINE.unload()                                    # also ends the helper process
     COMFY.stop()                                       # and ComfyUI, with its private folder; it restarts on next use
     SHELF.clear()                                      # pictures, frames and files the chat could refer back to
+    with CARRY_LOCK:
+        CARRY.clear()                                  # answers waiting to go on, with their conversation
+    MADE.clear()                                       # what pictures were described as
+    THOUGHTS.clear()                                   # and the chat model's thinking behind earlier answers
     TIMINGS.clear()                                    # the speed numbers hold no words, but "nothing is held" means nothing
     for f in (SCAN_MEMORY, SCAN_MEMORY.with_suffix(".tmp")):   # 12-21: what video scans learned from corrections
         try:
@@ -11148,6 +11377,10 @@ def instruction_sections() -> list[dict]:
         S("Chat", "How it thinks and answers", "Sent with every message.", brain_agent.GUIDE.replace(brain_agent.MY_WORD, "")),
         S("Chat", "Pictures from my words", "Used instead of the usual prompt advice when Use my words for pictures is on.",
           brain_agent.PROMPT_OWN_WORDS),
+        S("Chat", "Looking at what it made", "Used by an app that can bring a finished picture back to it.",
+          "\n\n".join([brain_agent.COME_BACK, "A model that can't see pictures is told instead: " + brain_agent.COME_BACK_BLIND
+                       + brain_agent.COME_BACK_SLOW, brain_agent.CARRY_GO_ON, brain_agent.CARRY_CHANGES,
+                       brain_agent.CARRY_OWN_WORDS, brain_agent.CARRY_LAST])),
         S("Chat", "Finding and handing over", "Sent with every message.", brain_files.HOW),
         S("Chat", "Your memory", "Sent when memory is on, followed by your notes. Notes live only on your iPhone.",
           brain_memory.HOW + brain_memory.AUTO + brain_memory.NEVER + "\n\nWith \"Save by itself\" off, instead:" + brain_memory.ASKED_ONLY),
@@ -11780,6 +12013,7 @@ async def idle_unloader(app):
         while True:
             await asyncio.sleep(30)
             QUEUE.expire()
+            _carry_prune()                         # a parked answer is let go after its half hour
             # 11-19: was never called; unused 60 s pairing codes go too. In the executor: it can wait on keys.json.lock
             await asyncio.get_running_loop().run_in_executor(None, _drop_expired_pairings)
             if QUEUE.has_work():                   # queued/running jobs and held results count as use: never unload under them

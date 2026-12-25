@@ -111,6 +111,8 @@ check(found["bare"]["description"] == "Just instructions, no header." and not fo
 # ---- 2. there at the next message, gone when taken out, and hidden like my other files
 system, tools, _, _ = talk(["ok"])
 check("- hermes: Folded over two lines." in system and "open_skill" in tools, "listed, with the tool")
+check("find_skills" not in system and "a script in one is only text" not in system
+      and "a script in one is only text" in bs.TOOLS[0]["function"]["description"], "what is said once is on the tool")
 skill("later", "---\ndescription: Came afterwards.\n---\nx")
 check("- later: Came afterwards." in talk(["ok"])[0], "put in between two messages: there without a restart")
 shutil.rmtree(DIR / "later")
@@ -118,7 +120,8 @@ check("later" not in talk(["ok"])[0], "taken out: gone")
 for d in list(DIR.iterdir()):
     shutil.rmtree(d)
 system, tools, _, _ = talk(["ok"])
-check("open_skill" not in tools and "I keep skills" not in system, "no skills: nothing is said and there is no tool")
+check("open_skill" not in tools and "I keep skills" not in system and "find_skills" not in system,
+      "no skills: nothing is said and there is no tool")
 
 other = Path(tempfile.mkdtemp(prefix="fixer-skills-home-"))
 (other / "skills").mkdir()                              # what the server does before it hides, on a home without it

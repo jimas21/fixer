@@ -453,6 +453,42 @@ b, _ = sent(NEW, think=True)
 check("reasoning_effort" not in b and b["chat_template_kwargs"] == {"enable_thinking": True}
       and not {"temperature", "top_p", "top_k", "presence_penalty"} & set(b), f"unknown: the pack's own: {b}")
 
+# the date: in the template's own place for a model that has one, seen to be there
+DAY, SHORT, FULL = "2026-12-25", "me\n\nToday is Friday.", "me\n\nToday is Friday 25 December 2026."
+RAW = [{"role": "system", "content": SHORT}, {"role": "user", "content": "hi"}]
+real_json, template = fd._engine_json, {"prompt": f"Current date: {DAY}\nme\n\nToday is Friday."}
+fd._engine_json = lambda port, path, body, timeout=8: (
+    None if template["prompt"] is None else template if path == "/apply-template" else {"tokens": [1, 2, 3]})
+
+
+def dated(model, **p):
+    return sent(model, _raw=[dict(m) for m in RAW], **p)[0]
+
+
+b = dated(UNBOUND, _day=DAY)
+check(b["chat_template_kwargs"] == {"current_date": DAY} and b["messages"][0]["content"] == SHORT, f"Glimmer with the day: {b}")
+b = dated(QWEN, _day=DAY, think=True)
+check(b["chat_template_kwargs"] == {"enable_thinking": True} and b["messages"][0]["content"] == SHORT, f"Qwen gets no date: {b}")
+b = dated(UNBOUND)
+check("chat_template_kwargs" not in b, "without a day the request is as before")
+both = {"chat_template_kwargs": {"enable_thinking": False}, "messages": [dict(m) for m in RAW]}
+fd._date_the_template(1, both, None, "museglimmer", DAY)
+check(both["chat_template_kwargs"] == {"enable_thinking": False, "current_date": DAY}, "added to what is there, not in its place")
+fd.DATE_SEEN.clear()
+template["prompt"] = None                                # the engine can't write it out: the whole date this once
+b = dated(UNBOUND, _day=DAY)
+check(b["messages"][0]["content"] == FULL and not fd.NO_DATE and not fd.DATE_SEEN, f"not seen, not judged: {b}")
+template["prompt"] = "me, and my message says nothing of dates"
+for n in (1, 2):
+    b = dated(UNBOUND, _day=DAY)
+    check(b["messages"][0]["content"] == FULL and "chat_template_kwargs" not in b and fd.NO_DATE == {"museglimmer"},
+          f"a template without the date: the whole date from us, request {n}: {b}")
+check(fd._day_line("museglimmer", DAY) == "Today is Friday 25 December 2026.", "and from then on")
+fd.NO_DATE.clear()
+fd.DATE_SEEN.clear()
+check(fd._day_line("museglimmer", DAY) == "Today is Friday." and fd._day_line("", DAY) == fd._day_line("qwen4", DAY)
+      == "Today is Friday 25 December 2026.", "an unknown family gets the whole date")
+fd._engine_json = real_json
 fd._llama_request = real_request
 
 # what it knows about itself names the model answering, its maker and the slot it answers for
@@ -493,8 +529,15 @@ fd.job_chat({"model": "slot:NSFW", "caps": ["agent"], "agent_text": "what are yo
              "messages": [{"role": "user", "text": "what are you?"}]}, replied.append, threading.Event())
 check(names_it(replied), f"the agent's answer names its model: {replied}")
 system = asked[0]["_raw"][0]["content"]
-check('Muse-Glimmer-1.5-30B-Unbound, an open model made by Meta, answering for my "NSFW" slot' in system
-      and fd.LAST_BRAIN == UNBOUND, f"the agent is told: {system[-600:]}")
+check(not any(x in system for x in ("Muse-Glimmer", "made by Meta", '"NSFW"')) and fd.LAST_BRAIN == UNBOUND,
+      f"the model, its maker and the mode are not in every message: {system[-600:]}")
+told = fd.lookup_facts(["yourself"], asked[0])
+check('Muse-Glimmer-1.5-30B-Unbound, an open model made by Meta, answering for my "NSFW" slot' in told,
+      f"they are there when it looks itself up: {told}")
+check('"Night owl" slot' in fd.lookup_facts(["yourself"], {"_for": "Night owl"}), "a renamed mode too")
+# the date once: a model whose template says it gets the weekday from us
+check(system.splitlines()[-1].startswith("Today is ") and len(system.splitlines()[-1].split()) == 3 and asked[0]["_day"],
+      f"the weekday alone: {system.splitlines()[-1]}")
 
 topics: list = []
 

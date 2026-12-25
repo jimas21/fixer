@@ -1091,7 +1091,101 @@ def case_forget():
     check(not fd.CARRY and not fd.MADE and not fd.THOUGHTS, "forget lets go of all three")
 
 
-for case in (case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
+# ---- one voice, readings on request (12-25)
+def case_one_voice_and_readings():
+    mine = fd._without_meta({"personality": "Be brief.", "instructions": "Be brief.", "messages": []})["instructions"]
+    _, saw, _ = talk(["Hi."], instructions=mine)
+    system = saw[0][0]["content"]
+    check(system.startswith("Be brief.") and system.count(ba.SELF) == 1 and ba.PERSONALITY not in system, "his words first, SELF once")
+    default = fd._without_meta({"messages": []})["instructions"]
+    _, saw, _ = talk(["Hi."], instructions=default)
+    system = saw[0][0]["content"]
+    check(system.startswith(ba.PERSONALITY) and system.count(ba.SELF) == 1, "the default first, SELF once")
+    check("What you are made of" not in system and "lists where they help" not in system, "what it is made of is not always there")
+    _, saw, _ = talk([[("look_up", {"what": ["yourself"]})], "ok"])
+    got = results(saw)
+    check(got.startswith(fd.LOOKED) and "YOURSELF\nWhat you are made of" in got, f"yourself comes back as a tool message: {got[:120]}")
+    _, saw, _ = talk([[("look_up", {"what": ["clock"]})], "ok"])
+    check(re.search(r"CLOCK\n- now: \w+ \d+ \w+ \d{4}, \d\d:\d\d", results(saw)), "the clock")
+
+
+def case_no_figures_in_my_message():
+    job = {"id": "ab12cd", "state": "running", "kind": "picture", "label": "x"}
+    figures = lambda: {"card": {"used_gb": 11, "total_gb": 16}, "memory": {"used_gb": 40, "total_gb": 64}}
+    with swapped((fd, "_figures", figures)):
+        _, saw, offered = talk(["ok"], "how is it going", _queue=[job])
+    newest = saw[0][-1]["content"]
+    check({"cancel_jobs", "stop_everything"} <= set(offered[0][0]) and "job ab12cd" in newest, "the line tools and the job")
+    check("GB" not in newest and "paused" not in newest and newest.endswith(")"), f"no figures: {newest}")
+
+
+class Clock:
+    """time, with a clock the test moves."""
+    def __init__(self):
+        self.now = 100.0
+
+    def monotonic(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def case_speed():
+    clock = Clock()
+    fd.SPEED.clear()
+
+    def script(msgs, closed):
+        clock.now += 1.0
+        return ("Pelicans first.", [("web_search", {"query": "zebrafish"})]) if not any(m["role"] == "tool" for m in msgs) else "Done."
+
+    def search(q, n):
+        clock.now += 3.0
+        return []
+    with swapped((fd, "time", clock)):
+        clock.now = 102.0                                # two seconds since the message came: the model was loading
+        talk(script, "walrus", search=search, slot="chat:a", _began=100.0)
+    r = fd.SPEED[-1]
+    check((r["ready_s"], r["first_word_s"], r["model_s"], r["whole_s"], r["rounds"]) == (2.0, 3.0, 2.0, 7.0, 2)
+          and r["tools"] == ["web_search"] and not r["stopped"] and not r["failed"], f"the figures: {r}")
+    said = fd.lookup_facts(["speed"], {"slot": "chat:a"})
+    check("7.0 s in all" in said and "first word after 3.0 s" in said and "getting the model ready 2.0 s" in said
+          and "writing and thinking 2.0 s" in said and "tools and waiting) 3.0 s" in said and "Not recorded" in said, said)
+    check("No answer in this chat has been timed" in fd.lookup_facts(["speed"], {"slot": "chat:b"}), "chats don't see each other")
+    check(not any(w in str(list(fd.SPEED)).lower() for w in ("walrus", "pelican", "zebrafish")), "none of the chat's words")
+
+    def dies(msgs, closed):
+        raise RuntimeError("stalled")
+    try:
+        talk(dies, slot="chat:a")
+    except RuntimeError:
+        pass
+    check(fd.SPEED[-1]["failed"] and "FAILED" in fd._speed_facts("chat:a").split("\n")[1], "a failed answer is the latest one")
+    stop = threading.Event()
+
+    def stops(msgs, closed):
+        stop.set()
+        return "Half"
+    talk(stops, slot="chat:a", cancel=stop)
+    check(fd.SPEED[-1]["stopped"] and "stopped before the end" in fd._speed_facts("chat:a"), "a stopped one says so")
+    talk(["ok"], slot="fixer_probe")
+    check(all(x["slot"] != "fixer_probe" for x in fd.SPEED), "the self-update's test is no chat")
+    fd.job_forget({}, lambda f: None, threading.Event())
+    check(not fd.SPEED, "clearing everything empties it")
+
+
+def case_speed_of_a_carried_turn():
+    clock = Clock()
+    with engine(), swapped((fd, "time", clock)):
+        fd.SPEED.clear()
+        _, back = first(slot="chat:c")
+        clock.now += 600.0                               # the picture took its time
+        carry(back, slot="chat:c")
+    check(len(fd.SPEED) == 2 and fd.SPEED[-1]["whole_s"] < 100 and fd.SPEED[-1]["ready_s"] < 100,
+          f"a carried turn starts a new count: {list(fd.SPEED)[-1:]}")
+
+
+for case in (case_one_voice_and_readings, case_no_figures_in_my_message, case_speed, case_speed_of_a_carried_turn, case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
              case_several_photos, case_stop, case_show_prompt, case_own_words, case_engine_gives_up, case_room_for_chat, case_fits_the_model, case_switch_waits_for_an_answer, case_thinking_kept, case_pictures_in_history,
              case_boilerplate_and_repeats, case_turn_log, case_carry_is_off_without_an_app_that_can, case_carry_goes_on,
              case_carry_without_a_look, case_carry_count, case_carry_one_try_at_a_time, case_carry_is_dropped, case_carry_waits, case_carry_holds_the_rules,

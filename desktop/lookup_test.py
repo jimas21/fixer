@@ -143,41 +143,67 @@ def case_rounds():
 
 
 def case_personality():
+    """What each thing the phone sends becomes. Compared with the constants, never their words (this suite is pinned:
+    the personality must stay changeable)."""
+    import brain_agent as ba
     cfg = Path(TMP) / "phone_config.json"
     fd.PHONE_CONFIG = cfg
     cfg.unlink(missing_ok=True)
-    ident = fd.ABOUT_IDENTITY_DEFAULT
     old_about = "About you (facts about where you run):\n- You are running on the owner's own computer.\n- Memory.\n"
     new_about = "About you (only when asked who you are):\n- Fixer.\n"
     tail = "Adult topics are fine."
     q = [{"role": "user", "text": "who are you"}]
+    default, me = ba.PERSONALITY, ba.SELF
+    check("reasoning strength:" not in (default + me).lower(), "neither text takes the place of a template's effort line")
 
     def swap(instr):
         return fd._without_meta({"instructions": instr, "messages": q})["instructions"]
 
+    # nothing sent
+    check(fd._personality(None) == (default, "default") and fd._personality(7) == (default, "default"), "nothing: the default")
+    check(fd._without_meta({"messages": q})["instructions"] == default + "\n\n" + me, "no instructions at all: default and SELF")
+    # a shipped default, with or without his additions
+    for i, shipped in enumerate((default, *ba.FORMER)):
+        check(fd._personality(shipped) == (default, "default"), f"shipped default {i} is the current one")
+        check(fd._personality(shipped + "\nCall me boss.") == (default + "\nCall me boss.", "own+default"),
+              f"shipped default {i} with more after it keeps the more")
+        check(fd._personality(shipped.replace("\n", "\r\n") + "\r\n\r\nBoss.\r\n") == (default + "\n\nBoss.", "own+default"),
+              f"shipped default {i} with Windows line ends")
     for label, about in (("build 51", old_about), ("next build", new_about)):
-        r = swap(fd._PREVIOUS_DEFAULT_PERSONALITY + "\n\n" + about + "\n" + tail)
-        check(r.startswith(fd.NEW_DEFAULT_PERSONALITY) and ident in r and "running on the owner" not in r
-              and r.endswith(tail), f"{label}: default personality and about block are swapped")
+        r = swap(ba.FORMER[-1] + "\n\n" + about + "\n" + tail)
+        check(r.startswith(default) and r.count(me) == 1 and "running on the owner" not in r and r.endswith(tail),
+              f"{label}: default personality and about block are swapped")
     r = swap(fd._OLD_DEFAULT_PERSONALITY_START + " Old text.\n\n" + old_about + "\n" + tail)
-    check(r.startswith(fd.NEW_DEFAULT_PERSONALITY) and "Old text" not in r and ident in r,
-          "the first shipped default is swapped too")
+    check(r.startswith(default) and "Old text" not in r and me in r, "the first shipped default is swapped too")
+    # his own words
     own = "Be terse. Call me boss."
+    check(fd._personality(own) == (own, "own"), "his words alone")
     r = swap(own + "\n\n" + old_about + "\n" + tail)
-    check(r.startswith(own) and fd.NEW_DEFAULT_PERSONALITY not in r and ident in r,
-          "his own personality is never touched")
+    check(r.startswith(own) and default not in r and me in r and not any(f in r for f in ba.FORMER),
+          "his own personality is never touched, and no default is added")
     r = swap(own + "\n\n" + tail)
-    check(r.startswith(own) and r.endswith(ident), "no about block: the identity is added")
-    mid = own + " " + fd._PREVIOUS_DEFAULT_PERSONALITY
+    check(r.startswith(own) and r.endswith(me), "no about block: SELF is added")
+    mid = own + " " + ba.FORMER[-1]
     check(swap(mid).startswith(mid), "a default pasted after his own words is not swapped")
+    # off
+    check(fd._personality("") == ("", "off") and fd._personality(" \r\n ") == ("", "off"), "empty: none")
+    check(swap("") == me and fd._without_meta({"personality": "", "messages": q})["instructions"] == me, "off: SELF alone")
+    # the config file: its own wording wins, a shipped one or an empty one is as if unset
     cfg.write_text(json.dumps({"default_personality": "LIVE PERSONA", "about_identity": "LIVE WHO"}), encoding="utf-8")
-    r = swap(fd.NEW_DEFAULT_PERSONALITY + "\n\n" + new_about + "\n" + tail)
-    check(r.startswith("LIVE PERSONA") and "LIVE WHO" in r and ident not in r, "phone_config keys are live")
-    check(swap(fd._PREVIOUS_DEFAULT_PERSONALITY).startswith("LIVE PERSONA"), "every shipped default goes to the live one")
+    r = swap(ba.FORMER[0] + "\n\n" + new_about + "\n" + tail)
+    check(r.startswith("LIVE PERSONA") and "LIVE WHO" not in r and me in r, "wording of his own in the file is the default")
+    check(fd._personality(default)[0] == "LIVE PERSONA" and fd._personality(None)[0] == "LIVE PERSONA"
+          and fd._personality("LIVE PERSONA\nMore.") == ("LIVE PERSONA\nMore.", "own+default"), "whatever stands for it")
+    check(fd._phone_config_for_send()["default_personality"] == "LIVE PERSONA", "and Reset shows it")
+    for label, text in (("a shipped text in the file", ba.FORMER[0]), ("an empty key", ""), ("a key of spaces", "  ")):
+        cfg.write_text(json.dumps({"default_personality": text}), encoding="utf-8")
+        check(fd._personality(None)[0] == default and fd._personality(own) == (own, "own"), f"{label}: the constant, own words alone")
+    cfg.unlink(missing_ok=True)
+    check(fd._personality(own) == (own, "own"), "no config file: own words alone")
+    check(fd._phone_config_for_send()["default_personality"] == default, "the phone is served the text used")
     cfg.write_text("not json", encoding="utf-8")
-    check(swap(fd._PREVIOUS_DEFAULT_PERSONALITY).startswith(fd.NEW_DEFAULT_PERSONALITY),
-          "a broken config falls back to the code text")
-    for t in (fd.NEW_DEFAULT_PERSONALITY, ident):
+    check(swap(ba.FORMER[-1]).startswith(default), "a broken config still gives the default")
+    for t in (default, me):
         check(not any(w in t.lower() for w in ("encrypted", "home computer", "rtx", "cloud ai")),
               "the texts say nothing about links or hardware as a matter of course")
     cfg.unlink(missing_ok=True)

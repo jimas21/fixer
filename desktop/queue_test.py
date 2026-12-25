@@ -361,6 +361,9 @@ def case_notes():
     got = fd._queue_note(jobs, "chat:x", FIGS, False)
     check(got == want, f"note text:\n{got}")
     check("The chat is paused: yes." in fd._queue_note(jobs, "chat:x", FIGS, True), "note says the chat is paused")
+    bare = fd._queue_note(jobs, "chat:x", None, None)    # the chat agent's copy: the jobs alone
+    check(bare == got.split("\nGraphics card memory")[0] + ")", f"jobs, ids and origins only: {bare}")
+    check("GB" not in bare and "paused" not in bare, "no figures and no paused line")
 
     p = {"instructions": "Be nice.", "slot": "chat:x", "_queue": jobs,
          "messages": [{"role": "user", "text": "first"}, {"role": "assistant", "text": "ok"},

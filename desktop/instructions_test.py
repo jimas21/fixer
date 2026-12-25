@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sys
@@ -38,7 +39,7 @@ check(len(sections) > 20 and all(s["group"] and s["title"] for s in sections), "
 # Anything named like an instruction, in every file the model's words come from. A new one must be added to the page.
 for mod in (fd, vs, ba, bf, bm, bs):
     for name, value in vars(mod).items():
-        if isinstance(value, str) and re.search(r"(_SYSTEM|^GUIDE|^HOW|^MY_WORD|^JUDGE|^PROMPT_CRAFT|^AUTO|^ASKED_ONLY|^NEVER|^ENHANCE_(FILL|SENT|TIGHT)\w*)$", name):
+        if isinstance(value, str) and re.search(r"(_SYSTEM|^GUIDE|^HOW|^MY_WORD|^JUDGE|^PROMPT_CRAFT|^AUTO|^ASKED_ONLY|^NEVER|^ENHANCE_(FILL|SENT|TIGHT)\w*|^PERSONALITY|^SELF)$", name):
             parts = [x for x in re.split(r"\{[^{}]*\}", value) if x.strip()] if name == "ENHANCE_FILL" else [value]
             parts = [x.replace(ba.MY_WORD, "") if name == "GUIDE" else x for x in parts]
             check(all(x.strip() in shown for x in parts), f"{mod.__name__}.{name} is on the page")
@@ -47,6 +48,15 @@ tools.update({t["function"]["name"]: t["function"]["description"] for t in bf.TO
 check(all(n in shown and d in shown for n, d in tools.items()), "every tool with what the model is told about it")
 check("{model}" not in shown, "nothing half filled in")
 check(ba.PROMPT_OWN_WORDS in shown, "what replaces the prompt advice with my own words is on the page")
+
+# ---- the personality: one constant. Its wording is pinned so a change can't leave phones holding the old one behind:
+# put the old text in brain_agent.FORMER, then update this hash.
+check(hashlib.sha256(ba.PERSONALITY.encode("utf-8")).hexdigest()
+      == "1bc6e5b88a8ba3cd079d451ab64ad065a9794938fdd80be27b7e31b5e8f54a92",
+      "PERSONALITY changed: put the old text in FORMER, then update the hash here")
+check(ba.PERSONALITY not in ba.FORMER and all(ba.FORMER), "FORMER holds only earlier texts")
+check(fd._phone_config_for_send()["default_personality"] == ba.PERSONALITY, "the served key is the constant")
+check(any(s["title"] == "Personality" and s["text"] == ba.PERSONALITY for s in sections), "and it is on the page")
 
 # ---- chat's own call on explicit
 seen = []

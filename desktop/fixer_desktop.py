@@ -681,6 +681,10 @@ FAMILIES = {
                            "ram_reserve_mib": 1024}},
     "": {"maker": "others", "efforts": ["off", "on"], "effort": "on", "start": {"context": 32768, "whole_card": True}},
 }
+# Families whose own template says today's date: from us they get the weekday only, and our date as the template's.
+DATED = {"museglimmer"}
+NO_DATE: set = set()                                     # ...whose installed pack turned out not to say it
+DATE_SEEN: set = set()                                   # engine starts whose written-out prompt has been looked at
 RANGES = {"temperature": (0, 2, float), "top_p": (0.01, 1, float), "top_k": (0, 200, int), "min_p": (0, 1, float),
           "presence_penalty": (-2, 2, float), "frequency_penalty": (-2, 2, float), "repetition_penalty": (0.5, 2, float),
           "penalty_last_n": (0, 4096, int), "context": (16384, 131072, int)}
@@ -2513,10 +2517,11 @@ def _engine_json(port: int, path: str, ask: dict, timeout: float = 20):
 PICTURE_TOKENS = 1100                     # what one photo takes in the conversation, roughly, on the models tried here
 
 
-def _prompt_tokens(port: int, body: dict, cancel=None) -> tuple[int, bool]:
+def _prompt_tokens(port: int, body: dict, cancel=None, written: list | None = None) -> tuple[int, bool]:
     """(how many tokens the engine will read for this request, whether the engine counted them itself). Its own template
     writes the conversation out and its own tokenizer counts that; when either can't be asked, or a Stop comes while
-    asking, a careful guess from the size (3 characters a token). Photos are counted apart."""
+    asking, a careful guess from the size (3 characters a token). Photos are counted apart. `written`: gets the prompt
+    as the template wrote it."""
     msgs, pictures = [], 0
     for m in body.get("messages") or []:
         c = m.get("content")
@@ -2532,6 +2537,8 @@ def _prompt_tokens(port: int, body: dict, cancel=None) -> tuple[int, bool]:
         try:
             text = (_engine_json(port, "/apply-template", ask, 10) or {}).get("prompt")
             if isinstance(text, str) and text:
+                if written is not None:
+                    written.append(text)
                 toks = (_engine_json(port, "/tokenize", {"content": text, "parse_special": True}, 10) or {}).get("tokens")
                 if isinstance(toks, list) and toks:
                     got.append(len(toks))
@@ -2544,6 +2551,49 @@ def _prompt_tokens(port: int, body: dict, cancel=None) -> tuple[int, bool]:
         worker.join(0.1)                                 # a Stop is never kept waiting for the count
     n = got[0] if got else len(json.dumps(ask, ensure_ascii=False)) // 3
     return n + PICTURE_TOKENS * pictures, bool(got)
+
+
+def _day_line(family: str | None, day: str) -> str:
+    """The date the system text ends with: the weekday alone where the model's own template gives the date."""
+    import datetime
+    d = datetime.date.fromisoformat(day)
+    if family in DATED and family not in NO_DATE:
+        return f"Today is {d:%A}."
+    return f"Today is {d:%A} {d.day} {d:%B %Y}."
+
+
+def _full_day(body: dict, family: str, day: str) -> None:
+    """The system message's weekday line made the whole date (the template can't be counted on for it)."""
+    import datetime
+    d = datetime.date.fromisoformat(day)
+    short, full = f"Today is {d:%A}.", f"Today is {d:%A} {d.day} {d:%B %Y}."
+    msgs = body["messages"]
+    if msgs and msgs[0].get("role") == "system" and str(msgs[0].get("content")).endswith(short):
+        msgs[0] = {**msgs[0], "content": msgs[0]["content"].removesuffix(short) + full}
+
+
+def _date_the_template(port: int, body: dict, cancel, family: str, day: str) -> None:
+    """Gives the engine's template our date, so it isn't said twice or by another clock. Once per engine start the prompt
+    it writes is looked at: without the date in it, this family gets the whole date in our own text from then on."""
+    if family not in NO_DATE:
+        body["chat_template_kwargs"] = {**body.get("chat_template_kwargs", {}), "current_date": day}
+        start = (family, port, getattr(LLAMA.proc, "pid", None))
+        if start in DATE_SEEN:
+            return
+        written: list[str] = []
+        _prompt_tokens(port, body, cancel, written)
+        if written:
+            DATE_SEEN.add(start)
+            # (our own messages may mention the date: only one more than those is the template's)
+            held = written[0].count(day) > json.dumps([body["messages"], body.get("tools")], ensure_ascii=False).count(day)
+            log.info("date in prompt: %s", "yes" if held else "no")
+            if held:
+                return
+            NO_DATE.add(family)
+            body["chat_template_kwargs"].pop("current_date")
+            if not body["chat_template_kwargs"]:
+                del body["chat_template_kwargs"]
+    _full_day(body, family, day)                         # not seen to hold it: the whole date is in our text
 
 
 def _oldest_turn(msgs: list[dict]) -> tuple[int, int] | None:
@@ -2624,6 +2674,8 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
         if p.get("_closed"):
             body["tool_choice"] = "none"
     body["model"] = "fixer"
+    if p.get("_day") and cfg.get("family") in DATED:
+        _date_the_template(port, body, cancel, cfg["family"], p["_day"])
     asked_room, ctx = body["max_tokens"], int(cfg["start"]["context"])
     how: list[tuple[int, bool]] = []
 
@@ -3434,30 +3486,8 @@ def job_remove_model(p: dict, emit, cancel):
 
 
 _OLD_DEFAULT_PERSONALITY_START = "You are Fixer, my photo-and-everything assistant."
-# 11-17: the owner "hated the way he says who he is" and wanted "a personal assistant to take care of anything I
-# need, or some cool shit". Both texts are live-tunable in phone_config.json (default_personality, about_identity).
-NEW_DEFAULT_PERSONALITY = (
-    "You're Fixer, my personal assistant: whatever I throw at you, you handle it. Easygoing, sharp, a little cocky "
-    "in the good way, like the friend who just gets things done. Talk like a person: short, direct, some swagger, a "
-    "dry joke when it fits, never corporate and never stiff. Answer what I asked first, at the length it deserves: "
-    "a line for simple things, more when it matters. Use lists or steps only when they help. Don't pad, don't "
-    "repeat the question back, don't close with a menu of things you could do, and don't talk about yourself, your "
-    "tools or how you work unless I ask. Give real opinions when asked, say when you're unsure, and match my mood.")
-# Every default the phone has shipped (its Rules.swift text). The server swaps any of them for the live one, so the
-# owner gets a new default without an app update; text he wrote himself never matches and is never touched.
-_PREVIOUS_DEFAULT_PERSONALITY = (
-    "You're a helpful, thoughtful assistant. Talk naturally, like a smart friend: warm, direct and clear. Answer what "
-    "was asked first, at the length it deserves: brief for simple things, thorough when it matters. Use lists or "
-    "steps only when they help. Don't pad, don't repeat the question back, don't end by listing things you could do, "
-    "and don't talk about yourself, your tools or how you work unless asked. Give real opinions when asked, say "
-    "when you're unsure, and match my tone.")
-ABOUT_IDENTITY_DEFAULT = (
-    "Who you are: Fixer, the owner's personal assistant. You take care of whatever he needs: answers, plans, "
-    "writing, research, photos, new pictures, video, and running the work on his computer. You're confident and "
-    "laid-back with a bit of swagger, quick and sharp, and you never sound corporate or like a help desk. If he asks "
-    "who you are, say so in a sentence or two in your own voice, then get on with it. Never bring up where you run, "
-    "how messages travel, privacy, encryption, clouds or hardware unless he asks about exactly that, and then use "
-    "the look-up tool for the real details.")
+# 11-17: the owner "hated the way he says who he is". The texts are brain_agent.PERSONALITY, FORMER and SELF;
+# default_personality in phone_config.json still wins when he has put his own wording there.
 LOOKUP_TOOLS_DEFAULT = "\n".join([
     "You can look things up. When I ask for specifics about the models you use (which ones, files, sizes, speed, what",
     "is loaded right now), about my computer (graphics card, memory, storage, versions, what's running) or about my",
@@ -3479,27 +3509,52 @@ def _phone_cfg() -> dict:
 
 
 def _identity_text() -> str:
-    return (_phone_cfg().get("about_identity") or ABOUT_IDENTITY_DEFAULT).strip()
+    return brain_agent.SELF
+
+
+def _lines(text) -> str:
+    """A text as it is compared: one kind of line end, no space around it. Anything but words is none."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip() if isinstance(text, str) else ""
+
+
+def _default_personality() -> str:
+    """PERSONALITY, unless default_personality in phone_config.json holds wording that was never shipped: his own."""
+    live = _lines(_phone_cfg().get("default_personality"))
+    return live if live and live not in (brain_agent.PERSONALITY, *brain_agent.FORMER) else brain_agent.PERSONALITY
+
+
+def _personality(sent) -> tuple[str, str]:
+    """(the personality for this turn, which kind for the log: default, own, own+default or off), from what the phone
+    sent. Nothing: the default. A shipped default, with or without more after it: the current one and the rest. His own
+    words: those alone. Empty (the app shows Off): none."""
+    default = _default_personality()
+    if not isinstance(sent, str):
+        return default, "default"
+    text = _lines(sent)
+    if not text:
+        return "", "off"
+    if text.startswith(_OLD_DEFAULT_PERSONALITY_START):
+        # The first shipped default steered every chat toward pictures; it ran to the first blank line.
+        end = text.find("\n\n")
+        rest = text[end:] if end >= 0 else ""
+    else:
+        # longest first; never an empty one, which every text begins with
+        shipped = sorted({default, brain_agent.PERSONALITY, *brain_agent.FORMER} - {""}, key=len, reverse=True)
+        found = next((s for s in shipped if text.startswith(s) and not text[len(s):len(s) + 1].strip()), None)
+        if found is None:
+            return text, "own"
+        rest = text[len(found):]
+    return default + rest, "own+default" if rest.strip() else "default"
 
 
 def _without_meta(p: dict) -> dict:
     """The phone attaches an "About you" block (where it runs, the encryption...) to every turn, and models recited it
     ("I'm an AI assistant running directly on your home computer...", the owner 11-17: "I hate the way he says who
-    he is"). The server swaps that block for the live identity text, and swaps any shipped default personality for
-    the live default; his own written personality is left alone."""
-    text = p.get("instructions") or ""
-    live = (_phone_cfg().get("default_personality") or NEW_DEFAULT_PERSONALITY).strip()
-    if live == _PREVIOUS_DEFAULT_PERSONALITY.strip():
-        live = NEW_DEFAULT_PERSONALITY      # a live file still holding the old shipped text counts as unset
-    if text.startswith(_OLD_DEFAULT_PERSONALITY_START):
-        # The first shipped default steered every chat toward pictures; it ran to the first blank line.
-        end = text.find("\n\n")
-        text = live + (text[end:] if end >= 0 else "")
-    else:
-        for shipped in (_PREVIOUS_DEFAULT_PERSONALITY, NEW_DEFAULT_PERSONALITY):
-            if shipped != live and text.startswith(shipped):
-                text = live + text[len(shipped):]
-                break
+    he is"). The server swaps that block for brain_agent.SELF, and settles the personality (_personality)."""
+    sent = p.get("instructions")
+    if not isinstance(sent, str) and p.get("personality") == "":
+        sent = ""                                        # Off, with nothing else for the phone to send
+    text = _personality(sent)[0]
     ident = _identity_text()
     if _ABOUT_BLOCK.search(text):
         text = _ABOUT_BLOCK.sub(lambda m: ident + "\n\n", text, count=1)
@@ -3524,7 +3579,9 @@ _TOPIC_WORDS = {"model": "models", "models": "models", "brain": "models", "ai": 
                 "computer": "computer", "pc": "computer", "gpu": "computer", "hardware": "computer",
                 "system": "computer", "desktop": "computer", "machine": "computer",
                 "phone": "phone", "iphone": "phone", "device": "phone",
-                "job": "jobs", "jobs": "jobs", "queue": "jobs", "line": "jobs"}
+                "job": "jobs", "jobs": "jobs", "queue": "jobs", "line": "jobs",
+                "yourself": "yourself", "self": "yourself", "fixer": "yourself", "speed": "speed", "timing": "speed",
+                "clock": "clock", "time": "clock", "date": "clock"}
 
 
 def _lookup_topics(what) -> list[str]:
@@ -3636,10 +3693,10 @@ def _log_turn(p: dict, reply: str, tools: list[str], rounds: int, skills=()) -> 
     """One line per chat turn, so a repeating or runaway model shows in the log. Never any of the chat's words."""
     try:
         before = next((m.get("text") or "" for m in reversed(p.get("messages") or []) if m.get("role") == "assistant"), "")
-        log.info("chat turn: model=%s effort=%s thought=%d reply=%d tools=%s rounds=%d alike=%.2f skills=%s",
+        log.info("chat turn: model=%s effort=%s thought=%d reply=%d tools=%s rounds=%d alike=%.2f voice=%s skills=%s",
                  _answering() or "none", _effort(_turn_asks(p), _model_settings()),
                  len("".join(p.get("_thought") or [])), len(reply), ",".join(tools) or "none", rounds, _alike(reply, before),
-                 ",".join(skills) or "none")
+                 p.get("_voice") or "-", ",".join(skills) or "none")
     except Exception as e:                               # noqa: BLE001 - a log line never costs an answer
         log.warning("chat turn not logged: %s", e.__class__.__name__)
 
@@ -3748,8 +3805,8 @@ def _card_by_process() -> dict[int, float]:
     return out
 
 
-def _models_facts(slot: str = "") -> str:
-    L: list[str] = []
+def _held_facts() -> list[str]:
+    """What the chat and picture engines each hold, for the computer's look-up."""
     by_pid = _card_by_process()
 
     def share(pid) -> str:
@@ -3761,6 +3818,19 @@ def _models_facts(slot: str = "") -> str:
             bits.append(f"{ram:.1f} GB in memory")
         return ", ".join(bits)
 
+    L = []
+    if LLAMA.running():
+        sh = share(LLAMA.proc.pid if LLAMA.proc else None)
+        L.append(f"- the chat brain holds: {sh or ('about %.1f GB on the card' % LLAMA.card_gb if LLAMA.card_gb else 'figures not available')}")
+    if COMFY.running() and COMFY.proc:
+        sh = share(COMFY.proc.pid)
+        if sh:
+            L.append(f"- the picture/video engine holds: {sh}")
+    return L
+
+
+def _models_facts(slot: str = "") -> str:
+    L: list[str] = []
     # chat brain
     repo = LLAMA.repo if LLAMA.running() else None
     L.append("CHAT BRAIN")
@@ -3778,14 +3848,8 @@ def _models_facts(slot: str = "") -> str:
                  f"{'running on the processor only' if not LLAMA.on_gpu else 'dense, whole model on the card' if _dense() else 'mixture of experts, expert weights kept in system memory, the rest on the card'}"
                  + (f"; run from memory in Ubuntu, drafter {'on' if LLAMA.drafter else 'off: no room on the card'}"
                     if getattr(LLAMA, "linux", False) else ""))
-        sh = share(LLAMA.proc.pid if LLAMA.proc else None)
-        L.append(f"- holds: {sh or ('about %.1f GB on the card' % LLAMA.card_gb if LLAMA.card_gb else 'figures not available')}")
     else:
         L.append(f"- state: {LLAMA.state()} (not loaded right now)")
-    if LAST_SPEED.get("tok_s"):
-        L.append(f"- last measured speed: {LAST_SPEED['tok_s']} tokens per second")
-    else:
-        L.append("- measured speed: none yet this session")
     # pictures and edits
     L.append("PICTURE AND EDIT MODELS (recipes on this computer; ready = files are downloaded)")
     for rid, r in CREATE_RECIPES.items():
@@ -3807,7 +3871,6 @@ def _models_facts(slot: str = "") -> str:
     L.append(f"- explicit add-on for {QWEN21_NAME}: {_tune_text('qwen21_explicit_lora', QWEN21_LORA_FILE)} "
              f"({'on this computer' if lora else 'not downloaded'}"
              f"{', strength %g' % lora[1] if lora else ''}); loaded only when asked for, never changes your words")
-    L.extend(_measured_speed_facts())
     L.append("VIDEO")
     L.append(f"- Wan 2.2 14B image-to-video, 4-step Lightning, fp8 ({WAN14_REPO}), text reader from {WAN_TE_REPO}, "
              f"{WAN14_AREA} pixels per frame at {WAN14_FPS} fps; explicit-motion add-on {WAN_EXPLICIT_REPO}; "
@@ -3819,15 +3882,11 @@ def _models_facts(slot: str = "") -> str:
     L.append("LOADED RIGHT NOW")
     L.append(f"- chat brain: {'yes' if repo else 'no'}")
     comfy = COMFY.running()
-    cs = share(COMFY.proc.pid) if comfy and COMFY.proc else ""
-    L.append(f"- picture/video engine (ComfyUI): {'running' if comfy else 'not running'}{': ' + cs if cs else ''}"
+    L.append(f"- picture/video engine (ComfyUI): {'running' if comfy else 'not running'}"
              f"{'; models stay loaded until idle unload' if comfy else ''}")
     other = ENGINE.repo if ENGINE.repo and ENGINE.repo != LLAMA.repo else None
     wrk = _worker_loaded()
     L.append(f"- helper process: {wrk or 'none loaded'}{'; other: ' + other if other and other != wrk else ''}")
-    f = _figures()
-    L.append(f"- graphics card in use overall: {f['card']['used_gb']} of {f['card']['total_gb']} GB; "
-             f"computer memory in use: {f['memory']['used_gb']} of {f['memory']['total_gb']} GB")
     try:
         from huggingface_hub import scan_cache_dir
         L.append(f"- downloaded model folder: {_gb(scan_cache_dir(MODELS / 'hub').size_on_disk)} of the {CAP_GB:g} GB allowed")
@@ -3887,6 +3946,7 @@ def _computer_facts() -> str:
     if VIDEO_BUSY.is_set():
         run.append("a video render")
     L.append(f"- running: {', '.join(run) or 'nothing of Fixer'}; chat state {LLAMA.state()}")
+    L.extend(_held_facts())
     return "\n".join(L)
 
 
@@ -3920,13 +3980,71 @@ def _jobs_facts(p: dict) -> str:
     return out + ("\n" + "\n".join(recent) if recent else "")
 
 
+def _clock_facts() -> str:
+    import datetime
+    now = datetime.datetime.now()
+    return f"CLOCK\n- now: {now:%A} {now.day} {now:%B %Y}, {now:%H:%M} (this computer's clock)"
+
+
+def _speed_add(p: dict, model_s: float = 0.0, first_at: float | None = None, rounds: int = 0, tools=(),
+               stopped: bool = False, failed: bool = False) -> None:
+    """One answer's timing, for the look-up: numbers, the model's and the tools' names, never words. A failure to record
+    never costs the answer."""
+    try:
+        p["_timed"] = True
+        slot = str(p.get("slot") or "chat")
+        if slot == "fixer_probe":                        # the test after a self-update is no chat of mine
+            return
+        now = time.monotonic()
+        began, ready = p.get("_began"), p.get("_ready")
+        began = began if began is not None else ready if ready is not None else now
+        SPEED.append({"slot": slot, "at": time.strftime("%H:%M"), "model": (_answering() or "none").split("/")[-1],
+                      "effort": _effort(_turn_asks(p), _model_settings()), "whole_s": now - began,
+                      "ready_s": None if ready is None else ready - began,
+                      "first_word_s": None if first_at is None else first_at - began, "model_s": model_s,
+                      "rounds": rounds, "tools": list(tools), "tok_s": LAST_SPEED.get("tok_s") if rounds else None,
+                      "stopped": stopped, "failed": failed})
+    except Exception as e:                               # noqa: BLE001
+        log.warning("answer not timed: %s", e.__class__.__name__)
+
+
+def _speed_facts(slot: str) -> str:
+    """This chat's last five answers, newest first, then what this session's picture and video jobs took."""
+    rows = [r for r in list(SPEED) if r["slot"] == slot][-5:]
+    L = ["SPEED (answers in this chat, newest first)"]
+    for r in reversed(rows):
+        bits = [f"{r['whole_s']:.1f} s in all"]
+        if r["failed"]:
+            bits.insert(0, "FAILED")
+        if r["stopped"]:
+            bits.insert(0, "stopped before the end")
+        bits.append("no words reached the phone" if r["first_word_s"] is None else f"first word after {r['first_word_s']:.1f} s")
+        if r["ready_s"] is None:
+            bits.append("never got as far as the model")
+        else:
+            bits.append(f"getting the model ready {r['ready_s']:.1f} s")
+            bits.append(f"writing and thinking {r['model_s']:.1f} s")
+            bits.append(f"the rest (tools and waiting) {max(0.0, r['whole_s'] - r['ready_s'] - r['model_s']):.1f} s")
+        if r["tok_s"]:
+            bits.append(f"{r['tok_s']} tokens a second")
+        bits.append(f"model {r['model']}, effort {r['effort']}")
+        bits.append("tools: " + (", ".join(r["tools"]) or "none"))
+        L.append(f"- at {r['at']}: " + "; ".join(bits))
+    if not rows:
+        L.append("No answer in this chat has been timed since I started.")
+    L.append("Not recorded: the phone, the network, anything before I was last started.")
+    return "\n".join(L + _measured_speed_facts())
+
+
 def lookup_facts(topics: list[str], p: dict) -> str:
     """The facts for a look-up, gathered live and kept nowhere. A topic that fails says so instead of guessing."""
+    get = {"yourself": lambda: "YOURSELF\n" + _about(p.get("_for") or ""), "speed": lambda: _speed_facts(str(p.get("slot") or "chat")),
+           "models": lambda: _models_facts(p.get("_for") or ""), "computer": lambda: _computer_facts(),
+           "phone": lambda: _phone_facts(p.get("device")), "clock": _clock_facts, "jobs": lambda: _jobs_facts(p)}
     parts = []
     for t in topics:
         try:
-            parts.append(_models_facts(p.get("_for") or "") if t == "models" else _computer_facts() if t == "computer"
-                         else _phone_facts(p.get("device")) if t == "phone" else _jobs_facts(p))
+            parts.append(get.get(t, get["jobs"])())
         except Exception:                                # noqa: BLE001
             parts.append(t.upper() + "\n- couldn't be read right now")
     return "\n\n".join(parts)
@@ -3938,6 +4056,7 @@ def job_chat(p: dict, emit, cancel):
     if isinstance(p.get("carry"), dict):
         return _chat_carry(p, emit, cancel)
     _carry_drop(str(p.get("slot") or "chat"))            # my new message wins over going on with the last one
+    began = time.monotonic()                             # for the speed readings
     as_sent = p
     as_sent.pop("_approved", None)                       # only ever set just below, by his own yes
     # 12-23: the owner's own words that are acted on before any model runs (fixer_self.owner_said): the brake on a
@@ -3956,6 +4075,11 @@ def job_chat(p: dict, emit, cancel):
                 break
         # a yes to a skill was for the skill only: it is never the yes that installs code
         as_sent = {**as_sent, "messages": msgs, "_approved": getattr(said, "approved", True)}
+    # which voice answers, for the log: a word, never the text
+    voice = as_sent.get("personality")
+    if not isinstance(voice, str) and isinstance(as_sent.get("instructions"), str):
+        voice = _ABOUT_BLOCK.sub("", as_sent["instructions"])
+    as_sent = {**as_sent, "_voice": _personality(voice)[1], "_began": began}
     p = _without_meta(as_sent)
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
     named = p.get("model")
@@ -3979,12 +4103,17 @@ def job_chat(p: dict, emit, cancel):
         if ENGINE.brain_repo:
             ENGINE.unload_brain()                      # a transformers fallback model, no longer needed
         if agent:
-            own = _without_meta({**as_sent, "instructions": as_sent.get("personality") or ""})
+            own = _without_meta({**as_sent, "instructions": as_sent.get("personality")})
             own["messages"] = list(own.get("messages") or [])
             if own["messages"]:
                 own["messages"][-1] = {**own["messages"][-1], "text": own["agent_text"]}
             emit({"t": "agent"})
-            return _chat_agent(own, emit, cancel, LLAMA.ensure(repo, choice, status))
+            try:
+                return _chat_agent(own, emit, cancel, LLAMA.ensure(repo, choice, status))
+            except BaseException:                        # it never reached the model's loop: still the latest answer
+                if not own.get("_timed"):
+                    _speed_add(own, failed=not cancel.is_set(), stopped=cancel.is_set())
+                raise
         tools = _phone_cfg().get("lookup_tools") or LOOKUP_TOOLS_DEFAULT
         p = {**p, "instructions": ((p.get("instructions") or "") + "\n\n" + tools).strip()}
         port = LLAMA.ensure(repo, choice, status)
@@ -4046,6 +4175,8 @@ def _chat_carry(p: dict, emit, cancel) -> None:
         new.pop(key, None)
         if key in p:
             new[key] = p[key]
+    new.pop("_timed", None)                              # its own count: not the time the picture took
+    new["_began"], new["_ready"] = began, time.monotonic()
     new["_for"], new["_approved"] = _slot_name(named, repo), False
     exact = new.get("exact_words") is True or p.get("exact_words") is True
     legs = ctx["legs"] + 1
@@ -4245,9 +4376,10 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     """12-23: a chat turn where the model has real tools and decides for itself (brain_agent.py). Phones that can take
     a "plan" frame say "agent" in their caps and send the personality alone; the rest of the prompt is written here."""
     import datetime
+    p["_ready"] = time.monotonic()                       # the model is loaded: getting ready ends here
     history = [m for m in p.get("messages") or [] if m.get("text") or m.get("image")]
     jobs = p.get("_queue") or []
-    note = _queue_note(jobs, p.get("slot"), _figures, LLAMA.paused_for is not None)
+    note = _queue_note(jobs, p.get("slot"), None, None)  # no card or memory figures pushed into my message
     note = "\n\n".join(x for x in (note, fixer_self.outcome_note(p.get("slot"))) if x)   # what became of an update to its own code
     # 12-25: what it read of its own code in this chat, and its notes: last, at the very end of my newest message (and
     # before `foreign` below, so a chat its notes mark as outside counts as outside in this same answer)
@@ -4269,10 +4401,12 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                                before=next((m.get("text") or "" for m in reversed(history[:-1]) if m.get("role") == "assistant"), ""))
     skills = _skills(emit, p.get("slot"))
     listed = skills.prompt()
+    p["_day"] = today.isoformat()                        # one date for the whole answer, carried turns too
+    repo = _chat_model(p.get("model"))
+    family = _model_settings(repo).get("family")
     system = "\n\n".join([(p.get("instructions") or "").strip(), brain_agent.GUIDE, *([brain_files.HOW] if hands else []),
-                          _about(p.get("_for") or ""),
-                          f"Today is {today:%A} {today.day} {today:%B %Y}.", *([listed] if listed else []),
-                          *([notes.prompt()] if notes.on else [])])
+                          *([listed] if listed else []), *([notes.prompt()] if notes.on else []),
+                          _day_line(family, p["_day"])])                  # last: _full_day may swap it
     msgs: list[dict] = [{"role": "system", "content": system}]
     # 12-23 (the owner: a picture the chat made "attaches to future chats… breaks things"): the phone sends the open
     # picture with every message. It is shown to the model only when it was added with this message; otherwise the model
@@ -4424,7 +4558,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         else:
             msgs.append({"role": role, "content": text, **({"reasoning_content": mind} if mind else {})})
     # 12-24: with an app that can bring a finished picture back ("carry"), the making tools may ask for that
-    repo, back = _chat_model(p.get("model")), ""
+    back = ""
     if "carry" in (p.get("caps") or []) and _tune("look_legs", 3) >= 1:
         back = brain_agent.COME_BACK if LLAMA.vision else brain_agent.COME_BACK_BLIND
         if _dense(repo) and not _shares_card(repo) and not LLAMA.quick(repo):   # it has to load again after a picture
@@ -4477,11 +4611,22 @@ def _with_reading(base: list, note: str, had: bool) -> list:
     return out
 
 
+# in front of what a look-up gives the chat agent: now's readings are not the story of an earlier answer
+LOOKED = "(Taken just now. Only SPEED says how an earlier answer went.)\n"
+
+
 def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -> None:
     """The model's side of one answer, on what _chat_agent put together, or of a parked one going on (`resume`)."""
     p, msgs, tools, slot, now, open_photo, several, desk, notes, skills, cap_on, room, me = (ctx[k] for k in (
         "p", "msgs", "tools", "slot", "now", "open_photo", "several", "desk", "notes", "skills", "cap_on", "room", "me"))
     thought, replies, used_tools, rounds = [], [], [], [0]       # for the log line
+    first, in_model, finished = [None], [0.0], False             # for the speed readings
+    to_phone = emit
+
+    def emit(frame):
+        if first[0] is None and frame.get("t") == "text" and str(frame.get("v") or "").strip():
+            first[0] = time.monotonic()
+        to_phone(frame)
     ctx["made"], parked = [], []                                 # this leg's MADE entries, and the id it was parked under
     keep = None
     if "carry" in (p.get("caps") or []) and ctx["legs"] <= _tune("look_legs", 3):    # looks left for this message
@@ -4496,8 +4641,12 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         mind: list[str] = []                             # this round's thinking, to go back with its tool calls
         # quiet (a job with lines unread): its words are not the answer, so they don't reach the phone
         out = (lambda f: None if f.get("t") == "text" else emit(f)) if quiet else emit
-        text, calls = _chat_llama_once({**p, "_raw": messages, "_tools": offered, "_closed": closed, "_slot": CHAT_SLOT,
-                                        "_thought": mind}, out, cancel, port)
+        began = time.monotonic()
+        try:
+            text, calls = _chat_llama_once({**p, "_raw": messages, "_tools": offered, "_closed": closed, "_slot": CHAT_SLOT,
+                                            "_thought": mind}, out, cancel, port)
+        finally:
+            in_model[0] += time.monotonic() - began
         thought.extend(mind)
         rounds[0] += 1
         if not quiet:
@@ -4521,28 +4670,32 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
     def search(query):
         return "\n\n".join(f"{i}. {r['title']}\n{r['url']}\n{r['content']}" for i, r in enumerate(_web_results(query, 8), 1))
 
-    # 12-25: big code, small memory: the answer goes on in fresh parts until the work is done or a cap is reached
-    me.limits(int(_tune("code_parts", 16)), _tune("code_minutes", 45))
-    while True:
-        more = brain_agent.run(msgs, tools, turn, search, lambda u: _read_page(u, cancel),
-                               lambda what: lookup_facts(_lookup_topics(what), p), told, cancel, room,
-                               open_photo, me.tool, several, desk,
-                               caps=lambda name, args: capabilities.handle(name, args, BROWSER),
-                               cap_names=frozenset(capabilities.tool_names(cap_on)),
-                               cap_web=frozenset(capabilities.web_names(cap_on)), used=me.used, notes=notes, skills=skills,
-                               keep=keep, resume=resume, job=me)
-        if not more or cancel.is_set():
-            break
-        note = me.next_part()
-        log.info("own code: %s", me.sizes())             # numbers only
-        msgs, tools, open_photo, resume = _with_reading(ctx["base"], note, ctx["reading"] > 0), more["tools"], more["photo"], more
-        room = max(16_000, ctx["room"] + ctx["reading"] - len(note))
-    if parked and cancel.is_set():                       # stopped: it doesn't come back
-        entry = CARRY.get(slot)
-        if entry and entry["turn"] == parked[-1]:
-            _carry_drop(slot, entry)
-    _log_turn({**p, "_thought": thought}, "".join(replies), used_tools, rounds[0], skills.opened)
-    _keep_thought(slot, "".join(replies), "".join(thought))
+    try:
+        # 12-25: big code, small memory: the answer goes on in fresh parts until the work is done or a cap is reached
+        me.limits(int(_tune("code_parts", 16)), _tune("code_minutes", 45))
+        while True:
+            more = brain_agent.run(msgs, tools, turn, search, lambda u: _read_page(u, cancel),
+                                   lambda what: LOOKED + lookup_facts(_lookup_topics(what), p), told, cancel, room,
+                                   open_photo, me.tool, several, desk,
+                                   caps=lambda name, args: capabilities.handle(name, args, BROWSER),
+                                   cap_names=frozenset(capabilities.tool_names(cap_on)),
+                                   cap_web=frozenset(capabilities.web_names(cap_on)), used=me.used, notes=notes, skills=skills,
+                                   keep=keep, resume=resume, job=me)
+            if not more or cancel.is_set():
+                break
+            note = me.next_part()
+            log.info("own code: %s", me.sizes())             # numbers only
+            msgs, tools, open_photo, resume = _with_reading(ctx["base"], note, ctx["reading"] > 0), more["tools"], more["photo"], more
+            room = max(16_000, ctx["room"] + ctx["reading"] - len(note))
+        if parked and cancel.is_set():                       # stopped: it doesn't come back
+            entry = CARRY.get(slot)
+            if entry and entry["turn"] == parked[-1]:
+                _carry_drop(slot, entry)
+        _log_turn({**p, "_thought": thought}, "".join(replies), used_tools, rounds[0], skills.opened)
+        _keep_thought(slot, "".join(replies), "".join(thought))
+        finished = True
+    finally:                                             # a failed answer is timed too
+        _speed_add(p, in_model[0], first[0], rounds[0], used_tools, cancel.is_set(), not finished and not cancel.is_set())
     me.finish(cancel.is_set())                           # hands over what was only prepared; starts an install or an undo
 
 
@@ -4714,8 +4867,9 @@ _KIND_WORDS = {"picture": "picture", "pictures": "pictures", "edit": "photo edit
                "video_scan": "video scan", "hunt": "picture hunt"}
 
 
-def _queue_note(jobs: list[dict], slot: str | None, figures=None, paused: bool = False) -> str:
-    """Empty when nothing is running, waiting or held (the tool text says: no note = nothing there)."""
+def _queue_note(jobs: list[dict], slot: str | None, figures=None, paused: bool | None = False) -> str:
+    """Empty when nothing is running, waiting or held (the tool text says: no note = nothing there). With neither
+    `figures` nor `paused` (None) it is the jobs alone."""
     if not jobs:
         return ""
     lines = ["(Live status from my computer, added automatically, not part of my message:"]
@@ -4739,6 +4893,9 @@ def _queue_note(jobs: list[dict], slot: str | None, figures=None, paused: bool =
             lines.append(f"{head}, finished, waiting for my phone to collect it, {origin}")
         else:
             lines.append(f"{head}, didn't work")
+    if figures is None and paused is None:
+        lines[-1] += ")"
+        return "\n".join(lines)
     try:
         f = figures() if callable(figures) else (figures or {})
     except Exception:                                    # noqa: BLE001
@@ -6718,6 +6875,8 @@ def _clean_wishlist(raw, safe: bool) -> list[dict]:
 # 12-24: what chat turns have asked to be made, in memory only: {"slot", "asked", "tool", "prompt", "exact"}, and
 # "enhanced" once the enhancer has rewritten it. The phone's history holds neither the call nor which message it answered.
 MADE: collections.deque = collections.deque(maxlen=200)
+# 12-25: how long the last chat answers took (_speed_add), for the look-up: numbers and tool names, in memory only.
+SPEED: collections.deque = collections.deque(maxlen=40)
 # 12-24: the phone sends back only an answer's words, so every earlier answer reached the model as one it gave without
 # thinking, and after a few of those it stopped thinking (and then only talked). Kept here by the answer's own words, in
 # memory only: after a restart earlier answers are bare again.
@@ -9448,6 +9607,7 @@ def _phone_config_for_send() -> dict:
         cfg = {}
     if SEARCH_URL:
         cfg["search_url"] = SEARCH_URL                 # the phone's own search when the computer is off
+    cfg["default_personality"] = _default_personality()      # what Custom Instructions and Reset show is what is used
     return cfg
 
 
@@ -10597,6 +10757,7 @@ def job_forget(p: dict, emit, cancel):
     with CARRY_LOCK:
         CARRY.clear()                                  # answers waiting to go on, with their conversation
     MADE.clear()                                       # what pictures were described as
+    SPEED.clear()                                      # how long answers took
     THOUGHTS.clear()                                   # and the chat model's thinking behind earlier answers
     unread_kept = not fixer_self.forget_reading()      # 12-25: what chats read of its own code, and their notes
     TIMINGS.clear()                                    # the speed numbers hold no words, but "nothing is held" means nothing
@@ -12609,6 +12770,7 @@ def instruction_sections() -> list[dict]:
         every.setdefault(t["function"]["name"], t)
     S = lambda group, title, note, text: {"group": group, "title": title, "note": note, "text": str(text)}  # noqa: E731
     out = [
+        S("Chat", "Personality", "Used unless Custom Instructions holds your own words or is off.", _default_personality()),
         S("Chat", "Your word is final", "Sent with every message.", brain_agent.MY_WORD),
         S("Chat", "How it thinks and answers", "Sent with every message.", brain_agent.GUIDE.replace(brain_agent.MY_WORD, "")),
         S("Chat", "Pictures from my words", "Used instead of the usual prompt advice when Use my words for pictures is on.",
@@ -12627,8 +12789,7 @@ def instruction_sections() -> list[dict]:
         S("Chat", "Your memory", "Sent when memory is on, followed by your notes. Notes live only on your iPhone.",
           brain_memory.HOW + brain_memory.AUTO + brain_memory.NEVER + "\n\nWith \"Save by itself\" off, instead:" + brain_memory.ASKED_ONLY),
         S("Chat", "Your skills", "Sent when a skill is switched on, followed by their names.", brain_skills.HOW),
-        S("Chat", "Finding new skills", "Sent when Suggest skills in chat is on.", skill_store.HOW),
-        S("Chat", "What Fixer is made of", "Sent with every message.", _about(_slots()["active"])),
+        S("Chat", "What Fixer is made of", "Given when it looks itself up.", _about(_slots()["active"])),
         S("Chat", "Added by itself", "Not instructions, but the model sees them.",
           "Today's date. What the computer is working on right now. Files and pictures this chat already holds. A note when an "
           "earlier photo is still open, or when several photos came with a message. Each starts with \"Added automatically\" or "
@@ -12661,7 +12822,7 @@ def instruction_sections() -> list[dict]:
         S("Older apps and the iPhone's own model", "Photo tools", "Used when this iPhone answers by itself.", cfg.get("photo_tools") or ""),
         S("Older apps and the iPhone's own model", "Looking things up", "Older versions of the app only.", cfg.get("lookup_tools") or LOOKUP_TOOLS_DEFAULT),
         S("Older apps and the iPhone's own model", "Managing the line", "Older versions of the app only.", cfg.get("queue_tools") or QUEUE_TOOLS_DEFAULT),
-        S("Older apps and the iPhone's own model", "Who it is", "Older versions of the app only.", cfg.get("about_identity") or ABOUT_IDENTITY_DEFAULT),
+        S("Chat", "Who it is", "Sent with every message.", brain_agent.SELF),
     ]
     return [x for x in out if x["text"].strip()]
 

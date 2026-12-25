@@ -159,6 +159,11 @@ for _t in (ROOT / "hf_token", MODELS / "token", Path.home() / ".cache" / "huggin
 from aiohttp import web  # noqa: E402
 import brain_agent  # noqa: E402
 import brain_files  # noqa: E402
+try:
+    import video_scan  # noqa: E402  (standard library only until a video is read)
+    video_scan.SETTING = lambda: _tune("gpu_video", 1) != 0   # 12-25: videos on the card; 0 = the processor everywhere
+except Exception:                                            # noqa: BLE001  (without it: no scans, processor encoding)
+    video_scan = None
 import brain_memory  # noqa: E402
 import brain_skills  # noqa: E402
 import skill_store  # noqa: E402
@@ -4903,7 +4908,10 @@ def _tiny_decode(latents, status, vae_cfg, parallel: bool = True):
 
 class _Mp4Writer:
     """H.264 / yuv420p MP4 (plays on iPhone), built in memory: never a temp file. 11-18: frames go in one at a time,
-    so a long clip never needs all of its frames decoded at once (481 frames at 832x480 would be ~0.6 GB)."""
+    so a long clip never needs all of its frames decoded at once (481 frames at 832x480 would be ~0.6 GB).
+    12-25: encoded by the card (h264_nvenc) when it can be, else by the processor (libx264). While the card encodes,
+    each frame is also kept (as ComfyUI's PNG when there is one) so the processor can redo the whole file if the card
+    fails part way."""
 
     def __init__(self, fps: int):
         self.fps = fps
@@ -4911,43 +4919,110 @@ class _Mp4Writer:
         self.out = self.st = None
         self.w = self.h = 0
         self.n = 0
+        self.card = False
+        self.kept: list = []
 
-    def add(self, frame) -> None:
+    def open(self, w: int, h: int) -> None:
+        """Opens the encoder before any frame exists, so the card's session takes its memory while the card is free."""
+        if self.out is not None:
+            return
+        self.w, self.h = w // 2 * 2, h // 2 * 2
+        if video_scan is not None and video_scan.gpu_on():
+            try:
+                self._start(True)
+                return
+            except Exception as e:                       # noqa: BLE001
+                self._drop()
+                video_scan.fell_back("video encoding", type(e).__name__)
+        self._start(False)
+
+    def _start(self, card: bool) -> None:
         import av
-        import numpy as np
-        fr = np.asarray(frame)
-        if fr.dtype != np.uint8:
-            fr = (np.clip(fr, 0, 1) * 255).round().astype(np.uint8)
-        if self.out is None:
-            self.h, self.w = fr.shape[0] // 2 * 2, fr.shape[1] // 2 * 2
-            self.out = av.open(self.buf, mode="w", format="mp4")   # no +faststart: it re-opens the output
-            self.st = self.out.add_stream("libx264", rate=self.fps, options={"crf": "19", "preset": "medium"})
-            self.st.width, self.st.height, self.st.pix_fmt = self.w, self.h, "yuv420p"
-        for pkt in self.st.encode(av.VideoFrame.from_ndarray(np.ascontiguousarray(fr[:self.h, :self.w, :3]),
-                                                             format="rgb24")):
-            self.out.mux(pkt)
-        self.n += 1
-
-    def finish(self) -> bytes:
-        if self.out is None:
-            return b""
-        for pkt in self.st.encode():
-            self.out.mux(pkt)
-        self.out.close()
-        self.out = None
-        data = self.buf.getvalue()
+        self.card = card
         self.buf = io.BytesIO()
-        return data
+        self.out = av.open(self.buf, mode="w", format="mp4")   # no +faststart: it re-opens the output
+        if card:
+            self.st = self.out.add_stream("h264_nvenc", rate=self.fps, options=dict(video_scan.NVENC))
+        else:
+            self.st = self.out.add_stream("libx264", rate=self.fps, options={"crf": "19", "preset": "medium"})
+        self.st.width, self.st.height, self.st.pix_fmt = self.w, self.h, "yuv420p"
+        if card:
+            self.st.codec_context.open()                  # now, not at the first frame
 
-    def discard(self) -> None:
-        """A stopped or failed clip: nothing is kept."""
+    def _drop(self) -> None:
         try:
             if self.out is not None:
                 self.out.close()
         except Exception:                                # noqa: BLE001
             pass
-        self.out = None
+        self.out = self.st = None
         self.buf = io.BytesIO()
+
+    def _encode(self, fr) -> None:
+        import av
+        import numpy as np
+        for pkt in self.st.encode(av.VideoFrame.from_ndarray(np.ascontiguousarray(fr[:self.h, :self.w, :3]),
+                                                             format="rgb24")):
+            self.out.mux(pkt)
+
+    def _take_over(self, why: Exception) -> None:
+        """The card failed with frames already in: the processor starts the file again from the kept frames."""
+        import numpy as np
+        from PIL import Image
+        video_scan.fell_back("video encoding", type(why).__name__)
+        kept, self.kept = self.kept, []
+        self._drop()
+        self._start(False)
+        for k in kept:
+            self._encode(np.asarray(Image.open(io.BytesIO(k)).convert("RGB")) if isinstance(k, bytes) else k)
+
+    def add(self, frame, png: bytes | None = None) -> None:
+        """One frame (H x W x 3). `png`: the same frame as it arrived, if it did: smaller to keep."""
+        import numpy as np
+        fr = np.asarray(frame)
+        if fr.dtype != np.uint8:
+            fr = (np.clip(fr, 0, 1) * 255).round().astype(np.uint8)
+        h, w = fr.shape[0] // 2 * 2, fr.shape[1] // 2 * 2
+        if self.out is not None and not self.n and (w, h) != (self.w, self.h):
+            self._drop()                                 # opened for another size: the first frame decides
+        if self.out is None:
+            self.open(w, h)
+        if self.card:
+            self.kept.append(png if png is not None else np.array(fr[:self.h, :self.w, :3]))
+        try:
+            self._encode(fr)
+        except Exception as e:                           # noqa: BLE001
+            if not self.card:
+                raise
+            self._take_over(e)                           # (this frame is among the kept ones)
+        self.n += 1
+
+    def _end(self) -> None:
+        for pkt in self.st.encode():
+            self.out.mux(pkt)
+        self.out.close()
+
+    def finish(self) -> bytes:
+        if self.out is None or not self.n:
+            self.discard()
+            return b""
+        try:
+            self._end()
+        except Exception as e:                           # noqa: BLE001
+            if not self.card:
+                raise
+            self._take_over(e)
+            self._end()
+        data = self.buf.getvalue()
+        self.out = self.st = None
+        self.buf = io.BytesIO()
+        self.kept = []
+        return data
+
+    def discard(self) -> None:
+        """A stopped or failed clip: nothing is kept."""
+        self._drop()
+        self.kept = []
 
 
 def _encode_mp4(frames, fps: int) -> bytes:
@@ -8002,8 +8077,10 @@ def _comfy_video(p: dict, emit, cancel):
         if p.get("image"):
             start = _image_in(p["image"])
             w, h = _wan14_size(*start.size)
+            writer.open(w, h)                          # before the video model takes the card
         else:
             w, h = _wan14_size(16, 9) if p.get("aspect") != "portrait" else _wan14_size(9, 16)
+            writer.open(w, h)                          # before any model takes the card
             a = _auto_models()
             if p.get("safe") is True:                   # 11-19: 18+ off -> the everyday model draws the first frame
                 first = _first_ready([x for x in a.get("picture_safe") or [] if x not in _adult_models()])
@@ -8017,6 +8094,7 @@ def _comfy_video(p: dict, emit, cancel):
             status("Drawing the first frame…")
             png = asyncio.run(_comfy_run(_recipe_workflow(first, v, fw, fh, seed), lambda o: None, cancel))
             if cancel.is_set() or not png:
+                writer.discard()
                 return
             start = Image.open(io.BytesIO(png)).convert("RGB")
         start.resize((w, h), Image.LANCZOS).save(folder / name, format="PNG")
@@ -8065,7 +8143,7 @@ def _comfy_video(p: dict, emit, cancel):
                 del last
                 cur = nxt
             for b in frames[1 if i else 0:]:           # a later part's first frame repeats the previous last one
-                writer.add(np.asarray(Image.open(io.BytesIO(b)).convert("RGB")))
+                writer.add(np.asarray(Image.open(io.BytesIO(b)).convert("RGB")), png=b)
             del frames
             bar((done_w + weights[i]) * 0.96)
         if cancel.is_set():
@@ -11772,9 +11850,8 @@ def job_video_scan(p: dict, emit, cancel):
         raise UserFacing("Your computer is missing the video scan part. Reinstall or redeploy Fixer Desktop.")
     try:
         import cv2  # noqa: F401
-        import scenedetect  # noqa: F401
     except ImportError:
-        raise UserFacing("Your computer needs opencv and scenedetect for video scans (they're in requirements.txt).")
+        raise UserFacing("Your computer needs opencv for video scans (it's in requirements.txt).")
     url = str(p.get("url") or "").strip()
     if not url:
         raise UserFacing("Which video or channel should I watch? Send its link or name it.")

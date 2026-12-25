@@ -1076,63 +1076,99 @@ class Desk:
 
 # ------------------------------------------------------------------------------------------------ making things
 def cut_clip(path: Path, sound: Path | None, a: float, b: float, cancel) -> bytes:
-    """a..b of a video as an MP4 every iPhone plays (H.264 + AAC), with the sound from `sound` or the video itself."""
+    """a..b of a video as an MP4 every iPhone plays (H.264 + AAC), with the sound from `sound` or the video itself.
+    Decoded and encoded on the card when it can (video_scan's gpu_video knob); any failure there runs the processor's
+    way again from the start."""
+    import video_scan
+    if video_scan.gpu_on():
+        try:
+            return _cut(path, sound, a, b, cancel, True)
+        except Exception as e:                           # noqa: BLE001
+            if cancel.is_set():
+                raise Trouble("stopped")
+            video_scan.fell_back("clip", type(e).__name__)
+    return _cut(path, sound, a, b, cancel, False)
+
+
+class _ShortDecode(Exception):
+    """The card's decoder ended before the video did."""
+
+
+def _cut(path: Path, sound: Path | None, a: float, b: float, cancel, card: bool) -> bytes:
     import av
+    import video_scan
     made = path.parent / f"clip_{uuid.uuid4().hex}.mp4"       # "faststart" rewrites the file, so it must be a real one
     rate = int(min(5_000_000, 150_000_000 / max(1.0, b - a)))
-    with av.open(str(path)) as v, av.open(str(made), "w", format="mp4", options={"movflags": "faststart"}) as out:
-        vs = v.streams.video[0]
-        vs.thread_type = "AUTO"
-        fps = vs.average_rate or 25
-        w, h = vs.codec_context.width // 2 * 2, vs.codec_context.height // 2 * 2
-        o = out.add_stream("libx264", rate=fps, options={"preset": "veryfast"})
-        o.width, o.height, o.pix_fmt, o.bit_rate = w, h, "yuv420p", rate
-        heard = av.open(str(sound)) if sound else (av.open(str(path)) if v.streams.audio else None)
-        try:
-            oa = out.add_stream("aac", rate=48000, layout="stereo") if heard and heard.streams.audio else None
-            v.seek(int(a / vs.time_base), stream=vs, backward=True)
-            n = 0
-            for f in v.decode(vs):
-                if cancel.is_set():
-                    raise Trouble("stopped")
-                if f.time is None or f.time < a:
-                    continue
-                if f.time > b:
-                    break
-                f = f.reformat(width=w, height=h, format="yuv420p")
-                f.pts = int(round((f.time - a) / vs.time_base))
-                f.time_base = vs.time_base
-                f.pict_type = 0
-                for p in o.encode(f):
-                    out.mux(p)
-                n += 1
-            if not n:
-                raise Trouble("there is no picture in that part of the video")
-            for p in o.encode(None):
-                out.mux(p)
-            if oa:
-                ast = heard.streams.audio[0]
-                again = av.AudioResampler(format="fltp", layout="stereo", rate=48000)
-                heard.seek(int(a / ast.time_base), stream=ast, backward=True)
-                at = 0
-                for f in heard.decode(ast):
+    source = {}
+    if card:
+        from av.codec.hwaccel import HWAccel
+        source = {"hwaccel": HWAccel("cuda", allow_software_fallback=True)}
+    try:
+        with av.open(str(path), **source) as v, av.open(str(made), "w", format="mp4", options={"movflags": "faststart"}) as out:
+            vs = v.streams.video[0]
+            on_card = card and vs.codec_context.is_hwaccel
+            if not on_card:
+                vs.thread_type = "AUTO"
+                if card:
+                    video_scan.fell_back("video decoding", "not offered for this file")
+            fps = vs.average_rate or 25
+            w, h = vs.codec_context.width // 2 * 2, vs.codec_context.height // 2 * 2
+            if card:                                              # a size budget: by bit rate, not by quality
+                options = {k: x for k, x in video_scan.NVENC.items() if k != "cq"}
+                o = out.add_stream("h264_nvenc", rate=fps, options={**options, "maxrate": str(rate), "bufsize": str(2 * rate)})
+            else:
+                o = out.add_stream("libx264", rate=fps, options={"preset": "veryfast"})
+            o.width, o.height, o.pix_fmt, o.bit_rate = w, h, "yuv420p", rate
+            heard = av.open(str(sound)) if sound else (av.open(str(path)) if v.streams.audio else None)
+            try:
+                oa = out.add_stream("aac", rate=48000, layout="stereo") if heard and heard.streams.audio else None
+                v.seek(int(a / vs.time_base), stream=vs, backward=True)
+                n, last = 0, a
+                for f in v.decode(vs):
+                    if cancel.is_set():
+                        raise Trouble("stopped")
                     if f.time is None or f.time < a:
                         continue
-                    if f.time > b or cancel.is_set():
+                    if f.time > b:
                         break
-                    for r in again.resample(f):
-                        r.pts, r.time_base = at, _fraction(1, 48000)
-                        at += r.samples
-                        for p in oa.encode(r):
-                            out.mux(p)
-                for p in oa.encode(None):
+                    last = f.time
+                    f = f.reformat(width=w, height=h, format="yuv420p")
+                    f.pts = int(round((f.time - a) / vs.time_base))
+                    f.time_base = vs.time_base
+                    f.pict_type = 0
+                    for p in o.encode(f):
+                        out.mux(p)
+                    n += 1
+                else:                                             # the frames ran out before the clip did
+                    if card and vs.duration and last < min(b, float(((vs.start_time or 0) + vs.duration) * vs.time_base)) - 1.0:
+                        raise _ShortDecode()
+                if not n:
+                    raise Trouble("there is no picture in that part of the video")
+                for p in o.encode(None):
                     out.mux(p)
-        finally:
-            if heard:
-                heard.close()
-    data = made.read_bytes()
-    made.unlink(missing_ok=True)
-    return data
+                if oa:
+                    ast = heard.streams.audio[0]
+                    again = av.AudioResampler(format="fltp", layout="stereo", rate=48000)
+                    heard.seek(int(a / ast.time_base), stream=ast, backward=True)
+                    at = 0
+                    for f in heard.decode(ast):
+                        if f.time is None or f.time < a:
+                            continue
+                        if f.time > b or cancel.is_set():
+                            break
+                        for r in again.resample(f):
+                            r.pts, r.time_base = at, _fraction(1, 48000)
+                            at += r.samples
+                            for p in oa.encode(r):
+                                out.mux(p)
+                    for p in oa.encode(None):
+                        out.mux(p)
+            finally:
+                if heard:
+                    heard.close()
+        return made.read_bytes()
+    finally:
+        made.unlink(missing_ok=True)                          # a cut that failed or was stopped leaves nothing
 
 
 def _fraction(a, b):

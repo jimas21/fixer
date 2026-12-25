@@ -4,8 +4,8 @@ he asks for, down to small details ("the moment he sets his screwdriver down, an
 The pipeline, per video:
   1. list   - yt-dlp lists the link (a channel's full video list: title, date, description where the site gives them)
   2. fetch  - the video at 720p (knob scan_height), video only, into a private temp folder deleted when the job ends
-  3. scenes - PySceneDetect's ContentDetector splits it into shots
-  4. motion - frame-to-frame change every 0.1 s on a small grey copy (OpenCV)
+  3. scenes - a shot starts where the colours of a small copy change sharply (OpenCV)
+  4. motion - frame-to-frame change every 0.1 s on a small grey copy, in the same read of the video as the shots
   5. sample - every 1 s where it is still, every 0.3 s at medium motion, every 0.1 s on a spike; every shot start
   6. find   - an open-vocabulary detector (Grounding DINO family, Apache 2.0) looks for each named
               object in every sampled frame, on the whole frame and on zoomed tiles (small objects), and sampling is
@@ -23,18 +23,137 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import math
+import os
 import re
 import shutil
 import time
 import uuid
 from pathlib import Path
 
+log = logging.getLogger("fixer")
+
+# ------------------------------------------------------------------------------------------- the graphics card
+# 12-25 (the owner: "The GPU should be used for all video stuff. That's best case."): videos are read with the card's
+# decoder and written with its encoder, and the processor takes over whenever the card can't. One knob, gpu_video.
+SETTING = None                    # the server hands in a callable that reads the knob; None (a tool, a test) = processor
+# NVIDIA's settings for quality where a little delay does not matter
+NVENC = {"preset": "p6", "tune": "hq", "rc": "vbr",
+         "cq": "19",              # to calibrate against libx264 crf 19: there is no official equivalence
+         "spatial-aq": "1", "rc-lookahead": "20", "bf": "3", "b_ref_mode": "middle", "profile": "high"}
+
+
+def gpu_on() -> bool:
+    if os.environ.get("FIXER_GPU_VIDEO") == "0":
+        return False
+    try:
+        return bool(SETTING and SETTING())
+    except Exception:                                       # noqa: BLE001  (an unreadable knob: the processor)
+        return False
+
+
+def fell_back(what: str, why: str) -> None:
+    """`why` is an error's CLASS NAME or a fixed phrase, never its text: that can carry a path or an address."""
+    log.info("video: the graphics card couldn't do the %s (%s); using the processor", what, why)
+
+
+class Capture:
+    """cv2.VideoCapture, decoding on the card (D3D11) when it can. It goes over to the processor, at the same place,
+    when the card can't open the video or stops part way (grab() then just says False, which would look like a shorter
+    video)."""
+
+    def __init__(self, path):
+        import cv2
+        self.cv2, self.path, self.pos, self.hw, self.sought = cv2, str(path), 0, False, False
+        if not gpu_on():
+            self.c = cv2.VideoCapture(self.path)
+            return
+        why = "not offered for this file"
+        try:
+            c = cv2.VideoCapture(self.path, cv2.CAP_FFMPEG,
+                                 [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_D3D11])
+            if c.isOpened() and c.get(cv2.CAP_PROP_HW_ACCELERATION) > 0:
+                self.c, self.hw = c, True
+                return
+            c.release()
+        except Exception as e:                              # noqa: BLE001
+            why = type(e).__name__
+        self.c = cv2.VideoCapture(self.path)
+        if self.c.isOpened():                               # a file nothing can open is not the card's doing
+            fell_back("video decoding", why)
+
+    def isOpened(self) -> bool:
+        return self.c.isOpened()
+
+    def get(self, prop):
+        return self.c.get(prop)
+
+    def set(self, prop, value):
+        if prop == self.cv2.CAP_PROP_POS_FRAMES:
+            self.pos, self.sought = int(value), True
+        return self.c.set(prop, value)
+
+    def release(self) -> None:
+        self.c.release()
+
+    def _to_processor(self, at: int) -> None:
+        self.c.release()
+        self.hw = False
+        self.c = self.cv2.VideoCapture(self.path)
+        self.pos = at
+        if self.sought:                                     # the caller reads by seeking: seek, as it would
+            self.c.set(self.cv2.CAP_PROP_POS_FRAMES, at)
+            return
+        for _ in range(at):                                 # read from the start: count on, as a seek by number
+            if not self.c.grab():                           # lands elsewhere when the frame rate varies
+                break
+
+    def grab(self) -> bool:
+        try:
+            ok = self.c.grab()
+        except Exception:                                   # noqa: BLE001
+            if not self.hw:
+                raise
+            ok = False
+        if ok:
+            self.pos += 1
+            return True
+        if not self.hw:
+            return False
+        total = self.c.get(self.cv2.CAP_PROP_FRAME_COUNT) or 0
+        if total > 0 and self.pos >= total - 2:             # the real end (the container's count is near enough)
+            return False
+        self._to_processor(self.pos)
+        if not self.c.grab():
+            return False                                    # the processor stops here too: the video really ends
+        self.pos += 1
+        fell_back("video decoding", "stopped part way")
+        return True
+
+    def retrieve(self):
+        try:
+            ok, frame = self.c.retrieve()
+        except Exception:                                   # noqa: BLE001
+            if not self.hw:
+                raise
+            ok, frame = False, None
+        if ok or not self.hw:
+            return ok, frame
+        self._to_processor(self.pos - 1)
+        if not self.grab():
+            return False, None
+        ok, frame = self.c.retrieve()
+        if ok:
+            fell_back("video decoding", "stopped part way")
+        return ok, frame
+
+
 INTERVALS = {"low": 1.0, "medium": 0.3, "high": 0.1}
 STEP = 0.1                                   # motion is measured on this grid (the finest sampling interval)
 
 
-STEP_LABELS = {"fetch": "Download", "shots": "Find the shots", "motion": "Measure motion",
+STEP_LABELS = {"fetch": "Download", "motion": "Find the shots and measure motion",
                "survey": "Survey: motion, shots and a look every second",
                "look": "Look for it in every sampled frame", "closer": "Look closer around each find",
                "verify": "Double-check each find", "moments": "Check the moments", "label": "Look at the busiest moments",
@@ -49,7 +168,7 @@ class Progress:
     own timer, counter and a plain line on why it does what it does), running counts (finds, kept, rejected and
     what the rejected ones really were) and the time so far / left. The bar gives each video an equal share; inside
     it the steps have fixed shares (frames dominate). At most one update a second unless forced."""
-    SHARES = {"fetch": (0.00, 0.10), "shots": (0.10, 0.13), "motion": (0.13, 0.16), "look": (0.16, 0.55),
+    SHARES = {"fetch": (0.00, 0.10), "motion": (0.10, 0.16), "look": (0.16, 0.55),
               "closer": (0.55, 0.80), "check": (0.80, 1.00)}
 
     def __init__(self, status, bar, videos: int = 1, state=None):
@@ -518,57 +637,6 @@ def fetch(url: str, folder: Path, ydl_cls, base_opts: dict, height: int, max_sec
 
 
 # ------------------------------------------------------------------------------------------------- scenes, motion
-def scene_starts(path: Path, threshold: float) -> list[float]:
-    """Shot starts in seconds (always includes 0)."""
-    try:
-        from scenedetect import ContentDetector, detect
-        scenes = detect(str(path), ContentDetector(threshold=threshold), show_progress=False)
-        starts = sorted({0.0, *(round(s[0].get_seconds(), 2) for s in scenes)})
-        return starts
-    except Exception:                                       # noqa: BLE001  (a video it can't split is one shot)
-        return [0.0]
-
-
-def motion_profile(path: Path, cancel, width: int = 192) -> tuple[float, float, list[float], list[float]]:
-    """(fps, duration, times, scores) on the STEP grid. A score is the mean absolute grey-level change since the
-    previous grid point, 0..1, on a small blurred copy (noise and compression flicker barely count)."""
-    import cv2
-    import numpy as np
-    cap = cv2.VideoCapture(str(path))
-    if not cap.isOpened():
-        raise ScanError("The fetched video couldn't be opened.")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    if not (1.0 <= fps <= 240.0):
-        fps = 30.0
-    times, scores = [], []
-    prev, next_t, i = None, 0.0, 0
-    try:
-        while True:
-            if not cap.grab():
-                break
-            t = i / fps
-            i += 1
-            if t + 1e-6 < next_t:
-                continue
-            ok, fr = cap.retrieve()
-            if not ok:
-                continue
-            h, w = fr.shape[:2]
-            g = cv2.cvtColor(cv2.resize(fr, (width, max(1, int(width * h / w))), interpolation=cv2.INTER_AREA),
-                             cv2.COLOR_BGR2GRAY)
-            g = cv2.GaussianBlur(g, (3, 3), 0)
-            s = 0.0 if prev is None else float(np.mean(cv2.absdiff(g, prev))) / 255.0
-            prev = g
-            times.append(round(t, 3))
-            scores.append(s)
-            next_t += STEP
-            if cancel.is_set():
-                raise ScanError("Stopped.")
-    finally:
-        cap.release()
-    return fps, (i / fps if i else 0.0), times, scores
-
-
 def levels(scores: list[float], med: float, high: float, spike: float, med_pct: float = 50, high_pct: float = 90) -> list[str]:
     """low / medium / high per grid point, relative to THIS video (a handheld DIY clip changes 0.02 every 0.1 s at
     rest, a tripod talk 0.002): medium = above the video's `med_pct` percentile, high = above its `high_pct`
@@ -614,16 +682,19 @@ def sample_times(times: list[float], lv: list[str], starts: list[float], extra: 
 
 
 def survey_pass(path: Path, cancel, every: float, on_batch, batch: int = 8, cut_threshold: float = 30.0,
-                prog=None, stop=lambda: False, grid_s: float = STEP):
+                prog=None, stop=lambda: False, grid_s: float = STEP, min_gap: float = 1.0, every_frame: bool = False):
     """One decode of the whole video: motion on the 0.1 s grid (small grey copy), shot cuts (mean HSV change of a
-    small copy, at least 1 s apart) and a survey frame every `every` s plus the first frame of every shot, handed
+    small copy, at least `min_gap` s apart) and a survey frame every `every` s plus the first frame of every shot, handed
     to `on_batch([(t, PIL)])` `batch` at a time (the detector runs on the card while this decodes the next ones).
     `grid_s`: how often a frame is taken out for motion and cuts. 0.1 s is needed only for the close looks of a moment;
     measured 12-21 on a 19-minute video it was most of the survey's 71 s, so a plain find passes its look spacing.
+    `on_batch` None: shots and motion only, no frames are handed on.
+    `every_frame`: a cut is a change between NEIGHBOURING frames (a moving camera changes as much in 0.1 s as a cut
+    does); its time is that of the next grid frame, which shows the new shot.
     Returns (fps, duration, times, scores, cut times)."""
     import cv2
     import numpy as np
-    cap = cv2.VideoCapture(str(path))
+    cap = Capture(path)
     if not cap.isOpened():
         raise ScanError("The fetched video couldn't be opened.")
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -633,29 +704,37 @@ def survey_pass(path: Path, cancel, every: float, on_batch, batch: int = 8, cut_
     times, scores, cuts = [], [], [0.0]
     prev_g = prev_h = None
     next_t, next_look, i, pending = 0.0, 0.0, 0, []
+    new_shot, last_cut = None, 0.0                          # a cut not yet on the grid; when the last one was
     try:
         while True:
             if not cap.grab():
                 break
             t = i / fps
             i += 1
-            if t + 1e-6 < next_t:
+            on_grid = t + 1e-6 >= next_t
+            if not on_grid and not every_frame:
                 continue
             ok, fr = cap.retrieve()
             if not ok:
                 continue
             h, w = fr.shape[:2]
             small = cv2.resize(fr, (192, max(1, int(192 * h / w))), interpolation=cv2.INTER_AREA)
-            g = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (3, 3), 0)
             hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV).astype(np.int16)
+            if (prev_h is not None and t - last_cut >= min_gap - 1e-6
+                    and float(np.mean(np.abs(hsv - prev_h))) > cut_threshold):
+                new_shot = last_cut = t
+            prev_h = hsv
+            if not on_grid:
+                continue
+            g = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (3, 3), 0)
             scores.append(0.0 if prev_g is None else float(np.mean(cv2.absdiff(g, prev_g))) / 255.0)
-            cut = prev_h is not None and float(np.mean(np.abs(hsv - prev_h))) > cut_threshold and t - cuts[-1] >= 1.0
+            cut, new_shot = new_shot is not None, None
             if cut:
                 cuts.append(round(t, 2))
-            prev_g, prev_h = g, hsv
+            prev_g = g
             times.append(round(t, 3))
             next_t += grid_s
-            if t + 1e-6 >= next_look or cut:
+            if on_batch is not None and (t + 1e-6 >= next_look or cut):
                 pending.append((round(t, 2), to_pil(fr)))
                 next_look = t + every
                 if len(pending) >= batch:
@@ -668,6 +747,8 @@ def survey_pass(path: Path, cancel, every: float, on_batch, batch: int = 8, cut_
                 raise ScanError("Stopped.")
             if stop():
                 break
+        if new_shot is not None:                            # in the last frames, after the last grid point
+            cuts.append(round(new_shot, 2))
         if pending:
             on_batch(pending)
     finally:
@@ -690,7 +771,7 @@ def read_windows(path: Path, want: list[float], fps: float, cancel, stop=lambda:
         else:
             cur.append(t)
     windows.append(cur)
-    cap = cv2.VideoCapture(str(path))
+    cap = Capture(path)
     try:
         for win in windows:
             start = max(0, int(win[0] * fps) - 1)
@@ -719,11 +800,10 @@ def read_windows(path: Path, want: list[float], fps: float, cancel, stop=lambda:
 
 def read_frames(path: Path, want: list[float], fps: float, cancel):
     """Yields (t, BGR frame) for each wanted time, in order, in one sequential pass (no seeking)."""
-    import cv2
     idx = sorted({max(0, int(round(t * fps))): t for t in want}.items())
     if not idx:
         return
-    cap = cv2.VideoCapture(str(path))
+    cap = Capture(path)
     try:
         j, i = 0, 0
         while j < len(idx):
@@ -741,6 +821,20 @@ def read_frames(path: Path, want: list[float], fps: float, cancel):
                 raise ScanError("Stopped.")
     finally:
         cap.release()
+
+
+def even_frames(path: Path, fps: float) -> bool:
+    """True when frame number i is shown i / fps seconds in: only then does a seek by frame number land on that frame
+    (with a variable frame rate it doesn't). Reads the packets' times, decodes nothing."""
+    try:
+        import av
+        with av.open(str(path)) as c:
+            st = c.streams.video[0]
+            pts = sorted(p.pts for p in c.demux(st) if p.pts is not None)
+            tb = float(st.time_base)
+        return bool(pts) and all(abs((p - pts[0]) * tb - i / fps) < 0.5 / fps for i, p in enumerate(pts))
+    except Exception:                                       # noqa: BLE001  (not known: read straight through)
+        return False
 
 
 # ------------------------------------------------------------------------------------------------------ detectors
@@ -1936,10 +2030,11 @@ def scan_one(path: Path, video: dict, *, find, avoid=(), where=None, event, labe
     if find:
         return _scan_find(path, video, result, thumbs, thumb_px, find=find, avoid=avoid, where=where, event=event,
                           det=det, ask_image=ask_image, tune=tune, prog=prog, cancel=cancel)
-    prog.step("shots", "finding the shots", force=True, key="shots")
-    starts = scene_starts(path, float(tune("scan_scene_threshold", 27)))
-    prog.step("motion", "measuring motion", force=True, key="motion")
-    fps, duration, times, scores = motion_profile(path, cancel)
+    prog.step("motion", "finding the shots and measuring motion", force=True, key="motion")
+    # one read of the video for both (cuts at least 0.5 s apart, on the 0.1 s motion grid)
+    fps, duration, times, scores, starts = survey_pass(path, cancel, float("inf"), None,
+                                                       cut_threshold=float(tune("scan_scene_threshold", 27)),
+                                                       grid_s=STEP, min_gap=0.5, every_frame=True)
     if not times:
         raise ScanError("The fetched video has no frames.")
     lv = levels(scores, float(tune("scan_motion_medium", 0.006)), float(tune("scan_motion_high", 0.02)),
@@ -2586,7 +2681,8 @@ def _label_pass(path, plan, fps, labels, question, ask_image, tune, prog, cancel
     ask = ("Question: " + question + "\n" if question else "") + \
           ("Labels: " + ", ".join(labels) + "\n" if labels else "Use your own short label.\n")
     out = []
-    for i, (t, bgr) in enumerate(read_frames(path, [x["t"] for x in chosen], fps, cancel), 1):
+    read = read_windows if even_frames(path, fps) else read_frames       # seek only where a seek is exact
+    for i, (t, bgr) in enumerate(read(path, [x["t"] for x in chosen], fps, cancel), 1):
         prog.step("look", "looking at the busiest moments: frame", i, len(chosen), force=True, key="label")
         im = to_pil(bgr)
         d = parse_json(ask_image(LABEL_SYSTEM, ask + f"Frame at {ts(t)}.", jpeg_b64(im, 1280, 88)) or "") or {}

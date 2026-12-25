@@ -26,7 +26,7 @@ AT_ONCE, LIMIT_S = 5, 240
 
 def run(suite: Path) -> tuple[str, bool, float, str]:
     home = tempfile.mkdtemp(prefix="fixer-tests-")
-    env = {**os.environ, "FIXER_HOME": home, "TEMP": home, "TMP": home, "FIXER_COMFY": "0", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
+    env = {**os.environ, "FIXER_HOME": home, "TEMP": home, "TMP": home, "FIXER_COMFY": "0", "FIXER_GPU_VIDEO": "0", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
     t = time.time()
     try:
         r = subprocess.run([str(VENV if VENV.is_file() else sys.executable), str(suite)], cwd=HERE, env=env, timeout=LIMIT_S,

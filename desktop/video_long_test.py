@@ -19,6 +19,7 @@ from pathlib import Path
 TMP = tempfile.mkdtemp(prefix="fixer_video_test_")
 os.environ["FIXER_HOME"] = TMP
 os.environ["FIXER_COMFY"] = "0"
+os.environ["FIXER_GPU_VIDEO"] = "0"                    # tests never open the card's encoder
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixer_desktop as fd  # noqa: E402
 import numpy as np  # noqa: E402
@@ -90,8 +91,14 @@ class FakeWriter:
         self.discarded = False
         self.finished = False
         FakeWriter.last = self
+        self.opened = None
+        self.pngs = 0
 
-    def add(self, frame):
+    def open(self, w, h):
+        self.opened = (w, h)
+
+    def add(self, frame, png=None):
+        self.pngs += png is not None
         self.ids.append(ident(frame))
         self.n += 1
 
@@ -202,6 +209,7 @@ def case_chain_30s():
     check(rec.get("count") == 481, f"the timing record counts every frame ({rec.get('count')})")
     check(leftovers() == [], f"no start picture left behind {leftovers()}")
     check(w.finished and not w.discarded, "the clip was finished")
+    check(w.opened == runs[0]["size"] and w.pngs == 481, "the encoder is opened at the clip's size, frames kept as PNG")
 
     fake2 = Fake()
     run_video({"prompt": "waves roll in", "image": photo_b64(), "seconds": 30, "seed": 1234}, fake2)

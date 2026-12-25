@@ -11,9 +11,8 @@ is checked, installed by the frozen recovery code in fixer_update.py, and taken 
 does not get an answer afterwards. A new capability goes the same way: Fixer writes the spec and handler here, says what
 it added and why, and installs it. What keeps a page it reads from talking it into widening what it can do: a chat that
 has taken in anything from outside (the web, a file, a picture; every capability tool counts, the browser included)
-never installs anything, and a later "ok" does not change that (fixer_self.py). Not built yet: installing a Python
-package or starting a new local service by itself (the venv is not part of what is saved and put back, so that cannot
-be undone the same way yet); until then those are done by hand. A handler must also never become a way around a site's bot protection: use the honest, labelled client we ship (the browser is stock
+never installs anything, and a later "ok" does not change that (fixer_self.py). A Python package or a new local service it needs is asked for with update_myself (add_packages, add_service):
+the owner sees exactly what would be added and it happens only on his yes in that chat (fixer_self.py, fixer_update.py). A handler must also never become a way around a site's bot protection: use the honest, labelled client we ship (the browser is stock
 Chromium, see browser_service.py) and let a 403/429/challenge come straight back.
 
 A handler is called `handle(name, args, ctx)` and returns either a string for the model, or `(text, [image_base64])`

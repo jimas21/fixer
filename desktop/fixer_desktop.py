@@ -2115,10 +2115,17 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
             body["tool_choice"] = "none"
     body["model"] = "fixer"
     asked_room, ctx = body["max_tokens"], int(cfg["start"]["context"])
-    gone = _fit_request(body, ctx, lambda b: _prompt_tokens(port, b, cancel), 3000 if off else 6000)
+    how: list[bool] = []
+
+    def count(b):
+        n, exact = _prompt_tokens(port, b, cancel)
+        how.append(exact)
+        return n, exact
+
+    gone = _fit_request(body, ctx, count, 3000 if off else 6000)
     if gone or body["max_tokens"] < asked_room:
-        log.info("chat fitted to the model: context %d, reply room %d of %d asked, %d oldest messages left out",
-                 ctx, body["max_tokens"], asked_room, gone)
+        log.info("chat fitted to the model: context %d, reply room %d of %d asked, %d oldest messages left out (%s)",
+                 ctx, body["max_tokens"], asked_room, gone, "counted by the engine" if how and all(how) else "size guessed")
     session = "fixer-prompt" if p.get("_slot") == PROMPT_SLOT else "fixer-chat"   # each keeps its own cached conversation
     conn = None
     said = False

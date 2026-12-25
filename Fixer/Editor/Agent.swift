@@ -125,7 +125,15 @@ enum Agent {
         UserDefaults.standard.object(forKey: key) as? Bool ?? d
     }
 
-    static func run(_ plan: Plan, chat: Chat, job: JobContext? = nil) async throws {
+    /// What a run put into the chat, as it shows there, for a model that asked to see it (12-24).
+    struct Shown {
+        var pictures: [(image: CGImage, fresh: Bool)] = []     // fresh = made from words: the new-picture filter's
+        var video = false
+    }
+
+    @discardableResult
+    static func run(_ plan: Plan, chat: Chat, job: JobContext? = nil) async throws -> Shown {
+        var shown = Shown()
         let rules = Rules.shared
         let pc = Desktop.shared.isOn
         let r = report(chat, job)
@@ -187,6 +195,7 @@ enum Agent {
                 removed.fromPhoto = infoNow.fromPhoto
                 chat.commit(done, caption: "Removed \(names(targets) ?? "the selected area").", made: removed,
                             into: job?.conversation)
+                shown.pictures.append((image: done, fresh: false))
                 photoNow = done
 
             case .cutout(let targets):
@@ -212,6 +221,7 @@ enum Agent {
                 }.value
                 chat.commit(out, caption: "Cut out \(names(targets) ?? "the subject").",
                             made: made("cutout", words: names(targets), pc: false, rules: rules), into: job?.conversation)
+                shown.pictures.append((image: out, fresh: false))
                 photoNow = out
 
             case .upscale:
@@ -238,6 +248,7 @@ enum Agent {
                 bigger.enhanced = infoNow.words.isEmpty ? nil : infoNow.words
                 bigger.fromPhoto = infoNow.fromPhoto
                 chat.commit(done, caption: "Upscaled to \(done.width)×\(done.height).", made: bigger, into: job?.conversation)
+                shown.pictures.append((image: done, fresh: false))
                 photoNow = done
 
             case .redraw(let prompt, let targets):
@@ -278,6 +289,7 @@ enum Agent {
                 chat.commit(out, caption: more != nil ? "More like it." :
                                 "Edited \(names(targets) ?? (m == nil ? "the photo" : "the selected area")).",
                             made: edited, into: job?.conversation)
+                shown.pictures.append((image: out, fresh: false))
                 infoNow = PCChange(words: edited.enhanced ?? "", fromPhoto: edited.fromPhoto ?? true)
                 photoNow = out
 
@@ -298,6 +310,7 @@ enum Agent {
                 if drawn.enhanced?.isEmpty != false { drawn.enhanced = prompt }
                 drawn.fromPhoto = false
                 chat.commit(out, caption: "", made: drawn, into: job?.conversation)
+                shown.pictures.append((image: out, fresh: true))
                 infoNow = PCChange(words: drawn.enhanced ?? prompt, fromPhoto: false)
                 photoNow = out
 
@@ -319,9 +332,11 @@ enum Agent {
                 info.model = rules.pcVideoID
                 info.explicitVideo = explicitWord
                 chat.commitVideo(data, made: info, into: job?.conversation)
+                shown.video = true
             }
             if job == nil { chat.progress = nil }
         }
+        return shown
     }
 
     /// "the hat from photo 5" -> "the hat from photo 2": the editor numbers only the photos it is given in this pass.

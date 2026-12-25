@@ -56,6 +56,7 @@ struct Message: Identifiable, Codable, Equatable {
     var scan: Bool? = nil         // 12-20: a video scan's contact sheet: never "the photo" being worked on
     var writer: String? = nil     // the model on the computer that wrote this answer
     var partial: UUID? = nil      // on an error: the half-written answer it left behind, which Retry takes away
+    var skill: SkillAsk? = nil    // 12-24: a skill the computer asks me about in this answer
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -390,6 +391,8 @@ final class Chat: ObservableObject {
     }
     @Published private(set) var jobs: [Job] = []
     @Published private(set) var phoneWork = false       // the phone itself is drawing (computer unreachable)
+    private var jobsStarted: [UUID: Int] = [:]           // per conversation, so a waiting follow-up knows of newer work
+    private var carryScene: Onscreen?                    // what was on screen when the picture being looked at was done
     private var jobTasks: [UUID: Task<Void, Never>] = [:]
     /// Thinking has finished and the phone isn't drawing: a new message may go.
     var canSend: Bool { busy == nil && !phoneWork }
@@ -765,12 +768,30 @@ final class Chat: ObservableObject {
         let job = made
         jobs.append(job)
         let ctx = JobContext(id: job.id, conversation: conv, slot: slot)
+        let sent = sendCount
+        jobsStarted[conv, default: 0] += 1
+        let number = jobsStarted[conv] ?? 0
         jobTasks[job.id] = Task {
-            do { try await Agent.run(plan, chat: self, job: ctx) }
+            var ended: Carried?                             // what a model waiting to see this is told
+            do {
+                let shown = try await Agent.run(plan, chat: self, job: ctx)
+                if !Task.isCancelled, !shown.pictures.isEmpty || shown.video { ended = Carried(outcome: "shown", shown: shown) }
+            }
             catch is CancellationError {}
             catch PCError.stopped(_) {}                     // replaced or stopped on the computer: nothing to show
-            catch { fail(error, retry: nil, in: conv) }
+            catch PCError.dropped { fail(PCError.dropped, retry: nil, in: conv) }
+            catch ToolError.blocked {
+                fail(ToolError.blocked, retry: nil, in: conv)
+                ended = Carried(outcome: "blocked")
+            }
+            catch {
+                fail(error, retry: nil, in: conv)
+                ended = Carried(outcome: "failed", why: error.localizedDescription)
+            }
             endJob(job.id)
+            if let back = plan.back, let ended, !Task.isCancelled {
+                await carryOn(back, ended, conv: conv, sent: sent, job: number)
+            }
         }
     }
 
@@ -804,6 +825,120 @@ final class Chat: ObservableObject {
     private func endJob(_ id: UUID) {
         jobTasks[id] = nil
         jobs.removeAll { $0.id == id }
+    }
+
+    // MARK: the model looks at what it made (12-24)
+
+    /// How a job ended, for the turn on the computer that is waiting to see it.
+    private struct Carried {
+        var outcome: String                 // shown, blocked or failed
+        var why = ""
+        var shown = Agent.Shown()
+    }
+
+    /// Where things stood when the job was done. If I have moved on, the follow-up is dropped.
+    private struct Onscreen {
+        let conv: UUID
+        let sent: Int
+        let job: Int
+        var photo: UIImage?
+        var mask: CGImage?
+    }
+
+    private func unchanged(_ s: Onscreen) -> Bool {
+        conversation.id == s.conv && sendCount == s.sent && jobsStarted[s.conv] == s.job
+            && photo === s.photo && mask === s.mask
+    }
+
+    /// Sends the finished picture back to the computer's model and writes what it says next as a new message under it.
+    /// Never for a chat that isn't open, or after I've written, undone, painted or started something else. It never
+    /// answers on this iPhone, and whatever goes wrong ends without a word: I asked for nothing just now.
+    private func carryOn(_ turn: String, _ ended: Carried, conv: UUID, sent: Int, job: Int) async {
+        let scene = Onscreen(conv: conv, sent: sent, job: job, photo: photo, mask: mask)
+        var outcome = ended.outcome
+        var images: [String] = []
+        if outcome == "shown" {
+            for p in ended.shown.pictures.suffix(3) {
+                // Checked here too: not every kind of result was checked when it was made.
+                if await ContentGate.blocks(p.image, p.fresh ? Rules.shared.newFilter : Rules.shared.editFilter) {
+                    outcome = "blocked"
+                    images = []
+                    break
+                }
+                if let jpeg = Desktop.jpeg(p.image, longest: 1280) { images.append(jpeg) }
+            }
+        }
+        while busy != nil || phoneWork {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if Task.isCancelled { return }
+        }
+        guard Desktop.shared.isOn, unchanged(scene) else { return }
+        var carry: [String: Any] = ["turn": turn, "outcome": outcome, "video": ended.shown.video]
+        if outcome == "failed" { carry["why"] = String(ended.why.prefix(300)) }
+        if !images.isEmpty { carry["images"] = images }
+        let id = append(Message(role: .fixer, text: ""))
+        carryScene = scene
+        thinkingLabel = "Thinking…"
+        busy = images.isEmpty ? "Carrying on…" : "Looking at it…"
+        agentTurn = true
+        sendGen += 1
+        let gen = sendGen
+        task = Task {
+            do {
+                let full = try await streamTurn("", image: nil, history: [], recap: "", pc: true, into: id, carry: carry)
+                try Task.checkCancellation()
+                try await finishCarry(full, into: id)
+            } catch {
+                dropIfEmpty(id)                        // part of an answer stays; the inbox finishes a dropped one
+            }
+            if gen == sendGen {
+                busy = nil
+                progress = nil
+                agentTurn = false
+                carryScene = nil
+            }
+            save()
+        }
+    }
+
+    private func finishCarry(_ full: String, into id: UUID) async throws {
+        if !full.isEmpty {
+            Desktop.shared.noteBrain(ready: true)
+            Brain.shared.resetChat()
+        }
+        var plan = Plan.parseAgent(full)
+        let control = plan.actions.filter { $0.isQueueControl }
+        plan.actions.removeAll { a in
+            if case .search = a { return true }
+            return a.isQueueControl
+        }
+        let go = !plan.actions.isEmpty && carryScene.map { unchanged($0) } == true
+        update(id, text: plan.say.isEmpty ? (go ? "On it." : "") : plan.say)
+        dropIfEmpty(id)                                // nothing to add (or the turn was gone): no empty bubble
+        if !control.isEmpty { await Agent.control(control, chat: self, said: !plan.say.isEmpty) }
+        try Task.checkCancellation()
+        guard go else { return }
+        plan.lineUp = true                             // never in place of work that is already running
+        let hasVideo = plan.actions.contains { if case .video = $0 { return true } else { return false } }
+        if Rules.shared.askBeforeVideo, hasVideo {
+            if pendingPlan == nil { pendingPlan = plan }
+        } else {
+            startJob(plan)
+        }
+    }
+
+    /// My tap on a skill the computer asked about: a plain yes or no, sent like any message of mine.
+    func answerSkill(_ id: UUID, yes: Bool) {
+        guard canSend, Desktop.shared.isOn, let i = conversation.messages.firstIndex(where: { $0.id == id }),
+              conversation.messages[i].skill != nil else { return }
+        conversation.messages[i].skill?.answered = yes
+        send(yes ? "yes" : "no", attachments: [], toComputer: true)
+    }
+
+    private func setSkill(_ id: UUID, _ frame: [String: Any]) {
+        if let i = conversation.messages.firstIndex(where: { $0.id == id }) {
+            conversation.messages[i].skill = SkillAsk(frame: frame)
+        }
     }
 
     // MARK: work that goes on without this phone (12-23)
@@ -866,6 +1001,16 @@ final class Chat: ObservableObject {
         UserDefaults.standard.set(all, forKey: "jobs.reply")
     }
 
+    /// Replies that are a model going on after a picture, not an answer to a message: nothing of mine to send again.
+    private func isCarry(_ id: String) -> Bool {
+        UserDefaults.standard.stringArray(forKey: "jobs.carry")?.contains(id) == true
+    }
+
+    private func markCarry(_ id: String) {
+        let all = (UserDefaults.standard.stringArray(forKey: "jobs.carry") ?? []) + [id]
+        UserDefaults.standard.set(Array(all.suffix(20)), forKey: "jobs.carry")
+    }
+
     /// A reply the computer finished (or is still writing) after Fixer was closed: the words go into the bubble that was
     /// waiting for them, its files below. Picture work it wanted to start is offered with one tap, not started unasked.
     private func finishReply(_ id: String, in conv: UUID) {
@@ -873,6 +1018,8 @@ final class Chat: ObservableObject {
         Task {
             var full = "", isAgent = false
             var writer: String?
+            var ask: SkillAsk?
+            let carried = isCarry(id)
             do {
                 for try await f in Desktop.shared.jobStream("chat", [:], slot: nil, link: link, resume: (id: id, after: 0)) {
                     let n = (f["n"] as? NSNumber)?.intValue ?? 0
@@ -881,6 +1028,7 @@ final class Chat: ObservableObject {
                     case "info":
                         if let v = f["model_name"] as? String { writer = v }
                     case "text": full += f["v"] as? String ?? ""
+                    case "skill_request": ask = SkillAsk(frame: f)
                     case "plan":
                         if let v = f["v"] as? [String: Any], let d = try? JSONSerialization.data(withJSONObject: v),
                            let s = String(data: d, encoding: .utf8) { full += Plan.mark + s }
@@ -903,20 +1051,25 @@ final class Chat: ObservableObject {
                     }
                 }
             } catch PCError.dropped { return                 // the inbox tries again later
-            } catch { if full.isEmpty { return } }
+            } catch { if full.isEmpty, !carried { return } }
             let plan = isAgent ? Plan.parseAgent(full) : Plan.parse(full)
-            let words = plan.say.isEmpty ? (plan.actions.isEmpty && plan.videoScan == nil ? "" : "On it.") : plan.say
+            let nothing = carried || (plan.actions.isEmpty && plan.videoScan == nil)
+            let words = plan.say.isEmpty ? (nothing ? "" : "On it.") : plan.say
             let open = conv == conversation.id
             let messages = open ? conversation.messages : History.load(conv)?.messages ?? []
             if !words.isEmpty {
                 if let place = replyPlace(id), messages.contains(where: { $0.id == place }) {
                     if open {
                         update(place, text: words)
+                        if let ask, let i = conversation.messages.firstIndex(where: { $0.id == place }) {
+                            conversation.messages[i].skill = ask
+                        }
                         if let writer { setWriter(place, writer) }
                         keepFinished(place, in: &conversation.messages)
                         save()
                     } else if var c = History.load(conv), let i = c.messages.firstIndex(where: { $0.id == place }) {
                         c.messages[i].text = words
+                        if let ask { c.messages[i].skill = ask }
                         if let writer { c.messages[i].writer = writer }
                         keepFinished(place, in: &c.messages)
                         History.save(c)
@@ -924,10 +1077,20 @@ final class Chat: ObservableObject {
                 } else {
                     var m = Message(role: .fixer, text: words)
                     m.writer = writer
+                    m.skill = ask
                     post(m, to: conv)
                 }
+            } else if carried, let place = replyPlace(id) {          // it had nothing to add: no empty bubble
+                if open {
+                    dropIfEmpty(place)
+                    save()
+                } else if var c = History.load(conv), let i = c.messages.firstIndex(where: { $0.id == place }),
+                          c.messages[i].text.isEmpty {
+                    c.messages.remove(at: i)
+                    History.save(c)
+                }
             }
-            if !plan.actions.isEmpty || plan.videoScan != nil, let mine = messages.last(where: { $0.role == .me })?.text, !mine.isEmpty {
+            if !carried, !plan.actions.isEmpty || plan.videoScan != nil, let mine = messages.last(where: { $0.role == .me })?.text, !mine.isEmpty {
                 var m = Message(role: .fixer, text: "Fixer was closed before this could start.")
                 m.error = true
                 m.retry = mine
@@ -982,8 +1145,9 @@ final class Chat: ObservableObject {
 
     /// `attachments`: up to ten photos. The first is the one an edit changes; it can take things from the others.
     /// `files`: anything else, for the computer to read.
+    /// `toComputer`: only the computer can act on this one (my yes or no to something it asked).
     func send(_ raw: String, attachments: [UIImage], files: [FileToSend] = [], isRetry: Bool = false,
-              retryOf: UUID? = nil) {
+              retryOf: UUID? = nil, toComputer: Bool = false) {
         let attachment = attachments.first
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty, !files.isEmpty { text = files.count == 1 ? "Have a look at this file." : "Have a look at these files." }
@@ -1020,7 +1184,7 @@ final class Chat: ObservableObject {
         // (no 20-60 s wait for the computer's cold start) and the computer warms up meanwhile, taking the next turn.
         // An iPhone with no model of its own yet waits for the computer, as before. Work (pictures, edits, videos)
         // still goes to the computer whenever it's on: `pcOn` below.
-        let pc = pcOn && (Desktop.shared.pcBrainReady || !Brain.shared.hasLocalModel || !files.isEmpty)
+        let pc = pcOn && (toComputer || Desktop.shared.pcBrainReady || !Brain.shared.hasLocalModel || !files.isEmpty)
         if pcOn, !pc { Desktop.shared.warmUp() }      // at most once a minute: wakes it if the last try found it off
         // The PC keeps nothing between turns, so it gets the conversation and the current photo every time.
         let image = pc ? cgImage : (photoUnseen ? cgImage : nil)
@@ -1578,8 +1742,9 @@ final class Chat: ObservableObject {
     }
 
     private func streamTurn(_ prompt: String, image: CGImage?, history: [(role: String, text: String)], recap: String,
-                            pc: Bool, into replyID: UUID) async throws -> String {
+                            pc: Bool, into replyID: UUID, carry: [String: Any]? = nil) async throws -> String {
         let stream: AsyncThrowingStream<String, Error>
+        let carrying = carry != nil
         if pc {
             let started = Date()
             let conv = conversation.id
@@ -1587,10 +1752,11 @@ final class Chat: ObservableObject {
             let running = JobIDBox()
             stream = try Desktop.shared.chat(history: history, text: prompt, image: image,
                                              slot: "chat:\(conversation.id.uuidString)",
-                                             plain: plainPrompt, scanning: scanLive != nil,
+                                             plain: carry == nil ? plainPrompt : nil, scanning: scanLive != nil,
                                              attached: photoAdded,
                                              files: filesNow.map { (name: $0.name, data: $0.data) },
                                              others: image == nil ? [] : otherPhotos.compactMap { ImageKit.cgImage($0) },
+                                             carry: carry,
                                              status: { [weak self] s in self?.busy = s },
                                              thought: { [weak self] t in
                                                  thought += t
@@ -1602,6 +1768,7 @@ final class Chat: ObservableObject {
                                                  Task { @MainActor in
                                                      running.id = id
                                                      self?.setReplyPlace(id, replyID)
+                                                     if carrying { self?.markCarry(id) }
                                                  }
                                              },
                                              started: { [weak self] id, label in self?.followHunt(id, label: label, in: conv) },
@@ -1611,8 +1778,13 @@ final class Chat: ObservableObject {
                                              },
                                              file: { [weak self] handed in
                                                  self?.receive(handed, in: conv)
+                                                 if carrying {          // a picture it fetched itself is not my change
+                                                     self?.carryScene?.photo = self?.photo
+                                                     self?.carryScene?.mask = self?.mask
+                                                 }
                                                  if let id = running.id { Got.set(id, handed.n) }
-                                             })
+                                             },
+                                             skill: { [weak self] f in self?.setSkill(replyID, f) })
         } else {
             stream = try await Brain.shared.stream(prompt, image: image, photo: cgImage, recap: recap)
         }

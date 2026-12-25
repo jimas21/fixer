@@ -44,6 +44,7 @@ struct SettingsScreen: View {
                         NavigationLink { ChatModelsScreen() } label: {
                             LabeledContent("Chat model", value: activeChatSlot)
                         }
+                        NavigationLink("Skills") { SkillsScreen() }
                     } else {
                         NavigationLink { ModelPicker(slot: chatSlot) } label: {
                             LabeledContent("Chat model", value: name(chatSlot))
@@ -210,6 +211,12 @@ struct ResponseSettings: View {
                 Toggle("Use my words for pictures", isOn: $rules.useMyWords)
             } footer: {
                 Text("On: pictures and videos are described in your own words from the conversation, with nothing added. Off: Fixer adds detail to your words.")
+            }
+
+            Section {
+                Toggle("Look at finished pictures", isOn: $rules.lookAtResults)
+            } footer: {
+                Text("On: when it helps, your computer's model looks at what it made and carries on by itself, for example to fix a clear miss. Needs your computer.")
             }
         }
         .navigationTitle("Responses")

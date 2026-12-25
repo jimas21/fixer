@@ -253,7 +253,10 @@ struct ChatScreen: View {
                         onOpenPhoto: { viewer = ChatViewerStart(id: m.id) },
                         onOpenVideo: { viewer = ChatViewerStart(id: m.id) },
                         onRetry: { chat.retry(m.id) },
-                        onOpenQueue: { showQueue = true })
+                        onOpenQueue: { showQueue = true },
+                        skillOpen: m.id == chat.messages.last(where: { $0.skill != nil })?.id,
+                        canAnswer: chat.canSend && desktop.isOn,
+                        onSkill: { chat.answerSkill(m.id, yes: $0) })
                 .id(m.id)
         }
         // 12-20: a video scan's live card sits under the message that started it. The scan runs beside
@@ -592,10 +595,15 @@ struct MessageView: View {
     var onOpenVideo: () -> Void = {}
     var onRetry: () -> Void = {}
     var onOpenQueue: () -> Void = {}
+    var skillOpen = false               // 12-24: the newest skill question in the chat: its buttons show
+    var canAnswer = false
+    var onSkill: (Bool) -> Void = { _ in }
     @State private var selecting = false        // the words on a page of their own, to select any part
 
     /// The words as they read, without the ** and # of the formatting.
     private var words: String { message.role == .fixer ? ReplyText.plain(message.text) : message.text }
+    /// The message as drawn: the computer's written skill question is left out where its card stands for it.
+    private var shownText: String { message.skill == nil ? message.text : SkillAsk.without(message.text) }
 
     @ViewBuilder private var wordsMenu: some View {
         Button { Clip.copy(words) } label: { Label("Copy", systemImage: "doc.on.doc") }
@@ -666,7 +674,7 @@ struct MessageView: View {
                     }
                     .padding(.horizontal, 10)
                 }
-                if !message.text.isEmpty {
+                if !shownText.isEmpty {
                     if message.error == true {
                         VStack(alignment: .leading, spacing: 8) {
                             Label(message.text, systemImage: "exclamationmark.triangle.fill")
@@ -690,7 +698,7 @@ struct MessageView: View {
                         .contextMenu { wordsMenu }
                     } else {
                         Group {
-                            if message.role == .fixer { ReplyText(text: message.text) } else { Text(message.text) }
+                            if message.role == .fixer { ReplyText(text: shownText) } else { Text(shownText) }
                         }
                             .padding(10)
                             .padding(.horizontal, 4)
@@ -701,6 +709,10 @@ struct MessageView: View {
                             .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: Fx.bubbleRadius, style: .continuous))
                             .contextMenu { wordsMenu }
                     }
+                }
+                if let ask = message.skill {
+                    SkillAskCard(ask: ask, open: skillOpen && Date().timeIntervalSince(message.date) < SkillAsk.lasts,
+                                 canAnswer: canAnswer, onAnswer: onSkill)
                 }
                 // which model on the computer wrote it
                 if message.role == .fixer, message.error != true, !message.text.isEmpty, let writer = message.writer {

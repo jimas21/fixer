@@ -53,6 +53,9 @@ final class Rules: ObservableObject {
     /// Send the owner's own words to the picture model instead of the chat model's prompt.
     @Published var useMyWords: Bool = Rules.d.object(forKey: "rules.useMyWords") as? Bool ?? false {
         didSet { Self.d.set(useMyWords, forKey: "rules.useMyWords") } }
+    /// 12-24: the computer's model may look at a picture it made and carry on by itself (on at first).
+    @Published var lookAtResults: Bool = Rules.d.object(forKey: "rules.lookAtResults") as? Bool ?? true {
+        didSet { Self.d.set(lookAtResults, forKey: "rules.lookAtResults") } }
     @Published var brainID: String = Rules.d.string(forKey: "rules.brainID") ?? Rules.presets[0].id {
         didSet { Self.d.set(brainID, forKey: "rules.brainID") } }
     /// Any Core ML Stable Diffusion 1.x/2.x repo on Hugging Face.

@@ -318,6 +318,7 @@ final class Desktop: ObservableObject {
     func chat(history: [(role: String, text: String)], text: String, image: CGImage?,
               slot: String? = nil, plain: String? = nil, scanning: Bool = false, attached: Bool = false,
               files: [(name: String, data: Data)] = [], others: [CGImage] = [],
+              carry: [String: Any]? = nil,
               status: @escaping (String) -> Void,
               thought: @escaping (String) -> Void = { _ in },
               agent: @escaping () -> Void = {},
@@ -325,7 +326,8 @@ final class Desktop: ObservableObject {
               job: @escaping @Sendable (String) -> Void = { _ in },
               started: @escaping (String, String) -> Void = { _, _ in },
               memory: @escaping ([String: Any]) -> Void = { _ in },
-              file: @escaping (Handed) -> Void = { _ in }) throws -> AsyncThrowingStream<String, Error> {
+              file: @escaping (Handed) -> Void = { _ in },
+              skill: @escaping ([String: Any]) -> Void = { _ in }) throws -> AsyncThrowingStream<String, Error> {
         guard let link else { throw PCError.notPaired }
         let rules = Rules.shared
         var messages: [[String: Any]] = history.map { ["role": $0.role, "text": $0.text] }
@@ -336,6 +338,7 @@ final class Desktop: ObservableObject {
         }
         if !files.isEmpty { turn["files"] = files.map { ["name": $0.name, "v": $0.data.base64EncodedString()] } }
         messages.append(turn)
+        if carry != nil { messages = [] }       // 12-24: not a message of mine: the computer goes on with the turn it kept
         var payload: [String: Any] = ["messages": messages, "temperature": rules.temperature, "max_tokens": rules.maxTokens,
                                       "model": ChatModels.shared.jobModel, "think": rules.thinkMode]
         // The answering model's own effort level. "think" still goes with it, so an older computer behaves as before.
@@ -354,7 +357,9 @@ final class Desktop: ObservableObject {
         payload["device"] = Self.deviceFacts()       // 11-17: what the computer says when asked about this phone
         // 11-17: this phone can run the line actions the brain may ask for; 12-23: and show pictures, clips and files it hands over
         // 12-23: "pick": the model named above is the one selected in my list, and the computer runs exactly that one.
-        payload["caps"] = ["queue", "agent", "files", "pick"]
+        // 12-24: "carry": this phone can bring a finished picture back to the model.
+        payload["caps"] = ["queue", "agent", "files", "pick"] + (rules.lookAtResults ? ["carry"] : [])
+        if let carry { payload["carry"] = carry }
         payload["safe"] = !rules.explicitNow            // picture searches keep to the 18+ switch
         payload["exact_words"] = rules.useMyWords       // the computer's model builds the prompt from my own wording
         if let notes = MemoryStore.shared.payload, plain != nil { payload["memory"] = notes }
@@ -380,6 +385,7 @@ final class Desktop: ObservableObject {
                                         place: f["place"] as? String ?? "none", title: f["title"] as? String ?? "",
                                         link: f["url"] as? String ?? "", n: (f["n"] as? NSNumber)?.intValue ?? 0))
                         }
+                        if f["t"] as? String == "skill_request" { skill(f) }
                         // The plan it settled on, whole: `Plan.parse` reads it from the end of the reply.
                         if f["t"] as? String == "plan", let v = f["v"] as? [String: Any],
                            let d = try? JSONSerialization.data(withJSONObject: v), let s = String(data: d, encoding: .utf8) {
@@ -720,6 +726,18 @@ final class Desktop: ObservableObject {
         guard let link else { throw PCError.notPaired }
         for try await f in call("chat_slots", payload, link: link) where f["t"] as? String == "info" {
             return f["chat_slots"] as? [String: Any] ?? [:]
+        }
+        throw PCError.bad
+    }
+
+    /// One skills operation (`skills`, `skills_search`, …): its one "info" frame. Status lines come first while the
+    /// computer fetches.
+    func skillOp(_ op: String, _ payload: [String: Any], status: @escaping (String) -> Void = { _ in })
+        async throws -> [String: Any] {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call(op, payload, link: link) {
+            if f["t"] as? String == "status" { status(f["v"] as? String ?? "") }
+            if f["t"] as? String == "info" { return f }
         }
         throw PCError.bad
     }

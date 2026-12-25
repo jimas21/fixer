@@ -275,6 +275,8 @@ struct Plan {
     var videoScan: [String: Any]? = nil
     /// 12-20: {"action": "update" | "finish" | "stop", "change": {...}} when the brain asked to steer the running scan.
     var scanControl: [String: Any]? = nil
+    /// 12-24: the computer is waiting to see what this plan makes; sent back with the finished picture (`Chat.carryOn`).
+    var back: String? = nil
 
     /// "Use my words for pictures" for the iPhone's own model, which can't follow the switch itself. The computer's agent is
     /// told about the switch ("exact_words") and builds the description from the whole conversation, so its prompts stand.
@@ -485,6 +487,7 @@ struct Plan {
         var plan = Plan(say: say, actions: actions)
         plan.videoScan = scan
         plan.scanControl = control
+        plan.back = obj["back"] as? String
         plan.lineUp = list.contains { $0["line_up"] as? Bool == true }
         plan.explicit = list.compactMap { $0["explicit"] as? Bool }.first
         // one entry per .redraw above, "more like this" included, so the order matches

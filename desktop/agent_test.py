@@ -130,7 +130,7 @@ def case_making_things():
     check(plan(frames)["actions"][0]["prompt"] == "make it night" and plan(frames)["actions"][0]["tool"] == "redraw", "an edit")
     check("look_at_photo" in offered[0][0] and "image_url" not in json.dumps(saw[0]), "a leftover picture isn't shown unasked")
     made = [m for m in saw[0] if m.get("tool_calls")]
-    check(len(made) == 1 and made[0]["content"] == "On it." and "(a picture)" not in json.dumps(saw[0]),
+    check(len(made) == 1 and made[0]["content"] == "" and "On it." not in json.dumps(saw[0]) and "(a picture)" not in json.dumps(saw[0]),
           "an earlier picture reads as the tool call it was, not as words to copy")
     _, saw, _ = talk([[("look_at_photo", {})], "Blue."], "what colour?", past, last={"image": pixel})
     check("image_url" in json.dumps(saw[1]), "the model can look at it")
@@ -146,7 +146,7 @@ def case_again():
     check(prompts([me("a cafe"), it("(a picture)\nDrawn from: A rainy Paris cafe at dusk")]) == ["A rainy Paris cafe at dusk"],
           "an earlier picture carries what it was really drawn from")
     check(prompts([me("a red fox in deep snow"), it("(a picture)"), me("again"), it("(a picture)")], "one more")
-          == ["a red fox in deep snow"] * 2, "without a record, 'again' stands for the picture before it")
+          == [fd.NOT_RECORDED] * 2, "without a record, my words are never passed off as the description")
     _, saw, _ = talk(["ok"], "again", [me("a cafe"), it("(a picture) Here.\nDrawn from: A rainy cafe")])
     check([m["content"] for m in saw[0] if m["role"] == "tool"] == ["Done: it is shown in the chat. Here."], "the record isn't repeated as words")
 
@@ -205,6 +205,129 @@ def case_stop():
     check(time.time() - t < 3 and not any(f["t"] == "text" for f in frames), "Stop doesn't wait for a slow page")
 
 
+def me(t):
+    return {"role": "user", "text": t}
+
+
+def it(t):
+    return {"role": "assistant", "text": t}
+
+
+def seen_past(history, text="next", **payload):
+    """What the model is shown of an earlier conversation."""
+    return talk(["ok"], text, history, **payload)[1][0]
+
+
+def calls_in(msgs):
+    return [json.loads(c["function"]["arguments"]).get("prompt") for m in msgs for c in m.get("tool_calls") or []]
+
+
+def case_show_prompt():
+    fd.MADE.clear()
+    words = "A red fox in deep snow,\n  low sun,   85mm."
+    frames, saw, offered = talk([[("show_prompt", {"prompt": words})], "never reached"])
+    said = "".join(f["v"] for f in frames if f["t"] == "text")
+    check(said == "**Prompt**\n\n" + words and len(saw) == 1 and plan(frames) is None, f"the prompt is shown word for word, nothing made: {said!r}")
+    check("show_prompt" in offered[0][0] and not fd.MADE, "offered, and nothing recorded as made")
+    frames, _, _ = talk([[("show_prompt", {"prompt": words}), ("make_image", {"prompt": "a lake", "explicit": False})]])
+    check("**Prompt**\n\n" + words in plan(frames)["say"] and plan(frames)["actions"][0]["prompt"] == "a lake",
+          "beside a picture, the plan's words hold the draft")
+    for step, made in (([("show_prompt", {"prompt": "x"})], False), ([("make_image", {"prompt": "x", "explicit": False})], True)):
+        frames, _, _ = talk([step], "let's see the prompt")
+        check((plan(frames) is not None) == made, "no phrase forces a tool: the model's call decides")
+    import fixer_self
+    fixer_self.fu._save(fixer_self.fu.SELF / "chats.json", {})
+    talk([[("show_prompt", {"prompt": "x"})]], slot="draft-only")
+    check(not fixer_self.is_outside("draft-only"), "showing a prompt doesn't mark the chat as outside")
+
+
+def case_own_words():
+    fd.MADE.clear()
+    before = json.dumps(ba.MAKE)
+    tools = {t["function"]["name"]: t["function"]["parameters"]["properties"]["prompt"]["description"]
+             for t in ba.toolbox(False, False, False, exact=True) if t["function"]["name"] in ("make_image", "make_video", "show_prompt")}
+    check(len(tools) == 3 and set(tools.values()) == {ba.PROMPT_OWN_WORDS}, "exact words change all three descriptions")
+    check(json.dumps(ba.MAKE) == before, "and the tools themselves are untouched afterwards")
+    talk([[("make_image", {"prompt": "my own fox", "explicit": False})]], exact_words=True)
+    talk([[("make_image", {"prompt": "a fox the model wrote", "explicit": False})]])
+    image = lambda words: fd._enhance_inputs("image", {"enhance": True, "prompt": words})  # noqa: E731
+    run = lambda words: fd._enhance_inputs("comfy_run", {"values": {"enhance": True, "prompt": words}})  # noqa: E731
+    check(image(" my own fox ") is None and run("my own fox") is None, "a prompt in my words is not enhanced")
+    check(image("a fox the model wrote") and run("another one"), "others still are")
+
+
+def case_thinking_kept():
+    fd.MADE.clear()
+    saw = []
+
+    def turn(msgs, tools, closed):
+        saw.append(json.loads(json.dumps(msgs)))
+        return ("", [{"id": "a", "name": "web_search", "arguments": '{"query": "a"}'}], "I should look.") if len(saw) == 1 else ("ok", [])
+    ba.run([{"role": "user", "content": "hi"}], ba.toolbox(False, False, False), turn, lambda q: "found", None, None,
+           lambda f: None, threading.Event())
+    check(saw[1][1].get("reasoning_content") == "I should look.", "the thinking goes back with its calls, and a two-value turn still works")
+
+    def once(p, emit, cancel, port):
+        saw.append(json.loads(json.dumps(p["_raw"])))
+        if len(saw) == 1:
+            p["_thought"] += ["Hm", "m."]
+            return "", [{"id": "a", "name": "web_search", "arguments": '{"query": "a"}'}]
+        return "ok", []
+    saw.clear()
+    real = fd._chat_llama_once, fd._web_results
+    fd._chat_llama_once, fd._web_results = once, (lambda q, n: [])
+    try:
+        fd._chat_agent({"instructions": "me", "messages": [me("hi")]}, lambda f: None, threading.Event(), 1)
+    finally:
+        fd._chat_llama_once, fd._web_results = real
+    check([m.get("reasoning_content") for m in saw[1] if m.get("tool_calls")] == ["Hmm."], "the server hands the engine's thinking on")
+
+
+def case_pictures_in_history():
+    fd.MADE.clear()
+    slow = [me("a fox please"), it("On it."), me("what's the capital of Peru?"), it("Lima."),
+            it("(a picture)\nDrawn from: a fox in snow")]
+    fd.MADE.append({"slot": "chat", "asked": "a fox please", "tool": "make_image", "prompt": "a fox in snow", "exact": False})
+    msgs = seen_past(slow)
+    check(not calls_in(msgs) and msgs[-1]["content"].startswith("(Added automatically: a picture I asked for earlier")
+          and "a fox in snow" in msgs[-1]["content"] and msgs[-1]["content"].endswith("next"),
+          "a late picture is a note on the next message, not the call of another answer")
+    msgs = seen_past([me("a clip"), it("Sure, about waves."), it("(a video)")])
+    check(not calls_in(msgs) and "a video I asked" in msgs[-1]["content"] and fd.NOT_RECORDED in msgs[-1]["content"],
+          "a video with no record is never said to be made from my words")
+    check(calls_in(seen_past([me("waves rolling in at night"), it("(a video)")])) == [fd.NOT_RECORDED], "nor as its call")
+
+    # the current turn carries a note the history later doesn't, and the enhancer rewrote the prompt
+    fd.MADE.clear()
+    talk([[("make_image", {"prompt": "a fox", "explicit": False})]], "fox\n(This is the current photo.)")
+    real = fd.enhance_prompt
+    fd.enhance_prompt = lambda *a, **k: ("Vulpine portrait, winter dusk, long lens.", None)
+    try:
+        job = type("J", (), {"op": "image", "payload": {"enhance": True, "prompt": "a fox"}, "cancel": threading.Event(),
+                             "emit": lambda self, f: None, "enhance_done": threading.Event()})()
+        fd._enhance_job(job)
+    finally:
+        fd.enhance_prompt = real
+    msgs = seen_past([me("fox"), it("Here comes one."), it("(a picture)\nDrawn from: Vulpine portrait, winter dusk, long lens.")])
+    made = [m for m in msgs if m.get("tool_calls")]
+    check(calls_in(msgs) == ["Vulpine portrait, winter dusk, long lens."] and made[0]["content"] == "Here comes one.",
+          f"an enhanced picture still belongs to the answer that made it: {msgs}")
+
+
+def case_boilerplate_and_repeats():
+    waiting = "**Still waiting for your yes:** install it. Reply **approve**, or **no** to drop it."
+    text = json.dumps(seen_past([me("hi"), it("Here you go.\n\n" + waiting), me("and"), it("On it.\n\n" + waiting), me("so"), it("On it.")]))
+    check("Still waiting" not in text and "On it." not in text and "Here you go." in text, "the server's own lines never reach the model")
+    check("**Still waiting for your yes:**" in (HERE / "fixer_self.py").read_text(encoding="utf-8"), "the line matched is still the one sent")
+    long = "The lighthouse at the end of the pier was built in nineteen hundred and two by the harbour board."
+    msgs = seen_past([me("tell me"), it(long), me("again?"), it(long + " Truly.")])
+    said = [m["content"] for m in msgs if m["role"] == "assistant"]
+    check(said == [fd.SAID_LATER, long + " Truly."], f"of two near-identical answers the newest stays: {said}")
+    draft = "**Prompt**\n\n" + long
+    msgs = seen_past([me("write it"), it(draft), me("show it again"), it(draft)])
+    check([m["content"] for m in msgs if m["role"] == "assistant"] == [draft, draft], "two drafts both stay")
+
+
 def case_turn_log():
     import logging
     lines: list = []
@@ -225,7 +348,8 @@ def case_turn_log():
 
 
 for case in (case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
-             case_several_photos, case_stop, case_turn_log):
+             case_several_photos, case_stop, case_show_prompt, case_own_words, case_thinking_kept, case_pictures_in_history,
+             case_boilerplate_and_repeats, case_turn_log):
     try:
         case()
     except Exception as e:                               # noqa: BLE001

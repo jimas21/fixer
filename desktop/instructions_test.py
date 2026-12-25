@@ -45,6 +45,7 @@ tools = {t["function"]["name"]: t["function"]["description"] for k in (0, 1) for
 tools.update({t["function"]["name"]: t["function"]["description"] for t in bf.TOOLS + bm.TOOLS})
 check(all(n in shown and d in shown for n, d in tools.items()), "every tool with what the model is told about it")
 check("{model}" not in shown, "nothing half filled in")
+check(ba.PROMPT_OWN_WORDS in shown, "what replaces the prompt advice with my own words is on the page")
 
 # ---- chat's own call on explicit
 seen = []

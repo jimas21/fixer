@@ -3039,6 +3039,48 @@ class _HandEnv:
         return video_scan.read_windows(*a)
 
 
+# 12-24: things the server or the phone says that must not read to the model as words of its own, or it copies them
+ON_IT = "On it."                                         # the phone's words for a plan that said nothing
+WAITING = re.compile(r"\s*\*\*Still waiting for your yes:\*\*.*?Reply \*\*approve\*\*, or \*\*no\*\* to drop it\.", re.S)   # fixer_self
+NOT_RECORDED = "(its description was not recorded)"
+SAID_LATER = "(My answer here was nearly the same as a later one, so it is left out.)"
+MEDIA_LINE = re.compile(r"\((a picture|a video|a found picture|a found clip|a file|video frames)\)")
+
+
+def _asked(text) -> str:
+    """A message's own words, without the notes the phone and the server add under it."""
+    return str(text or "").split("\n(")[0].strip()[:200]
+
+
+def _fits(entry: dict, record: str) -> bool:
+    """Could what the phone recorded a picture as drawn from have come from this request?"""
+    return not record or any(t and (record[:300] in t or t[:300] in record) for t in (entry["prompt"], entry.get("enhanced")))
+
+
+def _past_words(history: list) -> list[str]:
+    """Each message's text as the model gets to see it again. An answer that repeats a later one is left out: shown the
+    same words twice, it says them a third time."""
+    out = []
+    for m in history:
+        text = m.get("text") or ""
+        if m.get("role") == "assistant":
+            text = fixer_self.mask(text)               # 12-23: never the approval code the owner was shown
+            if not MEDIA_LINE.match(text):
+                text = WAITING.sub("", text).strip()
+                text = "" if text == ON_IT else text
+        out.append(text)
+    kept: list[str] = []
+    for i in range(len(out) - 1, -1, -1):
+        t = out[i]
+        if history[i].get("role") != "assistant" or MEDIA_LINE.match(t) or brain_agent.DRAFT in t or len(t.split()) < 8:
+            continue
+        if any(_alike(t, k) >= 0.85 for k in kept):
+            out[i] = SAID_LATER
+        else:
+            kept.append(t)
+    return out
+
+
 def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     """12-23: a chat turn where the model has real tools and decides for itself (brain_agent.py). Phones that can take
     a "plan" frame say "agent" in their caps and send the personality alone; the rest of the prompt is written here."""
@@ -3092,28 +3134,44 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         if history:
             came = [f for f in (last.get("files") or []) if isinstance(f, dict)]
             history[-1] = {**history[-1], "text": (history[-1].get("text") or "") + (desk.take(came) if came else "") + desk.note()}
-    asked = drawn = ""
+    slot = str(p.get("slot") or "chat")
+    words = _past_words(history)
+    asked, before_it = "", ""                            # the latest message of mine; what came just before this one
+    late: list[str] = []                                 # pictures that arrived after other talk: told with my next message
     for i, m in enumerate(history):
         role = "assistant" if m.get("role") == "assistant" else "user"
-        text = m.get("text") or ""
-        if role == "assistant":
-            text = fixer_self.mask(text)               # 12-23: never the approval code the owner was shown
+        text = words[i]
+        if role == "assistant" and not text:
+            if WAITING.sub("", m.get("text") or "").strip() == ON_IT:
+                before_it = "on_it"
+            continue
         made = re.match(r"\((a picture|a video)\)\s*", text) if role == "assistant" else None
         if made:
             # 12-23: the phone sends what the chat made as the words "(a picture)". Left as words, the model learned from
             # its own history that writing them makes a picture, and then only talked. It is shown as what it was: a
             # tool call that worked, joined to the words said just before it.
             tool, call = ("make_image" if made.group(1) == "a picture" else "make_video"), f"past_{i}"
-            # What it was drawn from: the phone's record of it, else my words, unless those were only "again": then the
-            # picture before it. The call must never read as if "again" were a description.
+            # What it was drawn from: the phone's record of it, else what the chat asked for then. Never my words: they are
+            # no description ("again", or a question asked while it was still being made).
             rest, _, record = text[made.end():].partition("Drawn from: ")
-            drawn = record.strip() or (asked if len(asked.split()) >= 4 or not drawn else drawn)
-            before = msgs.pop() if msgs[-1]["role"] == "assistant" and not msgs[-1].get("tool_calls") else {"content": ""}
-            msgs += [{"role": "assistant", "content": before["content"], "tool_calls": [{"id": call, "type": "function", "function": {
-                          "name": tool, "arguments": json.dumps({"prompt": drawn or "as described"}, ensure_ascii=False)}}]},
-                     {"role": "tool", "tool_call_id": call, "name": tool,
-                      "content": "Done: it is shown in the chat. " + rest.strip()}]
+            record = record.strip()
+            entries = [e for e in list(MADE) if e["slot"] == slot and e["tool"] == tool]
+            hit = next((e for e in reversed(entries) if e["asked"] == asked and _fits(e, record)), None)
+            # A picture can finish after I have said something else: it must not become the call of that later answer.
+            if hit or (before_it in ("user", "on_it", "belonged") and not (record and any(_fits(e, record) for e in entries))):
+                prompt = record or (hit or {}).get("prompt") or NOT_RECORDED
+                before = msgs.pop() if msgs[-1]["role"] == "assistant" and not msgs[-1].get("tool_calls") else {"content": ""}
+                msgs += [{"role": "assistant", "content": before["content"], "tool_calls": [{"id": call, "type": "function", "function": {
+                              "name": tool, "arguments": json.dumps({"prompt": prompt}, ensure_ascii=False)}}]},
+                         {"role": "tool", "tool_call_id": call, "name": tool,
+                          "content": "Done: it is shown in the chat. " + rest.strip()}]
+                before_it = "belonged"
+            else:
+                late.append(f"(Added automatically: {made.group(1)} I asked for earlier was finished and shown here. It was "
+                            f"made from: {record or NOT_RECORDED})")
+                before_it = "other"
             continue
+        before_it = "user" if role == "user" else "other"
         given = re.match(r"\((a found picture|a found clip|a file|video frames)\)\s*", text) if role == "assistant" else None
         if given:
             # What was handed over reads as the call that did it, several in a row as one; words alone would teach it to only talk
@@ -3130,7 +3188,9 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                           "content": "Delivered, they are in the chat now:\n" + line}]
             continue
         if role == "user":
-            asked = text[:600]
+            asked = _asked(text)
+            if late:
+                text, late = "\n".join(late) + "\n\n" + text, []
         if i == len(history) - 1 and note:
             text += "\n\n" + note                      # at the very end, so the cached conversation stays usable
         if m.get("image") and role == "user" and LLAMA.vision:
@@ -3146,7 +3206,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
             msgs.append({"role": role, "content": [*parts, {"type": "text", "text": text}]})
         else:
             msgs.append({"role": role, "content": text})
-    tools = brain_agent.toolbox(photo=bool(last.get("image")), unseen=open_photo is not None, scan=bool(p.get("scan")), jobs=bool(jobs))
+    tools = brain_agent.toolbox(photo=bool(last.get("image")), unseen=open_photo is not None, scan=bool(p.get("scan")), jobs=bool(jobs),
+                                exact=p.get("exact_words") is True)
     if desk:
         tools = tools + desk.tools()
     cap_on = {"browser"} if BROWSER.available() else set()      # extra capabilities (capabilities.py); browser when installed
@@ -3155,13 +3216,27 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     thought, replies, used_tools, rounds = [], [], [], [0]       # for the log line
 
     def turn(messages, offered, closed):
+        mind: list[str] = []                             # this round's thinking, to go back with its tool calls
         text, calls = _chat_llama_once({**p, "_raw": messages, "_tools": offered, "_closed": closed, "_slot": CHAT_SLOT,
-                                        "_thought": thought}, emit, cancel, port)
+                                        "_thought": mind}, emit, cancel, port)
+        thought.extend(mind)
         rounds[0] += 1
         replies.append(text)
         on_offer = {t["function"]["name"] for t in offered}
         used_tools.extend(c["name"] if c["name"] in on_offer else "unknown" for c in calls)
-        return text, calls
+        return text, calls, "".join(mind)
+
+    now = _asked(turn_.get("text"))
+
+    def told(frame):                                     # what brain_agent itself says to the phone
+        if frame.get("t") == "plan":
+            for a in frame["v"]["actions"]:
+                if tool := {"make": "make_image", "video": "make_video"}.get(a.get("tool")):
+                    MADE.append({"slot": slot, "asked": now, "tool": tool, "prompt": str(a.get("prompt") or "").strip(),
+                                 "exact": p.get("exact_words") is True})
+        elif frame.get("t") == "text" and brain_agent.DRAFT in frame["v"]:
+            replies.append(frame["v"])                   # a shown prompt counts as reply in the log line
+        emit(frame)
 
     def search(query):
         return "\n\n".join(f"{i}. {r['title']}\n{r['url']}\n{r['content']}" for i, r in enumerate(_web_results(query, 8), 1))
@@ -3182,7 +3257,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                                                                              m.get("text") or "", re.I | re.M))
                              for m in sent), approved=p.get("_approved") is True)
     brain_agent.run(msgs, tools, turn, search, lambda u: _read_page(u, cancel),
-                    lambda what: lookup_facts(_lookup_topics(what), p), emit, cancel, room,
+                    lambda what: lookup_facts(_lookup_topics(what), p), told, cancel, room,
                     open_photo, me.tool,
                     1 + len((last.get("images") or [])[:9]) if last.get("image") and open_photo is None else 0, desk,
                     caps=lambda name, args: capabilities.handle(name, args, BROWSER),
@@ -5094,19 +5169,27 @@ def _clean_wishlist(raw, safe: bool) -> list[dict]:
     return out[:3]
 
 
+# 12-24: what chat turns have asked to be made, in memory only: {"slot", "asked", "tool", "prompt", "exact"}, and
+# "enhanced" once the enhancer has rewritten it. The phone's history holds neither the call nor which message it answered.
+MADE: collections.deque = collections.deque(maxlen=200)
+
+
 def _enhance_inputs(op: str, payload: dict | None):
-    """(prompt, is_edit, photo) when this request asks to be enhanced, else None. Paint (a spot's own words) is never."""
+    """(prompt, is_edit, photo) when this request asks to be enhanced, else None. Paint (a spot's own words) is never, nor a
+    prompt the chat wrote in the owner's own words."""
     if not isinstance(payload, dict):
         return None
+    got = None
     if op == "image":
         if payload.get("enhance") is True and payload.get("prompt"):
-            return payload["prompt"], bool(payload.get("image")), payload.get("image")
-        return None
-    if op == "comfy_run":
+            got = payload["prompt"], bool(payload.get("image")), payload.get("image")
+    elif op == "comfy_run":
         v = payload.get("values") or {}
         if v.get("enhance") is True and v.get("prompt") and v.get("image_mode") != "paint":
-            return v["prompt"], bool(v.get("image") and v.get("image_mode") in ("edit", "reference")), v.get("image")
-    return None
+            got = v["prompt"], bool(v.get("image") and v.get("image_mode") in ("edit", "reference")), v.get("image")
+    if got and any(e["exact"] and e["prompt"] == str(got[0]).strip() for e in list(MADE)):
+        return None
+    return got
 
 
 def _payload_builder(op: str, payload: dict) -> str:
@@ -5148,6 +5231,9 @@ def _enhance_job(job) -> None:
         job.enhanced, job.enhance_note = text, note
         job.enhance_state = "on" if text else "failed" if note else "kept"     # kept: the words needed nothing
         if text:
+            for e in list(MADE):                         # the phone records the rewrite as what the picture was drawn from
+                if e["prompt"] == str(got[0]).strip():
+                    e["enhanced"] = text.strip()
             job.emit({"t": "enhanced", "v": text})
         elif note:
             job.emit({"t": "info", "enhance_skipped": note})
@@ -10576,6 +10662,8 @@ def instruction_sections() -> list[dict]:
     out = [
         S("Chat", "Your word is final", "Sent with every message.", brain_agent.MY_WORD),
         S("Chat", "How it thinks and answers", "Sent with every message.", brain_agent.GUIDE.replace(brain_agent.MY_WORD, "")),
+        S("Chat", "Pictures from my words", "Used instead of the usual prompt advice when Use my words for pictures is on.",
+          brain_agent.PROMPT_OWN_WORDS),
         S("Chat", "Finding and handing over", "Sent with every message.", brain_files.HOW),
         S("Chat", "Your memory", "Sent when memory is on, followed by your notes. Notes live only on your iPhone.",
           brain_memory.HOW + brain_memory.AUTO + brain_memory.NEVER + "\n\nWith \"Save by itself\" off, instead:" + brain_memory.ASKED_ONLY),

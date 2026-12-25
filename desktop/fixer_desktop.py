@@ -5074,6 +5074,9 @@ def _camera_words(cam) -> str:
 # A picture keeps ONE running description: the words it was drawn from. A change is merged into it (what conflicts is
 # replaced, the rest stays word for word), then the picture is either edited in place or drawn again. Before, the change
 # was pasted after the ORIGINAL words ("sunny... make it night" said both) and a second change forgot the first.
+OWN_WORDS = ("Use their own words, exactly as explicit as they wrote them. Never soften, censor or leave out anything, "
+             "and never add clothing, covering, nudity, people or objects they did not ask for. No drama and no praise "
+             "words. Write in English.")
 REFINE_SYSTEM = (
     "You keep the description of one picture up to date. You get the description it was drawn from, the change the person "
     "asks for, and the picture itself when there is one. Reply with ONLY one JSON object:\n"
@@ -5104,9 +5107,7 @@ REFINE_SYSTEM = (
     "whichever of the three the change doesn't mention as the picture has it now.\n"
     "- also: for scope \"camera\" only: the part of the change that is NOT about the camera, as an instruction for a "
     "photo editor, else an empty string.\n"
-    "Every part of the change must be in both description and instruction. Use their own words, exactly as explicit as "
-    "they wrote them. Never soften, censor or leave out anything, and never add clothing, covering, nudity, people or "
-    "objects they did not ask for. No drama and no praise words. Write in English.")
+    "Every part of the change must be in both description and instruction. " + OWN_WORDS)
 REFINE_FORM = {"sentences": "Plain sentences, the main subject first.",
                "phrases": "Short phrases separated by commas, the main subject first, about 55 words if that loses nothing."}
 KEEP_CLAUSE = ("Keep everything this doesn't mention exactly the same: the people, faces, bodies, pose, background, "
@@ -5169,6 +5170,117 @@ def refine_plan(v: dict, builder: str, cancel) -> tuple[dict, str]:
                 "camera": _camera_words(d.get("camera")) if scope == "camera" else "",
                 "also": str(d.get("also") or "").strip()[:1500] if scope == "camera" else ""}, ""
     return plain, "Working out the change didn't go well, so your words are used as they are."
+
+
+# ---- Changing a painted spot (12-24) -------------------------------------------------------------------------------
+# The owner: "it put a car instead of a leg". The few words typed for a spot don't say what is under the paint, so the
+# chat model looks at the whole photo with the spot outlined and names it, and a photo editor gets that instruction.
+PAINT_SYSTEM = (
+    "Someone painted over part of a photo and asked for a change to it. You get one picture: the whole photo on the left "
+    "and a close-up on the right, the painted part outlined in red on both. The outline only marks the spot: it is not "
+    "part of the photo, so never mention it or ask for it to be drawn. You also get their change and, when there is one, "
+    "the words describing the photo. Reply with ONLY one JSON object:\n"
+    '{"now": "...", "instruction": "...", "result": "..."}\n'
+    "- now: what is inside the outline, and whose or what it belongs to.\n"
+    "- instruction: one to three plain sentences telling a photo editor what to do: that thing, where it is in the photo, "
+    "what it becomes, and how it joins what surrounds it.\n"
+    "- result: a short description of that spot after the change.\n"
+    '"This", "it" and "that" mean the outlined thing. When the change and the outline disagree, the outline wins. When '
+    "they only say that something is wrong there, say how the outlined thing should properly look.\n" + OWN_WORDS)
+PAINT_KEEP = ("Anyone there stays the same person. Match the scale, angle and light, and join it naturally to what is "
+              "around it at the edges. Don't add a second copy of anything.")
+PAINT_WHOLE_WORDS = "Image 1 is a close-up of image 2; image 2 is only for understanding the scene."
+
+
+def _paint_values(op: str, payload: dict | None) -> dict | None:
+    """The values of a painted change that came with its mask, else None."""
+    if op != "comfy_run" or not isinstance(payload, dict):
+        return None
+    v = payload.get("values") or {}
+    spot = v.get("image_mode") == "paint" and v.get("image") and v.get("mask") and str(v.get("change") or "").strip()
+    return v if spot else None
+
+
+def _paint_room(photo) -> dict:
+    """How much a photo editor sees around a painted spot: about three times the spot, and never a tiny window."""
+    return {"context": 1.0, "min_side": max(512, int(min(photo.size) * 0.25))}
+
+
+def _plain_paint(v: dict) -> dict:
+    """A painted change without the chat model: the owner's words, and where in the editor's close-up the paint is."""
+    change, where = str(v.get("change") or "").strip(), "middle"
+    try:
+        photo = _image_in(v["image"])
+        _, _, box, soft = _paint_crop(photo, _image_in(v["mask"]), **_paint_room(photo))
+        x0, y0, x1, y1 = soft.getbbox()
+        x = ((x0 + x1) / 2 - box[0]) / (box[2] - box[0])
+        y = ((y0 + y1) / 2 - box[1]) / (box[3] - box[1])
+        where = " ".join(w for w in ("upper" if y < 0.4 else "lower" if y > 0.6 else "",
+                                     "left" if x < 0.4 else "right" if x > 0.6 else "") if w) or "middle"
+    except Exception:                                    # noqa: BLE001 - the job itself says what is wrong
+        pass
+    return {"now": "", "instruction": f"Change only the {where} part of the picture: {change}", "result": "",
+            "merged": False}
+
+
+def _paint_views(photo, mask_img) -> str:
+    """What the chat model looks at, one JPEG: the whole photo beside a close-up, the paint outlined in red on both."""
+    from PIL import Image, ImageFilter
+    hard = mask_img.convert("L").resize(photo.size, Image.BILINEAR).point(lambda x: 255 if x > 127 else 0)
+    x0, y0, x1, y1 = hard.getbbox()
+    pad = int(max(x1 - x0, y1 - y0) * 0.35) + 24
+    near = (max(0, x0 - pad), max(0, y0 - pad), min(photo.width, x1 + pad), min(photo.height, y1 + pad))
+
+    def outlined(img, mask):
+        scale = min(764 / img.width, 1536 / img.height)
+        size = (max(1, round(img.width * scale)), max(1, round(img.height * scale)))
+        img, mask = img.resize(size, Image.LANCZOS), mask.resize(size, Image.NEAREST)
+        ring = Image.composite(Image.new("L", size, 0), mask.filter(ImageFilter.MaxFilter(9)), mask)
+        img.paste((255, 0, 0), (0, 0), ring)
+        return img
+
+    left, right = outlined(photo, hard), outlined(photo.crop(near), hard.crop(near))
+    sheet = Image.new("RGB", (left.width + 8 + right.width, max(left.height, right.height)), "white")
+    sheet.paste(left, (0, 0))
+    sheet.paste(right, (left.width + 8, 0))
+    buf = io.BytesIO()
+    sheet.save(buf, format="JPEG", quality=90)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def paint_plan(v: dict, cancel) -> tuple[dict, str]:
+    """(what the spot holds and what to tell the editor, a plain-words note when the chat model could not help).
+    Always returns a usable plan."""
+    plain = _plain_paint(v)
+    try:
+        port = _enhance_port()
+    except Exception:                                    # noqa: BLE001
+        port = None
+    if port is None or (LLAMA.running() and not LLAMA.vision):
+        return plain, "The chat model can't look at the photo right now, so your change is used as it is."
+    base = str(v.get("prompt") or "").strip()
+    ask = f"Words describing the photo:\n{base or '(none)'}\n\nThe change:\n{str(v.get('change') or '').strip()}"
+    try:
+        views = _paint_views(_image_in(v["image"]), _image_in(v["mask"]))
+    except Exception:                                    # noqa: BLE001
+        return plain, ""
+    for _ in range(2):
+        try:
+            raw = _ask_writer(port, PAINT_SYSTEM, ask, cancel, views, max_tokens=700, temperature=0.2)
+        except Exception:                                # noqa: BLE001
+            break
+        if cancel.is_set():
+            return plain, ""
+        a, b = raw.find("{"), raw.rfind("}")
+        try:
+            d = json.loads(raw[a:b + 1], strict=False) if 0 <= a < b else None
+        except ValueError:
+            d = None
+        instr = str(d.get("instruction") or "").strip()[:2000] if isinstance(d, dict) else ""
+        if instr:
+            return {"now": str(d.get("now") or "").strip()[:300], "instruction": instr,
+                    "result": str(d.get("result") or "").strip()[:600], "merged": True}, ""
+    return plain, "Working out the painted spot didn't go well, so your words are used as they are."
 
 
 def _apply_plan(payload: dict, plan: dict) -> dict:
@@ -5841,6 +5953,12 @@ def _enhance_job(job) -> None:
     """Runs in a thread right after the job is lined up: the job waits for it (if it reaches the front first)."""
     t0 = time.monotonic()
     try:
+        spot = _paint_values(job.op, job.payload)
+        if spot is not None:                             # 12-24: a painted spot: see what is under the paint
+            if not job.cancel.is_set():
+                job.plan, job.enhance_note = paint_plan(spot, job.cancel)
+                job.enhance_state = "on" if job.plan["merged"] else "failed"
+            return
         change = _refine_values(job.op, job.payload)
         if change is not None:                           # 12-17: a change to a picture: update its description
             if not job.cancel.is_set():
@@ -5884,7 +6002,7 @@ def _prepare_pictures(target, p: dict | None, emit, cancel) -> None:
         COMFY.ensure_current(lambda s: emit({"t": "status", "v": s}))
         if target is job_comfy_image:
             r = _picture_recipe(p)
-        elif target is job_comfy_run and (p.get("values") or {}).get("image_mode") not in ("edit", "reference"):
+        elif target is job_comfy_run and (p.get("values") or {}).get("image_mode") not in ("edit", "reference", "paint"):
             r = CREATE_RECIPES.get(p.get("recipe") or "")
         else:
             r = None                                   # edits run the editor's models: the engine start is the win
@@ -5904,17 +6022,28 @@ def _prepare_pictures(target, p: dict | None, emit, cancel) -> None:
 def _apply_enhance(job, payload, emit):
     """At the job's start: wait for its enhancement (usually done while it queued) and draw from the enhanced words;
     if there are none, say why in plain words and draw from the original ones."""
+    sent = payload.get("values") if isinstance(payload, dict) else None
+    if isinstance(sent, dict) and "paint_plan" in sent:  # only ever the computer's own
+        payload = {**payload, "values": {k: x for k, x in sent.items() if k != "paint_plan"}}
     if not getattr(job, "enhance", False) or payload is None:
         return payload
-    change = _refine_values(job.op, payload)
+    spot = _paint_values(job.op, payload)
+    change = None if spot else _refine_values(job.op, payload)
+    planned = lambda plan: {**payload, "values": {**payload["values"], "paint_plan": plan}}  # noqa: E731
     if not job.enhance_done.is_set():
-        emit({"t": "status", "v": "Working out your change…" if change else "Reading your description…"})
+        emit({"t": "status", "v": "Working out your change…" if change or spot else "Reading your description…"})
         limit = time.monotonic() + _tune("enhance_wait_s", 240)
         while not job.enhance_done.wait(0.5):
             if job.cancel.is_set():
                 return payload
             if time.monotonic() > limit:
+                if spot:
+                    return planned(_plain_paint(spot))
                 return _apply_plan(payload, _plain_plan(change)) if change else payload
+    if spot:
+        if job.enhance_note:
+            emit({"t": "status", "v": job.enhance_note})
+        return planned(job.plan or _plain_paint(spot))
     if change:
         if job.enhance_note:
             emit({"t": "status", "v": job.enhance_note})
@@ -6646,9 +6775,10 @@ def _start_from(wf: dict, builder: str, image: str, w: int, h: int, strength: fl
 PAINT_STRENGTH = {"qwen21": 1.0, "moss": 0.9, "kromoss": 0.9, "krea2": 0.9}   # "Auto" on the phone's Change slider
 
 
-def _paint_crop(photo, mask_img):
-    """Crop-and-stitch, step 1: the painted spot grown a little and feathered, plus context around it, scaled to
-    about 1 MP so even a small spot is redrawn at full detail. Returns (crop, crop mask, box, soft full mask)."""
+def _paint_crop(photo, mask_img, context: float = 0.5, min_side: int = 0):
+    """Crop-and-stitch, step 1: the painted spot grown a little and feathered, plus context around it (`context` times
+    its longer side on each side, and at least `min_side` across), scaled to about 1 MP so even a small spot is redrawn
+    at full detail. Returns (crop, crop mask, box, soft full mask)."""
     from PIL import Image, ImageFilter
     W, H = photo.size
     hard = mask_img.convert("L").resize((W, H), Image.BILINEAR).point(lambda x: 255 if x > 127 else 0)
@@ -6659,8 +6789,8 @@ def _paint_crop(photo, mask_img):
     soft = grown.filter(ImageFilter.GaussianBlur(max(3, grow // 2)))
     x0, y0, x1, y1 = soft.getbbox()
     bw, bh = x1 - x0, y1 - y0
-    pad = int(max(bw, bh) * 0.5) + 32                     # enough surroundings for the model to match them
-    cw, ch = min(W, bw + 2 * pad), min(H, bh + 2 * pad)
+    pad = int(max(bw, bh) * context) + 32                 # enough surroundings for the model to match them
+    cw, ch = min(W, max(bw + 2 * pad, min_side)), min(H, max(bh + 2 * pad, min_side))
     cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
     left = max(0, min(W - cw, cx - cw // 2))
     top = max(0, min(H - ch, cy - ch // 2))
@@ -6703,29 +6833,78 @@ def _paint_workflow(r: dict, v: dict, w: int, h: int, seed: int, loras: list, cr
     return wf
 
 
+def _paint_edit_workflow(kind: str, explicit: bool, prompt: str, images: list, mask_name: str, seed: int, w: int,
+                         h: int, loras: list, lora21, strength: float) -> dict:
+    """A photo editor's own graph redrawing only the masked part of image 1 (the close-up, w x h): its starting latent
+    is that picture instead of an empty one, noised only under the mask, so nothing outside can shift."""
+    if kind == "qwen21":
+        wf = _qwen21_edit_workflow(prompt, images, seed, lora21, resolution=0, loras=loras)
+        sampler, latent, pixels, vae = "11", "6", ["300", 0], ["3", 0]
+        wf["12"]["inputs"]["latent_image"] = ["6", 0]
+    elif kind == "moss":
+        wf = _moss_edit_workflow(prompt, "", images, w, h, seed, loras=loras)
+        sampler, latent, pixels, vae = "8", "6", ["300", 0], ["3", 0]
+    else:
+        wf = _qwen_edit_workflow(prompt, images, seed, w, h, explicit, loras=loras)
+        sampler, latent, pixels, vae = "50", "40", ["100", 0], wf["60"]["inputs"]["vae"]
+    wf["42"] = {"class_type": "LoadImageMask", "inputs": {"image": mask_name, "channel": "red"}}
+    wf["43"] = {"class_type": "VAEEncode", "inputs": {"pixels": pixels, "vae": vae}}
+    wf[latent] = {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["43", 0], "mask": ["42", 0]}}
+    wf["44"] = {"class_type": "DifferentialDiffusion", "inputs": {"model": wf[sampler]["inputs"]["model"],
+                                                                  "strength": 1.0}}
+    wf[sampler]["inputs"]["model"] = ["44", 0]
+    if kind != "qwen21":                                   # 2.1's 8 steps are fixed: always the full change
+        wf[sampler]["inputs"]["denoise"] = max(0.05, min(1.0, float(strength)))
+    return wf
+
+
+def _paint_editor(v: dict, recipe_id: str | None) -> tuple[str, bool] | None:
+    """The photo editor for a painted spot, chosen as for any edit and judged from the owner's words, or None when
+    this computer has none that fits."""
+    kind, explicit = _pick_editor(v, recipe_id, str(v.get("change") or ""))
+    if kind == "qwen" and not (explicit or _qwen_edit_ready()):
+        return ("moss", False) if _moss_edit_ready() else None
+    if kind == "qwen21" and not _qwen21_ready():
+        return None
+    return kind, explicit
+
+
+def _editor_loras(v: dict, kind: str, explicit: bool, recipe_id: str | None) -> tuple:
+    """(the editor's own add-ons, their trigger words, 2.1's explicit add-on or None)."""
+    if kind == "qwen":
+        return (*_job_loras(v.get("loras"), "qwen-edit", allow_explicit=explicit), None)      # plain editor: never 18+
+    lora21 = _qwen21_explicit(v.get("explicit"), v.get("brain_explicit"), recipe_id) if kind == "qwen21" else None
+    return (*_job_loras(v.get("loras"), kind), lora21)
+
+
 def _paint_picture(r, v, seed, loras, photo, mask_b64, emit, cancel):
-    """Paint to change: the picture's own model redraws only the painted spot; every other pixel is kept."""
-    out = _paint_spot(r, v, seed, loras, photo, _image_in(mask_b64), emit, cancel)
+    """Paint to change: only the painted spot is redrawn, by a photo editor when there is one, else by the picture's
+    own model; every other pixel is kept."""
+    out = _paint_spot(r, v, seed, loras, photo, _image_in(mask_b64), emit, cancel, v.get("spot_editor"))
     if out is None:
         return
     buf = io.BytesIO()
-    out.save(buf, format="PNG")
+    if max(out.size) > 2048:                             # a big photo as PNG is too much to send back
+        out.save(buf, format="JPEG", quality=95)
+    else:
+        out.save(buf, format="PNG")
     emit({"t": "image", "v": base64.b64encode(buf.getvalue()).decode(), "seed": seed, "index": 0,
           "words": v.get("words") or "", "how": "paint"})
     emit({"t": "progress", "v": 1.0})
 
 
-def _paint_spot(r, v, seed, loras, photo, mask_img, emit, cancel):
-    """The picture with only the masked spot redrawn by its own model (None when stopped)."""
+def _paint_spot(r, v, seed, loras, photo, mask_img, emit, cancel, editor=None):
+    """The picture with only the masked spot redrawn (None when stopped): by the picture's own model, or by the photo
+    editor `editor` (kind, explicit), which sees more around the spot."""
     import uuid
     from PIL import Image
-    crop, crop_mask, box, soft = _paint_crop(photo, mask_img)
-    if r.get("builder") == "qwen21":                       # 2.1 reads in 32s: keep the crop and its mask lined up
+    crop, crop_mask, box, soft = _paint_crop(photo, mask_img, **(_paint_room(photo) if editor else {}))
+    if (editor[0] if editor else r.get("builder")) == "qwen21":   # 2.1 reads in 32s: keep the crop and mask lined up
         nw, nh = max(256, crop.width // 32 * 32), max(256, crop.height // 32 * 32)
         if (nw, nh) != crop.size:
             crop, crop_mask = crop.resize((nw, nh), Image.LANCZOS), crop_mask.resize((nw, nh), Image.BILINEAR)
     tag = uuid.uuid4().hex
-    crop_name, mask_name = f"pc_{tag}.png", f"pm_{tag}.png"
+    crop_name, mask_name, whole_name = f"pc_{tag}.png", f"pm_{tag}.png", f"pw_{tag}.png"
     folder = COMFY_PRIVATE / "input"
     folder.mkdir(parents=True, exist_ok=True)
     try:
@@ -6733,12 +6912,30 @@ def _paint_spot(r, v, seed, loras, photo, mask_img, emit, cancel):
         crop_mask.convert("RGB").save(folder / mask_name, format="PNG")
         builder = r["builder"]
         strength = v.get("strength")
-        strength = float(strength) if strength not in (None, "") else PAINT_STRENGTH.get(builder, 0.9)
-        wf = _paint_workflow(r, v, crop.width, crop.height, seed, loras, crop_name, mask_name, strength)
+        strength = float(strength) if strength not in (None, "") else None
+        if editor:
+            kind, explicit = editor
+            eloras, etrig, lora21 = _editor_loras(v, kind, explicit, _recipe_id(r))
+            words, images = v.get("prompt") or "", [crop_name]
+            # "paint_whole" (live, off until a real test): the whole photo as a second image when the close-up shows
+            # less than 60% of it. Off, because a second picture may get copied into the spot.
+            W, H = photo.size
+            if _tune("paint_whole", 0) >= 1 and (box[2] - box[0]) * (box[3] - box[1]) < 0.6 * W * H:
+                scale = min(1.0, (500_000 / (W * H)) ** 0.5)
+                photo.resize((max(256, int(W * scale) // 32 * 32), max(256, int(H * scale) // 32 * 32)),
+                             Image.LANCZOS).save(folder / whole_name, format="PNG")
+                words, images = _joined_words(words, PAINT_WHOLE_WORDS), [crop_name, whole_name]
+            eprompt, _ = _model_prompt_grammar("qwen21" if kind == "qwen21" else "qwen-edit" if kind == "qwen" else kind,
+                                               _with_triggers(words, etrig), None)
+            wf = _paint_edit_workflow(kind, explicit, eprompt, images, mask_name, seed, crop.width, crop.height,
+                                      eloras, lora21, 1.0 if strength is None else strength)
+        else:
+            wf = _paint_workflow(r, v, crop.width, crop.height, seed, loras, crop_name, mask_name,
+                                 PAINT_STRENGTH.get(builder, 0.9) if strength is None else strength)
         png = asyncio.run(_comfy_run(wf, emit, cancel, previews=True))
     finally:
-        (folder / crop_name).unlink(missing_ok=True)
-        (folder / mask_name).unlink(missing_ok=True)
+        for n in (crop_name, mask_name, whole_name):
+            (folder / n).unlink(missing_ok=True)
     if cancel.is_set() or not png:
         return None
     patch = Image.open(io.BytesIO(png)).convert("RGB").resize((box[2] - box[0], box[3] - box[1]), Image.LANCZOS)
@@ -8634,22 +8831,38 @@ def job_comfy_run(p: dict, emit, cancel):
     if not r:
         raise UserFacing("That recipe isn't on your computer.")
     v = {**r["defaults"], **(p.get("values") or {})}
-    if v.get("image_mode") == "paint" and str(v.get("change") or "").strip():
+    plan = v.pop("paint_plan", None)
+    v.pop("spot_editor", None)
+    spot = None
+    if v.get("image_mode") == "paint" and v.get("mask") and str(v.get("change") or "").strip():
+        # 12-24: a painted change goes to a photo editor with the chat model's instruction for that spot, not to a
+        # text-to-image model with the few words typed ("a car instead of a leg").
+        plan = plan if isinstance(plan, dict) and plan.get("instruction") else _plain_paint(v)
+        change, result = str(v["change"]).strip(), str(plan.get("result") or "").strip()
+        old = str(v.get("prompt") or v.get("description") or "").strip()
+        spot = _paint_editor(v, recipe)
+        # No description to add to: send none, and the phone keeps its own.
+        v["description"] = _joined_words(old, result or change) if old else ""
+        v["prompt"] = _joined_words(plan["instruction"], PAINT_KEEP) if spot else result or change
+        v["spot_editor"] = spot
+    elif v.get("image_mode") == "paint" and str(v.get("change") or "").strip():
         # Paint: the prompt describes what goes in the spot (the surroundings come from the picture itself); the
         # original prompt's words would fight a change like "smaller" or "red instead of blue".
         painted = _joined_words(str(v.get("prompt") or ""), str(v["change"])) if v.get("prompt") else str(v["change"])
         v["prompt"] = str(v["change"]).strip()
         v["description"] = painted                       # 12-17: the next change must know about this one
     # 12-17: the words this picture is drawn from, sent back with it, so "same seed" and the next change start from them.
-    v["words"] = str(v.get("description") or v.get("prompt") or "")
+    v["words"] = str(v.get("description") or ("" if "spot_editor" in v else v.get("prompt")) or "")
     editing = v.get("image_mode") in ("edit", "reference")
-    v = _apply_toggles(r, v)
+    if not spot:                                        # style switches describe a whole scene, never one spot
+        v = _apply_toggles(r, v)
     v["sampler"], v["scheduler"] = _menu_value(v.get("sampler")), _menu_value(v.get("scheduler"))
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
-    v = _apply_realism(r, v)                            # 11-21: the Realism slider's candid push (no-op at 0)
-    if float(v.get("realism") or 0) >= 0.05:
-        status("Candid look on")
-    if not editing:
+    if not spot:
+        v = _apply_realism(r, v)                        # 11-21: the Realism slider's candid push (no-op at 0)
+        if float(v.get("realism") or 0) >= 0.05:
+            status("Candid look on")
+    if not editing and not spot:
         v["prompt"] = _order_picks(v.get("prompt") or "")   # 11-21: quick-picks in category-priority order
         v = _apply_left_out(r, v)                           # 12-17: "no cars" also goes to 'Leave out'
     COMFY.ensure_current(status)                        # a freshly downloaded model, add-on, reader or LoRA shows up
@@ -8662,7 +8875,7 @@ def job_comfy_run(p: dict, emit, cancel):
     seed = v.get("seed")
     seed = int(seed) if seed not in (None, "", -1) else int.from_bytes(os.urandom(4), "big")
     loras, triggers = _job_loras(v.get("loras"), r.get("lora_family"))
-    if v.get("image_mode") not in ("edit", "reference"):   # an edit adds its editor's triggers in _create_pictures
+    if v.get("image_mode") not in ("edit", "reference") and not spot:   # an editor adds its own triggers later
         v["prompt"] = _with_triggers(v.get("prompt"), triggers)
     photo, photo_name, mode = None, None, str(v.get("image_mode") or "start")
     extra_names = []                                  # photos 2 and 3 for a multi-photo edit
@@ -8878,16 +9091,62 @@ def _has_addon(wf: dict) -> bool:
     return (wf.get("5") or {}).get("class_type") == "LoraLoaderModelOnly"
 
 
+def _editor_menu(v: dict) -> str:
+    """Make's Editor menu (11-17): auto, qwen, qwen-explicit, qwen21, moss."""
+    editor = str(v.get("editor") or "auto")
+    if editor in ("flux", "klein"):                      # a phone build from before 11-17: FLUX klein is gone
+        editor = "auto"
+    if editor == "moss" and not _moss_edit_ready():
+        editor = "auto"                                  # 12-19: the MOSS editor isn't on this computer
+    return editor
+
+
+def _pick_editor(v: dict, recipe_id: str | None, words: str) -> tuple[str, bool]:
+    """(which editor changes a photo: "moss", "qwen21" or "qwen"; for "qwen", whether it is the explicit merge).
+    `words` decide explicit only when neither the menu nor the chat model has said."""
+    editor = _editor_menu(v)
+    # 12-19: MOSS-Image's own editor, for MOSS-Image / Kromoss pictures (Auto) or when picked (Editor "moss").
+    if _moss_edit_ready() and (editor == "moss" or (editor == "auto" and recipe_id in ("moss", "kromoss"))):
+        return "moss", False
+    # Same model for making and editing: the 2.1 editor is picked by choice, or by "Auto" for a picture that was
+    # made with 2.1 (so make -> edit never reloads). Every other Auto edit prefers 2511 / Rapid-AIO.
+    # 11-28: but if the Qwen-Edit model isn't installed and 2.1 IS, an Auto (or plain/explicit Qwen) edit falls back
+    # to 2.1 instead of failing with "needs a photo editor model" — so editing an uploaded photo actually works and
+    # follows the instruction with whatever editor is here (and its compatible add-ons).
+    if (editor == "qwen21" or (editor == "auto" and recipe_id == "qwen21")
+            or (editor in ("auto", "qwen", "qwen-explicit")
+                and not (_qwen_edit_ready() or _qwen_edit_ready(True)) and _qwen21_ready())):
+        return "qwen21", False
+    if editor == "qwen-explicit" and _qwen_edit_ready(True):
+        return "qwen", True
+    if editor == "qwen":
+        return "qwen", False
+    said = v.get("brain_explicit")
+    return "qwen", bool(_qwen_edit_ready(True) and said if isinstance(said, bool) else _qwen_explicit(words, recipe_id))
+
+
 def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, emit, cancel, status,
                      extra_names=(), recipe_id=None):
     recipe_id = recipe_id or _recipe_id(r)
-    if recipe_id != COMFY.last_recipe or (photo_name and mode in ("edit", "reference")):   # 11-19: only when it
+    spot = v.get("spot_editor") if mode == "paint" else None
+    if recipe_id != COMFY.last_recipe or spot or (photo_name and mode in ("edit", "reference")):   # 11-19: only when it
         status("Loading image model…")                                   # really loads (an edit uses the editor's)
     builder = r["builder"]
     own_explicit = recipe_id in QWEN_EXPLICIT_RECIPES
     if photo is not None and mode == "paint":
-        _timing(model=r["name"], recipe=recipe_id, explicit=own_explicit, mp=None, steps=r["defaults"].get("steps"))
+        if spot:
+            kind, explicit = spot
+            if kind == "qwen21":
+                explicit = bool(_editor_loras(v, kind, explicit, recipe_id)[2])
+            _timing(model=QWEN21_NAME if kind == "qwen21" else "MOSS-Image edit" if kind == "moss" else
+                    "Qwen Rapid-AIO" if explicit else "Qwen Edit 2511", recipe=recipe_id,
+                    editor="qwen-explicit" if kind == "qwen" and explicit else kind, explicit=explicit, mp=None,
+                    steps={"qwen21": 8, "moss": 30}.get(kind, 4))
+        else:
+            _timing(model=r["name"], recipe=recipe_id, explicit=own_explicit, mp=None, steps=r["defaults"].get("steps"))
         _paint_picture(r, v, seed, loras, photo, v["mask"], emit, cancel)
+        if spot:
+            COMFY.last_recipe = None                     # the editor's models replaced the recipe's
         return
     prompt = v.get("prompt") or "high quality photo"
     # 11-22: an "edit" used to send only the bare instruction to a literal instruction-editor, which then ignored the
@@ -8898,31 +9157,15 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
     if base_prompt and str(v.get("image_mode")) == "edit":
         instr = str(v.get("prompt") or "").strip()
         prompt = f"{base_prompt}. Change: {instr}." if instr else base_prompt
-    editor = str(v.get("editor") or "auto")             # Make's Editor menu (11-17): auto, qwen, qwen-explicit, qwen21
-    if editor in ("flux", "klein"):
-        editor = "auto"
-    if editor == "moss" and not _moss_edit_ready():
-        editor = "auto"                                  # 12-19: the MOSS editor isn't on this computer                                  # a phone build from before 11-17: FLUX klein is gone
+    editor = _editor_menu(v)
     if v.get("camera") and photo_name and mode == "edit":
         _camera_picture(v, seed, photo, photo_name, editor, recipe_id, emit, cancel)
         return
     for i in range(count):
         s_i = (seed + i) % (2 ** 32)
         editing = bool(photo_name and mode in ("edit", "reference"))
-        # Same model for making and editing: the 2.1 editor is picked by choice, or by "Auto" for a picture that was
-        # made with 2.1 (so make -> edit never reloads). Every other Auto edit prefers 2511 / Rapid-AIO.
-        # 11-28: but if the Qwen-Edit model isn't installed and 2.1 IS, an Auto (or plain/explicit Qwen) edit falls back
-        # to 2.1 instead of failing with "needs a photo editor model" — so editing an uploaded photo actually works and
-        # follows the instruction with whatever editor is here (and its compatible add-ons).
-        use21 = editing and (
-            editor == "qwen21"
-            or (editor == "auto" and recipe_id == "qwen21")
-            or (editor in ("auto", "qwen", "qwen-explicit")
-                and not (_qwen_edit_ready() or _qwen_edit_ready(True)) and _qwen21_ready())
-        )
-        # 12-19: MOSS-Image's own editor, for MOSS-Image / Kromoss pictures (Auto) or when picked (Editor "moss").
-        use_moss = editing and _moss_edit_ready() and (
-            editor == "moss" or (editor == "auto" and recipe_id in ("moss", "kromoss")))
+        kind, explicit = _pick_editor(v, recipe_id, prompt) if editing else ("", False)
+        use21, use_moss = kind == "qwen21", kind == "moss"
         if use_moss:
             eloras, etrig = _job_loras(v.get("loras"), "moss")
             mw, mh = _photo_size(photo, 1.0) if mode == "edit" else (w, h)
@@ -8943,13 +9186,6 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
                     mp=(w * h / 1e6) if mode == "reference" else (None if budget else
                                                                   photo.size[0] * photo.size[1] / 1e6))
         elif editing:
-            if editor == "qwen-explicit" and _qwen_edit_ready(True):
-                explicit = True
-            elif editor == "qwen":
-                explicit = False
-            else:
-                said = v.get("brain_explicit")
-                explicit = _qwen_edit_ready(True) and said if isinstance(said, bool) else _qwen_explicit(prompt, recipe_id)
             if not (explicit or _qwen_edit_ready()):
                 raise UserFacing("Editing a photo needs a photo editor model on your computer.")
             qw, qh = _photo_size(photo) if mode == "edit" else (w, h)
@@ -10977,7 +11213,8 @@ class Job:
         self.words = _job_prompt(payload)                    # full prompt; sent back only to the same phone
         self.hidden = op in HIDDEN_OPS
         # "Enhance my prompt" (11-17), or a change that updates the picture's description (12-17)
-        self.enhance = _enhance_inputs(op, payload) is not None or _refine_values(op, payload) is not None
+        self.enhance = (_enhance_inputs(op, payload) is not None or _refine_values(op, payload) is not None
+                        or _paint_values(op, payload) is not None)
         self.enhance_done = threading.Event()
         if not self.enhance:
             self.enhance_done.set()
@@ -11400,6 +11637,8 @@ def instruction_sections() -> list[dict]:
         S("Pictures", "Improving a description", "Used when Enhance my prompt is on.",
           "\n\n—\n\n".join([ENHANCE_FILL, ENHANCE_FILL_EDIT, ENHANCE_SENTENCES, ENHANCE_TIGHTEN])),
         S("Pictures", "Merging a change into a picture", "Used when you change a picture that was made here.", REFINE_SYSTEM),
+        S("Pictures", "Changing a painted spot", "Used when you paint part of a picture and say what to change.",
+          PAINT_SYSTEM),
         S("Pictures", "Describing a photo", "", DESCRIBE_SYSTEM),
         S("Pictures", "Checking a picture against your words", "Used when that switch is on.", LOOK_SYSTEM),
         S("Video scans", "Choosing what to search for", "", vs.QUERY_SYSTEM),
@@ -11460,8 +11699,12 @@ def _in_worker(op: str):
 def _chat_change(op: str, p):
     """12-17: the chat changing its whole picture ("refine": merge the change into the picture's description, then
     edit, turn the camera or draw again) or asking for "More like this" ("vary") is a Make change under the hood, so
-    the chat gets exactly what Make gets. Anything else, and anything this can't place, goes on as it came."""
-    if op != "image" or not isinstance(p, dict) or not p.get("image") or not (p.get("refine") or p.get("vary")):
+    the chat gets exactly what Make gets; so is a painted spot that comes with its mask (12-24). Anything else, and
+    anything this can't place, goes on as it came."""
+    if op != "image" or not isinstance(p, dict) or not p.get("image"):
+        return op, p
+    spot = isinstance(p.get("mask"), str) and p["mask"] and str(p.get("prompt") or "").strip()
+    if not (spot or p.get("refine") or p.get("vary")):
         return op, p
     try:
         if not COMFY.available():
@@ -11482,7 +11725,9 @@ def _chat_change(op: str, p):
     if isinstance(p.get("explicit"), bool):
         v["brain_explicit"] = p["explicit"]              # 12-23: chat's own call, also when it is "no"
     more = [x for x in (p.get("images") or [])[:2] if isinstance(x, str) and x]
-    if more and not p.get("vary"):
+    if spot:                                             # the paint decides: the whole photo, the mask and the words
+        v.update(mask=p["mask"], change=str(p["prompt"]), prompt=base, image_mode="paint")
+    elif more and not p.get("vary"):
         # 12-23: several photos in one chat message: the editor gets them all and the words as they are ("the shirt from
         # photo 2"), like Make's own combining. Merging into one picture's description would lose which part is whose.
         v.update(prompt=str(p.get("prompt") or ""), image_mode="edit", images=more)

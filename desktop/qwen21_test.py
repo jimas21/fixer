@@ -980,6 +980,229 @@ def case_chat_change():
         fd.COMFY.available, fd._picture_recipe, fd._qwen_edit_ready = saved
 
 
+def _b64_png(img) -> str:
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def _spot(size, box) -> str:
+    """A mask the size of the photo, painted inside `box`."""
+    from PIL import Image, ImageDraw
+    m = Image.new("L", size, 0)
+    if box:
+        ImageDraw.Draw(m).rectangle(box, fill=255)
+    return _b64_png(m)
+
+
+def case_paint_crop():
+    from PIL import Image
+    photo = Image.new("RGB", (3000, 2000), "white")
+    mask = lambda box: fd._image_in(_spot(photo.size, box))
+    crop, cm, box, soft = fd._paint_crop(photo, mask((1500, 1000, 1540, 1040)), **fd._paint_room(photo))
+    x0, y0, x1, y1 = soft.getbbox()
+    check(box[2] - box[0] >= max(512, 500) and box[3] - box[1] >= 512 and box[2] - box[0] >= 3 * (x1 - x0)
+          and crop.size == cm.size and crop.width % 16 == 0 and crop.height % 16 == 0,
+          f"a small spot: a window of at least 512 and a quarter of the short side, about 3x the spot ({box})")
+    faces = fd._paint_crop(photo, mask((1000, 800, 1400, 1100)))[2]
+    soft_box = fd._paint_crop(photo, mask((1000, 800, 1400, 1100)))[3].getbbox()
+    bw, bh = soft_box[2] - soft_box[0], soft_box[3] - soft_box[1]
+    pad = int(max(bw, bh) * 0.5) + 32
+    check((faces[2] - faces[0], faces[3] - faces[1]) == (bw + 2 * pad, bh + 2 * pad), "Faces keep the window they had")
+    crop, cm, box, soft = fd._paint_crop(photo, mask((0, 0, 60, 60)), **fd._paint_room(photo))
+    check(box[:2] == (0, 0) and box[2] <= 3000 and box[3] - box[1] >= 512, f"a corner spot stays inside the photo ({box})")
+    crop, cm, box, soft = fd._paint_crop(photo, mask((0, 0, 2999, 1999)), **fd._paint_room(photo))
+    check(box == (0, 0, 3000, 2000) and crop.width * crop.height <= 1_050_000, "the whole picture painted: all of it, at about 1 MP")
+    check(raises_user_facing(fd._paint_crop, photo, mask(None)) == "Paint over the spot to change first.", "an empty mask says so")
+    check("upper left" in fd._plain_paint({"image": _b64_png(photo), "mask": _spot(photo.size, (0, 0, 60, 60)),
+                                           "change": "x"})["instruction"], "the fallback names where in the close-up")
+
+
+def case_paint_spot():
+    """12-24: a painted change that comes with its mask: a photo editor, an instruction for that spot, nothing else."""
+    from PIL import Image, ImageChops
+    names = ("_comfy_run", "_qwen_edit_ready", "_moss_edit_ready", "_qwen21_ready", "_job_loras", "_apply_toggles",
+             "_apply_realism", "_room_for_pictures", "_worker_alive", "_enhance_port", "_chat_llama", "_tune",
+             "_picture_recipe")
+    saved = {n: getattr(fd, n) for n in names}
+    saved_comfy = (fd.COMFY.ensure_current, fd.COMFY.available, fd.COMFY.last_recipe, fd.LLAMA.running, fd.LLAMA.vision)
+    real_tune = fd._tune
+    seen: list = []
+    folder = fd.COMFY_PRIVATE / "input"
+
+    async def green(wf, emit, cancel, previews=False, frames=False, **kw):
+        files = {n["inputs"]["image"]: Image.open(folder / n["inputs"]["image"]).size
+                 for n in wf.values() if n["class_type"] in ("LoadImage", "LoadImageMask")}
+        seen.append((wf, files))
+        size = next(v for k, v in files.items() if k.startswith("pc_"))
+        buf = io.BytesIO()
+        Image.new("RGB", size, (0, 255, 0)).save(buf, format="PNG")
+        return buf.getvalue()
+
+    def loras(requested, family, extra_always_on=True, allow_explicit=None):
+        return ([], ["RECIPEWORD"] if family == "krea2" else [])
+
+    def toggled(r, v):
+        return {**v, "prompt": v.get("prompt", "") + " TOGGLED"}
+
+    have = {"edit": True, "merge": True, "moss": True, "q21": True}
+    fd._comfy_run = green
+    fd._qwen_edit_ready = lambda explicit=False: have["merge" if explicit else "edit"]
+    fd._moss_edit_ready = lambda: have["moss"]
+    fd._qwen21_ready = lambda: have["q21"]
+    fd._job_loras, fd._apply_toggles = loras, toggled
+    fd._apply_realism = lambda r, v: {**v, "prompt": v.get("prompt", "") + " REALISM"}
+    fd._room_for_pictures = lambda: None
+    fd._worker_alive = lambda: False
+    fd.COMFY.ensure_current = lambda *a, **kw: None
+    install_21()
+    photo = Image.new("RGB", (1200, 900), (10, 20, 30))
+    b64 = _b64_png(photo)
+    mask = _spot(photo.size, (500, 400, 560, 470))
+    plan = {"now": "a man's left leg", "instruction": "Make the man's left leg in blue jeans black.",
+            "result": "a leg in black jeans", "merged": True}
+    cancel = threading.Event()
+
+    def run(values, recipe="krea2", safe=None):
+        got: list = []
+        del seen[:]
+        p = {"recipe": recipe, "values": values}
+        if safe is not None:
+            p["safe"] = safe
+        fd.job_comfy_run(p, got.append, cancel)
+        return [o for o in got if o.get("t") == "image"][0]
+
+    base = {"image": b64, "mask": mask, "image_mode": "paint", "change": "fix this", "prompt": "a man beside a car",
+            "toggles": ["x"], "realism": 0.8, "count": 1, "loras": []}
+    try:
+        r = fd.CREATE_RECIPES["krea2"]
+        kinds = {"2511": ({"editor": "qwen"}, "krea2", "50"), "merge": ({"editor": "qwen-explicit"}, "krea2", "50"),
+                 "moss": ({}, "moss", "8"), "2.1": ({}, "qwen21", "12")}
+        for name, (more, recipe, sampler) in kinds.items():
+            out = run({**base, **more, "paint_plan": plan}, recipe)
+            wf, files = seen[0]
+            latent = wf[wf[sampler]["inputs"]["latent_image"][0]]
+            crop = [v for k, v in files.items() if k.startswith("pc_")]
+            paint = [v for k, v in files.items() if k.startswith("pm_")]
+            pixels = wf[wf[latent["inputs"]["samples"][0]]["inputs"]["pixels"][0]]
+            check(latent["class_type"] == "SetLatentNoiseMask" and pixels["inputs"]["image"].startswith("pc_")
+                  and crop == paint and len(crop) == 1, f"{name}: starts from the close-up, noised only under the mask")
+            check(not links(wf), f"{name}: every link points at an existing node ({links(wf)})")
+            for node in wf.values():
+                check(class_known(node["class_type"]) is not False, f"{name}: {node['class_type']} is a real ComfyUI node")
+            model = wf["11"] if name == "2.1" else wf[sampler]
+            check(model["inputs"]["model"] == ["44", 0] and wf["44"]["class_type"] == "DifferentialDiffusion",
+                  f"{name}: the soft edge is followed")
+            text = json.dumps(wf)
+            check(plan["instruction"] in text and "same person" in text and "TOGGLED" not in text and "REALISM" not in text
+                  and "RECIPEWORD" not in text and "fix this" not in text and "image 2" not in text.lower(),
+                  f"{name}: the plan's instruction, and no style switches, Realism, recipe words or second picture")
+            check(out["words"] == "a man beside a car. a leg in black jeans" and out["how"] == "paint",
+                  f"{name}: the description gains what is in the spot now ({out['words']!r})")
+            check(not list(folder.glob("p[cmw]_*")) and not list(folder.glob("cr_*")), f"{name}: no temporary photo left")
+        check(seen[0][0]["1"]["inputs"]["unet_name"] == fd.QWEN21_UNET, "a 2.1 picture is changed by 2.1")
+
+        # outside the soft mask every pixel is untouched; inside it is the editor's
+        out = run({**base, "paint_plan": plan})
+        got = Image.open(io.BytesIO(base64.b64decode(out["v"])))
+        soft = fd._paint_crop(photo, fd._image_in(mask), **fd._paint_room(photo))[3]
+        diff = ImageChops.difference(got.convert("RGB"), photo).convert("L").point(lambda x: 255 if x else 0)
+        check(got.format == "PNG" and got.getpixel((530, 435)) == (0, 255, 0)
+              and not ImageChops.multiply(diff, soft.point(lambda x: 255 if x == 0 else 0)).getbbox(),
+              "only the painted spot and its soft edge change")
+        big = Image.new("RGB", (2400, 1600), (10, 20, 30))
+        out = run({**base, "image": _b64_png(big), "mask": _spot(big.size, (100, 100, 200, 200)), "paint_plan": plan})
+        check(Image.open(io.BytesIO(base64.b64decode(out["v"]))).format == "JPEG", "a big photo comes back as JPEG")
+
+        # no description: none is sent, so the phone keeps its own
+        check(run({**base, "prompt": "", "paint_plan": plan})["words"] == "", "no description: none made up")
+
+        # the live setting: the whole photo as image 2 when the close-up is a small part of it
+        fd._tune = lambda k, d: 1 if k == "paint_whole" else real_tune(k, d)
+        run({**base, "editor": "qwen", "paint_plan": plan})
+        wf, files = seen[0]
+        check("image2" in wf["20"]["inputs"] and fd.PAINT_WHOLE_WORDS.replace("Image 1", "Picture 1").replace(
+            "image 2", "Picture 2") in wf["20"]["inputs"]["prompt"] and any(k.startswith("pw_") for k in files)
+              and not list(folder.glob("pw_*")), "paint_whole: the whole photo beside the close-up, deleted after")
+        fd._tune = real_tune
+
+        # 18+: judged from the owner's words, never from the rewrite; off means off
+        hot = {**plan, "instruction": "Make the nude torso bare."}
+        run({**base, "paint_plan": hot})
+        check(seen[0][0]["1"]["class_type"] == "UNETLoader", "the rewrite's words never choose the explicit editor")
+        run({**base, "change": "make her nude", "paint_plan": plan})
+        check(seen[0][0]["1"]["class_type"] == "CheckpointLoaderSimple", "the owner's own explicit words do")
+        fd._TL.safe = True
+        run({**base, "change": "make her nude", "paint_plan": plan}, safe=True)
+        check(seen[0][0]["1"]["class_type"] == "UNETLoader", "with 18+ off they don't")
+        fd._TL.safe = False
+
+        # no editor installed: today's graph, the spot's description as its caption
+        have.update(edit=False, merge=False, moss=False, q21=False)
+        run({**base, "paint_plan": plan})
+        wf = seen[0][0]
+        check(wf["6"]["class_type"] == "SetLatentNoiseMask" and wf["4"]["inputs"]["text"].startswith("a leg in black jeans"),
+              "no photo editor: the picture's own model, told what belongs in the spot")
+        have.update(edit=True, merge=True, moss=True, q21=True)
+
+        # the plan writer
+        asked: list = []
+        reply = {"text": json.dumps({k: plan[k] for k in ("now", "instruction", "result")})}
+
+        def llama(p, emit, cancel_, port):
+            asked.append(p)
+            emit({"t": "text", "v": reply["text"]})
+        fd._enhance_port, fd._chat_llama, fd.LLAMA.running = lambda: 1, llama, lambda: False
+        got, note = fd.paint_plan(base, cancel)
+        sheet = fd._image_in(asked[-1]["messages"][0]["image"])
+        check(got == plan and note == "" and "fix this" in asked[-1]["messages"][0]["text"]
+              and "a man beside a car" in asked[-1]["messages"][0]["text"] and max(sheet.size) <= 1540
+              and any(r_ > 200 and g < 80 and b < 80 for r_, g, b in sheet.getdata()),
+              "the chat model sees the photo with the paint outlined, the change and the description")
+        reply["text"] = "sorry"
+        n = len(asked)
+        got, note = fd.paint_plan(base, cancel)
+        check(got["merged"] is False and note and len(asked) == n + 2 and got["instruction"].endswith(": fix this")
+              and got["instruction"].startswith("Change only the "), "two tries, then the owner's words and where")
+
+        # through the job: a phone's own paint_plan is never used; a chat model that is down gives the fallback
+        fd._enhance_port = lambda: None
+        payload = {"recipe": "krea2", "slot": "s", "values": {**base, "paint_plan": {"instruction": "PHONE"}}}
+        job = fd.Job("comfy_run", payload, "p")
+        job.loop = FakeLoop()
+        check(job.enhance and job.kind == "change" and not job.enhance_done.is_set(), "a painted change waits for its plan")
+        fd._enhance_job(job)
+        said: list = []
+        out = fd._apply_enhance(job, payload, said.append)
+        check(out["values"]["paint_plan"]["instruction"].endswith(": fix this") and any("as it is" in x.get("v", "") for x in said),
+              "chat model down: the fallback, and it says so")
+        plain = {"values": {"prompt": "a", "paint_plan": {"instruction": "PHONE"}}}
+        job = fd.Job("comfy_run", plain, "p")
+        check("paint_plan" not in fd._apply_enhance(job, plain, said.append)["values"], "a sent plan is always dropped")
+
+        # the chat: with a mask it is a painted change; without one nothing changes
+        fd.COMFY.available = lambda: True
+        fd._picture_recipe = lambda p: fd.CREATE_RECIPES["krea2"]
+        p = {"prompt": "make it black", "image": b64, "mask": mask, "base_prompt": "a man beside a car", "slot": "chat:1",
+             "safe": True, "explicit": True, "enhance": True, "label": "l", "ack": True}
+        op, out = fd._chat_change("image", p)
+        v = out["values"]
+        check(op == "comfy_run" and v["image_mode"] == "paint" and v["mask"] == mask and v["change"] == "make it black"
+              and v["prompt"] == "a man beside a car" and v["editor"] == "qwen-explicit" and v["brain_explicit"] is True
+              and "enhance" not in v and "refine" not in v and out["slot"] == "chat:1" and out["ack"] is True
+              and fd._paint_values(op, out) is v and fd._job_prompt(out) == "make it black",
+              "chat with a mask: the painted change Make runs")
+        off = fd._safe_payload(op, out)["values"]
+        check(off["editor"] == "qwen" and "brain_explicit" not in off and off["explicit"] == "Off", "18+ off still strips it all")
+        old = {"prompt": "make it black", "image": b64}
+        check(fd._chat_change("image", old) == ("image", old), "today's crop with no mask goes on as it came")
+    finally:
+        for n, f in saved.items():
+            setattr(fd, n, f)
+        (fd.COMFY.ensure_current, fd.COMFY.available, fd.COMFY.last_recipe, fd.LLAMA.running, fd.LLAMA.vision) = saved_comfy
+        fd._TL.safe = False
+
+
 def case_left_out():
     f = fd._left_out
     check(f("a street with no cars, no one around") == ["cars"] and f("portrait without glasses") == ["glasses"]
@@ -1066,8 +1289,10 @@ def case_cache_flags():
 
         def __init__(self):
             self.dead = False
-            self.stdin = io.BytesIO()
-            self.stdin.close = lambda: seen.__setitem__("line", json.loads(self.stdin.getvalue()))
+            sent: list = []
+            # Not a BytesIO: the collector closes a dropped one later, which put an earlier start's key back.
+            self.stdin = types.SimpleNamespace(write=sent.append,
+                                               close=lambda: seen.__setitem__("line", json.loads(b"".join(sent))))
 
         def poll(self):
             return 0 if self.dead else None

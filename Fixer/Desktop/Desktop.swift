@@ -321,6 +321,7 @@ final class Desktop: ObservableObject {
               status: @escaping (String) -> Void,
               thought: @escaping (String) -> Void = { _ in },
               agent: @escaping () -> Void = {},
+              wrote: @escaping (String) -> Void = { _ in },
               job: @escaping @Sendable (String) -> Void = { _ in },
               started: @escaping (String, String) -> Void = { _, _ in },
               memory: @escaping ([String: Any]) -> Void = { _ in },
@@ -336,7 +337,12 @@ final class Desktop: ObservableObject {
         if !files.isEmpty { turn["files"] = files.map { ["name": $0.name, "v": $0.data.base64EncodedString()] } }
         messages.append(turn)
         var payload: [String: Any] = ["messages": messages, "temperature": rules.temperature, "max_tokens": rules.maxTokens,
-                                      "model": rules.pcBrainID, "think": rules.thinkMode]
+                                      "model": ChatModels.shared.jobModel, "think": rules.thinkMode]
+        // The answering model's own effort level. "think" still goes with it, so an older computer behaves as before.
+        if let m = ChatModels.shared.answering, let level = ChatModels.shared.effort(m), m.efforts.contains(level) {
+            payload["effort"] = level
+            payload["think"] = level != m.efforts.first
+        }
         // 12-23: "agent": the computer's model has real tools and decides for itself (desktop/brain_agent.py), so it gets
         // my personality alone, never the phone's tool rules. An older computer ignores the cap and reads "instructions".
         if let i = Brain.fullInstructions() { payload["instructions"] = i }
@@ -365,6 +371,7 @@ final class Desktop: ObservableObject {
                         if f["t"] as? String == "status", let v = f["v"] as? String { status(v) }
                         if f["t"] as? String == "thought", let v = f["v"] as? String { thought(v) }
                         if f["t"] as? String == "agent" { agent() }
+                        if f["t"] as? String == "info", let v = f["model_name"] as? String { wrote(v) }
                         if f["t"] as? String == "memory" { memory(f) }
                         if f["t"] as? String == "started", let id = f["id"] as? String { started(id, f["label"] as? String ?? "") }
                         // 12-23: files it made for me (changes to its own code), as one zip
@@ -696,9 +703,34 @@ final class Desktop: ObservableObject {
 
     /// Every model on the computer the Models screen can remove: one entry per model (picture, video, chat, other).
     func installedInventory() async throws -> [InstalledModel] {
+        try await installedEntries().compactMap(InstalledModel.init)
+    }
+
+    /// The same list as the computer sent it (ChatModels keeps the chat entries).
+    func installedEntries() async throws -> [[String: Any]] {
         guard let link else { throw PCError.notPaired }
         for try await f in call("installed", [:], link: link) where f["t"] as? String == "info" {
-            return (f["installed"] as? [[String: Any]] ?? []).compactMap(InstalledModel.init)
+            return f["installed"] as? [[String: Any]] ?? []
+        }
+        throw PCError.bad
+    }
+
+    /// The named chat model slots: read them ("get") or change them ("set"). Returns the list as it now is.
+    func chatSlots(_ payload: [String: Any]) async throws -> [String: Any] {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("chat_slots", payload, link: link) where f["t"] as? String == "info" {
+            return f["chat_slots"] as? [String: Any] ?? [:]
+        }
+        throw PCError.bad
+    }
+
+    /// One chat model's settings: "get", "set" (with `values`) or "reset" to the developer's.
+    func modelSettings(_ action: String, _ id: String, values: [String: Any]? = nil) async throws -> ChatModelSettings {
+        guard let link else { throw PCError.notPaired }
+        var payload: [String: Any] = ["action": action, "model": id]
+        if let values { payload["values"] = values }
+        for try await f in call("model_settings", payload, link: link) where f["t"] as? String == "info" {
+            if let first = (f["model_settings"] as? [[String: Any]])?.first, let s = ChatModelSettings(first) { return s }
         }
         throw PCError.bad
     }
@@ -1263,7 +1295,8 @@ final class Desktop: ObservableObject {
         leftAt = nil
         lastWarmUp = Date()
         leaveSent = false                   // 11-18: coming back always tells the computer, cancelling a pending free
-        let frames = call("warm", ["for": "chat", "brain": Rules.shared.pcBrainID, "pick": true,
+        Task { await ChatModels.shared.refresh() }   // beside the warm-up: the slots don't wait for the model to start
+        let frames = call("warm", ["for": "chat", "brain": ChatModels.shared.jobModel, "pick": true,
                                    "free_after_min": freeAfterMinutes], link: link)
         Task.detached(priority: .userInitiated) {
             // 11-19: the first frame says at once whether the chat model is up; the last one comes when it is.

@@ -702,6 +702,10 @@ struct MessageView: View {
                             .contextMenu { wordsMenu }
                     }
                 }
+                // which model on the computer wrote it
+                if message.role == .fixer, message.error != true, !message.text.isEmpty, let writer = message.writer {
+                    Text(writer).font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 14)
+                }
             }
             if message.role == .fixer { Spacer(minLength: 40) }
         }

@@ -473,8 +473,18 @@ def once(p, emit, cancel, port):
 
 
 fd._chat_llama_once = once
+def names_it(frames: list) -> bool:
+    """One frame says which model writes the answer, before any of its words."""
+    told = [i for i, f in enumerate(frames) if f.get("t") == "info" and "model_name" in f]
+    words = [i for i, f in enumerate(frames) if f.get("t") == "text"]
+    return (len(told) == 1 and frames[told[0]]["model"] == UNBOUND and (not words or told[0] < words[0])
+            and frames[told[0]]["model_name"] == "Muse Glimmer 1.5 30B Unbound")
+
+
+replied: list = []
 fd.job_chat({"model": "slot:NSFW", "caps": ["agent"], "agent_text": "what are you?", "personality": "Be brief.",
-             "messages": [{"role": "user", "text": "what are you?"}]}, lambda f: None, threading.Event())
+             "messages": [{"role": "user", "text": "what are you?"}]}, replied.append, threading.Event())
+check(names_it(replied), f"the agent's answer names its model: {replied}")
 system = asked[0]["_raw"][0]["content"]
 check('Muse-Glimmer-1.5-30B-Unbound, an open model made by Meta, answering for my "NSFW" slot' in system
       and fd.LAST_BRAIN == UNBOUND, f"the agent is told: {system[-600:]}")
@@ -490,7 +500,9 @@ def looks(p, emit, cancel, port):
 
 asked.clear()
 fd._chat_llama_once, fd.lookup_facts = looks, lambda what, p: topics.append(p.get("_for")) or "facts"
-fd.job_chat({"model": "slot:NSFW", "messages": [{"role": "user", "text": "what are you?"}]}, lambda f: None, threading.Event())
+replied = []
+fd.job_chat({"model": "slot:NSFW", "messages": [{"role": "user", "text": "what are you?"}]}, replied.append, threading.Event())
+check(names_it(replied), f"the older way names its model too: {replied}")
 check(topics == ["NSFW"], f"the look-up is told: {topics}")
 fd._chat_llama_once, fd.lookup_facts = real_once, real_facts
 del L.ensure

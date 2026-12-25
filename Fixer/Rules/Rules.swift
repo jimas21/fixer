@@ -82,6 +82,11 @@ final class Rules: ObservableObject {
     @Published var thinkMode: Bool = Rules.d.object(forKey: "rules.thinkMode") as? Bool ?? true {
         didSet { Self.d.set(thinkMode, forKey: "rules.thinkMode") } }
 
+    /// The effort level I chose for each chat model on the computer, by model id. A model I never chose one for goes
+    /// by `thinkMode`.
+    @Published var efforts: [String: String] = Rules.d.dictionary(forKey: "rules.efforts") as? [String: String] ?? [:] {
+        didSet { Self.d.set(efforts, forKey: "rules.efforts") } }
+
     /// Which picture model the chat uses: "auto" (picked by the words) or a recipe id from the computer.
     /// (11-17: FLUX.2 klein and bigASP are gone from the computer; a saved choice of either becomes Auto.)
     @Published var chatModelChoice: String = {
@@ -152,6 +157,7 @@ final class Rules: ObservableObject {
 
     @Published var usePC: Bool = Rules.d.object(forKey: "rules.usePC") as? Bool ?? false {
         didSet { Self.d.set(usePC, forKey: "rules.usePC") } }
+    /// Used only until the computer's chat slots are known (ChatModels); after that the active slot is sent.
     /// The desktop runs chat models through llama.cpp (GGUF). The old transformers default maps to its GGUF build.
     @Published var pcBrainID: String = Rules.migratedPCBrain(Rules.d.string(forKey: "rules.pcBrainID")) {
         didSet { Self.d.set(pcBrainID, forKey: "rules.pcBrainID") } }

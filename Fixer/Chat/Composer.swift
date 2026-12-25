@@ -25,6 +25,7 @@ struct QuietComposer: View {
     @ObservedObject private var rules = Rules.shared
     @ObservedObject private var desktop = Desktop.shared
     @ObservedObject private var clip = ClipboardWatch.shared
+    @ObservedObject private var chatModels = ChatModels.shared
     @AppStorage("chat.enhance") private var chatEnhance = true
     @State private var stopTick = 0
 
@@ -32,6 +33,11 @@ struct QuietComposer: View {
     private var minePending: Bool { chat.jobs.contains { $0.conversation == chat.conversation.id } }
     private var elsewhere: Int { chat.jobs.filter { $0.conversation != chat.conversation.id }.count }
     private var showThink: Bool { desktop.isOn && rules.thinkMode }
+    /// The answering model, when it has effort levels to choose from: then the effort menu stands where Think was.
+    private var effortModel: InstalledModel? {
+        guard desktop.isOn, let m = chatModels.answering, m.efforts.count > 1 else { return nil }
+        return m
+    }
     private var showEnhance: Bool { desktop.isOn && chatEnhance }
     /// 12-23: only what goes with THIS message: a photo just added, or the open one with an area painted on it. A picture
     /// the chat made is not carried over; saying "make it night" still finds it.
@@ -65,6 +71,9 @@ struct QuietComposer: View {
             }
             if !files.isEmpty { fileLine }
             field
+            if desktop.isOn && !chatModels.slots.isEmpty {
+                SlotChip(onError: { chat.notice = $0 })     // its own line: nothing below moves off the screen
+            }
             controls
         }
         .padding(.top, 6).padding(.horizontal, 6).padding(.bottom, 6)
@@ -72,6 +81,10 @@ struct QuietComposer: View {
         .padding(.horizontal, 16)                       // the same side margins as the tab bar below it
         .padding(.bottom, 8)
         .fxAnimation(Motion.pop, value: showTopLine)
+        .task(id: desktop.isOn) {
+            guard desktop.isOn else { return }
+            await chatModels.refresh()
+        }
         .sensoryFeedback(.impact(weight: .light), trigger: stopTick)
     }
 
@@ -194,7 +207,9 @@ struct QuietComposer: View {
             ComposerPlusMenu(onPhotos: onPhotos, onCamera: onCamera, onFiles: onFiles, onMemory: onMemory, onQueue: onQueue)
             ModelChip()
             if desktop.isOn { AdultChip() }
-            if showThink {
+            if let m = effortModel {
+                EffortPill(model: m)
+            } else if showThink {
                 StatePill(systemImage: "brain",
                           label: "Think is on. Tap to turn it off") { rules.thinkMode = false }
                     .transition(.scale(scale: 0.9).combined(with: .opacity))
@@ -311,6 +326,91 @@ struct StatePill: View {
     }
 }
 
+/// The capsule with the active slot's name: tap it to have another slot's model answer.
+struct SlotChip: View {
+    let onError: (String) -> Void
+    @ObservedObject private var chatModels = ChatModels.shared
+
+    private func title(_ slot: ChatSlot) -> String {
+        if let m = chatModels.model(slot.model) { return "\(slot.name) · \(m.name)" }
+        return slot.model == nil ? "\(slot.name) · no model" : "\(slot.name) · not on your computer"
+    }
+
+    private func use(_ name: String) {
+        Task {
+            do { try await chatModels.use(name) }
+            catch { onError(error.localizedDescription) }
+        }
+    }
+
+    var body: some View {
+        Menu {
+            ForEach(chatModels.slots) { slot in
+                Button { use(slot.name) } label: {
+                    if slot.name == chatModels.active { Label(title(slot), systemImage: "checkmark") }
+                    else { Text(title(slot)) }
+                }
+                .disabled(chatModels.model(slot.model) == nil)
+            }
+        } label: {
+            HugUpTo(limit: 130) {
+                HStack(spacing: 3) {
+                    Text(chatModels.active).font(.subheadline).lineLimit(1).truncationMode(.tail)
+                    Image(systemName: "chevron.down").font(.system(size: 11, weight: .bold)).foregroundStyle(Fx.secondaryText)
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 36)
+                .background(Capsule().fill(Fx.tile))
+            }
+            .padding(.horizontal, 4)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Chat model: \(chatModels.active)")
+    }
+}
+
+/// One model's effort levels, the chosen one ticked.
+struct EffortChoices: View {
+    let model: InstalledModel
+    @ObservedObject private var chatModels = ChatModels.shared
+
+    var body: some View {
+        ForEach(model.efforts, id: \.self) { level in
+            Button { chatModels.setEffort(level, for: model.id) } label: {
+                if level == chatModels.effort(model) { Label(ChatModels.effortLabel(level), systemImage: "checkmark") }
+                else { Text(ChatModels.effortLabel(level)) }
+            }
+        }
+    }
+}
+
+/// Where the Think button was: always there for a model with several levels, lit above its lowest.
+struct EffortPill: View {
+    let model: InstalledModel
+    @ObservedObject private var chatModels = ChatModels.shared
+    @ObservedObject private var rules = Rules.shared
+
+    var body: some View {
+        let level = chatModels.effort(model) ?? ""
+        let lowest = level == model.efforts.first
+        Menu {
+            EffortChoices(model: model)
+        } label: {
+            ZStack {
+                Circle().fill(lowest ? Fx.tile : Fx.onTint).frame(width: 36, height: 36)
+                Image(systemName: "brain")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(lowest ? Fx.secondaryText : Fx.accentSoftText)
+            }
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Effort: \(ChatModels.effortLabel(level))")
+    }
+}
+
 /// 11-19: this session's Explicit switch (off each time Fixer opens unless "Always explicit" is on in Settings).
 /// Off: just a quiet flame. On: a warm "flame 18+" capsule in the colours of Make's explicit chips. One tap flips it.
 struct AdultChip: View {
@@ -368,6 +468,7 @@ struct ComposerPlusMenu: View {
     @AppStorage("chat.enhance") private var chatEnhance = true
     @AppStorage("make.check") private var checkOn = false      // 12-17: the same two saved switches as Make's tiles
     @AppStorage("make.faces") private var facesOn = false
+    @ObservedObject private var chatModels = ChatModels.shared
 
     var body: some View {
         Menu {
@@ -377,7 +478,15 @@ struct ComposerPlusMenu: View {
             }
             if desktop.isOn {
                 Button { onFiles() } label: { Label("Files", systemImage: "folder") }
-                Toggle(isOn: $rules.thinkMode) { Label("Think", systemImage: "brain") }
+                if let m = chatModels.answering, m.efforts.count > 1 {
+                    Menu {
+                        EffortChoices(model: m)
+                    } label: {
+                        Label("Effort: \(ChatModels.effortLabel(chatModels.effort(m) ?? ""))", systemImage: "brain")
+                    }
+                } else {
+                    Toggle(isOn: $rules.thinkMode) { Label("Think", systemImage: "brain") }
+                }
                 Toggle(isOn: $chatEnhance) { Label("Enhance my prompt", systemImage: "sparkles") }
                 Toggle(isOn: $checkOn) { Label("Check pictures against my words", systemImage: "checkmark.seal") }
                 Toggle(isOn: $facesOn) { Label("Sharpen small faces", systemImage: "face.smiling") }

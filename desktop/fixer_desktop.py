@@ -3086,6 +3086,8 @@ def job_chat(p: dict, emit, cancel):
         when = f"in about {max(1, round(eta / 60))} min" if eta else "in a few minutes"
         raise UserFacing(PAUSED_TEXT[:-1] + f", {when}.")
     _wait_for_the_card(repo, status, cancel)
+    if repo and choice is not None:                      # the phone shows which model wrote each answer
+        emit({"t": "info", "model": repo, "model_name": repo.split("/", 1)[-1].replace("-", " ")})
     agent = choice is not None and "agent" in (p.get("caps") or []) and bool(p.get("agent_text")) and _tune("chat_agent", 1) >= 1
     if "queue" in (p.get("caps") or []) and not agent:
         p = _with_queue(p)

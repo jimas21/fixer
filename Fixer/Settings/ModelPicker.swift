@@ -1,17 +1,17 @@
 import SwiftUI
 
-/// The four model choices. Settings shows only "Chat model" and "Image model"; which pair it edits depends on
-/// whether Fixer Desktop is in use.
+/// The model choices picked from a list. The computer's chat models are not among them: they are whatever the
+/// computer reports, chosen by slot (ChatModelsScreen).
 enum ModelSlot: String, CaseIterable, Identifiable {
-    case phoneChat, phoneImage, desktopChat, desktopImage, desktopVideo
+    case phoneChat, phoneImage, desktopImage, desktopVideo
     var id: String { rawValue }
 
     /// Runs on Fixer Desktop (its models live on the computer).
-    var onPC: Bool { self == .desktopChat || self == .desktopImage || self == .desktopVideo }
+    var onPC: Bool { self == .desktopImage || self == .desktopVideo }
 
     var title: String {
         switch self {
-        case .phoneChat, .desktopChat: "Chat model"
+        case .phoneChat: "Chat model"
         case .phoneImage, .desktopImage: "Image model"
         case .desktopVideo: "Video model"
         }
@@ -21,7 +21,6 @@ enum ModelSlot: String, CaseIterable, Identifiable {
     var query: [URLQueryItem] {
         switch self {
         case .phoneChat: [.init(name: "filter", value: "mlx"), .init(name: "pipeline_tag", value: "image-text-to-text")]
-        case .desktopChat: [.init(name: "filter", value: "gguf"), .init(name: "pipeline_tag", value: "image-text-to-text")]
         case .phoneImage: [.init(name: "filter", value: "coreml"), .init(name: "pipeline_tag", value: "text-to-image")]
         case .desktopImage: [.init(name: "library", value: "diffusers"), .init(name: "pipeline_tag", value: "text-to-image")]
         case .desktopVideo: [.init(name: "library", value: "diffusers"), .init(name: "pipeline_tag", value: "text-to-video")]
@@ -33,7 +32,6 @@ enum ModelSlot: String, CaseIterable, Identifiable {
         switch self {
         case .phoneChat: 4.5e9
         case .phoneImage: 2.5e9
-        case .desktopChat: 22e9
         case .desktopImage: 40e9
         case .desktopVideo: 60e9
         }
@@ -44,8 +42,6 @@ enum ModelSlot: String, CaseIterable, Identifiable {
         switch self {
         case .phoneChat:
             "The brain that answers on this iPhone when your computer can't be reached. The number (2B, 4B) is its size: bigger is cleverer but slower and uses more of the phone's memory. \"Uncensored\" versions don't refuse or soften requests."
-        case .desktopChat:
-            "The brain on your computer: it talks with you, reads photos and decides what picture or video work to do. Bigger is cleverer but slower to start. \"Uncensored\" versions don't refuse or soften requests. Other models from the list download the first time you use them."
         case .phoneImage:
             "Draws pictures on this iPhone when your computer can't be reached."
         case .desktopImage:
@@ -61,11 +57,6 @@ enum ModelSlot: String, CaseIterable, Identifiable {
             ModelEntry(id: "EZCon/Huihui-Qwen3-VL-4B-Instruct-abliterated-4bit-mlx", name: "Qwen3-VL 4B Uncensored", size: 3.1e9, note: "Answers on this iPhone when the computer isn't reachable. Sees photos. Won't refuse or water things down."),
             ModelEntry(id: "mlx-community/Qwen3-VL-4B-Instruct-4bit", name: "Qwen3-VL 4B", size: 3.1e9, note: "The same size, standard version: may refuse or soften adult requests."),
             ModelEntry(id: "mlx-community/Qwen3-VL-2B-Instruct-4bit", name: "Qwen3-VL 2B", size: 1.8e9, note: "Half the size: starts and answers faster, but noticeably less clever.")]
-        case .desktopChat: [
-            // 11-17: mixture of experts (3B active): experts in the computer's memory, the rest on the card.
-            ModelEntry(id: "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF", name: "Qwen4 35B Uncensored", size: 41.3e9, note: "The computer's chat brain: quick, sees photos, plans picture and video jobs, and keeps answering while pictures are made. Won't refuse or water things down."),
-            // 12-23: a second chat brain beside it, in its own folder on the computer (the server's GLIMMER_BRAIN).
-            ModelEntry(id: "basalt/Muse-Glimmer-1.5-30B-Unbound", name: "Glimmer 30B Unbound", size: 13.3e9, note: "A second chat brain to try. Sees photos. It needs the whole graphics card, so chat waits while a picture or video is being made.")]
         case .phoneImage: [
             ModelEntry(id: ModelStore.defaultGenerator, name: "Stable Diffusion 1.5", size: 1.0e9, note: "Draws pictures on this iPhone when the computer isn't reachable. Small and simple; the computer's models are far better.")]
         case .desktopImage: [
@@ -87,7 +78,6 @@ enum ModelSlot: String, CaseIterable, Identifiable {
             switch self {
             case .phoneChat: return r.brainID
             case .phoneImage: return r.generatorID
-            case .desktopChat: return r.pcBrainID
             case .desktopImage: return r.pcImageID
             case .desktopVideo: return r.pcVideoID
             }
@@ -97,14 +87,12 @@ enum ModelSlot: String, CaseIterable, Identifiable {
             switch self {
             case .phoneChat: r.brainID = newValue
             case .phoneImage: r.generatorID = newValue
-            case .desktopChat: r.pcBrainID = newValue
             case .desktopImage: r.pcImageID = newValue
             case .desktopVideo: r.pcVideoID = newValue
             }
         }
     }
 
-    @MainActor static func chat() -> ModelSlot { Desktop.shared.isOn ? .desktopChat : .phoneChat }
     @MainActor static func image() -> ModelSlot { Desktop.shared.isOn ? .desktopImage : .phoneImage }
 }
 
@@ -137,9 +125,7 @@ final class Favorites: ObservableObject {
     private static let addedLater: Set<String> = ["lodestones/Chroma1-HD", "Kandoo/Juggernaut-XL-Ragnarok",
                                                   "lodestones/Kromoss", "Comfy-Org/Krea-2", "Comfy-Org/MOSS-Image",
                                                   "Comfy-Org/Qwen-Image-2.1",
-                                                  "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF",
-                                                  "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF",
-                                                  "basalt/Muse-Glimmer-1.5-30B-Unbound"]
+                                                  "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF"]
     /// 11-17: models the computer no longer keeps. A saved list drops them, so nothing offers a removed model.
     private static let removedIDs: Set<String> = ["black-forest-labs/FLUX.2-klein-9B", "GraydientPlatformAPI/bigasp2lustify",
                                                   "llmfan46/Qwen3.6-27B-uncensored-heretic-v2-GGUF",
@@ -254,13 +240,11 @@ struct ModelPicker: View {
     @State private var search = ""
     @State private var customID = ""
     @State private var installed: [String: Double] = [:]    // models downloaded on the PC (PC slots only)
-    @State private var onComputer: [InstalledModel] = []    // 12-23: every chat model file on the PC, whatever it is
     @State private var removing: String?                     // asking to confirm "Remove from computer"
     @State private var notice: String?
 
     private func entry(_ id: String) -> ModelEntry {
         slot.builtIn.first { $0.id == id } ?? results.first { $0.id == id }
-            ?? onComputer.first { $0.id == id }.map { ModelEntry(id: id, name: $0.name) }
             ?? ModelEntry(id: id, name: ModelEntry.displayName(id))
     }
 
@@ -298,17 +282,6 @@ struct ModelPicker: View {
                 if slot.onPC {
                     Text("“On your computer” models are already downloaded. Press and hold one to remove it from the computer and free the space; choosing it again downloads it again.")
                 }
-            }
-
-            // 12-23: chat models are plug and play: a file put on the computer shows up here without an app update.
-            let more = onComputer.filter { !favorites.contains($0.id, slot) }
-            if !more.isEmpty {
-                Section {
-                    ForEach(more) { m in
-                        Button { slot.current = m.id } label: { row(entry(m.id)) }
-                            .buttonStyle(.plain)
-                    }
-                } header: { Text("Also on your computer") }
             }
 
             Section {
@@ -393,9 +366,6 @@ struct ModelPicker: View {
     private func loadInstalled() async {
         guard slot.onPC, Desktop.shared.isPaired else { return }
         if let sizes = try? await Desktop.shared.installedModels() { installed = sizes }
-        if slot == .desktopChat, let all = try? await Desktop.shared.installedInventory() {
-            onComputer = all.filter { $0.kind == "chat" }
-        }
     }
 }
 

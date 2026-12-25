@@ -49,7 +49,7 @@ struct ModelChip: View {
 
 /// Exactly as wide as its content, up to `limit`. (`.frame(maxWidth:)` would take the whole limit and float the
 /// capsule in the middle of it, pushing the composer's buttons apart.)
-private struct HugUpTo: Layout {
+struct HugUpTo: Layout {
     var limit: CGFloat
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {

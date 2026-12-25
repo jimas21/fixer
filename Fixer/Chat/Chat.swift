@@ -54,6 +54,8 @@ struct Message: Identifiable, Codable, Equatable {
     var memo: UUID? = nil         // 12-23: the memory this line is about (its words stay in the memory, not here)
     var memoAction: String? = nil // add, change or forget
     var scan: Bool? = nil         // 12-20: a video scan's contact sheet: never "the photo" being worked on
+    var writer: String? = nil     // the model on the computer that wrote this answer
+    var partial: UUID? = nil      // on an error: the half-written answer it left behind, which Retry takes away
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -508,11 +510,12 @@ final class Chat: ObservableObject {
     func say(_ text: String) { append(Message(role: .fixer, text: text)) }
 
     /// A failed request shows as a red bubble in the conversation, with a Retry button when there is text to resend.
-    func fail(_ error: Error, retry: String?, in conv: UUID? = nil) {
+    func fail(_ error: Error, retry: String?, in conv: UUID? = nil, partial: UUID? = nil) {
         guard !Task.isCancelled else { return }
         var m = Message(role: .fixer, text: error.localizedDescription)
         m.error = true
         m.retry = retry
+        m.partial = partial
         if let p = error as? PCError, case .paused = p { m.queueLink = true }
         if let conv, conv != conversation.id { post(m, to: conv) } else { append(m) }
         errorCount += 1
@@ -553,8 +556,11 @@ final class Chat: ObservableObject {
     func retry(_ id: UUID) {
         guard canSend, let i = conversation.messages.firstIndex(where: { $0.id == id }),
               let text = conversation.messages[i].retry else { return }
+        let partial = conversation.messages[i].partial
+        let mine = conversation.messages[..<i].last(where: { $0.role == .me && $0.text == text })?.id
         conversation.messages.remove(at: i)
-        send(text, attachments: [], isRetry: true)
+        if let partial { conversation.messages.removeAll { $0.id == partial } }
+        send(text, attachments: [], isRetry: true, retryOf: mine)
     }
 
     private func dropIfEmpty(_ id: UUID) {
@@ -575,6 +581,15 @@ final class Chat: ObservableObject {
         }
     }
 
+    private func setWriter(_ id: UUID, _ name: String?) {
+        if let i = conversation.messages.firstIndex(where: { $0.id == id }) { conversation.messages[i].writer = name }
+    }
+
+    /// The half-written answer `place` is whole now: a Retry offered for it must not take it away.
+    private func keepFinished(_ place: UUID, in messages: inout [Message]) {
+        for i in messages.indices where messages[i].partial == place { messages[i].partial = nil }
+    }
+
     /// Short text recap, used when the brain's memory had to be rebuilt mid-conversation.
     private func recap() -> String {
         conversation.messages.suffix(10).filter { !$0.text.isEmpty }
@@ -586,10 +601,12 @@ final class Chat: ObservableObject {
     /// The conversation so far, newest kept first, as much as fits the computer's model (its memory holds 16k tokens;
     /// ~36k characters leaves room for the instructions and the reply). 11-17: it was the last 30 messages whatever
     /// their size, error bubbles were sent as Fixer's words, and pictures without text were left out entirely.
-    private func pcHistory() -> [(role: String, text: String)] {
+    /// `skip`: on a retry, my message being sent again, wherever it is. Otherwise the last message is left out.
+    private func pcHistory(without skip: UUID? = nil) -> [(role: String, text: String)] {
         var out: [(role: String, text: String)] = []
         var budget = Int(RemoteConfig.string("history_chars") ?? "") ?? 36_000
-        for m in conversation.messages.dropLast().reversed() where m.error != true {
+        let before = skip.map { id in conversation.messages.filter { $0.id != id } } ?? Array(conversation.messages.dropLast())
+        for m in before.reversed() where m.error != true {
             var t = m.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if t == "…" { t = "" }
             let media = m.video != nil ? "a video" : m.image != nil ? (m.role == .me ? "a photo" : "a picture") : nil
@@ -855,11 +872,14 @@ final class Chat: ObservableObject {
         guard let link = Desktop.shared.link else { return }
         Task {
             var full = "", isAgent = false
+            var writer: String?
             do {
                 for try await f in Desktop.shared.jobStream("chat", [:], slot: nil, link: link, resume: (id: id, after: 0)) {
                     let n = (f["n"] as? NSNumber)?.intValue ?? 0
                     switch f["t"] as? String {
                     case "agent": isAgent = true
+                    case "info":
+                        if let v = f["model_name"] as? String { writer = v }
                     case "text": full += f["v"] as? String ?? ""
                     case "plan":
                         if let v = f["v"] as? [String: Any], let d = try? JSONSerialization.data(withJSONObject: v),
@@ -890,13 +910,21 @@ final class Chat: ObservableObject {
             let messages = open ? conversation.messages : History.load(conv)?.messages ?? []
             if !words.isEmpty {
                 if let place = replyPlace(id), messages.contains(where: { $0.id == place }) {
-                    if open { update(place, text: words); save() }
-                    else if var c = History.load(conv), let i = c.messages.firstIndex(where: { $0.id == place }) {
+                    if open {
+                        update(place, text: words)
+                        if let writer { setWriter(place, writer) }
+                        keepFinished(place, in: &conversation.messages)
+                        save()
+                    } else if var c = History.load(conv), let i = c.messages.firstIndex(where: { $0.id == place }) {
                         c.messages[i].text = words
+                        if let writer { c.messages[i].writer = writer }
+                        keepFinished(place, in: &c.messages)
                         History.save(c)
                     }
                 } else {
-                    post(Message(role: .fixer, text: words), to: conv)
+                    var m = Message(role: .fixer, text: words)
+                    m.writer = writer
+                    post(m, to: conv)
                 }
             }
             if !plan.actions.isEmpty || plan.videoScan != nil, let mine = messages.last(where: { $0.role == .me })?.text, !mine.isEmpty {
@@ -954,7 +982,8 @@ final class Chat: ObservableObject {
 
     /// `attachments`: up to ten photos. The first is the one an edit changes; it can take things from the others.
     /// `files`: anything else, for the computer to read.
-    func send(_ raw: String, attachments: [UIImage], files: [FileToSend] = [], isRetry: Bool = false) {
+    func send(_ raw: String, attachments: [UIImage], files: [FileToSend] = [], isRetry: Bool = false,
+              retryOf: UUID? = nil) {
         let attachment = attachments.first
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty, !files.isEmpty { text = files.count == 1 ? "Have a look at this file." : "Have a look at these files." }
@@ -995,7 +1024,7 @@ final class Chat: ObservableObject {
         if pcOn, !pc { Desktop.shared.warmUp() }      // at most once a minute: wakes it if the last try found it off
         // The PC keeps nothing between turns, so it gets the conversation and the current photo every time.
         let image = pc ? cgImage : (photoUnseen ? cgImage : nil)
-        let history = pc ? pcHistory() : []
+        let history = pc ? pcHistory(without: isRetry ? retryOf : msg.id) : []
         let recapText = recap()
         let firstReplyID = append(Message(role: .fixer, text: ""))
         busy = pc ? "Thinking…" : "Thinking…"
@@ -1005,6 +1034,7 @@ final class Chat: ObservableObject {
         task = Task {
             let text = words
             let replyID = firstReplyID
+            var answered = false            // the reply's words are complete: a later failure leaves them alone
             do {
                 if pc { await MemoryStore.shared.ready() }
                 try Task.checkCancellation()
@@ -1141,6 +1171,7 @@ final class Chat: ObservableObject {
                     }
                 }
                 update(replyID, text: plan.say.isEmpty ? (plan.actions.isEmpty ? "…" : "On it.") : plan.say)
+                answered = true
                 // 11-17: managing the computer's line (stop, move, free memory) runs at once, before any picture work.
                 let control = plan.actions.filter { $0.isQueueControl }
                 var work = plan
@@ -1162,7 +1193,8 @@ final class Chat: ObservableObject {
                 dropIfEmpty(replyID)                // stopped before any words came: no empty "…" bubble left behind
             } catch {
                 dropIfEmpty(replyID)
-                fail(error, retry: text)
+                let left = !answered && conversation.messages.contains(where: { $0.id == replyID })
+                fail(error, retry: text, partial: left ? replyID : nil)
             }
             // A stopped send must not clear the busy state of a newer one that is already running.
             if gen == sendGen {
@@ -1540,6 +1572,7 @@ final class Chat: ObservableObject {
                 busy = "Your computer is busy with a video. Answering on this iPhone…"
             }
         }
+        setWriter(replyID, nil)                        // and no model on the computer wrote it
         agentTurn = false                              // the iPhone's own model answers now: the old rules apply to it
         return try await streamTurn(prompt, image: image, history: history, recap: recap, pc: false, into: replyID)
     }
@@ -1564,6 +1597,7 @@ final class Chat: ObservableObject {
                                                  self?.setThought(replyID, thought, seconds: Date().timeIntervalSince(started))
                                              },
                                              agent: { [weak self] in self?.agentTurn = true },
+                                             wrote: { [weak self] name in self?.setWriter(replyID, name) },
                                              job: { [weak self] id in
                                                  Task { @MainActor in
                                                      running.id = id

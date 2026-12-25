@@ -7,6 +7,7 @@ struct SettingsScreen: View {
     @ObservedObject private var rules = Rules.shared
     @ObservedObject private var desktop = Desktop.shared
     @ObservedObject private var favorites = Favorites.shared
+    @ObservedObject private var chatModels = ChatModels.shared
     @Environment(\.dismiss) private var dismiss
     @State private var connection: String?
     @EnvironmentObject private var router: AppRouter
@@ -14,7 +15,12 @@ struct SettingsScreen: View {
     @AppStorage("scan.every") private var scanEvery = 0      // 12-20: 0 = Auto (1 s for a named video, 2 s to find things)   // 12-20: a checklist before a channel/search video scan
     @AppStorage("pc.freeAfterMinutes") private var freeAfter = 5     // 11-18: minutes after leaving the app (0 = never)
 
-    private var chatSlot: ModelSlot { ModelSlot.chat() }
+    private var chatSlot: ModelSlot { .phoneChat }
+    /// "SFW · <model>": the slot the computer answers the chat with.
+    private var activeChatSlot: String {
+        guard let slot = chatModels.activeSlot else { return "" }
+        return "\(slot.name) · \(chatModels.answering?.name ?? "no model")"
+    }
     private var imageSlot: ModelSlot { ModelSlot.image() }
 
     private func name(_ slot: ModelSlot) -> String {
@@ -34,8 +40,14 @@ struct SettingsScreen: View {
                     }
                     NavigationLink { MemoryScreen() } label: { Text("Memory") }
                     NavigationLink { InstructionsPage() } label: { Text("All instructions") }
-                    NavigationLink { ModelPicker(slot: chatSlot) } label: {
-                        LabeledContent("Chat model", value: name(chatSlot))
+                    if desktop.isOn {
+                        NavigationLink { ChatModelsScreen() } label: {
+                            LabeledContent("Chat model", value: activeChatSlot)
+                        }
+                    } else {
+                        NavigationLink { ModelPicker(slot: chatSlot) } label: {
+                            LabeledContent("Chat model", value: name(chatSlot))
+                        }
                     }
                     if let link = desktop.link {
                         Toggle("Use \(link.name)", isOn: $rules.usePC)
@@ -366,6 +378,16 @@ struct InstalledModel: Identifiable, Hashable {
     let kind: String        // "picture", "video", "chat", "other"
     let sizeGB: Double
     let inUse: Bool
+    let slots: [String]     // chat: the slots that use it
+    let efforts: [String]   // chat: its own effort levels, lowest first
+    let effort: String?     // chat: the level it is set to on the computer
+
+    /// What removing it from the computer means, said before it happens.
+    var removeWarning: String {
+        guard kind == "chat" else { return "Frees its space on the computer. Choosing it again later downloads it again." }
+        let gone = "The file is deleted from your computer for good. Choosing it doesn't download it again; you would have to put the file back yourself."
+        return slots.isEmpty ? gone : gone + " These slots lose their model: \(slots.joined(separator: ", "))."
+    }
 
     init?(_ d: [String: Any]) {
         guard let id = d["id"] as? String, !id.isEmpty else { return nil }
@@ -374,6 +396,9 @@ struct InstalledModel: Identifiable, Hashable {
         kind = d["kind"] as? String ?? "other"
         sizeGB = (d["size_gb"] as? NSNumber)?.doubleValue ?? 0
         inUse = d["in_use"] as? Bool ?? false
+        slots = d["slots"] as? [String] ?? []
+        efforts = d["efforts"] as? [String] ?? []
+        effort = d["effort"] as? String
     }
 }
 
@@ -437,7 +462,7 @@ struct ModelsOnComputer: View {
         } message: {
             Text(removingLora != nil
                  ? "Frees its space on the computer. Adding it again later downloads it again."
-                 : "Frees its space on the computer. Choosing it again later downloads it again.")
+                 : removing?.removeWarning ?? "Frees its space on the computer. Choosing it again later downloads it again.")
         }
         .alert("Fixer", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("OK", role: .cancel) {}
@@ -509,7 +534,7 @@ struct ModelsOnComputer: View {
             Spacer()
         }
         .contextMenu {
-            if m.inUse {
+            if m.inUse && m.kind != "chat" {
                 Text("In use: switch to another model before removing this one")
             } else {
                 Button(role: .destructive) { removing = m } label: {
@@ -518,7 +543,7 @@ struct ModelsOnComputer: View {
             }
         }
         .swipeActions {
-            if !m.inUse {
+            if !m.inUse || m.kind == "chat" {
                 Button(role: .destructive) { removing = m } label: { Label("Remove", systemImage: "trash") }
             }
         }
@@ -556,6 +581,7 @@ struct ModelsOnComputer: View {
             do { notice = try await desktop.removeModel(m.id) }
             catch { notice = error.localizedDescription }
             await load()
+            await ChatModels.shared.refresh()
         }
     }
 

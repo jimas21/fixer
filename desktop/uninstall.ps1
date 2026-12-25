@@ -4,7 +4,7 @@
 #
 # Removes everything Fixer Desktop put on this computer and keeps nothing: the tray and server are stopped, the
 # "start with Windows" shortcut is removed, and the install folder is deleted with all of it inside: the models,
-# your styles and settings, the phone pairings, ComfyUI, llama.cpp and Python's libraries. Things other programs
+# your styles and settings, the phone pairings, ComfyUI, the chat engine and Python's libraries. Things other programs
 # share (uv itself, uv's download cache and its Python) are left alone.
 #
 # The phone's "Remove Fixer everywhere" runs this through a one-off scheduled task (outside the server, which it

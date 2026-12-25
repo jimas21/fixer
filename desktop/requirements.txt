@@ -1,8 +1,8 @@
 # Fixer Desktop (Python 3.12). Torch comes from the CUDA 12.8 index (RTX 50-series needs cu128+):
 #   uv pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
 #   uv pip install -r requirements.txt
-# Chat runs on llama.cpp b12443 (not a Python package): unzip llama-b12443-bin-win-cuda-13.5-x64.zip and
-# cudart-llama-bin-win-cuda-13.5-x64.zip from github.com/ggml-org/llama.cpp/releases/tag/b12443 into llama\.
+# Chat runs on the Basalt engine (not a Python package): install.ps1 puts it in basalt\engine; model packs
+# (*.basalt) go in basalt\model.
 # The tray icon needs pystray.
 pystray==0.19.5
 diffusers @ git+https://github.com/huggingface/diffusers@1dabc292d8413638cf0666cca6d7a6c2c765befa

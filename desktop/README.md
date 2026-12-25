@@ -19,8 +19,7 @@ and songs are made on the computer's graphics card.
 | Server | Python 3.12, `requirements-lock.txt`, torch 2.11.0 (CUDA 12.8) |
 | Picture engine | ComfyUI 0.49.0, torch 2.14.1 (CUDA 13.0), its own `.venv` |
 
-`install.ps1` and `comfyui-lock.txt` lag behind: they set up ComfyUI 0.45.5 with torch 2.11.0, install no Basalt
-engine and no chat model, and still download llama.cpp b12443, which nothing starts.
+`install.ps1` and `comfyui-lock.txt` set up these versions. No chat model is downloaded.
 
 ## Install and remove
 
@@ -30,8 +29,8 @@ In PowerShell on the computer with the NVIDIA card:
 irm https://raw.githubusercontent.com/jimas21/fixer/main/desktop/install.ps1 | iex
 ```
 
-It installs into `C:\FixerDesktop` and starts the tray. Re-run it to repair. For chat, add a Basalt engine and a
-`.basalt` model (see [Chat](#chat)). Picture models are downloaded from the phone. Pair: right-click the Fixer icon by
+It installs into `C:\FixerDesktop` and starts the tray. Re-run it to repair. For chat, put a
+`.basalt` model in `basalt\model` (see [Chat](#chat)). Picture models are downloaded from the phone. Pair: right-click the Fixer icon by
 the clock, **Pair a phone**, scan the code in the app. Your styles (`recipes.json`) are not in the repo.
 
 Remove from the phone with **Remove Fixer everywhere**, or on the computer:

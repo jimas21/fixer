@@ -1632,8 +1632,11 @@ class _Memory:
         except OSError:
             return "the model file can't be read"
         if not self._copying(key):
+            old, had = (self.key[1] / 1024 ** 3 if self.key else 0.0), _ram()[0]
             emptied = self.empty("another model")
             need = key[1] / 1024 ** 3 + _tune("memory_spare_gb", 4)
+            if 0 < had and had + old < need and not _card_taken():
+                COMFY.free()                            # the old model's RAM can't be enough: kept pictures go first
             end = time.monotonic() + (60 if emptied else 0)     # Ubuntu hands the old file's RAM back over some seconds
             while 0 < _ram()[0] < need and time.monotonic() < end and not gave_up():
                 time.sleep(0.25)
@@ -1888,6 +1891,14 @@ class LlamaBrain:
                 drawing = "QUEUE" in globals() and _card_taken()     # a job still waiting is not on the card yet
                 if not drawing and "COMFY" in globals():
                     COMFY.unload_card()
+                    if not linux:                    # 12-25: kept picture models give this model the RAM it needs
+                        need = _pack_gb(pack) + _ram_guard_mib() / 1024 + 1     # all of it, over the guard
+                        held = COMFY.ram_gb
+                        if 0 < _ram()[0] < need and not COMFY.leave_ram(need):
+                            COMFY.free()
+                            end = time.monotonic() + (10 if held else 0)      # it goes a moment after the answer
+                            while 0 < _ram()[0] < need and time.monotonic() < end and self.gen == gen:
+                                time.sleep(0.25)
                     if linux:
                         self._room_for_drafter(pack)
                     elif _dense(repo):                       # it needs the room at once, and ComfyUI (or the model
@@ -2136,8 +2147,8 @@ class LlamaBrain:
         with self.lend_lock:
             if self.stepped_aside and still_idle():
                 again, self.stepped_aside = self.stepped_aside, None
-                COMFY.unload_card()
-                if not self.quick(again):
+                free_now = COMFY.unload_card()
+                if free_now is not True and not self.quick(again):
                     time.sleep(1.0)                          # (from memory the start itself waits for the card)
         if again:
             epoch, began = self.epoch, time.monotonic()
@@ -2161,8 +2172,8 @@ class LlamaBrain:
             if not still_idle() or not self.running() or not self.port:
                 return
             if self.lent:
-                COMFY.unload_card()
-                time.sleep(1.0)                              # ComfyUI frees the card on its own loop, after it answers
+                if COMFY.unload_card() is not True:
+                    time.sleep(1.0)                          # ComfyUI frees the card on its own loop, after it answers
                 began = time.monotonic()
                 if self._resize(None):
                     self.lent = 0
@@ -2395,6 +2406,11 @@ def _gave_up(said: str) -> _EngineGaveUp:
     return e
 
 
+def _pack_gb(pack: Path) -> float:
+    """RAM a chat model can take while it loads: its whole file. No file to measure: the figure measured for one."""
+    return pack.stat().st_size / 1024 ** 3 if pack.is_file() else BASALT_RAM_GB
+
+
 def _ram_guard_mib() -> int:
     """The free RAM below which the chat engine refuses requests: what _basalt_args started it with."""
     try:
@@ -2406,12 +2422,13 @@ def _ram_guard_mib() -> int:
     return 2048                                          # left to the engine: its own default
 
 
-def _room_for_chat(told: bool = False) -> bool:
+def _room_for_chat(told: bool = False, extra_gb: float = 0.0) -> bool:
     """12-24: the engine refuses every request while less RAM is free than it was told to keep, in half a second and
-    for as long as that lasts. The picture engine's cached models are the one big thing Fixer can give back (the photo
-    editor's are 23 GB), so they go when the room is short; the next picture reads them from the disk again, about
-    40 s for the editor. `told`: the engine has just refused, so there is nothing to measure first. True = they went."""
-    need = (_ram_guard_mib() + 256) / 1024
+    for as long as that lasts. The picture engine's models are the one big thing Fixer can give back (the photo
+    editor's are 23 GB): first only as much of them as is short, then all of them. `told`: the engine has just refused,
+    so there is nothing to measure first and they all go. `extra_gb`: RAM the job about to run needs on top.
+    True = they went."""
+    need = (_ram_guard_mib() + 256) / 1024 + extra_gb
     free = _ram()[0]
     if not told and (free <= 0 or free >= need):
         return False
@@ -2422,13 +2439,26 @@ def _room_for_chat(told: bool = False) -> bool:
             return False                                 # a picture is being made right now: its models stay
     except Exception:                                    # noqa: BLE001
         return False
-    log.info("making room for the chat model: %.1f GB of RAM free, %.1f wanted; the picture engine's cached models go",
-             free, need)
+    log.info("making room for the chat model: %.1f GB of RAM free, %.1f wanted; picture models go", free, need)
+    if not told and COMFY.leave_ram(need + 2):           # first only as much as is short
+        end = time.monotonic() + 5
+        while time.monotonic() < end and 0 < _ram()[0] < need:
+            time.sleep(0.25)
+        if _ram()[0] >= need:
+            return True
     COMFY.free()
     end = time.monotonic() + 15
     while time.monotonic() < end and 0 < _ram()[0] < need:
         time.sleep(0.25)
     return True
+
+
+def _pictures_give_way() -> None:
+    """12-25: kept picture models are page-locked RAM that Windows cannot page out, so another program that takes RAM
+    while nothing is asked of Fixer gets it from them (idle loop, every 30 s)."""
+    guard = _ram_guard_mib() / 1024
+    if 0 < _ram()[0] < guard + 0.25:
+        COMFY.leave_ram(guard + _tune("pictures_spare_gb", 4))
 
 
 ANSWERING = 0                             # requests the chat engine is answering right now (LlamaBrain._let_answers_finish)
@@ -5229,14 +5259,66 @@ def job_cutout(p: dict, emit, cancel):
     emit({"t": "mask", "v": base64.b64encode(buf.getvalue()).decode()})
 
 
+def _upscale_plan(w: int, h: int, scale: int, longest: int, input_mp: float) -> tuple[tuple[int, int], tuple[int, int], str]:
+    """(size that goes into the model, size that comes back, what to say when something was reduced)."""
+    shrink = min(1.0, (input_mp * 1e6 / (w * h)) ** 0.5)
+    iw, ih = (max(1, round(w * shrink)), max(1, round(h * shrink))) if shrink < 1 else (w, h)
+    k = min(float(scale), max(longest, w, h) / max(w, h))     # a photo already larger keeps its own size
+    out = (max(1, round(w * k)), max(1, round(h * k)))
+    note = "" if k >= scale else f"Full {scale}x would be {w * scale}×{h * scale}."
+    if shrink < 1:
+        note = f"Made smaller first, to {iw}×{ih}. {note}".strip()
+    return (iw, ih), out, note
+
+
+def _upscale_tiles(a, run, scale: int, size: tuple[int, int], step, tile: int = 512, ov: int = 32):
+    """`a` (uint8, h x w x 3) through `run` in overlapping tiles, straight into a picture of `size`. The 4x picture is
+    never held whole: one row of tiles at a time, and finished rows are reduced into the result, with a margin for the
+    filter. `run(piece)` gives float32 0-255, h*scale x w*scale x 3. `step(done, total)` is False to stop (None back)."""
+    import numpy as np
+    from PIL import Image
+    h, w = a.shape[:2]
+    (W, H), wide = size, w * scale
+    fy = h * scale / H
+    ys = sorted({min(y, max(0, h - tile)) for y in range(0, max(1, h - ov), tile - ov)})
+    xs = sorted({min(x, max(0, w - tile)) for x in range(0, max(1, w - ov), tile - ov)})
+    final, band = Image.new("RGB", (W, H)), min(tile, h) * scale
+    acc, cnt = np.zeros((band, wide, 3), np.float32), np.zeros((band, wide, 1), np.float32)
+    held, base, done, n_done = np.zeros((0, wide, 3), np.uint8), 0, 0, 0
+    for i, y0 in enumerate(ys):
+        for x0 in xs:
+            r = run(a[y0:y0 + tile, x0:x0 + tile])
+            acc[:r.shape[0], x0 * scale:x0 * scale + r.shape[1]] += r
+            cnt[:r.shape[0], x0 * scale:x0 * scale + r.shape[1]] += 1
+            n_done += 1
+            if not step(n_done, len(ys) * len(xs)):
+                return None
+        last = i == len(ys) - 1
+        n = band if last else (ys[i + 1] - y0) * scale          # rows no later tile touches
+        held = np.concatenate([held, (acc[:n] / cnt[:n]).round().clip(0, 255).astype(np.uint8)])
+        rest = band - n
+        acc[:rest], cnt[:rest] = acc[n:].copy(), cnt[n:].copy()
+        acc[rest:] = 0
+        cnt[rest:] = 0
+        upto = H if last else max(done, int((base + len(held)) / fy) - 4)
+        if upto > done:
+            box = (0, done * fy - base, wide, min(len(held), upto * fy - base))
+            final.paste(Image.fromarray(held).resize((W, upto - done), Image.LANCZOS, box=box), (0, done))
+            done = upto
+            keep = max(0, int((done - 4) * fy) - base)
+            held, base = held[keep:].copy(), base + keep
+    return final
+
+
 def job_upscale(p: dict, emit, cancel):
-    """4x with a photo upscaler, in overlapping tiles so any photo size fits on the card. JPEG back."""
+    """4x with a photo upscaler, in overlapping tiles so any photo size fits on the card. JPEG back. 12-25: the whole
+    photo goes through the model (up to "upscale_input_mp"); only the result is brought to "upscale_longest"."""
     import numpy as np
     import torch
     from PIL import Image
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
     img = _image_in(p["image"])
-    longest = int(p.get("longest", UPSCALE_MAX))
+    longest = max(256, int(p.get("longest") or _tune("upscale_longest", UPSCALE_MAX)))
 
     def load(path):
         from spandrel import ModelLoader
@@ -5246,37 +5328,31 @@ def job_upscale(p: dict, emit, cancel):
         return d.to("cuda").to(dtype).eval(), dtype
     model, dtype = ENGINE.tool(UPSCALER[0], [UPSCALER[1]], status, "upscaler", load)
     scale = int(model.scale)
-    # Shrink first if 4x would overshoot the size limit by a lot: less work, same final size.
-    pre = min(1.0, longest / (scale * max(img.size)))
-    if pre < 0.999:
-        img = img.resize((max(1, round(img.width * pre)), max(1, round(img.height * pre))), Image.LANCZOS)
-    x = torch.from_numpy(np.asarray(img, dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0)
-    _, _, h, w = x.shape
-    tile, ov = 512, 32
-    out = torch.zeros((3, h * scale, w * scale), dtype=torch.float32)
-    weight = torch.zeros((1, h * scale, w * scale), dtype=torch.float32)
-    ys = list(range(0, max(1, h - ov), tile - ov)) or [0]
-    xs = list(range(0, max(1, w - ov), tile - ov)) or [0]
-    total, done = len(ys) * len(xs), 0
-    status("Upscaling…")
-    for ty in ys:
-        for tx in xs:
-            if cancel.is_set():
-                return
-            y0, x0 = min(ty, max(0, h - tile)), min(tx, max(0, w - tile))
-            piece = x[:, :, y0:y0 + tile, x0:x0 + tile].to("cuda", dtype)
-            with torch.inference_mode():
-                r = model(piece)[0].float().clamp(0, 1).cpu()
-            out[:, y0 * scale:y0 * scale + r.shape[1], x0 * scale:x0 * scale + r.shape[2]] += r
-            weight[:, y0 * scale:y0 * scale + r.shape[1], x0 * scale:x0 * scale + r.shape[2]] += 1
-            done += 1
-            emit({"t": "progress", "v": round(done / total, 3)})
-    res = (out / weight.clamp(min=1)).permute(1, 2, 0).numpy()
-    del out, weight
-    final = Image.fromarray((res * 255).round().astype(np.uint8))
+    (iw, ih), size, note = _upscale_plan(img.width, img.height, scale, longest, max(1, _tune("upscale_input_mp", 50)))
+    if (iw, ih) != img.size:
+        img = img.resize((iw, ih), Image.LANCZOS)
+
+    def run(part):
+        piece = torch.from_numpy(part.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to("cuda", dtype)
+        with torch.inference_mode():
+            return (model(piece)[0].float().clamp(0, 1) * 255).permute(1, 2, 0).cpu().numpy()
+
+    def step(done, total):
+        emit({"t": "progress", "v": round(done / total, 3)})
+        return not cancel.is_set()
+
+    status(f"Upscaling to {size[0]}×{size[1]}…")
+    if cancel.is_set():
+        return
+    final = _upscale_tiles(np.asarray(img), run, scale, size, step)
+    if final is None:
+        return
     buf = io.BytesIO()
     final.save(buf, format="JPEG", quality=94)
-    emit({"t": "image", "v": base64.b64encode(buf.getvalue()).decode(), "width": final.width, "height": final.height})
+    frame = {"t": "image", "v": base64.b64encode(buf.getvalue()).decode(), "width": final.width, "height": final.height}
+    if note:
+        frame["note"] = note
+    emit(frame)
 
 
 def _gated(e: Exception) -> bool:
@@ -6885,6 +6961,7 @@ class Comfy:
         self.reserve = 0.0                   # --reserve-vram GB this start used (0 = none)
         self.guarded: bool | None = None     # 11-18: this start went through the proven host guard
         self.key = ""                        # 12-24: this start's key; every request carries it
+        self.ram_gb = 0.0                    # 12-25: RAM the picture models held at the last order to the guard
 
     def available(self) -> bool:
         return COMFY_ON and (COMFY_DIR / "main.py").is_file() and (COMFY_DIR / ".venv").is_dir()
@@ -6943,6 +7020,9 @@ class Comfy:
                     "--listen", "127.0.0.1", "--port", str(COMFY_PORT), "--disable-auto-launch",
                     "--disable-metadata", "--preview-method", "auto",   # live previews over the websocket
                     "--offline"]                       # 11-17 audit: no partner nodes, nothing reaches the internet
+            if _comfy_version() >= (0, 49, 0):
+                # 12-25: a RAM copy of every weight used, also of what is on the card: what unload_card keeps
+                args.append("--disable-fast-disk")
             reserve = _tune("comfy_reserve_gb", 1.5)
             if reserve > 0 and _is_moe(LAST_BRAIN):
                 # 12-23: a spare for the chat model's photo reader. The rest of what the chat holds is already taken when
@@ -7001,7 +7081,7 @@ class Comfy:
     def free(self):
         """Moves ComfyUI's models off the graphics card (the chat model or the diffusers helper needs it)."""
         if self.running():
-            self.last_recipe = None
+            self.last_recipe, self.ram_gb = None, 0.0
             self.warmed.clear()                        # nothing read ahead is left: a warm-up may run again
             try:
                 self._post("/free", {"unload_models": True, "free_memory": True})
@@ -7018,17 +7098,44 @@ class Comfy:
         if rid:
             self.last_picture = rid                    # what to bring back after a video (_after_job)
 
-    def unload_card(self):
-        """11-19: moves ComfyUI's models off the graphics card and keeps its node cache (free_memory would reset it).
-        ComfyUI 0.49.0 lets the model's RAM copy go too, so the next picture reads the weights again, mostly from
-        Windows' file cache. So nothing counts as loaded afterwards."""
-        if self.running():
-            self.last_recipe = None
-            self.warmed.clear()
-            try:
-                self._post("/free", {"unload_models": True, "free_memory": False})
-            except Exception:
-                pass
+    def _order(self, card: bool, leave_gb: float) -> dict | None:
+        """The guard's own page (comfy_guard.py). None = it has none, or no usable answer."""
+        try:
+            r = self._post("/fixer-card", {"card": card, "leave_free_mib": int(max(0.0, leave_gb) * 1024)}, timeout=15)
+        except Exception:                              # noqa: BLE001
+            return None
+        if not isinstance(r, dict) or "done" not in r:
+            return None
+        if not r.get("waiting"):                       # waiting: a job runs, the order is carried out when it ends
+            self.ram_gb = int(r.get("ram_mib") or 0) / 1024
+            if self.ram_gb < 1:                        # nothing worth the name is left: it counts as not loaded
+                self.last_recipe = None
+                self.warmed.clear()
+        return r
+
+    def unload_card(self) -> bool:
+        """12-25: ComfyUI's models leave the graphics card and stay in RAM, so the next picture does not read the disk.
+        RAM copies go only as far as RAM is short. True = the card is free now (False: a moment later, as before)."""
+        if not self.running():
+            return False
+        if _tune("pictures_keep_ram", 1) >= 1:
+            r = self._order(True, _ram_guard_mib() / 1024 + _tune("pictures_spare_gb", 4))
+            if r is not None:
+                return r["done"] is True
+        self.last_recipe, self.ram_gb = None, 0.0
+        self.warmed.clear()
+        try:
+            self._post("/free", {"unload_models": True, "free_memory": False})
+        except Exception:                              # noqa: BLE001
+            pass
+        return False
+
+    def leave_ram(self, gb: float) -> bool:
+        """Gives back only as much of the kept picture models as leaves `gb` of RAM free. True = it was carried out."""
+        if not self.running() or _tune("pictures_keep_ram", 1) < 1:
+            return False
+        r = self._order(False, gb)
+        return bool(r and r["done"])
 
     def guard_state(self) -> bool | None:
         """11-18: for /local/state: True = started through the proven guard, None = not running."""
@@ -7046,7 +7153,7 @@ class Comfy:
         self.proc = None
         self.guarded = None
         self.warmed.clear()
-        self.last_recipe = None
+        self.last_recipe, self.ram_gb = None, 0.0
         LLAMA.room_off = 0.0                             # its share of the card is free: try the drafter again
         shutil.rmtree(COMFY_PRIVATE, ignore_errors=True)
 
@@ -7355,7 +7462,9 @@ KROMOSS_REPO = "lodestones/Kromoss"
 KROMOSS_UNET = "kromoss_int8_convrot_OPD-priming.safetensors"
 KROMOSS_TURBO = "opd-priming-8-steps-dmd-lora_cfg-static_46000.safetensors"
 KREA2_REPO = "Comfy-Org/Krea-2"
-KREA2_UNETS = {"nvfp4": "krea2_turbo_nvfp4.safetensors", "fp8": "krea2_turbo_fp8_scaled.safetensors"}
+KREA2_UNETS = {"nvfp4": "krea2_turbo_nvfp4.safetensors", "fp8": "krea2_turbo_fp8_scaled.safetensors",
+               "int8": "krea2_turbo_int8_convrot.safetensors"}
+KREA2_INT8 = (13_492_686_496, "8e4eeda70dd5037ab1ba2bef6b417f9f901e26093117cf397f741fc1fdaaf3f1")   # size, SHA-256
 KREA2_TE = "qwen3vl_4b_int8_convrot.safetensors"
 KREA2_VAE = "qwen_image_vae.safetensors"
 
@@ -7388,13 +7497,37 @@ def _moss_edit_ready() -> bool:
 
 
 def _krea2_unet() -> str | None:
-    """NVFP4 on a ComfyUI built for CUDA 13 (local.json "krea2_precision" = "fp8" forces FP8), else FP8."""
+    """local.json "krea2_precision", read at every picture: "nvfp4" (the default; needs a ComfyUI built for CUDA 13),
+    "fp8" or "int8". A file that is not here gives way to the next one."""
     want = _tune_text("krea2_precision", "nvfp4")
-    order = (["nvfp4", "fp8"] if want == "nvfp4" and _comfy_version() >= (0, 49, 0) else ["fp8"])
+    four = ["nvfp4"] if _comfy_version() >= (0, 49, 0) else []
+    order = {"nvfp4": [*four, "fp8"], "int8": ["int8", *four, "fp8"]}.get(want, ["fp8"])
     for k in order:
         if _has(KREA2_REPO, f"diffusion_models/{KREA2_UNETS[k]}"):
             return KREA2_UNETS[k]
     return None
+
+
+def _krea2_files(precision: str) -> list[tuple[str, int]]:
+    """Every Krea 2 file a download must name: a new revision gets a new folder, so asking for one file alone would leave
+    the others behind in the old one and Krea 2 would vanish from the list. Nothing calls this by itself."""
+    sizes = {"nvfp4": 7_673_668_448, "fp8": 13_141_730_784, "int8": KREA2_INT8[0]}
+    have = [k for k in KREA2_UNETS if _has(KREA2_REPO, f"diffusion_models/{KREA2_UNETS[k]}")]
+    return [*((f"diffusion_models/{KREA2_UNETS[k]}", sizes[k]) for k in dict.fromkeys([*have, precision])),
+            (f"text_encoders/{KREA2_TE}", 4_858_559_240), (f"vae/{KREA2_VAE}", 253_806_246)]
+
+
+_KREA2_SAID = ""                                        # the Krea 2 file last named in the log
+
+
+def _krea2_file() -> str:
+    """The file the next graph uses; named in the log each time it changes."""
+    global _KREA2_SAID
+    name = _krea2_unet() or KREA2_UNETS["fp8"]
+    if name != _KREA2_SAID:
+        _KREA2_SAID = name
+        log.info("Krea 2 file: %s", name)
+    return name
 
 
 def _krea2_ready() -> bool:
@@ -7476,7 +7609,7 @@ def _krea2_workflow(prompt: str, w: int, h: int, seed: int, steps: int = 8, samp
                     scheduler: str = "simple", loras: list | None = None) -> dict:
     """Krea 2 Turbo, template image_krea2_turbo_t2i: 8 steps, CFG 1, the negative is the positive zeroed out."""
     wf = {
-        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": _krea2_unet() or KREA2_UNETS["fp8"],
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": _krea2_file(),
                                                      "weight_dtype": "default"}},
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": KREA2_TE, "type": "krea2", "device": "default"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": KREA2_VAE}},
@@ -8033,7 +8166,11 @@ def _room_for_video(status) -> None:
     brain_gb = 0.0 if LLAMA.running() else _brain_ram_gb()      # an idle brain would come back mid-video
     if _ram()[0] - brain_gb >= need:
         return
+    held = getattr(COMFY, "ram_gb", 0)
     COMFY.free()
+    end = time.monotonic() + (15 if held else 0)        # kept picture models leave RAM a moment after the answer
+    while _ram()[0] - brain_gb < need and time.monotonic() < end:
+        time.sleep(0.25)
     if _ram()[0] - brain_gb >= need:
         return
     LLAMA.pause("video", status)
@@ -10324,12 +10461,11 @@ def job_comfy_warm(p: dict, emit, cancel):
             done = not cancel.is_set()
         except Exception:
             done = False                               # a failed warm-up costs nothing: the picture loads as before
-        if not _leaves_card(LAST_BRAIN):
-            COMFY.last_recipe = recipe if done else COMFY.last_recipe
-        else:
-            COMFY.unload_card()
+        COMFY.last_recipe = recipe if done else COMFY.last_recipe
         if done:
             COMFY.warmed.add(recipe)
+        if _leaves_card(LAST_BRAIN):
+            COMFY.unload_card()                        # off the card; what was read stays in RAM (12-25)
     emit({"t": "info", "warm": True})
 
 
@@ -12555,7 +12691,8 @@ def _in_worker(op: str):
             _room_for_video(lambda s: emit_({"t": "status", "v": s}))
         if op in ("cutout", "upscale"):                # under 0.5 GB: the card only
             COMFY.unload_card()
-            _room_for_chat()                           # drops the cached models only when RAM is really short
+            # drops cached models only when RAM is really short; an upscale holds up to 2 GB while it works
+            _room_for_chat(extra_gb=2 if op == "upscale" else 0)
         else:
             COMFY.free()                               # ComfyUI's models leave the card first
         try:
@@ -12795,8 +12932,8 @@ async def queue_runner(app):
                             if getattr(_job, "enhance", False):
                                 _words_first(_job, emit_)
                             if _job.kind == "ahead":
-                                # 12-25: read in beside the chat model, which keeps the card. Borrowing it meant giving
-                                # it back, and that dropped what had just been read (unload_card).
+                                # 12-25: read in beside the chat model, which keeps the card. Borrowing it would mean
+                                # giving it back, a resize for nothing.
                                 LLAMA.after_load()
                             else:
                                 LLAMA.lend(int(_tune("basalt_lend_video_mib", 9216)) if _job.kind == "video" else None)
@@ -13055,13 +13192,17 @@ def _leave_free(keep_chat: bool = False):
     """The owner LEFT: Fixer has been off screen on his phone (backgrounded, switched away or locked) for his "free my
     computer after" time (default 5 min), nobody came back, and nothing runs or waits. 11-19: this now clears the
     graphics card and the chat model's RAM, but keeps the picture engine running, so the next picture pays no cold
-    engine start (its models are read again: unload_card). ComfyUI itself stops (RAM returned) only after IDLE_UNLOAD (20 min)
+    engine start. 12-25: the picture models' RAM goes too, as this is his "free my computer" time
+    ("pictures_keep_after_leave" 1 keeps them in RAM). ComfyUI itself stops only after IDLE_UNLOAD (20 min)
     with no use at all (idle_unloader). The chat model reloads in seconds on return; the iPhone answers meanwhile.
     A paused chat model stays off. `keep_chat`: the chat model stays for now ("leave_chat_minutes")."""
     ENGINE.unload()                                    # also ends the helper process
     if not keep_chat:
         LLAMA.stop_for_good()
-    COMFY.unload_card()                                # off the card; the engine keeps running
+    if _tune("pictures_keep_after_leave", 0) >= 1:     # the engine keeps running either way
+        COMFY.unload_card()
+    else:
+        COMFY.free()
 
 
 FREE_AFTER_MIN: float | None = None   # 11-18: the owner's "free my computer after" choice from the phone; None = unset
@@ -13211,6 +13352,8 @@ async def idle_unloader(app):
             if (MEMORY.proc is not None and not LLAMA.running() and not LLAMA.starting and not GPU.locked()
                     and CHATS_ACTIVE == 0 and idle > limit):
                 await asyncio.get_running_loop().run_in_executor(None, MEMORY.empty, "idle")
+            if COMFY.ram_gb > 0 and not GPU.locked():          # 12-25: kept picture models give way to other programs
+                await asyncio.get_running_loop().run_in_executor(None, _pictures_give_way)
             # ComfyUI holds the last photos, prompts and results in memory and its private folder: same idle rule.
             if COMFY.running() and not GPU.locked() and idle > limit:
                 async with GPU:
@@ -13520,6 +13663,7 @@ async def local_state(request: web.Request) -> web.Response:
     return web.json_response({"loaded": ENGINE.repo, "busy": QUEUE.busy(), "waiting": len(QUEUE.waiting()),
                               "idle_s": int(time.monotonic() - LAST_USE),
                               "pid": os.getpid(), "comfy": COMFY.running(), "llama": LLAMA.running(),   # 11-18
+                              "pictures_ram_gb": round(COMFY.ram_gb, 1),
                               # 12-23: for the updater (fixer_update.py); held = finished, not collected by the phone yet
                               "gen": GEN, "chatting": CHATS_ACTIVE, "held": len(QUEUE.held()),
                               "free_after_min": FREE_AFTER_MIN,

@@ -553,9 +553,180 @@ def nothing_held(how: str, act) -> None:
         fd.COMFY.available, fd._recipe_ready = have
 
 
-nothing_held("leaving", lambda: fd._leave_free())
+def left() -> None:
+    fake = fd.COMFY.free
+    del fd.COMFY.free                                        # the real one: leaving drops the RAM copies too
+    try:
+        fd._leave_free()
+    finally:
+        fd.COMFY.free = fake
+
+
+nothing_held("leaving", left)
 nothing_held("a cut-out", lambda: fd._in_worker("cutout")({}, lambda f: None, threading.Event()))
 nothing_held("the card back", lambda: fd.COMFY.unload_card())
+
+# ---- 12-25: off the card, kept in RAM
+def real_comfy(body, answer, settings=()):
+    """body(sent) with the real unload_card / leave_ram; the guard's page answers `answer` (None = it has none)."""
+    reset()
+    sent: list = []
+    was = fd.COMFY.unload_card, fd.COMFY.running, fd.COMFY._post, fd._ram_guard_mib, fd.COMFY.free
+    del fd.COMFY.unload_card
+    fd.COMFY.running = lambda: True
+    fd.COMFY._post = lambda path, b, timeout=30: (sent.append((path, b)), answer if path == "/fixer-card" else None)[1]
+    fd._ram_guard_mib = lambda: 2048
+    for k, v in settings:
+        knob(k, v)
+    fd.COMFY.last_recipe = "krea2"
+    fd.COMFY.warmed.add("krea2")
+    try:
+        body(sent)
+    finally:
+        fd.COMFY.unload_card, fd.COMFY.running, fd.COMFY._post, fd._ram_guard_mib, fd.COMFY.free = was
+        for k, _ in settings:
+            knob(k)
+        fd.COMFY.ram_gb = 0.0
+        fd.COMFY.warmed.clear()
+
+
+def kept(sent):
+    check(fd.COMFY.unload_card() is True and fd.COMFY.last_recipe == "krea2" and "krea2" in fd.COMFY.warmed
+          and fd.COMFY.ram_gb == 12.0, "unload keeps what was read")
+    check(sent == [("/fixer-card", {"card": True, "leave_free_mib": 6144})], f"the floor is the guard plus the spare: {sent}")
+
+
+def emptied(sent):
+    check(fd.COMFY.unload_card() is True and fd.COMFY.last_recipe is None and not fd.COMFY.warmed,
+          "nothing left counts as not loaded")
+
+
+def old_guard(sent):
+    check(fd.COMFY.unload_card() is False and [p for p, _ in sent] == ["/fixer-card", "/free"]
+          and fd.COMFY.last_recipe is None and fd.COMFY.ram_gb == 0, f"an old guard falls back to /free: {sent}")
+
+
+def as_before(sent):
+    check(fd.COMFY.unload_card() is False and sent == [("/free", {"unload_models": True, "free_memory": False})]
+          and fd.COMFY.leave_ram(8) is False and len(sent) == 1, f"pictures_keep_ram 0 is as before: {sent}")
+
+
+def waiting(sent):
+    fd.COMFY.ram_gb = 9.0
+    check(fd.COMFY.unload_card() is False and [p for p, _ in sent] == ["/fixer-card"] and fd.COMFY.ram_gb == 9.0
+          and fd.COMFY.last_recipe == "krea2", f"a running job: no /free is sent: {sent}")
+
+
+def dropped(sent):
+    fd.COMFY.free = type(fd.COMFY).free.__get__(fd.COMFY)
+    fd.COMFY.ram_gb = 12.0
+    fd.COMFY.free()
+    check(fd.COMFY.ram_gb == 0 and fd.COMFY.last_recipe is None and not fd.COMFY.warmed
+          and sent == [("/free", {"unload_models": True, "free_memory": True})], f"the full free drops everything: {sent}")
+
+
+real_comfy(kept, {"done": True, "ram_mib": 12288})
+real_comfy(emptied, {"done": True, "ram_mib": 200})
+real_comfy(old_guard, None)
+real_comfy(as_before, {"done": True, "ram_mib": 12288}, settings=[("pictures_keep_ram", 0)])
+real_comfy(waiting, {"done": False, "ram_mib": 0, "waiting": True})
+for how, act in (("free my computer", lambda: fd._unload_everything()),
+                 ("a video", lambda: (setattr(fd.LLAMA, "paused_for", None), fd._after_job("video", "chat"))),
+                 ("the phone's free time", lambda: fd._leave_free())):
+    def full(sent, act=act, how=how):
+        fd.COMFY.free = type(fd.COMFY).free.__get__(fd.COMFY)
+        fd.COMFY.ram_gb = 12.0
+        act()
+        check(fd.COMFY.ram_gb == 0 and ("/free", {"unload_models": True, "free_memory": True}) in sent
+              and not any(p == "/fixer-card" for p, _ in sent), f"{how} drops everything: {sent}")
+    real_comfy(full, {"done": True, "ram_mib": 12288})
+real_comfy(dropped, None)
+
+
+def left_kept(sent):
+    fd._leave_free()
+    check([p for p, _ in sent] == ["/fixer-card"] and sent[0][1]["card"] and fd.COMFY.ram_gb == 12.0,
+          f"pictures_keep_after_leave 1: off the card, still in RAM: {sent}")
+
+
+real_comfy(left_kept, {"done": True, "ram_mib": 12288}, settings=[("pictures_keep_after_leave", 1)])
+
+
+def watch(free: float) -> list:
+    asked, was = [], (fd.COMFY.leave_ram, fd._ram_guard_mib, RAM[0])
+    fd.COMFY.leave_ram, fd._ram_guard_mib, RAM[0] = lambda gb: asked.append(gb), lambda: 2048, free
+    try:
+        fd._pictures_give_way()
+    finally:
+        fd.COMFY.leave_ram, fd._ram_guard_mib, RAM[0] = was
+    return asked
+
+
+check(watch(2.1) == [6.0], f"the watch gives way under the guard: {watch(2.1)}")
+check(watch(8.0) == [], "and is quiet with room")
+
+
+def taken_back(card_free: bool) -> list:
+    slept, was = [], (fd.COMFY.unload_card, fd.time.sleep, L.running, L.port, L.lent, L._resize)
+    fd.COMFY.unload_card, fd.time.sleep = lambda: card_free, slept.append
+    L.running, L.port, L.lent, L._resize, L.stepped_aside = lambda: True, 1, 5000, lambda mib: True, None
+    try:
+        L.take_back(lambda: True)
+    finally:
+        fd.COMFY.unload_card, fd.time.sleep, L.running, L.port, L.lent, L._resize = was
+    return slept
+
+
+check(taken_back(True) == [], "take_back does not wait when the card is free")
+check(taken_back(False) == [1.0], "take_back waits when it is not")
+
+real = fd._leaves_card, fd._comfy_run, fd._warmup_workflow, fd.COMFY.available, fd._recipe_ready, fd.COMFY.ensure_current
+fd._leaves_card, fd._comfy_run, fd._warmup_workflow = lambda *a: True, fake_run, lambda rid: rid
+fd.COMFY.available, fd._recipe_ready, fd.COMFY.ensure_current = lambda: True, lambda r: True, lambda *a: None
+
+
+def warmed_beside(sent):
+    fd.COMFY.warmed.clear()
+    fd.COMFY.last_recipe = None
+    fd.job_comfy_warm({"model": "Comfy-Org/Krea-2", "model_choice": "moss"}, lambda f: None, threading.Event())
+    check(fd.COMFY.last_recipe == "moss" and "moss" in fd.COMFY.warmed, "a whole-card warm-up counts as loaded")
+
+
+real_comfy(warmed_beside, {"done": True, "ram_mib": 12288})
+fd._leaves_card, fd._comfy_run, fd._warmup_workflow, fd.COMFY.available, fd._recipe_ready, fd.COMFY.ensure_current = real
+
+
+def chat_ram(left_behind: bool, free: float = 1.0) -> list:
+    """Another chat model on the Windows engine, with RAM short: what the picture engine is asked."""
+    reset()
+    asked = []
+    was = fd.COMFY.leave_ram, RAM[0]
+    fd.COMFY.leave_ram, RAM[0] = lambda gb: (asked.append(("leave", gb)), left_behind)[1], free
+    calls.clear()
+    try:
+        L.ensure(QWEN, None, lambda s: None)
+    finally:
+        fd.COMFY.leave_ram, RAM[0] = was
+    out = [c for c in calls if c == "free"] + asked
+    L.stop_for_good()
+    return out
+
+
+got = chat_ram(True)
+check(len(got) == 1 and got[0][0] == "leave", f"another chat model gets its RAM: {got}")
+got = chat_ram(False)
+check(got[:1] == ["free"], f"and all of it when the shortfall can't be given: {got}")
+
+# a 13 GB pack with only the guard + 4 GB free beside kept pictures: its whole size is asked for first
+real_size, real_guard = fd._pack_gb, fd._ram_guard_mib
+fd._pack_gb, fd._ram_guard_mib = lambda pack: 13.0, lambda: 4096
+got = chat_ram(True, free=8.0)
+check(got == [("leave", 18.0)], f"the model's size, the guard and 1 GB: {got}")
+got = chat_ram(True, free=19.0)
+check(got == [], f"with room for all of it nothing is taken: {got}")
+fd._pack_gb, fd._ram_guard_mib = real_size, real_guard
+check(abs(fd._pack_gb(Path(__file__)) - Path(__file__).stat().st_size / 1024 ** 3) < 1e-9
+      and fd._pack_gb(Path(__file__).with_name("no such pack")) == fd.BASALT_RAM_GB, "the pack's size is its file's")
 
 # ---- C: a mode pick loads its model
 loaded: list = []

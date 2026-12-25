@@ -227,6 +227,28 @@ for i in (SMALL, BIG):
     a = fd._basalt_args(exe, packs[i], 1, Path("k"))
     check("from_memory" not in " ".join(a) and str(packs[i]) in a, "the Windows flags are what they were")
 
+# ---- 12-25: kept picture models give way before the long wait for another model's RAM
+def before_the_wait(free: float, old_gb: float) -> list:
+    reset()
+    took, key_was, empty_was, ubuntu_was = [], M.key, M.empty, fd._ubuntu_command
+    M.key, RAM[0] = ("old", int(old_gb * 1024 ** 3)), free
+    M.empty = lambda why="": bool(RAM.__setitem__(0, 40.0)) if old_gb >= 4 else False   # enough: it comes back
+    fd.COMFY.free = lambda: (took.append("free"), RAM.__setitem__(0, 40.0))
+
+    def no_start(*a):
+        raise FileNotFoundError
+    fd._ubuntu_command = no_start
+    try:
+        M.fill(big, lambda: False)
+    finally:
+        M.key, M.empty, fd._ubuntu_command = key_was, empty_was, ubuntu_was
+        fd.COMFY.free = lambda: comfy.append("free")
+    return took
+
+
+check(before_the_wait(1.0, 1.0) == ["free"], "pictures go before the long wait")
+check(before_the_wait(1.0, 30.0) == [], "not when the old model is enough")
+
 # ---- the flags in Ubuntu
 a = fd._basalt_args(exe, big, 5, Path("C:/x/key"))
 u = fd._ubuntu_args(a)

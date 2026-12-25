@@ -394,6 +394,13 @@ def case_room_for_chat():
 
     class Comfy:
         freed, busy, on = 0, False, True
+        asked, gives = [], 0.0                          # leave_ram: what was asked; the RAM it leaves (0 = not carried out)
+
+        def leave_ram(self, gb):
+            Comfy.asked.append(gb)
+            if Comfy.gives:
+                ram[0] = Comfy.gives
+            return bool(Comfy.gives)
 
         def running(self):
             return self.on
@@ -436,6 +443,16 @@ def case_room_for_chat():
         except fd.UserFacing:
             pass
         check(Comfy.freed == 2 and len(calls) == 2, "another kind of failure drops nothing")
+        ram[0], Comfy.gives = 1.0, 3.0
+        Comfy.asked.clear()
+        check(fd._room_for_chat() is True and Comfy.freed == 2 and Comfy.asked == [3.25], f"the shortfall first: {Comfy.asked}")
+        ram[0], Comfy.gives = 1.0, 1.1
+        check(fd._room_for_chat() is True and Comfy.freed == 3, "all of it when that is not enough")
+        ram[0], Comfy.gives = 1.0, 3.0
+        Comfy.asked.clear()
+        check(fd._room_for_chat(told=True) is True and Comfy.freed == 4 and not Comfy.asked, "told goes straight to all")
+        ram[0] = 2.0
+        check(fd._room_for_chat(extra_gb=2) is True and Comfy.asked == [5.25], f"an upscale's own RAM counts: {Comfy.asked}")
     finally:
         fd.COMFY, fd._ram, fd._ram_guard_mib, fd._chat_llama_try, fd.time.sleep = keep
 

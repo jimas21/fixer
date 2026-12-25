@@ -24,18 +24,30 @@ FIRST middleware (the WebSocket handshake at /ws and sub-applications go through
 sees exactly what "python -s main.py ..." would give it: __name__ == "__main__", __file__ and sys.argv[0] = the
 absolute main.py path, sys.path[0] = the ComfyUI folder, the flags unchanged. If it cannot do its job it exits with
 a non-zero code before ComfyUI starts: never a silent unguarded start.
+
+12-25: one page of Fixer's own, POST /fixer-card {"card": bool, "leave_free_mib": int}, behind the same key and Host
+check. ComfyUI's /free takes a model off the card and drops its RAM copy in one step; this does the two apart, on
+ComfyUI's worker thread between jobs (it wraps that one queue's get_flags): "card" moves every model off the card and
+keeps its RAM copy, and RAM copies go, oldest first, only while less than "leave_free_mib" of RAM is free. It takes
+ComfyUI's modules from sys.modules; an error there becomes ComfyUI's own unload. It answers numbers only, logs nothing.
 """
+import asyncio
+import concurrent.futures
 import hashlib
 import hmac
 import json
 import os
 import runpy
 import sys
+import threading
 
 LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
 URL_HOSTS = ("127.0.0.1", "localhost", "::1")      # the same names as yarl gives them back (no brackets)
 EXIT_NO_PORT, EXIT_NO_AIOHTTP, EXIT_NOT_PATCHED, EXIT_NO_MAIN, EXIT_NO_KEY = 64, 65, 66, 67, 68
 PROOF_PATH = "/fixer-proof"
+CARD_PATH, CARD_FLAG = "/fixer-card", "fixer_card"
+_ORDERS = []                                           # (card, leave_free bytes, answer) waiting for the worker
+_ORDERS_LOCK = threading.Lock()
 
 
 def handed_over(stream):
@@ -96,6 +108,84 @@ def _url_ok(request, port):
         return False
 
 
+def _off_card(mm, card, leave_free):
+    """On ComfyUI's worker thread, between jobs. `card`: every model leaves the card and keeps its RAM copy (/free drops
+    both). `leave_free`: bytes of RAM that must stay free; short of that, RAM copies go too, the model used longest ago
+    first."""
+    import psutil                                      # ComfyUI needs it itself
+    held, seen = [], set()
+    for lm in mm.current_loaded_models:                # newest first
+        p = lm.model
+        if p is not None and p.is_dynamic() and id(p.model) not in seen:
+            seen.add(id(p.model))
+            held.append(p)
+    if card:
+        for p in held:
+            p.partially_unload(None, 1e32)
+        keep = [lm for lm in mm.current_loaded_models if lm.model is not None and lm.model.is_dynamic()]
+        for device in mm.get_all_torch_devices():
+            mm.free_memory(1e30, device, keep_loaded=keep)     # any other kind of model: ComfyUI's own unload
+        mm.soft_empty_cache()
+    short = leave_free - psutil.virtual_memory().available
+    for p in reversed(held):
+        if short <= 0:
+            break
+        short -= p.partially_unload_ram(short)
+    return {"done": True, "ram_mib": int(sum(p.loaded_ram_size() for p in held) / 2 ** 20)}
+
+
+def _listen(q, mm):
+    """The worker reads its flags only while no job runs: that is where an order is carried out."""
+    real = q.get_flags
+    if getattr(real, "_fixer", False):
+        return
+
+    def get_flags(reset=True):
+        flags = real(reset)
+        if not reset or not flags.pop(CARD_FLAG, None):
+            return flags
+        with _ORDERS_LOCK:
+            orders, _ORDERS[:] = list(_ORDERS), []
+        said = {"done": False, "ram_mib": 0}
+        if orders and not (flags.get("unload_models") or flags.get("free_memory")):   # a full unload wins
+            try:
+                said = _off_card(mm, any(o[0] for o in orders), max(o[1] for o in orders))
+            except Exception:                          # noqa: BLE001
+                flags["unload_models"] = True          # ComfyUI's own unload instead, as before
+        for *_, answer in orders:
+            if not answer.done():
+                answer.set_result(said)
+        return flags
+
+    get_flags._fixer = True
+    q.get_flags = get_flags
+
+
+async def _card_order(web, request, wait=5.0):
+    server, mm = sys.modules.get("server"), sys.modules.get("comfy.model_management")
+    q = getattr(getattr(getattr(server, "PromptServer", None), "instance", None), "prompt_queue", None)
+    if q is None or mm is None:
+        return web.Response(status=404)
+    try:
+        body = await request.json()
+        card, leave = body["card"], body["leave_free_mib"]
+        ok = isinstance(card, bool) and type(leave) is int and 0 <= leave <= 1048576
+    except Exception:                                  # noqa: BLE001
+        ok = False
+    if not ok:
+        return web.Response(status=400)
+    _listen(q, mm)
+    answer = concurrent.futures.Future()
+    with _ORDERS_LOCK:
+        _ORDERS.append((card, leave * 2 ** 20, answer))
+    q.set_flag(CARD_FLAG, True)
+    try:
+        said = await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(answer)), wait)
+    except asyncio.TimeoutError:                       # a job runs: the order is carried out when it ends
+        said = {"done": False, "ram_mib": 0, "waiting": True}
+    return web.json_response(said)
+
+
 def install(web, port, key):
     """Wraps web.Application.__init__ so every Application gets the Host and key check first. Returns the middleware."""
 
@@ -109,6 +199,8 @@ def install(web, port, key):
         given = request.headers.getall("X-Fixer-Key", [])
         if len(given) != 1 or not hmac.compare_digest(given[0].encode("utf-8", "replace"), key.encode()):
             return web.Response(status=403)
+        if request.method == "POST" and request.path == CARD_PATH:
+            return await _card_order(web, request)
         return await handler(request)
 
     original = web.Application.__init__

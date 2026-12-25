@@ -947,6 +947,36 @@ def case_aio_version():
         fd._snapshot, fd._tune_text = saved
 
 
+def case_krea2_int8():
+    """12-25: the int8 file is a third choice, never the default, read at every graph."""
+    shutil.rmtree(MODELS, ignore_errors=True)
+    names = fd.KREA2_UNETS
+    where = snap(fd.KREA2_REPO, {f"diffusion_models/{v}": 1 for v in names.values()})
+    saved = fd._tune_text, fd._comfy_version
+    want = [None]
+    fd._tune_text = lambda k, d: (want[0] or d) if k == "krea2_precision" else d
+    fd._comfy_version = lambda: (0, 49, 0)
+
+    def graph():
+        return fd._krea2_workflow("a cat", 64, 64, 1)["1"]["inputs"]["unet_name"]
+    try:
+        check(graph() == names["nvfp4"], "krea2 default never int8")
+        want[0] = "int8"
+        check(graph() == names["int8"], "krea2 int8 when set, and the change counts at the next graph")
+        want[0] = "fp8"
+        check(graph() == names["fp8"], "fp8 when set")
+        want[0] = "int8"
+        (where / "diffusion_models" / names["int8"]).unlink()
+        check(graph() == names["nvfp4"], "a missing int8 file gives way")
+        got = dict(fd._krea2_files("int8"))
+        check(set(got) == {*(f"diffusion_models/{v}" for v in names.values()), f"text_encoders/{fd.KREA2_TE}",
+                           f"vae/{fd.KREA2_VAE}"} and got[f"diffusion_models/{names['int8']}"] == fd.KREA2_INT8[0],
+              f"a download names every part: {sorted(got)}")
+    finally:
+        fd._tune_text, fd._comfy_version = saved
+        shutil.rmtree(MODELS, ignore_errors=True)
+
+
 def case_chat_change():
     """12-17: the chat changing its picture runs as a Make change, so it gets the same merge, camera and keep rules."""
     from PIL import Image

@@ -155,6 +155,137 @@ def kill(p: subprocess.Popen) -> bool:
     return p.poll() is not None
 
 
+class CardModel:
+    def __init__(self, ram_gb: int, dynamic: bool = True, broken: bool = False):
+        self.ram, self.card, self.model, self.dynamic, self.broken = ram_gb * 2 ** 30, 5, object(), dynamic, broken
+
+    def is_dynamic(self):
+        return self.dynamic
+
+    def partially_unload(self, device, mem):
+        if self.broken:
+            raise RuntimeError("no")
+        self.card = 0
+
+    def partially_unload_ram(self, n):
+        gone = min(n, self.ram)
+        self.ram -= gone
+        return gone
+
+    def loaded_ram_size(self):
+        return self.ram
+
+
+def case_card_order():
+    """12-25: comfy_guard's own page, on a fake queue, worker and models."""
+    sys.path.insert(0, str(HERE))
+    import comfy_guard
+    G = 2 ** 30
+    free, freed = [10 * G], []
+    new, old, other = CardModel(12), CardModel(8), CardModel(1, dynamic=False)
+    lms = [types.SimpleNamespace(model=m) for m in (new, other, old)]
+    mm = types.SimpleNamespace(current_loaded_models=lms, get_all_torch_devices=lambda: ["d"], soft_empty_cache=lambda: None,
+                               free_memory=lambda n, d, keep_loaded: freed.append([x.model for x in keep_loaded]))
+
+    class Queue:
+        flags: dict = {}
+        worker = True
+
+        def get_flags(self, reset=True):
+            out = dict(self.flags)
+            if reset:
+                self.flags = {}
+            return out
+
+        def set_flag(self, name, data):
+            self.flags[name] = data
+            if self.worker:
+                said.append(self.get_flags())
+
+    said: list = []
+    q = Queue()
+    web = types.SimpleNamespace(json_response=lambda d: (200, d), Response=lambda status=200: (status, None))
+
+    class Request:
+        def __init__(self, body):
+            self.body = body
+
+        async def json(self):
+            return self.body
+
+    real_psutil = sys.modules.get("psutil")
+    sys.modules["psutil"] = types.SimpleNamespace(virtual_memory=lambda: types.SimpleNamespace(available=free[0]))
+    server = types.SimpleNamespace(PromptServer=types.SimpleNamespace(instance=types.SimpleNamespace(prompt_queue=q)))
+    saved = {k: sys.modules.get(k) for k in ("server", "comfy.model_management")}
+
+    def order(card, leave_gb, wait=5.0):
+        body = {"card": card, "leave_free_mib": int(leave_gb * 1024)}
+        return asyncio.run(comfy_guard._card_order(web, Request(body), wait))
+
+    try:
+        sys.modules.pop("server", None)
+        check(order(True, 0)[0] == 404, "without ComfyUI's modules: 404")
+        sys.modules.update({"server": server, "comfy.model_management": mm})
+        for body in ({"card": 1, "leave_free_mib": 0}, {"card": True, "leave_free_mib": -1}, {"card": True}, []):
+            st = asyncio.run(comfy_guard._card_order(web, Request(body)))[0]
+            check(st == 400, f"a bad order {body}: 400 ({st})")
+
+        st, out = order(True, 6)
+        check(st == 200 and out == {"done": True, "ram_mib": 20 * 1024} and new.card == old.card == 0
+              and new.ram == 12 * G and old.ram == 8 * G, f"off card keeps RAM: {out}")
+        check(mm.current_loaded_models == lms, "off card leaves the models in the list")
+        check(freed == [[new, old]], "other kinds of model go by ComfyUI's own unload")
+
+        free[0], new.card = 3 * G, 5
+        out = order(False, 6)[1]
+        check(old.ram == 5 * G and new.ram == 12 * G, f"short of RAM: the oldest goes first, only the shortfall: {old.ram / G}")
+        check(new.card == 5 and len(freed) == 1, "a trim leaves the card alone")
+        out = order(False, 11)[1]
+        check(old.ram == 0 and new.ram == 9 * G and out["ram_mib"] == 9 * 1024, f"then the newer one: {new.ram / G}")
+
+        said.clear()
+        real = comfy_guard._off_card
+        q.worker = False
+        q.flags = {"unload_models": True}
+        comfy_guard._ORDERS.clear()
+        answer = comfy_guard.concurrent.futures.Future()
+        comfy_guard._ORDERS.append((True, 0, answer))
+        q.flags[comfy_guard.CARD_FLAG] = True
+        flags = q.get_flags()
+        check(answer.result(0) == {"done": False, "ram_mib": 0} and flags == {"unload_models": True} and new.card == 5,
+              "a full unload wins")
+
+        broken = CardModel(2, broken=True)
+        mm.current_loaded_models = [types.SimpleNamespace(model=broken)]
+        q.worker = True
+        said.clear()
+        out = order(True, 0)[1]
+        check(out["done"] is False and said[-1] == {"unload_models": True}, f"an error becomes a full unload: {said}")
+
+        mm.current_loaded_models, q.worker = lms, False
+        a, b = comfy_guard.concurrent.futures.Future(), comfy_guard.concurrent.futures.Future()
+        comfy_guard._ORDERS.extend([(True, 0, a), (False, 0, b)])
+        q.flags = {comfy_guard.CARD_FLAG: True}
+        check(q.get_flags(reset=False) == {comfy_guard.CARD_FLAG: True} and not a.done(), "get_flags without reset changes nothing")
+        q.get_flags()
+        check(a.done() and b.done() and a.result() == b.result() and new.card == 0, "two orders are both answered")
+
+        st, out = order(True, 0, wait=0.2)
+        check(out == {"done": False, "ram_mib": 0, "waiting": True}, f"a running job says waiting: {out}")
+        q.get_flags()
+        check(not comfy_guard._ORDERS, "and the order is carried out when it ends")
+        wrapped = q.get_flags
+        comfy_guard._listen(q, mm)
+        check(q.get_flags is wrapped and real is comfy_guard._off_card, "wrapped once")
+    finally:
+        comfy_guard._ORDERS.clear()
+        for k, v in [*saved.items(), ("psutil", real_psutil)]:
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
 def case_comfy_guard():
     folder = Path(TMP) / "comfy_stand_in"
     folder.mkdir()
@@ -198,6 +329,14 @@ def case_comfy_guard():
             check(ws_handshake(port, bad) == 403, f"WebSocket handshake with Host {bad}: 403")
         st, _ = raw(port, b"GET /ok HTTP/1.0\r\n\r\n")
         check(st == 403, f"no Host at all (HTTP/1.0): refused ({st})")
+        for host, key, want, what in ((f"127.0.0.1:{port}", None, 403, "without a key"),
+                                      (f"evil.example:{port}", COMFY_KEY, 403, "with a forged Host"),
+                                      (f"127.0.0.1:{port}", COMFY_KEY, 404, "with the key, on a stand-in")):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("POST", "/fixer-card", body=b"{}", headers={"Host": host, **({"X-Fixer-Key": key} if key else {})})
+            st = c.getresponse().status
+            c.close()
+            check(st == want, f"POST /fixer-card {what}: {want} ({st})")
         st, _ = raw(port, b"GET /ok HTTP/1.1\r\nConnection: close\r\n\r\n")
         check(st in (400, 403), f"no Host at all (HTTP/1.1): refused ({st})")
         st, _ = raw(port, f"GET /ok HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example:{port}\r\n"

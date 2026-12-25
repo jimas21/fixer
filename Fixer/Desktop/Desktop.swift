@@ -458,7 +458,7 @@ final class Desktop: ObservableObject {
     /// One image from the PC: a new one from `prompt`, or an edit of `start`. `explicit` is the chat model's call on
     /// whether the request is nude or sexual (nil = it didn't say); `enhance` asks the computer to enrich the prompt.
     func image(prompt: String, start: CGImage?, slot: String? = nil, explicit: Bool? = nil, enhance: Bool = false,
-               change: PCChange? = nil, vary: Double? = nil, others: [CGImage] = [],
+               change: PCChange? = nil, vary: Double? = nil, others: [CGImage] = [], mask: CGImage? = nil,
                queued: @escaping @Sendable (String) -> Void = { _ in },
                status: @escaping @Sendable (String) -> Void,
                progress: @escaping @Sendable (Double) -> Void,
@@ -485,6 +485,12 @@ final class Desktop: ObservableObject {
             // 12-17: the same two saved switches as Make's tiles (the chat's + menu shows them too).
             if UserDefaults.standard.bool(forKey: "make.check") { payload["check"] = true }
             if UserDefaults.standard.bool(forKey: "make.faces") { payload["faces"] = true }
+        } else if let mask {
+            // 12-24: a painted spot: the whole photo, the paint and the picture's description. Never merged or rewritten
+            // on the way: the computer works out the spot's own instruction.
+            guard let painted = Self.png(mask) else { throw PCError.bad }
+            payload["mask"] = painted
+            payload["base_prompt"] = change?.words ?? ""
         } else if let vary {
             payload["vary"] = vary                      // "More like this"
             payload["base_prompt"] = change?.words ?? ""
@@ -521,6 +527,21 @@ final class Desktop: ObservableObject {
             }
         }
         throw PCError.server("no image came back")
+    }
+
+    /// Whether the computer can redraw just a painted spot from the whole photo and its mask (12-24). An older one
+    /// says nothing about it, and gets the window around the spot as before.
+    func paintsMasks() async throws -> Bool {
+        guard let link else { throw PCError.notPaired }
+        do {
+            for try await f in call("config", [:], link: link) where f["t"] as? String == "info" {
+                return f["paint_mask"] as? Bool == true
+            }
+        } catch let e as PCError where e.isUnreachable {
+            throw e                                 // the iPhone takes over
+        } catch {}
+        try Task.checkCancellation()
+        return false
     }
 
     /// A short video from the computer: from `prompt`, or animating `start` when given. Returns MP4 data.

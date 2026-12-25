@@ -123,6 +123,12 @@ enum ImageKit {
         return CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
     }
 
+    /// The mask at another pixel size (the same picture, loaded smaller or larger).
+    static func fitted(_ mask: CGImage, width: Int, height: Int) -> CGImage {
+        guard mask.width != width || mask.height != height else { return mask }
+        return grayImage(bytes: grayBytes(mask, width: width, height: height), width: width, height: height) ?? mask
+    }
+
     /// Grows (dilates) and softens a mask so edits blend instead of leaving a hard seam.
     static func softened(_ mask: CGImage, grow: CGFloat, feather: CGFloat) -> CGImage {
         var ci = CIImage(cgImage: mask)

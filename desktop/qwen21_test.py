@@ -1194,6 +1194,9 @@ def case_paint_spot():
               "chat with a mask: the painted change Make runs")
         off = fd._safe_payload(op, out)["values"]
         check(off["editor"] == "qwen" and "brain_explicit" not in off and off["explicit"] == "Off", "18+ off still strips it all")
+        said = []
+        fd.job_config({}, said.append, None)
+        check(said[0]["paint_mask"] is True and "config" in said[0], "the phone is told a mask may be sent")
         old = {"prompt": "make it black", "image": b64}
         check(fd._chat_change("image", old) == ("image", old), "today's crop with no mask goes on as it came")
     finally:

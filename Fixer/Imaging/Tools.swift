@@ -175,6 +175,7 @@ actor Generator {
         var change: PCChange? = nil                          // 12-17: a change to the whole picture, by description
         var vary: Double? = nil                              // 12-17: "More like this": how much may move (0.35 / 0.6)
         var others: [CGImage] = []                           // 12-23: photos 2 and 3, to take something from
+        var mask: CGImage? = nil                             // 12-24: the painted spot, sent with the whole photo
     }
 
     /// One 512×512 image. `start` makes it an edit of that picture.
@@ -183,7 +184,8 @@ actor Generator {
             return try await Desktop.shared.image(prompt: s.prompt, start: start, slot: s.slot, explicit: s.explicit,
                                                   enhance: s.enhance, change: start == nil ? nil : s.change,
                                                   vary: start == nil ? nil : s.vary,
-                                                  others: start == nil ? [] : s.others, queued: s.queued, status: s.status, progress: progress,
+                                                  others: start == nil ? [] : s.others, mask: start == nil ? nil : s.mask,
+                                                  queued: s.queued, status: s.status, progress: progress,
                                                   preview: s.preview, produced: s.produced)
         }
         if pipeline == nil {
@@ -223,12 +225,32 @@ actor Generator {
                 progress: @escaping @Sendable (Double) -> Void) async throws -> CGImage {
         let size = CGSize(width: photo.width, height: photo.height)
         if let mask {
-            guard let box = ImageKit.maskBounds(mask) else { throw ToolError.noMask }
+            let painted = ImageKit.fitted(mask, width: photo.width, height: photo.height)
+            guard let box = ImageKit.maskBounds(painted) else { throw ToolError.noMask }
             let window = workWindow(around: box, in: size, minSide: s.remote ? 768 : 384)
+            // 12-24: the computer gets the whole photo and the paint, so it sees what the spot belongs to. An older
+            // one (and this iPhone) gets the window around the spot instead.
+            if s.remote, try await Desktop.shared.paintsMasks() {
+                var spot = s
+                spot.mask = painted
+                spot.enhance = false
+                spot.vary = nil
+                spot.others = []
+                spot.preview = { _ in }         // its half-drawn pictures are of a close-up, not of the photo
+                let out = try await render(spot, start: photo, progress: progress)
+                guard let back = ImageKit.resized(out, to: size) else { throw ToolError.model("Couldn't finish the edit. Try again.") }
+                // Wider than the computer's own soft edge: outside it, my pixels stay exactly as they were.
+                let wide = ImageKit.softened(painted, grow: max(56, min(size.width, size.height) * 0.03), feather: 4)
+                guard let result = ImageKit.blend(base: photo, patch: back, mask: wide) else { throw ToolError.model("Couldn't finish the edit. Try again.") }
+                if let seen = ImageKit.cropped(back, to: window), Detector.blocks(seen, filter) { throw ToolError.blocked }
+                return result
+            }
             guard let crop = ImageKit.cropped(photo, to: window) else { throw ToolError.noMask }
-            let out = try await render(s, start: crop, progress: progress)
+            var near = s
+            near.change = nil                   // a crop goes as words alone: the description is of the whole picture
+            let out = try await render(near, start: crop, progress: progress)
             guard let back = ImageKit.resized(out, to: window.size) else { throw ToolError.model("Couldn't finish the edit. Try again.") }
-            let soft = ImageKit.softened(mask, grow: 4, feather: max(4, CGFloat(photo.width) / 250))
+            let soft = ImageKit.softened(painted, grow: 4, feather: max(4, CGFloat(photo.width) / 250))
             guard let result = paste(back, into: photo, at: window, mask: soft) else { throw ToolError.model("Couldn't finish the edit. Try again.") }
             if Detector.blocks(back, filter) { throw ToolError.blocked }
             return result

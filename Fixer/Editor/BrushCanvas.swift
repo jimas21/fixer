@@ -29,6 +29,12 @@ enum BrushMask {
                     c.fillEllipse(in: CGRect(x: p.x - s.width / 2, y: p.y - s.width / 2, width: s.width, height: s.width))
                     continue
                 }
+                if closes(s) {
+                    c.beginPath()
+                    c.addLines(between: s.points)
+                    c.closePath()
+                    c.fillPath()
+                }
                 c.beginPath()
                 c.addLines(between: s.points)
                 c.strokePath()
@@ -37,6 +43,15 @@ enum BrushMask {
         guard let cg = img.cgImage else { return nil }
         let w = cg.width, h = cg.height
         return ImageKit.grayImage(bytes: ImageKit.grayBytes(cg, width: w, height: h), width: w, height: h)
+    }
+
+    /// A stroke that comes back to where it began is a ring round something: what is inside counts as painted too.
+    static func closes(_ s: Stroke) -> Bool {
+        guard !s.erase, s.points.count > 8, let a = s.points.first, let b = s.points.last,
+              hypot(a.x - b.x, a.y - b.y) <= s.width else { return false }
+        let xs = s.points.map(\.x), ys = s.points.map(\.y)
+        let wide = (xs.max() ?? 0) - (xs.min() ?? 0), tall = (ys.max() ?? 0) - (ys.min() ?? 0)
+        return min(wide, tall) > s.width * 2
     }
 }
 
@@ -69,6 +84,14 @@ struct BrushCanvas: View {
                         .allowsHitTesting(false)
                 }
                 if let live {
+                    if BrushMask.closes(live) {             // the ring has closed: show that its inside is taken
+                        Path { p in
+                            p.addLines(live.points.map { CGPoint(x: $0.x / scale + fit.minX, y: $0.y / scale + fit.minY) })
+                            p.closeSubpath()
+                        }
+                        .fill(Color.red.opacity(0.35))
+                        .allowsHitTesting(false)
+                    }
                     Path { p in
                         let pts = live.points.map { CGPoint(x: $0.x / scale + fit.minX, y: $0.y / scale + fit.minY) }
                         p.addLines(pts)

@@ -8,6 +8,7 @@ struct JobContext {
     let id: UUID
     let conversation: UUID
     let slot: String
+    let mask: CGImage?              // 12-24: the paint as it was when the job began (the chat's own is cleared then)
 }
 
 /// Carries out a Plan on the current photo, one action at a time, posting results into the chat.
@@ -140,7 +141,7 @@ enum Agent {
         // 11-17: the photo and the painted area as they were when this started; the owner may add another photo
         // or paint again while the computer works.
         var photoNow = chat.cgImage
-        let paintedNow = chat.mask
+        let paintedNow = job == nil ? chat.mask : job?.mask
         // 12-23: the photos added beside the working one (photo 2 is the first of them), and which edit this is
         let beside = chat.otherPhotos
         var edits = 0
@@ -165,7 +166,9 @@ enum Agent {
             switch action {
             case .remove(let targets):
                 guard let photo = photoNow else { throw noPhoto() }
-                guard let m = await mask(for: targets, in: photo) ?? paintedNow else { throw ToolError.noMask }
+                var spot = paintedNow                       // my paint wins over a guessed box
+                if spot == nil { spot = await mask(for: targets, in: photo) }
+                guard let m = spot else { throw ToolError.noMask }
                 var out: CGImage?
                 let got = Produced()
                 if pc {
@@ -176,8 +179,10 @@ enum Agent {
                     let what = names(targets) ?? "the object in the marked area"
                     let prompt = "Remove \(what) completely. Fill the space with the surrounding background so it looks natural, as if \(what) was never there. Keep everything else exactly the same."
                     let grown = ImageKit.softened(m, grow: max(6, CGFloat(photo.width) / 120), feather: 0)
+                    var removing = settings(prompt, true, false, false)
+                    removing.change = infoNow               // 12-24: the picture's description goes with the spot
                     do {
-                        out = try await Generator.shared.redraw(photo, mask: grown, track(settings(prompt, true, false, false), got),
+                        out = try await Generator.shared.redraw(photo, mask: grown, track(removing, got),
                                                                 filter: rules.editFilter, progress: r.progress)
                     } catch let e as PCError where e.isUnreachable {
                         r.status("Your computer isn't reachable. Using this iPhone…")
@@ -260,19 +265,21 @@ enum Agent {
                 let others = named.compactMap { ImageKit.cgImage(beside[$0 - 2]) }
                 let words = named.isEmpty ? prompt : renumbered(prompt, Array(named))
                 // Combining photos works on the whole picture: a spot edit would only send the spot.
-                let boxed = others.isEmpty ? await mask(for: targets, in: photo) : nil
-                let m = others.isEmpty ? boxed ?? paintedNow : nil
+                // My paint wins over a box the model guessed.
+                let boxed = others.isEmpty && paintedNow == nil ? await mask(for: targets, in: photo) : nil
+                let m = others.isEmpty ? paintedNow ?? boxed : nil
                 let text = words.isEmpty ? "high quality photo" : words
                 let got = Produced()
                 // 12-17: a change to the whole picture goes with its description, so the computer can merge the change
                 // into it, keep the person, and turn the camera when that is what was asked. "More like this" is the same
-                // road with no change. A painted or boxed area stays an ordinary spot edit.
+                // road with no change. A painted or boxed area stays a spot edit; its description only tells the computer
+                // what the spot is part of.
                 let more = m == nil ? Plan.moreStrength(text) : nil
                 let whole = m == nil
                 let base = infoNow
                 let out = try await generate(chat, job: job, r: r, pc: pc, label: more == nil ? "Editing…" : "Making more like it…") { remote in
                     var s = settings(text, remote, true, whole ? false : flag("make.enhanceEdits", false))
-                    if remote, whole {
+                    if remote {
                         s.change = base
                         s.vary = more
                         s.others = others

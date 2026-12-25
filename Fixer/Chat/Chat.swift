@@ -460,7 +460,8 @@ final class Chat: ObservableObject {
         otherPhotos = []
         undoStack = []
         clearMask()
-        photo = c.messages.last(where: { $0.image != nil && $0.scan != true }).flatMap { m in m.image.flatMap { History.image($0, in: c.id) } }
+        photo = c.messages.last(where: { $0.image != nil && $0.scan != true })
+            .flatMap { m in m.image.flatMap { History.image($0, in: c.id) } }.map { ImageKit.upright($0) }
         photoUnseen = photo != nil
         photoLibraryID = c.messages.last(where: { $0.image != nil })?.libraryID
         Brain.shared.resetChat()
@@ -719,7 +720,7 @@ final class Chat: ObservableObject {
     func usePhoto(_ m: Message) {
         guard let name = m.image, let ui = History.image(name, in: conversation.id) else { return }
         if let photo { undoStack.append(photo) }
-        photo = ui
+        photo = ImageKit.upright(ui)               // a found file may be stored on its side: paint is made upright
         otherPhotos = []
         photoLibraryID = m.libraryID
         clearMask()
@@ -732,10 +733,21 @@ final class Chat: ObservableObject {
         guard canSend else { return }
         if let m = conversation.messages.first(where: { $0.id == messageID }), m.image != nil {
             let latest = conversation.messages.last(where: { $0.image != nil })?.id
-            if latest != messageID || photo == nil { usePhoto(m) }
+            var other = latest != messageID || photo == nil
+            // 12-24: paint is only good on the picture it was painted on. The photo being worked on can be another one,
+            // or the same one smaller (a found picture), so it is loaded afresh then.
+            if let mask, !other {
+                let now = cgImage
+                other = photoLibraryID != m.libraryID || now?.width != mask.width || now?.height != mask.height
+            }
+            if other { usePhoto(m) }
         }
         strokes = []
-        pickedMask = mask
+        if let mask, let now = cgImage {
+            pickedMask = ImageKit.fitted(mask, width: now.width, height: now.height)
+        } else {
+            pickedMask = mask
+        }
         run(Plan(say: "", actions: [action]))
     }
 
@@ -767,7 +779,8 @@ final class Chat: ObservableObject {
         }
         let job = made
         jobs.append(job)
-        let ctx = JobContext(id: job.id, conversation: conv, slot: slot)
+        let ctx = JobContext(id: job.id, conversation: conv, slot: slot, mask: mask)
+        clearMask()             // 12-24: the paint goes with this job; left on, it would catch my next change too
         let sent = sendCount
         jobsStarted[conv, default: 0] += 1
         let number = jobsStarted[conv] ?? 0
@@ -1808,7 +1821,10 @@ final class Chat: ObservableObject {
         task = Task {
             do { try await Agent.run(plan, chat: self) }
             catch is CancellationError {}
-            catch { fail(error, retry: nil) }
+            catch {
+                clearMask()                     // 12-24: spent paint must not catch the next change
+                fail(error, retry: nil)
+            }
             busy = nil
             progress = nil
             save()

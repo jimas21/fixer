@@ -8489,7 +8489,8 @@ def _phone_config_for_send() -> dict:
 
 def job_config(p: dict, emit, cancel):
     """The phone's tunable texts and lists (it keeps the last copy for when the computer is off)."""
-    emit({"t": "info", "config": _phone_config_for_send()})
+    # "paint_mask": a painted spot may come as the whole photo and its mask; the phone sends an older computer a crop.
+    emit({"t": "info", "config": _phone_config_for_send(), "paint_mask": COMFY.available()})
 
 
 def _prompt_style(r: dict) -> str:

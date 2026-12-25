@@ -363,7 +363,7 @@ revoked.append({"repo": "someone/kit", "reason": "Bad."})
 STORE._lists.pop("revoked", None)
 (STORE.cache / "revoked.json").unlink(missing_ok=True)
 STORE.check(None, 0)
-check(STORE.withdrawn() == {"tidy"} and home.is_dir(), "withdrawn: switched off, not deleted")
+check(STORE.withdrawn() == {"tidy"} and home.is_dir(), f"withdrawn: switched off, not deleted: {STORE.withdrawn()} checking={STORE._checking}")
 check("tidy" not in {s["name"] for s in fd._skills(None).list}, "and the model is not told of it")
 
 
@@ -398,7 +398,8 @@ check(local["installed"] and local["verdict"] == "caution" and "poet" in local["
 check(op("skills_update", action="check", name="trusted-warn")["states"]["trusted-warn"] == "ok", "check")
 check("up to date" in op("skills_update", action="preview", name="trusted-warn"), "nothing to show")
 check(isinstance(op("skills_update", action="apply", name="official-ok", digest="x"), str), "his own has no updates")
-check(op("skills_options")["options"] == {"suggest": True, "auto_update": False, "warnings": False}, "options")
+got = op("skills_options")["options"]
+check(got == {"suggest": True, "auto_update": False, "warnings": False}, f"options: {got}")
 check(op("skills_options", action="set", values={"suggest": False})["options"]["suggest"] is False, "set")
 check("find_skills" not in {x["function"]["name"] for x in fd._skills(None).tools()}, "off: no tools")
 op("skills_options", action="set", values={"suggest": True})

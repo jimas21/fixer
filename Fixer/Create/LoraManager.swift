@@ -5,12 +5,12 @@ import SwiftUI
 /// button and one confirmation; the computer removes them in a single request. 18+ add-ons stay hidden while 18+ is
 /// off, like everywhere else.
 struct LoraManager: View {
-    /// True when shown as a sheet (it then has its own Done button).
+    /// True when shown as a sheet (it then has a close circle).
     var asSheet = false
     /// Called with the library left after a removal, so the screen that opened this can drop removed picks.
     var onChanged: (([LoraEntry]) -> Void)? = nil
 
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.fxInSheet) private var inSheet
     @ObservedObject private var rules = Rules.shared
     @State private var all: [LoraEntry] = []
     @State private var picked: Set<String> = []
@@ -36,66 +36,23 @@ struct LoraManager: View {
             if !rows.isEmpty { out.append(AddonGroup(id: f, title: LoraEntry.familyName(f), rows: rows)) }
         }
         let other = shown.filter { !known.contains($0.family) }
-        if !other.isEmpty { out.append(AddonGroup(id: "other", title: "Fits no model on your computer", rows: other)) }
+        if !other.isEmpty { out.append(AddonGroup(id: "other", title: "No Matching Model", rows: other)) }
         return out
     }
 
     private var pickedSize: Double { shown.filter { picked.contains($0.file) }.reduce(0) { $0 + $1.size } }
-    private var totalSize: Double { shown.reduce(0) { $0 + $1.size } }
 
     var body: some View {
-        List {
-            if loading {
-                ProgressView("Asking your computer…")
-            } else if shown.isEmpty {
-                Text("No add-ons on your computer.").foregroundStyle(.secondary)
-            } else {
-                Text("\(shown.count) add-ons · \(LoraEntry.sizeText(totalSize)). Tap to select, then remove them all at once.")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-            ForEach(groups) { g in
-                Section {
-                    ForEach(g.rows) { e in row(e) }
-                } header: {
-                    header(g)
-                }
-            }
-            if let note {
-                Text(note).font(.footnote).foregroundStyle(.secondary)
-            }
-            if !rules.explicitNow, all.contains(where: \.explicit) {
-                Text("18+ add-ons are hidden while 18+ is off.").font(.footnote).foregroundStyle(.secondary)
-            }
+        FxPage("Add-ons", leading: asSheet || inSheet ? .close : .back) {
+            content
         }
-        .navigationTitle("Manage add-ons")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if asSheet {
-                ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
-            }
-        }
-        .safeAreaInset(edge: .bottom) {
-            if !picked.isEmpty {
-                Button(role: .destructive) { asking = true } label: {
-                    Text(working ? "Removing…" : "Remove \(picked.count) · \(LoraEntry.sizeText(pickedSize))")
-                        .font(.body.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .disabled(working)
-                .padding(.horizontal)
-                .padding(.vertical, 8)
-                .background(.bar)
-            }
-        }
-        .confirmationDialog(picked.count == 1 ? "Remove 1 add-on from your computer?"
-                                              : "Remove \(picked.count) add-ons from your computer?",
+        .overlay(alignment: .bottom) { removeButton }
+        .confirmationDialog(picked.count == 1 ? "Remove 1 Add-on?" : "Remove \(picked.count) Add-ons?",
                             isPresented: $asking, titleVisibility: .visible) {
-            Button("Remove from computer", role: .destructive) { remove() }
+            Button("Remove", role: .destructive) { remove() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Frees \(LoraEntry.sizeText(pickedSize)) on the computer. Adding one again later downloads it again.")
+            Text("Adding one again downloads it again.")
         }
         .task { await load() }
         .onChange(of: rules.explicitNow) { _, _ in
@@ -103,18 +60,42 @@ struct LoraManager: View {
         }
     }
 
-    private func header(_ g: AddonGroup) -> some View {
+    @ViewBuilder private var content: some View {
+        if loading {
+            FxLoading().frame(maxWidth: .infinity)
+        } else if shown.isEmpty, note == nil {
+            FxEmpty("No Add-ons", icon: "shippingbox")
+        }
+        if let note {
+            Text(note).font(FxFont.sub).foregroundStyle(Fx.text2)
+        }
+        ForEach(groups) { g in section(g) }
+        if !picked.isEmpty {
+            Color.clear.frame(height: Size.primary + 16)      // the last rows can scroll clear of the button
+        }
+    }
+
+    private func section(_ g: AddonGroup) -> some View {
         let ids = Set(g.rows.map(\.file))
         let allPicked = ids.isSubset(of: picked)
-        return HStack {
-            Text("\(g.title) · \(g.rows.count)")
-            Spacer()
-            Button(allPicked ? "Clear" : "Select all") {
+        let size = g.rows.reduce(0) { $0 + $1.size }
+        return FxGroup("\(g.title) · \(g.rows.count) · \(LoraEntry.sizeText(size))") {
+            FxButtonRow(allPicked ? "Clear" : "Select All", tint: Fx.accentText) {
                 if allPicked { picked.subtract(ids) } else { picked.formUnion(ids) }
             }
-            .font(.caption.weight(.semibold))
-            .textCase(nil)
             .disabled(working)
+            ForEach(g.rows) { e in row(e) }
+        }
+    }
+
+    @ViewBuilder private var removeButton: some View {
+        if !picked.isEmpty {
+            FxButton("Remove \(picked.count) · \(LoraEntry.sizeText(pickedSize))", wide: true, working: working) {
+                asking = true
+            }
+            .disabled(working)
+            .padding(.horizontal, Space.page)
+            .padding(.bottom, inSheet ? 8 : FloatingTabBar.clearance + 8)
         }
     }
 
@@ -123,26 +104,14 @@ struct LoraManager: View {
         return Button {
             if on { picked.remove(e.file) } else { picked.insert(e.file) }
         } label: {
-            HStack(spacing: 12) {
-                Image(systemName: on ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundStyle(on ? Color.red : Color.secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Text(e.name).lineLimit(1)
-                        if e.explicit {
-                            Image(systemName: "flame.fill").font(.caption2).foregroundStyle(Fx.explicitText)
-                        }
-                    }
-                    Text(LoraEntry.sizeText(e.size)).font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
+            FxRow(e.name, value: LoraEntry.sizeText(e.size)) {
+                if e.explicit { Text("18+").font(FxFont.tinyBold).foregroundStyle(Fx.adult) }
+                FxIcon("checkmark").foregroundStyle(Fx.accent).opacity(on ? 1 : 0)
             }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(FxPressStyle())
         .disabled(working)
+        .accessibilityElement(children: .combine)
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 
@@ -165,7 +134,7 @@ struct LoraManager: View {
                 let r = try await Desktop.shared.loraRemove(files: files)
                 all = r.loras
                 picked = []
-                note = String(format: "Removed %d, freed %.1f GB.", files.count, r.freedGB)
+                note = String(format: "Removed %d · %.1f GB", files.count, r.freedGB)
                 onChanged?(r.loras)
             } catch {
                 note = error.localizedDescription

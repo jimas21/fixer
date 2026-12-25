@@ -3,78 +3,40 @@ import SwiftUI
 // MARK: - Macro list
 
 /// Settings → Macros: saved presets (prompt add-on, negative, add-on stack, settings, optional model).
-/// Swipe a row to delete it (after a confirm). Saved on the computer.
+/// Swipe a row to delete it (after a confirm); hold it for the rest. Saved on the computer.
 struct MacroList: View {
+    private let adultOnly: Bool
     @ObservedObject private var desktop = Desktop.shared
+    @ObservedObject private var rules = Rules.shared
     @EnvironmentObject private var router: AppRouter
+    @Environment(\.fxInSheet) private var inSheet
     @State private var macros: [Desktop.Macro] = []
     @State private var roles: [Desktop.Role] = []
     @State private var library: [LoraEntry] = []
     @State private var loading = true
     @State private var failed: String?
     @State private var removing: Desktop.Macro?
+    @State private var editing: Desktop.Macro?
     @State private var notice: String?
 
+    init(adultOnly: Bool = false) { self.adultOnly = adultOnly }
+
+    /// 18+ macros are only listed while the mode is 18+.
+    private var shown: [Desktop.Macro] {
+        macros.filter { (rules.explicitNow || !$0.explicit) && (!adultOnly || $0.explicit) }
+    }
+
     var body: some View {
-        Form {
-            if loading {
-                Section { ProgressView() }
-            } else if let failed {
-                Section {
-                    Text(failed).foregroundStyle(.secondary)
-                    Button("Try again") { Task { await load() } }
-                }
-            } else {
-                Section {
-                    NavigationLink {
-                        MacroEditor(macro: Desktop.Macro(), library: library, roles: roles, onSaved: { macros = $0 })
-                    } label: {
-                        Label("New macro", systemImage: "plus")
-                    }
-                    NavigationLink {
-                        MacroRecommend(onAdded: { macros = $0 }, library: library, roles: roles)
-                    } label: {
-                        Label("Suggest macros", systemImage: "sparkles")
-                    }
-                    Text("To save what you have set up in Make, press and hold the Model tile there and choose Save as macro. Swipe a macro right to use it in Make.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                if !macros.isEmpty {
-                    Section("Saved macros") {
-                        ForEach(macros) { m in
-                            NavigationLink {
-                                MacroEditor(macro: m, library: library, roles: roles, onSaved: { macros = $0 })
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(m.name.isEmpty ? "Untitled" : m.name)
-                                    Text(m.summary).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                            }
-                            .swipeActions {
-                                Button(role: .destructive) { removing = m } label: {
-                                    Label("Delete", systemImage: "trash")
-                                }
-                                Button { Task { await togglePin(m) } } label: {
-                                    Label(m.pinned ? "Unpin" : "Pin", systemImage: m.pinned ? "pin.slash" : "pin")
-                                }
-                                .tint(.orange)
-                            }
-                            .swipeActions(edge: .leading) {
-                                Button { router.useMacro = m.forMake(roles: roles); router.tab = .make } label: {
-                                    Label("Use in Make", systemImage: "paintbrush.pointed")
-                                }
-                                .tint(.accentColor)
-                            }
-                        }
-                    }
-                }
-                if let notice { Section { Text(notice).font(.footnote).foregroundStyle(.secondary) } }
+        FxPage("Macros", leading: inSheet ? .close : .back) {
+            content
+        }
+        .task { await load() }
+        .navigationDestination(isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
+            if let m = editing {
+                MacroEditor(macro: m, library: library, roles: roles, onSaved: { macros = $0 })
             }
         }
-        .navigationTitle("Macros")
-        .navigationBarTitleDisplayMode(.inline)
-        .task { await load() }
-        .alert("Delete \(removing?.name ?? "this macro")?", isPresented: Binding(
+        .alert("Delete \(removing?.name ?? "Macro")?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             Button("Delete", role: .destructive) {
                 if let m = removing { Task { await remove(m) } }
@@ -82,18 +44,75 @@ struct MacroList: View {
             }
             Button("Cancel", role: .cancel) { removing = nil }
         } message: {
-            Text("Removes it from your saved macros. This can't be undone.")
+            Text("This can’t be undone.")
         }
     }
 
+    @ViewBuilder private var content: some View {
+        if loading {
+            FxLoading().frame(maxWidth: .infinity)
+        } else if let failed {
+            FxErrorRow(failed) {
+                FxButton("Try Again", kind: .small) { Task { await load() } }
+            }
+        } else {
+            startRows
+            if !shown.isEmpty {
+                FxGroup("Saved") {
+                    ForEach(shown) { m in row(m) }
+                }
+            }
+            if let notice { FxErrorRow(notice) }
+        }
+    }
+
+    private var startRows: some View {
+        FxGroup {
+            FxLinkRow("Add Macro", icon: "plus") {
+                MacroEditor(macro: Desktop.Macro(), library: library, roles: roles, onSaved: { macros = $0 })
+            }
+            FxLinkRow("Suggestions", icon: "sparkles") {
+                MacroRecommend(onAdded: { macros = $0 }, library: library, roles: roles)
+            }
+        }
+    }
+
+    private func row(_ m: Desktop.Macro) -> some View {
+        let name = m.name.isEmpty ? "Untitled" : m.name
+        return Button { editing = m } label: {
+            FxRow(name, chevron: true) {
+                if m.pinned {
+                    FxIcon("pin", .s).foregroundStyle(Fx.text2)
+                        .accessibilityHidden(false).accessibilityLabel("Pinned")
+                }
+                if m.explicit { Text("18+").font(FxFont.tinyBold).foregroundStyle(Fx.adult) }
+            }
+        }
+        .buttonStyle(FxPressStyle())
+        .contextMenu {
+            Button("Use in Make", systemImage: "wand.and.stars") { use(m) }
+            Button(m.pinned ? "Unpin" : "Pin", systemImage: m.pinned ? "pin.slash" : "pin") {
+                Task { await togglePin(m) }
+            }
+            Button("Edit", systemImage: "pencil") { editing = m }
+            Button("Delete", systemImage: "trash", role: .destructive) { removing = m }
+        }
+        .swipeToDelete(name) { removing = m }
+    }
+
+    private func use(_ m: Desktop.Macro) {
+        router.useMacro = m.forMake(roles: roles)
+        router.tab = .make
+    }
+
     private func load() async {
-        guard desktop.isPaired else { failed = "Your computer isn't connected."; loading = false; return }
-        loading = true; failed = nil
+        guard desktop.isPaired else { failed = "Computer not connected."; loading = false; return }
+        loading = macros.isEmpty; failed = nil
         do {
             let r = try await desktop.macrosGet()
             macros = r.macros; roles = r.roles; library = r.library
         } catch {
-            failed = "Couldn't reach your computer."
+            failed = "Can’t reach the computer."
         }
         loading = false
     }
@@ -103,7 +122,7 @@ struct MacroList: View {
             macros = try await desktop.deleteMacro(id: m.id)
             notice = nil
         } catch {
-            notice = "Couldn't delete. Try again."
+            notice = "Couldn’t Delete"
         }
     }
 
@@ -112,7 +131,7 @@ struct MacroList: View {
         var macro = m
         macro.pinned.toggle()
         do { macros = try await desktop.saveMacro(macro); notice = nil }
-        catch { notice = "Couldn't update. Try again." }
+        catch { notice = "Couldn’t Update" }
     }
 }
 
@@ -132,63 +151,74 @@ struct MacroEditor: View {
     @State private var suggestions: [Desktop.MacroSuggestion] = []
     @State private var showReview = false
 
+    private var unsavable: Bool { saving || macro.name.trimmingCharacters(in: .whitespaces).isEmpty }
+
     var body: some View {
-        Form {
-            Section("Name") {
-                TextField("Macro name", text: $macro.name)
-            }
-            Section("Added to the prompt") {
-                TextField("Prompt add-on", text: $macro.promptAdd, axis: .vertical).lineLimit(2...8)
-            }
-            Section("Added to the negative prompt") {
-                TextField("Negative add-on", text: $macro.negativeAdd, axis: .vertical).lineLimit(1...6)
-            }
-            Section("Add-ons (LoRAs)") {
-                ForEach($macro.loras) { $slot in loraRow($slot) }
-                    .onDelete { macro.loras.remove(atOffsets: $0) }
-                Menu {
-                    ForEach(choices) { l in
-                        Button("\(l.name) · \(LoraEntry.familyName(l.family))") {
-                            macro.loras.append(Desktop.MacroLora(file: l.file, strength: l.strength))
-                        }
-                    }
-                } label: {
-                    Label("Add an add-on", systemImage: "plus")
-                }
-                .disabled(choices.isEmpty)
-            }
-            Section("Settings") {
-                OptionalSlider(title: "CFG", value: $macro.cfg, range: 1...15, step: 0.5, start: 5)
-                OptionalSlider(title: "Steps", value: $macro.steps, range: 5...80, step: 1, start: 30)
-                Picker("Model", selection: Binding(get: { macro.model ?? "" }, set: { macro.model = $0.isEmpty ? nil : $0 })) {
-                    Text("Current model").tag("")
-                    ForEach(modelChoices, id: \.id) { Text($0.label).tag($0.id) }
-                }
-                Toggle("18+", isOn: $macro.explicit)
-            }
-            Section {
-                Button {
-                    router.useMacro = macro.forMake(roles: roles)
-                    router.tab = .make
-                } label: { Label("Use in Make", systemImage: "paintbrush.pointed") }
-                Button(saving ? "Saving…" : "Save") { Task { await save() } }
-                    .disabled(saving || macro.name.trimmingCharacters(in: .whitespaces).isEmpty)
-                Button {
-                    Task { await analyze() }
-                } label: {
-                    if analyzing { HStack { ProgressView(); Text("Reviewing…") } }
-                    else { Label("Review with AI", systemImage: "sparkles") }
-                }
-                .disabled(analyzing)
-                if let notice { Text(notice).font(.footnote).foregroundStyle(.secondary) }
-            }
+        FxPage(macro.name.isEmpty ? "New Macro" : macro.name, trailing: {
+            FxCircleButton("checkmark", label: "Save") { Task { await save() } }
+                .disabled(unsavable)
+        }) {
+            textGroups
+            addons
+            settings
+            endRows
+            if let notice { FxErrorRow(notice) }
         }
-        .navigationTitle(macro.name.isEmpty ? "New macro" : macro.name)
-        .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showReview) {
             MacroReview(suggestions: suggestions) { picked in
                 for s in picked { if let a = s.apply { macro.merge(a) } }
                 showReview = false
+            }
+        }
+    }
+
+    @ViewBuilder private var textGroups: some View {
+        FxGroup("Name") {
+            FxFieldRow("Name", text: $macro.name)
+        }
+        FxGroup("Prompt") {
+            FxFieldRow("Prompt", text: $macro.promptAdd, lines: 2...8)
+        }
+        FxGroup("Negative Prompt") {
+            FxFieldRow("Negative Prompt", text: $macro.negativeAdd, lines: 1...6)
+        }
+    }
+
+    private var addons: some View {
+        FxGroup("Add-ons") {
+            ForEach($macro.loras) { $slot in loraRow($slot) }
+            Menu {
+                ForEach(choices) { l in
+                    Button("\(l.name) · \(LoraEntry.familyName(l.family))") {
+                        macro.loras.append(Desktop.MacroLora(file: l.file, strength: l.strength))
+                    }
+                }
+            } label: {
+                FxRow("Add", icon: "plus")
+            }
+            .disabled(choices.isEmpty)
+        }
+    }
+
+    private var settings: some View {
+        FxGroup("Settings") {
+            OptionalSlider(title: "Guidance", value: $macro.cfg, range: 1...15, step: 0.5, start: 5)
+            OptionalSlider(title: "Steps", value: $macro.steps, range: 5...80, step: 1, start: 30)
+            FxChoiceRow("Model",
+                        options: [FxOption("", "Current")] + modelChoices.map { FxOption($0.id, $0.label) },
+                        selection: Binding(get: { macro.model ?? "" }, set: { macro.model = $0.isEmpty ? nil : $0 }))
+            FxToggleRow("18+", isOn: $macro.explicit, adult: true)
+        }
+    }
+
+    private var endRows: some View {
+        FxGroup {
+            FxButtonRow("Use in Make", icon: "wand.and.stars") {
+                router.useMacro = macro.forMake(roles: roles)
+                router.tab = .make
+            }
+            FxButtonRow("Review", icon: "sparkles", working: analyzing) {
+                Task { await analyze() }
             }
         }
     }
@@ -204,17 +234,26 @@ struct MacroEditor: View {
         return list
     }
 
+    /// The add-on's own row (swipe or hold to remove), and under it the strength. The slider is not on the swiped row,
+    /// so dragging it never removes anything.
     @ViewBuilder private func loraRow(_ slot: Binding<Desktop.MacroLora>) -> some View {
-        VStack(alignment: .leading) {
-            if let role = slot.wrappedValue.role {
-                LabeledContent("Role", value: role)
-            } else {
-                let file = slot.wrappedValue.file ?? ""
-                let name = library.first { $0.file == file }?.name ?? LoraEntry.tidy(file)
-                LabeledContent(name, value: String(format: "%.2f", slot.wrappedValue.strength))
-                Slider(value: slot.strength, in: 0...2, step: 0.05)
+        let id = slot.wrappedValue.id
+        let role = slot.wrappedValue.role
+        let file = slot.wrappedValue.file ?? ""
+        let name = role ?? library.first { $0.file == file }?.name ?? LoraEntry.tidy(file)
+        FxRow(name, value: role == nil ? nil : "Role")
+            .contextMenu {
+                Button("Remove", systemImage: "trash", role: .destructive) { removeLora(id) }
             }
+            .swipeToDelete(name) { removeLora(id) }
+        if role == nil {
+            FxNumberRow("Strength", value: slot.strength, in: 0...2, step: 0.05,
+                        show: { String(format: "%.2f", $0) })
         }
+    }
+
+    private func removeLora(_ id: UUID) {
+        macro.loras.removeAll { $0.id == id }
     }
 
     private func save() async {
@@ -224,7 +263,7 @@ struct MacroEditor: View {
             onSaved(list)
             dismiss()
         } catch {
-            notice = "Couldn't save. Try again."
+            notice = "Couldn’t Save"
         }
         saving = false
     }
@@ -233,15 +272,15 @@ struct MacroEditor: View {
         analyzing = true; notice = nil
         do {
             suggestions = try await desktop.analyzeMacro(macro, safe: !Rules.shared.explicitNow)
-            if suggestions.isEmpty { notice = "No suggestions: it looks good." } else { showReview = true }
+            if suggestions.isEmpty { notice = "No Suggestions" } else { showReview = true }
         } catch {
-            notice = "Couldn't review it. Try again."
+            notice = "Couldn’t Review"
         }
         analyzing = false
     }
 }
 
-/// A slider that can be switched off (nil = leave the setting alone).
+/// A setting that can be switched off (nil = leave it alone).
 private struct OptionalSlider: View {
     let title: String
     @Binding var value: Double?
@@ -250,12 +289,10 @@ private struct OptionalSlider: View {
     let start: Double
 
     var body: some View {
-        VStack(alignment: .leading) {
-            Toggle(title, isOn: Binding(get: { value != nil }, set: { value = $0 ? start : nil }))
-            if let v = value {
-                LabeledContent("Value", value: String(format: step < 1 ? "%.1f" : "%.0f", v))
-                Slider(value: Binding(get: { v }, set: { value = $0 }), in: range, step: step)
-            }
+        FxToggleRow(title, isOn: Binding(get: { value != nil }, set: { value = $0 ? start : nil }))
+        if value != nil {
+            FxNumberRow("\(title) Value", value: Binding(get: { value ?? start }, set: { value = $0 }), in: range,
+                        step: step, show: { String(format: step < 1 ? "%.1f" : "%.0f", $0) })
         }
     }
 }
@@ -265,87 +302,78 @@ private struct OptionalSlider: View {
 private struct MacroReview: View {
     let suggestions: [Desktop.MacroSuggestion]
     var onApply: ([Desktop.MacroSuggestion]) -> Void
-    @Environment(\.dismiss) private var dismiss
     @State private var picked: Set<String> = []
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    ForEach(suggestions) { s in
-                        Button {
-                            guard s.apply != nil else { return }
-                            if picked.contains(s.id) { picked.remove(s.id) } else { picked.insert(s.id) }
-                        } label: {
-                            HStack(alignment: .top, spacing: 12) {
-                                if s.apply != nil {
-                                    Image(systemName: picked.contains(s.id) ? "checkmark.square.fill" : "square")
-                                } else {
-                                    Image(systemName: "info.circle").foregroundStyle(.secondary)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(s.title).foregroundStyle(.primary)
-                                    Text(s.detail).font(.footnote).foregroundStyle(.secondary)
-                                    if s.apply == nil {
-                                        Text("Advice only").font(.caption2).foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } footer: {
-                    Text("Tick the changes to apply, then tap Apply. Nothing is saved until you save the macro.")
-                }
+        FxSheet("Suggestions", done: "Close") {
+            FxSheetRows {
+                ForEach(suggestions) { s in row(s) }
             }
-            .navigationTitle("Suggestions")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) { Button("Close") { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Apply selected") { onApply(suggestions.filter { picked.contains($0.id) }) }
-                        .disabled(picked.isEmpty)
+            HStack(spacing: Space.tight) {
+                FxButton("Select All", kind: .text) {
+                    picked = Set(suggestions.filter { $0.apply != nil }.map { $0.id })
                 }
-                ToolbarItem(placement: .bottomBar) {
-                    HStack {
-                        Button("Select all") { picked = Set(suggestions.filter { $0.apply != nil }.map { $0.id }) }
-                        Spacer()
-                        Button("Select none") { picked = [] }
-                    }
-                }
+                FxButton("Select None", kind: .text) { picked = [] }
             }
+            FxButton("Apply", wide: true) { onApply(suggestions.filter { picked.contains($0.id) }) }
+                .disabled(picked.isEmpty)
+                .padding(.top, Space.tight)
         }
+    }
+
+    private func row(_ s: Desktop.MacroSuggestion) -> some View {
+        let on = picked.contains(s.id)
+        return Button {
+            guard s.apply != nil else { return }
+            if on { picked.remove(s.id) } else { picked.insert(s.id) }
+        } label: {
+            HStack(alignment: .top, spacing: Space.compact) {
+                FxIcon(s.apply == nil ? "info.circle" : (on ? "checkmark.square.fill" : "square"))
+                    .foregroundStyle(on ? Fx.accent : Fx.text2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(s.title).font(FxFont.body).foregroundStyle(Fx.text)
+                    Text(s.detail).font(FxFont.small).foregroundStyle(Fx.text3)
+                    if s.apply == nil { FxBadge("Advice Only") }
+                }
+                .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: Size.sheetRow, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(FxPressStyle())
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 
 // MARK: - Settings: delete all
 
-/// Settings section with "Delete all macros". Not part of any "clear everything" path: macros are durable.
-struct DeleteAllMacrosSection: View {
+/// The "Delete All Macros" row. Not part of any "clear everything" path: macros are durable.
+struct DeleteMacrosRow: View {
     @ObservedObject private var desktop = Desktop.shared
     @State private var asking = false
     @State private var notice: String?
 
     var body: some View {
-        Section {
-            Button("Delete all macros", role: .destructive) { asking = true }
-            if let notice { Text(notice).font(.footnote).foregroundStyle(.secondary) }
-        }
-        .confirmationDialog("Delete every saved macro? This can't be undone.", isPresented: $asking,
-                            titleVisibility: .visible) {
-            Button("Delete all macros", role: .destructive) {
-                Task {
-                    do { try await desktop.deleteAllMacros(); notice = "All macros deleted." }
-                    catch { notice = "Couldn't delete. Try again." }
+        FxButtonRow("Delete All Macros", icon: "trash", value: notice, tint: Fx.danger) { asking = true }
+            .confirmationDialog("Delete All Macros?", isPresented: $asking, titleVisibility: .visible) {
+                Button("Delete All Macros", role: .destructive) {
+                    Task {
+                        do { try await desktop.deleteAllMacros(); notice = "Deleted" }
+                        catch { notice = "Couldn’t Delete" }
+                    }
                 }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This can’t be undone.")
             }
-            Button("Cancel", role: .cancel) {}
-        }
     }
 }
 
 // MARK: - Recommended macros
 
-/// Settings → Macros → Suggest macros: the local AI proposes a few complete macros; each can be added as-is or opened
+/// Settings → Macros → Suggestions: the local AI proposes a few complete macros; each can be added as-is or opened
 /// in the editor first, refined one at a time, and it also lists add-ons worth acquiring that aren't installed.
 struct MacroRecommend: View {
     var onAdded: ([Desktop.Macro]) -> Void
@@ -362,111 +390,116 @@ struct MacroRecommend: View {
     @State private var browseWish: Desktop.Wish?
 
     var body: some View {
-        Form {
-            Section("What are you going for?") {
-                TextField("Optional, e.g. moody street portraits", text: $context, axis: .vertical).lineLimit(1...4)
-                Button {
+        FxPage("Suggestions") {
+            FxGroup {
+                FxFieldRow("Style (Optional)", text: $context, lines: 1...4)
+                FxButtonRow(results.isEmpty ? "Suggest" : "Suggest Again", icon: "sparkles", working: working) {
                     Task { await fetch() }
-                } label: {
-                    if working { HStack { ProgressView(); Text("Thinking…") } }
-                    else { Label(results.isEmpty ? "Suggest macros" : "Suggest again", systemImage: "sparkles") }
-                }
-                .disabled(working)
-                if let notice { Text(notice).font(.footnote).foregroundStyle(.secondary) }
-            }
-            ForEach(results) { r in
-                Section(r.name.isEmpty ? "Untitled" : r.name) {
-                    if !r.promptAdd.isEmpty { Text(r.promptAdd).font(.footnote).lineLimit(4) }
-                    // 11-22: show exactly what the macro will use — the add-ons (with strengths), model and settings
-                    // — not just a count, so you can see what you're adopting before you add it.
-                    ForEach(r.detailRows, id: \.key) { row in
-                        HStack(alignment: .top, spacing: 8) {
-                            if row.key.isEmpty {
-                                Text(row.value).font(.caption).foregroundStyle(.secondary)
-                            } else {
-                                Text(row.key).font(.caption).foregroundStyle(.secondary)
-                                Spacer(minLength: 8)
-                                Text(row.value).font(.caption).multilineTextAlignment(.trailing)
-                            }
-                        }
-                    }
-                    if added.contains(r.id) {
-                        Label("Added", systemImage: "checkmark").foregroundStyle(.secondary)
-                    } else {
-                        Button("Add as a new macro") { Task { await add(r) } }
-                        // 11-22: open it in the editor before saving — tweak words, add-ons, settings, then Save.
-                        NavigationLink {
-                            MacroEditor(macro: r, library: library, roles: roles, onSaved: { list in
-                                onAdded(list); added.insert(r.id)
-                            })
-                        } label: { Label("Edit, then save", systemImage: "slider.horizontal.3") }
-                        // 11-22: "more like this" — regenerate just this one into a fresh variation.
-                        Button {
-                            Task { await refine(r) }
-                        } label: {
-                            if refiningID == r.id { HStack { ProgressView(); Text("Refining…") } }
-                            else { Label("More like this", systemImage: "arrow.triangle.2.circlepath") }
-                        }
-                        .disabled(working || refiningID != nil)
-                    }
                 }
             }
+            if let notice { FxErrorRow(notice) }
+            ForEach(results) { r in resultGroup(r) }
             if results.count > 1, results.contains(where: { !added.contains($0.id) }) {
-                Section { Button("Add all") { Task { for r in results where !added.contains(r.id) { await add(r) } } } }
+                FxButton("Add All", wide: true) {
+                    Task { for r in results where !added.contains(r.id) { await add(r) } }
+                }
+                .padding(.top, Space.gap)
             }
             // 11-22: "the art of the possible" — add-ons worth acquiring, each VERIFIED to exist in the real catalog
             // (the computer searched for it), with the model it's for and whether you already have that model. Tapping
             // opens the browser to the real results so you can see and add them.
             if !wishlist.isEmpty {
-                Section {                                  // (a title string can't be combined with a footer closure)
+                FxGroup("Add-ons to Get") {
                     ForEach(wishlist) { w in wishRow(w) }
-                } header: {
-                    Text("Add-ons worth getting")
-                } footer: {
-                    Text("Each was found in the catalog (not invented). “Upgrade” means it needs a model you don't have yet. Tap to see and add.")
                 }
             }
         }
-        .navigationTitle("Suggest macros")
-        .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $browseWish) { w in
             LoraBrowser(family: w.family, modelName: w.modelLabel,
                         initialQuery: w.find)
         }
     }
 
+    private func resultGroup(_ r: Desktop.Macro) -> some View {
+        FxGroup(r.name.isEmpty ? "Untitled" : r.name) {
+            if !r.promptAdd.isEmpty {
+                Text(r.promptAdd).font(FxFont.small).foregroundStyle(Fx.text2).lineLimit(4)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            // 11-22: show exactly what the macro will use — the add-ons (with strengths), model and settings
+            // — not just a count, so you can see what you're adopting before you add it.
+            ForEach(r.detailRows, id: \.key) { row in detailRow(row.key, row.value) }
+            if added.contains(r.id) {
+                FxRow("Added", icon: "checkmark")
+            } else {
+                FxButtonRow("Add", icon: "plus") { Task { await add(r) } }
+                // 11-22: open it in the editor before saving — tweak words, add-ons, settings, then Save.
+                FxLinkRow("Edit", icon: "pencil") {
+                    MacroEditor(macro: r, library: library, roles: roles, onSaved: { list in
+                        onAdded(list); added.insert(r.id)
+                    })
+                }
+                // 11-22: "more like this" — regenerate just this one into a fresh variation.
+                FxButtonRow("More Like This", icon: "arrow.triangle.2.circlepath", working: refiningID == r.id) {
+                    Task { await refine(r) }
+                }
+                .disabled(working || (refiningID != nil && refiningID != r.id))
+            }
+        }
+    }
+
+    private func detailRow(_ key: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: Space.tight) {
+            if !key.isEmpty {
+                Text(key).font(FxFont.small).foregroundStyle(Fx.text3)
+                Spacer(minLength: 8)
+                Text(value).font(FxFont.small).foregroundStyle(Fx.text).multilineTextAlignment(.trailing)
+            } else {
+                Text(value).font(FxFont.small).foregroundStyle(Fx.adult)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.vertical, 8)
+        .accessibilityElement(children: .combine)
+    }
+
     /// One "worth getting" add-on: what it's for, whether you already have the model (or it's an upgrade), and the
     /// real candidates the computer found — so you understand the full pipeline before acquiring.
-    @ViewBuilder private func wishRow(_ w: Desktop.Wish) -> some View {
+    private func wishRow(_ w: Desktop.Wish) -> some View {
         Button { browseWish = w } label: {
             VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline) {
-                    Label(w.find, systemImage: "magnifyingglass")
-                    Spacer()
+                HStack(spacing: Space.tight) {
+                    Text(w.find).font(FxFont.body).foregroundStyle(Fx.text)
+                    Spacer(minLength: 0)
                     if w.haveModel {
-                        Label("you have the model", systemImage: "checkmark.circle.fill")
-                            .font(.caption2).foregroundStyle(.green).labelStyle(.titleAndIcon)
+                        FxBadge("Ready", icon: "checkmark", .good)
                     } else if !w.modelLabel.isEmpty {
-                        Label("upgrade", systemImage: "arrow.up.circle")
-                            .font(.caption2).foregroundStyle(.orange)
+                        FxBadge("Needs Model", icon: nil, .waiting)
                     }
                 }
                 if !w.modelLabel.isEmpty {
-                    Text(w.haveModel ? "For your \(w.modelLabel)" : "Needs \(w.modelLabel) (you don't have it yet)")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(w.modelLabel).font(FxFont.small).foregroundStyle(Fx.text3)
                 }
-                if !w.why.isEmpty { Text(w.why).font(.footnote).foregroundStyle(.secondary) }
+                if !w.why.isEmpty { Text(w.why).font(FxFont.small).foregroundStyle(Fx.text2) }
                 // the real add-ons found, so it's concrete, not a vague idea
-                ForEach(w.results.prefix(2)) { h in
-                    HStack(spacing: 6) {
-                        Image(systemName: "shippingbox").font(.caption2).foregroundStyle(.secondary)
-                        Text(h.name).font(.caption).lineLimit(1)
-                        Spacer(minLength: 6)
-                        if let d = h.downloads {
-                            Text("\(Self.compact(d))↓").font(.caption2).foregroundStyle(.secondary)
-                        }
-                    }
-                }
+                ForEach(w.results.prefix(2)) { h in hitRow(h) }
+            }
+            .multilineTextAlignment(.leading)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(FxPressStyle())
+    }
+
+    private func hitRow(_ h: Desktop.CatalogHit) -> some View {
+        HStack(spacing: 6) {
+            FxIcon("shippingbox", .xs).foregroundStyle(Fx.text3)
+            Text(h.name).font(FxFont.tiny).foregroundStyle(Fx.text).lineLimit(1)
+            Spacer(minLength: 6)
+            if let d = h.downloads {
+                Text("\(Self.compact(d))↓").font(FxFont.tiny).foregroundStyle(Fx.text3)
             }
         }
     }
@@ -484,9 +517,9 @@ struct MacroRecommend: View {
             let r = try await desktop.recommendMacros(context: context, safe: !Rules.shared.explicitNow)
             results = r.macros; wishlist = r.wishlist
             added = []
-            if results.isEmpty { notice = "No suggestions this time." }
+            if results.isEmpty { notice = "No Suggestions" }
         } catch {
-            notice = "Couldn't get suggestions. Try again."
+            notice = "Couldn’t Get Suggestions"
         }
         working = false
     }
@@ -507,10 +540,10 @@ struct MacroRecommend: View {
                 results[idx] = fresh
                 added.remove(m.id)
             } else {
-                notice = "Couldn't refine that one. Try again."
+                notice = "Couldn’t Refine"
             }
         } catch {
-            notice = "Couldn't refine that one. Try again."
+            notice = "Couldn’t Refine"
         }
         refiningID = nil
     }
@@ -520,7 +553,7 @@ struct MacroRecommend: View {
             onAdded(try await desktop.saveMacro(m))
             added.insert(m.id)
         } catch {
-            notice = "Couldn't add it. Try again."
+            notice = "Couldn’t Add"
         }
     }
 }

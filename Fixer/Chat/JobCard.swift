@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// One piece of computer work this chat started, drawn as a card about the size of the picture it will become:
-/// the live preview (or the photo being changed), a spinner, what it is doing, the line, and Stop for this job.
+/// the live preview (or the photo being changed), what it is doing, the line, and Stop for this job.
 struct JobCard: View {
     let job: Chat.Job
     let stop: () -> Void
@@ -9,57 +9,50 @@ struct JobCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var sweep = false
 
-    private let width: CGFloat = 250
-
     private var shown: UIImage? { job.preview ?? job.base }
 
-    private var pictureHeight: CGFloat {
-        guard let shown, shown.size.width > 0, shown.size.height > 0 else { return 180 }
-        let h = width / (shown.size.width / shown.size.height)
-        return min(300, max(160, h))
+    /// Width over height of the picture's place: the picture's own, kept from getting very tall or very low.
+    private var ratio: CGFloat {
+        guard let shown, shown.size.width > 0, shown.size.height > 0 else { return 1.6 }
+        return min(2.2, max(0.86, shown.size.width / shown.size.height))
     }
 
     var body: some View {
-        HStack {
-            VStack(spacing: 0) {
-                picture
-                    .frame(width: width, height: pictureHeight)
-                    .clipped()
-                    .overlay(alignment: .bottom) {
-                        if let p = job.progress {
-                            ProgressView(value: min(1, max(0, p)))
-                                .progressViewStyle(.linear)
-                                .tint(Fx.accent)
-                        }
-                    }
-                HStack(spacing: 10) {
-                    ProgressView().controlSize(.small)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(job.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                        Text(job.status).font(.footnote).foregroundStyle(Fx.secondaryText).lineLimit(2)
-                    }
-                    Spacer(minLength: 0)
-                    Button(action: showLine) {
-                        Image(systemName: "list.number").font(.title3).foregroundStyle(Fx.secondaryText).iconButton()
-                    }
-                    .accessibilityLabel("See what's running on your computer")
-                    Button(action: stop) {
-                        Image(systemName: "stop.circle.fill").font(.title3).foregroundStyle(Fx.secondaryText).iconButton()
-                    }
-                    .accessibilityLabel("Stop this")
-                }
-                .padding(.leading, 14).padding(.trailing, 2).padding(.vertical, 2)
-            }
-            .frame(width: width)
-            .background(Fx.card)
-            .clipShape(RoundedRectangle(cornerRadius: Fx.cardRadius, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: Fx.cardRadius, style: .continuous).strokeBorder(Fx.hairline, lineWidth: 0.5)
-            }
-            Spacer(minLength: 40)
+        VStack(spacing: 0) {
+            Color.clear
+                .aspectRatio(ratio, contentMode: .fit)
+                .overlay { picture }
+                .clipped()
+            if let p = job.progress { FxProgressBar(p) }
+            line
+        }
+        .background(Fx.card)
+        .clipShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(Fx.hairline, lineWidth: 1)
+                .allowsHitTesting(false)
         }
         .transition(.opacity)
         .accessibilityElement(children: .contain)
+    }
+
+    private var line: some View {
+        HStack(spacing: Space.tight) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(job.title).font(FxFont.subBold).foregroundStyle(Fx.text).lineLimit(1)
+                Text(job.status).font(FxFont.small).foregroundStyle(Fx.text2).lineLimit(2)
+            }
+            Spacer(minLength: 0)
+            Button(action: showLine) {
+                FxIcon("list.bullet").foregroundStyle(Fx.text2).iconButton()
+            }
+            .buttonStyle(FxPressStyle())
+            .accessibilityLabel("Queue")
+            FxButton("Stop", icon: "stop.fill", kind: .small, action: stop)
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, Space.compact)
+        .padding(.vertical, 10)
     }
 
     @ViewBuilder private var picture: some View {
@@ -67,12 +60,12 @@ struct JobCard: View {
             Image(uiImage: preview).resizable().scaledToFill()
         } else if let base = job.base {
             Image(uiImage: base).resizable().scaledToFill()
-                .overlay(Color.black.opacity(0.38))
+                .overlay(Fx.scrim)
                 .overlay { highlightBand }
         } else {
             ZStack {
                 Fx.tile
-                Image(systemName: "photo").font(.system(size: 30)).foregroundStyle(Fx.secondaryText)
+                FxIcon("photo", .l).foregroundStyle(Fx.text2)
             }
             .overlay { highlightBand }
         }
@@ -81,7 +74,7 @@ struct JobCard: View {
     /// A soft band that slides down the picture while it waits. Still under Reduce Motion.
     private var highlightBand: some View {
         GeometryReader { geo in
-            LinearGradient(colors: [.clear, Color.white.opacity(0.10), .clear], startPoint: .top, endPoint: .bottom)
+            LinearGradient(colors: [.clear, Fx.overText.opacity(0.10), .clear], startPoint: .top, endPoint: .bottom)
                 .frame(height: 44)
                 .offset(y: sweep ? geo.size.height : -44)
                 .onAppear {
@@ -90,35 +83,5 @@ struct JobCard: View {
                 }
         }
         .allowsHitTesting(false)
-    }
-}
-
-/// The thinking line: what Fixer is doing before a picture starts (thinking, writing the prompt, searching). Its Stop
-/// is the composer's round button.
-struct WorkingRow: View {
-    let text: String
-    let progress: Double?
-    var showLine: (() -> Void)? = nil
-
-    var body: some View {
-        HStack {
-            HStack(alignment: .center, spacing: 10) {
-                ProgressView().controlSize(.small)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(text).font(.subheadline)
-                    if let progress { ProgressView(value: progress).frame(width: 160) }
-                }
-                if let showLine {
-                    Button(action: showLine) {
-                        Image(systemName: "list.number").font(.title3).foregroundStyle(Fx.secondaryText).iconButton()
-                    }
-                    .accessibilityLabel("See what's running on your computer")
-                }
-            }
-            .padding(.horizontal, 12).padding(.vertical, 6)
-            .background(Fx.bubbleFixer)
-            .clipShape(RoundedRectangle(cornerRadius: Fx.bubbleRadius, style: .continuous))
-            Spacer(minLength: 40)
-        }
     }
 }

@@ -89,14 +89,14 @@ struct BrushCanvas: View {
                             p.addLines(live.points.map { CGPoint(x: $0.x / scale + fit.minX, y: $0.y / scale + fit.minY) })
                             p.closeSubpath()
                         }
-                        .fill(Color.red.opacity(0.35))
+                        .fill(Fx.danger.opacity(0.35))
                         .allowsHitTesting(false)
                     }
                     Path { p in
                         let pts = live.points.map { CGPoint(x: $0.x / scale + fit.minX, y: $0.y / scale + fit.minY) }
                         p.addLines(pts)
                     }
-                    .stroke(live.erase ? Color.white.opacity(0.6) : Color.red.opacity(0.55),
+                    .stroke(live.erase ? Fx.overText.opacity(0.6) : Fx.danger.opacity(0.55),
                             style: StrokeStyle(lineWidth: live.width / scale, lineCap: .round, lineJoin: .round))
                     .allowsHitTesting(false)
                 }

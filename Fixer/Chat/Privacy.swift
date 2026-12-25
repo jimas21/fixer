@@ -31,8 +31,8 @@ enum Privacy {
         let w = UIWindow(windowScene: scene)
         w.windowLevel = .alert + 1
         let vc = UIHostingController(rootView: ZStack {
-            Color(.systemBackground).ignoresSafeArea()
-            Image(systemName: "lock.fill").font(.largeTitle).foregroundStyle(.secondary)
+            Fx.canvas.ignoresSafeArea()
+            Image(systemName: "lock").font(.largeTitle).foregroundStyle(Fx.text2).accessibilityLabel("Locked")
         })
         w.rootViewController = vc
         w.isHidden = false

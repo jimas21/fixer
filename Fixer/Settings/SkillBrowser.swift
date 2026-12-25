@@ -20,41 +20,12 @@ struct SkillBrowser: View {
     private var facetKey: String { source + "|" + category + "|" + query }
 
     var body: some View {
-        List {
-            Section {
-                Picker("From", selection: $source) {
-                    Text("All").tag("all")
-                    Text("Official").tag("official")
-                    Text("GitHub").tag("github")
-                }
-                .pickerStyle(.segmented)
-                if !categories.isEmpty { chips }
-            }
-            if let note { Text(note).font(.footnote).foregroundStyle(.secondary) }
-            if searching && results.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView()
-                    Text(verbatim: status.isEmpty ? "Looking…" : status).font(.footnote).foregroundStyle(.secondary)
-                }
-            }
-            Section {
-                ForEach(results) { r in
-                    NavigationLink { SkillCardScreen(found: r.id) } label: { row(r) }
-                        .onAppear {
-                            if r.id == results.last?.id { Task { await search(reset: false) } }
-                        }
-                }
-            } footer: {
-                if !listDate.isEmpty {
-                    Text("List from \(listDate)\(stale ? ", which couldn't be renewed just now" : ""). What you search for stays on your computer.")
-                }
-            }
+        FxPage("Browse Skills") {
+            filters
+            progress
+            cards
+            listLine
         }
-        .navigationTitle("Browse skills")
-        .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search skills")
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
         .task(id: facetKey) {
             if loadedKey == facetKey, !results.isEmpty { return }      // back from a card: keep the list
             try? await Task.sleep(nanoseconds: 300_000_000)           // typing stopped
@@ -65,38 +36,83 @@ struct SkillBrowser: View {
         .refreshable { await search(reset: true, refresh: true) }
     }
 
+    private var filters: some View {
+        VStack(alignment: .leading, spacing: Space.compact) {
+            FxSearch("Search Skills", text: $query)
+            FxSegmented("From", [FxOption("all", "All"), FxOption("official", "Official"), FxOption("github", "GitHub")],
+                        selection: $source)
+            if !categories.isEmpty { chips }
+        }
+    }
+
+    @ViewBuilder private var progress: some View {
+        if let note {
+            Text(note).font(FxFont.small).foregroundStyle(Fx.text3).padding(.top, Space.compact)
+        }
+        if searching && results.isEmpty {
+            FxLoading(status.isEmpty ? "Loading" : status).padding(.top, Space.compact)
+        }
+    }
+
     private var chips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                chip("All", "")
-                ForEach(categories, id: \.self) { c in chip(c, c) }
+        FxChipRow {
+            FxChip("All", on: category.isEmpty) { category = "" }
+            ForEach(categories, id: \.self) { c in
+                FxChip(c, on: category == c) { category = c }
             }
-            .padding(.vertical, 2)
         }
     }
 
-    private func chip(_ label: String, _ value: String) -> some View {
-        let on = category == value
-        return Button { category = value } label: {
-            Text(verbatim: label)
-                .font(.footnote.weight(.medium))
-                .padding(.horizontal, 12).padding(.vertical, 7)
-                .background(Capsule().fill(on ? Fx.accent.opacity(0.18) : Fx.tile))
-                .overlay(Capsule().strokeBorder(on ? Fx.accent : Fx.hairline, lineWidth: on ? 1 : 0.5))
-                .foregroundStyle(on ? Fx.accent : Fx.secondaryText)
+    private var cards: some View {
+        LazyVStack(spacing: Space.compact) {
+            ForEach(results) { r in
+                NavigationLink { SkillCardScreen(found: r.id) } label: { card(r) }
+                    .buttonStyle(FxPressStyle())
+                    .onAppear {
+                        if r.id == results.last?.id { Task { await search(reset: false) } }
+                    }
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.top, Space.gap)
     }
 
-    private func row(_ r: FoundSkill) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: r.name)
-            Text(verbatim: r.description).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
-            Text(verbatim: r.source + " · " + FoundSkill.trustLabel(r.trust) + (r.installed ? " · Added" : ""))
-                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-            if r.lacks {
-                Text("Needs things Fixer doesn't have").font(.caption2).foregroundStyle(.orange)
+    private func card(_ r: FoundSkill) -> some View {
+        FxCard {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: Space.tight) {
+                    Text(verbatim: r.name).font(FxFont.title).foregroundStyle(Fx.text).lineLimit(1)
+                    Spacer(minLength: 0)
+                    trustBadge(r.trust)
+                }
+                Text(verbatim: r.description).font(FxFont.small).foregroundStyle(Fx.text2).lineLimit(2)
+                HStack(spacing: Space.tight) {
+                    Text(verbatim: r.source).font(FxFont.tiny).foregroundStyle(Fx.text4).lineLimit(1)
+                    if r.lacks { FxBadge("Missing Tools", .waiting) }
+                    Spacer(minLength: 0)
+                    if r.installed { FxBadge("Added", .good) } else { FxButtonLabel("Get", kind: .small) }
+                }
             }
+            .multilineTextAlignment(.leading)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func trustBadge(_ trust: String) -> FxBadge {
+        switch trust {
+        case "official": return FxBadge("Official", .good)
+        case "trusted": return FxBadge("Trusted")
+        case "owner": return FxBadge("Yours")
+        default: return FxBadge("Community")
+        }
+    }
+
+    @ViewBuilder private var listLine: some View {
+        if !listDate.isEmpty {
+            Text("List from \(listDate)\(stale ? " · Not Renewed" : "")")
+                .font(FxFont.tiny)
+                .foregroundStyle(Fx.text4)
+                .frame(maxWidth: .infinity)
+                .padding(.top, Space.compact)
         }
     }
 
@@ -127,7 +143,7 @@ struct SkillBrowser: View {
             page = next
             listDate = f["list_date"] as? String ?? ""
             stale = f["stale"] as? Bool ?? false
-            note = results.isEmpty ? "Nothing here. Try other words or another category." : nil
+            note = results.isEmpty ? "No Results" : nil
         } catch {
             guard mine == run else { return }
             if Task.isCancelled { searching = false; return }     // more typing: the list stays until the next answer

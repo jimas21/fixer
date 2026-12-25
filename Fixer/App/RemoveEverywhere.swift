@@ -34,80 +34,99 @@ enum AppWipe {
     }
 }
 
-struct RemoveEverywhereSection: View {
+struct RemoveFixerRow: View {
     @ObservedObject var chat: Chat
     @State private var asking = false
     @State private var running = false
 
     var body: some View {
-        Section {
-            Button(role: .destructive) { asking = true } label: {
-                Label("Remove Fixer everywhere", systemImage: "xmark.bin").frame(maxWidth: .infinity, alignment: .leading)
-            }
+        FxButtonRow("Remove Fixer", tint: Fx.danger) { asking = true }
             .confirmationDialog("Remove Fixer from this iPhone and your computer?", isPresented: $asking,
                                 titleVisibility: .visible) {
-                Button("Remove everything", role: .destructive) { running = true }
+                Button("Remove Everything", role: .destructive) { running = true }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Your computer uninstalls Fixer Desktop and deletes it all: models, styles, settings and the "
-                     + "pairing. This iPhone deletes every chat, picture, video, song, Library item, model and "
-                     + "setting. Nothing is kept. This can't be undone.")
+                Text("Fixer Desktop is uninstalled and everything on both is deleted for good.")
             }
             .fullScreenCover(isPresented: $running) { RemoveEverywhereView(chat: chat) }
-        } footer: {
-            Text("For when you're done with Fixer: wipes and removes it on both ends. Then you remove the app's icon.")
-        }
     }
 }
 
 struct RemoveEverywhereView: View {
     @ObservedObject var chat: Chat
-    @State private var pcLine = "Asking your computer to remove Fixer Desktop…"
+    @State private var pcLine = "Removing From Computer…"
+    @State private var pcHelp: String?               // how to remove it by hand, when the computer didn't do it
     @State private var pcDone = false
     @State private var phoneDone = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Spacer(minLength: 0)
-            row(pcDone, pcLine)
-            row(phoneDone, phoneDone ? "This iPhone: everything Fixer had is deleted." : "Wiping this iPhone…")
-            if phoneDone {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("One last step").font(.title3.weight(.semibold))
-                    Text("iPhone apps can't delete themselves. Go to your Home Screen, press and hold the Fixer icon, "
-                         + "tap Remove App, then Delete App.")
-                    Text("To use Fixer again later: install it from TestFlight, run the Fixer Desktop installer on "
-                         + "your computer, and pair.")
-                        .foregroundStyle(.secondary)
+        ScrollView {
+            VStack(spacing: Space.gap) {
+                FxCard {
+                    VStack(alignment: .leading, spacing: Space.compact) {
+                        row(pcDone, pcHelp != nil, pcLine)
+                        if let pcHelp {
+                            Text(pcHelp).font(FxFont.small).foregroundStyle(Fx.text2).textSelection(.enabled)
+                        }
+                        row(phoneDone, false, phoneDone ? "This iPhone Wiped" : "Wiping This iPhone…")
+                    }
                 }
-                .padding(.top, 8)
+                if phoneDone { lastStep }
             }
-            Spacer(minLength: 0)
+            .padding(Space.page)
+            .frame(maxWidth: 680)
+            .frame(maxWidth: .infinity)
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .defaultScrollAnchor(.center)
         .background(Fx.canvas.ignoresSafeArea())
         .interactiveDismissDisabled()
         .task { await run() }
     }
 
-    private func row(_ done: Bool, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            if done { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) } else { ProgressView() }
-            Text(text)
+    /// iOS lets no app delete itself, so the icon is his to remove.
+    private var lastStep: some View {
+        FxCard {
+            VStack(alignment: .leading, spacing: Space.tight) {
+                Text("Remove the App").font(FxFont.title).foregroundStyle(Fx.text)
+                Group {
+                    Text("Hold the Fixer Icon on the Home Screen")
+                    Text("Tap Remove App, Then Delete App")
+                }
+                .font(FxFont.body)
+                .foregroundStyle(Fx.text)
+                Text("To Return: TestFlight, Fixer Desktop Installer, Pair")
+                    .font(FxFont.small)
+                    .foregroundStyle(Fx.text3)
+            }
+        }
+    }
+
+    private func row(_ done: Bool, _ warning: Bool, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: Space.compact) {
+            if !done {
+                FxSpinner().padding(.top, 2)
+            } else if warning {
+                FxIcon("exclamationmark.circle.fill").foregroundStyle(Fx.pending)
+            } else {
+                FxIcon("checkmark.circle.fill").foregroundStyle(Fx.online)
+            }
+            Text(text).font(FxFont.body).foregroundStyle(Fx.text).fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private func run() async {
         if Desktop.shared.isPaired {
             switch await Desktop.shared.removeFromComputer() {
-            case .removing: pcLine = "Your computer is removing Fixer Desktop now. It takes about a minute."
-            case .unreachable: pcLine = "Your computer couldn't be reached. To remove it there, run "
-                + "C:\\FixerDesktop\\uninstall.ps1 (right-click, Run with PowerShell)."
-            case .failed(let why): pcLine = "Your computer said: \(why) To remove it there, run C:\\FixerDesktop\\uninstall.ps1."
+            case .removing: pcLine = "Computer Removing Fixer Desktop"
+            case .unreachable:
+                pcLine = "Computer Not Reached"
+                pcHelp = "On the computer, run C:\\FixerDesktop\\uninstall.ps1 with PowerShell."
+            case .failed(let why):
+                pcLine = "Computer: \(why)"
+                pcHelp = "On the computer, run C:\\FixerDesktop\\uninstall.ps1 with PowerShell."
             }
         } else {
-            pcLine = "No computer is paired."
+            pcLine = "No Computer Paired"
         }
         pcDone = true
         SongPlayer.shared.stop()

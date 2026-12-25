@@ -5,7 +5,7 @@ import SwiftUI
 import UIKit
 
 /// The Library: every picture and video Fixer makes, kept sealed on this iPhone. It opens with Face ID or the
-/// passcode (once, not once per item) and locks again when the app leaves the screen. Adding never needs the owner,
+/// passcode (once, not once per item) and locks again when `AppLock` says so. Adding never needs the owner,
 /// so the chat and Make keep saving while it is locked.
 @MainActor
 final class LibraryStore: ObservableObject {
@@ -116,21 +116,21 @@ final class LibraryStore: ObservableObject {
         var probe: NSError?
         guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &probe) else {
             if probe?.code == LAError.passcodeNotSet.rawValue {
-                state = .unavailable("Set a passcode in iOS Settings to open the Library. Your pictures and videos are still being saved.")
+                state = .unavailable("Set a passcode in iOS Settings")
             } else {
                 state = .locked
-                message = "This iPhone can't check who you are right now."
+                message = "Couldn’t Unlock"
             }
             return
         }
         do {
-            _ = try await ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Open your Library")
+            _ = try await ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Unlock Fixer")
         } catch {
             guard mine == epoch else { return }
             state = .locked
             let code = (error as? LAError)?.code
             if code == .userCancel || code == .appCancel || code == .systemCancel { suppressAuto = true }
-            else { message = "Couldn't unlock the Library." }
+            else { message = "Couldn’t Unlock" }
             return
         }
         guard mine == epoch else { ctx.invalidate(); return }
@@ -158,7 +158,7 @@ final class LibraryStore: ObservableObject {
             ctx.invalidate()
             guard mine == epoch else { return }
             state = .locked
-            message = "Couldn't unlock the Library."
+            message = "Couldn’t Unlock"
         }
     }
 

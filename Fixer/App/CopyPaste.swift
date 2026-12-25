@@ -56,7 +56,7 @@ struct PastePictureButton: View {
         }
         .labelStyle(.titleAndIcon)
         .buttonBorderShape(.capsule)
-        .accessibilityLabel("Paste picture")
+        .accessibilityLabel("Paste Picture")
     }
 }
 
@@ -67,17 +67,18 @@ struct SelectTextSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
+        FxSheetStack {
             SelectableText(text: text)
                 .ignoresSafeArea(edges: .bottom)
-                .navigationTitle("Select text")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button("Copy all") { Clip.copy(text); dismiss() }
-                    }
-                    ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
-                }
+                .safeAreaInset(edge: .top, spacing: 0) { head }
+                .background(Fx.canvas.ignoresSafeArea())
+                .toolbar(.hidden, for: .navigationBar)
+        }
+    }
+
+    private var head: some View {
+        FxHeader("Select Text", leading: .close, onLeading: { dismiss() }) {
+            FxCircleButton("doc.on.doc", label: "Copy All") { Clip.copy(text); dismiss() }
         }
     }
 }
@@ -93,6 +94,8 @@ private struct SelectableText: UIViewRepresentable {
         v.font = .preferredFont(forTextStyle: .body)
         v.adjustsFontForContentSizeCategory = true
         v.backgroundColor = .clear
+        v.textColor = UIColor(Fx.text)
+        v.tintColor = UIColor(Fx.accentText)
         v.textContainerInset = UIEdgeInsets(top: 16, left: 14, bottom: 32, right: 14)
         v.text = text
         return v

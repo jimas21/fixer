@@ -2,11 +2,14 @@ import SwiftUI
 
 /// Everything Fixer remembers: read, search, change, add or delete it.
 struct MemoryScreen: View {
+    private let leading: FxLeading
     @ObservedObject private var store = MemoryStore.shared
     @State private var search = ""
     @State private var editing: Memo?
     @State private var adding = false
     @State private var askAll = false
+
+    init(leading: FxLeading = .back) { self.leading = leading }
 
     private var shown: [Memo] {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -14,73 +17,92 @@ struct MemoryScreen: View {
     }
 
     var body: some View {
-        List {
-            if store.locked {
-                Section {
-                    Button { Task { await store.unlock() } } label: { Label("Unlock to see your memories", systemImage: "faceid") }
-                }
-            }
-            Section {
-                Toggle("Use memory in chats", isOn: $store.use)
-                Toggle("Save by itself", isOn: $store.auto).disabled(!store.use)
-            } footer: {
-                Text(store.auto ? "Fixer notes lasting things you tell it and shows each one in the chat, where you can change or undo it."
-                                : "Fixer only saves something when you ask it to.")
-            }
-            Section {
-                ForEach(shown) { memo in
-                    Button { editing = memo } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(memo.text).foregroundStyle(.primary).multilineTextAlignment(.leading)
-                            Text((memo.byFixer ? "Noted by Fixer" : "Added by you") + ", "
-                                 + memo.changed.formatted(date: .abbreviated, time: .omitted))
-                                .font(.footnote).foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .swipeActions {
-                        Button("Delete", role: .destructive) { store.delete(memo.id) }
-                    }
-                    .contextMenu {
-                        Button { Clip.copy(memo.text) } label: { Label("Copy", systemImage: "doc.on.doc") }
-                        Button(role: .destructive) { store.delete(memo.id) } label: { Label("Delete", systemImage: "trash") }
-                    }
-                }
-                if shown.isEmpty, !store.locked {
-                    Text(search.isEmpty ? "Nothing yet. Tell Fixer something to remember, or add it with +." : "No memory has those words.")
-                        .foregroundStyle(.secondary)
-                }
-            } header: {
-                Text(store.memos.isEmpty ? "Memories" : "Memories (\(store.memos.count))")
-            } footer: {
-                Text("Kept only on this iPhone, encrypted, and never in a backup. When you send a message they go encrypted to your "
-                     + "computer, which uses them for that answer and doesn't store them.")
-            }
-            if !store.memos.isEmpty || store.locked {
-                Section {
-                    Button("Delete all memories", role: .destructive) { askAll = true }
-                }
-            }
+        FxPage("Memory", leading: leading, trailing: {
+            FxCircleButton("plus", label: "Add Memory") { adding = true }
+        }) {
+            unlockGroup
+            switches
+            FxSearch("Search Memories", text: $search).padding(.top, Space.gap)
+            memories
+            deleteAll
         }
-        .searchable(text: $search, prompt: "Search memories")
-        .navigationTitle("Memory")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { adding = true } label: { Image(systemName: "plus") }.accessibilityLabel("Add a memory")
-            }
-        }
-        .confirmationDialog("Delete every memory?", isPresented: $askAll, titleVisibility: .visible) {
-            Button("Delete all", role: .destructive) { store.deleteAll() }
+        .confirmationDialog("Delete All Memories?", isPresented: $askAll, titleVisibility: .visible) {
+            Button("Delete All", role: .destructive) { store.deleteAll() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This can't be undone.")
+            Text("This can’t be undone.")
         }
         .sheet(item: $editing) { memo in MemoEditor(memo: memo) }
         .sheet(isPresented: $adding) { MemoEditor(memo: nil) }
         .onAppear { store.load() }
+    }
+
+    @ViewBuilder private var unlockGroup: some View {
+        if store.locked {
+            FxGroup {
+                FxButtonRow("Unlock", icon: "lock") { Task { await store.unlock() } }
+            }
+        }
+    }
+
+    private var switches: some View {
+        FxGroup {
+            FxToggleRow("Use in Chats", isOn: $store.use)
+            FxToggleRow("Save Automatically", isOn: $store.auto).disabled(!store.use)
+        }
+    }
+
+    /// Up to 60 sit on one card; more are drawn lazily, straight on the canvas.
+    @ViewBuilder private var memories: some View {
+        if shown.isEmpty {
+            if !store.locked {
+                Text(search.isEmpty ? "No Memories" : "No Results")
+                    .font(FxFont.sub)
+                    .foregroundStyle(Fx.text3)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, Space.group)
+            }
+        } else if shown.count > 60 {
+            FxLabel("Memories").padding(.top, Space.group).padding(.bottom, Space.tight)
+            LazyVStack(spacing: 0) {
+                ForEach(shown) { memo in plainRow(memo) }
+            }
+        } else {
+            FxGroup("Memories") {
+                ForEach(shown) { memo in cardRow(memo) }
+            }
+        }
+    }
+
+    private func cardRow(_ memo: Memo) -> some View {
+        Button { editing = memo } label: { FxRow(memo.text, chevron: true) }
+            .buttonStyle(FxPressStyle())
+            .contextMenu { menu(memo) }
+            .swipeToDelete("Memory") { store.delete(memo.id) }
+    }
+
+    private func plainRow(_ memo: Memo) -> some View {
+        Button { editing = memo } label: {
+            FxPlainRow(memo.text, leading: { EmptyView() }, trailing: {
+                FxIcon("chevron.right", .s).foregroundStyle(Fx.offDot)
+            })
+        }
+        .buttonStyle(FxPressStyle())
+        .contextMenu { menu(memo) }
+        .swipeToDelete("Memory") { store.delete(memo.id) }
+    }
+
+    @ViewBuilder private func menu(_ memo: Memo) -> some View {
+        Button { Clip.copy(memo.text) } label: { Label("Copy", systemImage: "doc.on.doc") }
+        Button(role: .destructive) { store.delete(memo.id) } label: { Label("Delete", systemImage: "trash") }
+    }
+
+    @ViewBuilder private var deleteAll: some View {
+        if !store.memos.isEmpty || store.locked {
+            FxGroup {
+                FxButtonRow("Delete All Memories", tint: Fx.danger) { askAll = true }
+            }
+        }
     }
 }
 
@@ -92,36 +114,45 @@ struct MemoEditor: View {
     @FocusState private var typing: Bool
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("For example: I train for a marathon in spring", text: $text, axis: .vertical)
-                        .lineLimit(3...12)
-                        .focused($typing)
-                } footer: {
-                    Text("One thing per memory works best.")
-                }
-                if let memo {
-                    Section {
-                        Button("Delete this memory", role: .destructive) { MemoryStore.shared.delete(memo.id); dismiss() }
-                    }
-                }
+        FxSheet(memo == nil ? "New Memory" : "Memory", done: "Save", onDone: { save() }) {
+            FxBox {
+                TextField("Memory", text: $text, prompt: Text("Memory").foregroundStyle(Fx.text4), axis: .vertical)
+                    .font(FxFont.body)
+                    .foregroundStyle(Fx.text)
+                    .tint(Fx.accentText)
+                    .lineLimit(3...12)
+                    .focused($typing)
             }
-            .navigationTitle(memo == nil ? "New memory" : "Memory")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        if let memo { MemoryStore.shared.edit(memo.id, text: text) } else { MemoryStore.shared.add(text, byFixer: false) }
-                        dismiss()
-                    }
-                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-            .onAppear { text = memo?.text ?? ""; typing = memo == nil }
+            details
         }
-        .presentationDetents([.medium, .large])
+        .onAppear { text = memo?.text ?? ""; typing = memo == nil }
+    }
+
+    @ViewBuilder private var details: some View {
+        if let memo {
+            FxSheetRows {
+                FxRow("Added", value: day(memo.added))
+                if day(memo.changed) != day(memo.added) {
+                    FxRow("Changed", value: day(memo.changed))
+                }
+                FxRow("Added by", value: memo.byFixer ? "Fixer" : "You")
+                FxButtonRow("Delete", icon: "trash", tint: Fx.danger) {
+                    MemoryStore.shared.delete(memo.id)
+                    dismiss()
+                }
+            }
+            .padding(.top, Space.compact)
+        }
+    }
+
+    private func day(_ date: Date) -> String { date.formatted(date: .abbreviated, time: .omitted) }
+
+    /// Empty words change nothing.
+    private func save() {
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let memo { MemoryStore.shared.edit(memo.id, text: text) } else { MemoryStore.shared.add(text, byFixer: false) }
+        }
+        dismiss()
     }
 }
 
@@ -136,27 +167,27 @@ struct MemoryNote: View {
         let memo = store.memos.first { $0.id == id }
         Button { editing = memo } label: {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Image(systemName: "bookmark")
+                FxIcon("bookmark", .s)
                 Text(label(memo)).multilineTextAlignment(.leading)
             }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
-            .frame(minHeight: 44, alignment: .leading)
+            .font(FxFont.small)
+            .foregroundStyle(Fx.text3)
+            .padding(.horizontal, Space.half)
+            .frame(minHeight: Size.touch, alignment: .leading)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(FxPressStyle())
         .disabled(memo == nil)
         .contextMenu {
             if memo != nil {
-                Button(role: .destructive) { store.delete(id) } label: { Label("Forget this", systemImage: "trash") }
+                Button(role: .destructive) { store.delete(id) } label: { Label("Delete", systemImage: "trash") }
             }
         }
         .sheet(item: $editing) { memo in MemoEditor(memo: memo) }
     }
 
     private func label(_ memo: Memo?) -> String {
-        guard let memo else { return action == "forget" ? "Forgot a memory" : "A memory that is gone or locked now" }
-        return (action == "change" ? "Memory updated: " : "Remembered: ") + memo.text
+        guard let memo else { return action == "forget" ? "Deleted" : "Unavailable" }
+        return (action == "change" ? "Updated: " : "Saved: ") + memo.text
     }
 }

@@ -1,9 +1,9 @@
 import SwiftUI
 
-/// The Body panel: graded sliders for the figure, a precision alternative to the Body quick-pick chips. Each axis owns
+/// The Body page: graded sliders for the figure, a precision alternative to the Body quick-pick chips. Each axis owns
 /// an ordered set of mutually-exclusive terms; the slider sets exactly one (or none at the low end) in the SAME prompt
 /// words the chips edit, so the two stay in sync and nothing special is needed on send. The server's per-model grammar
-/// then keeps or strips any weighting per engine. Shown only for person recipes (those with a body quick-pick group).
+/// then keeps or strips any weighting per engine.
 extension CreateScreen {
 
     /// One graded axis. `terms` run low → high; slider stop 0 means "leave it to the prompt" (no term set).
@@ -20,16 +20,6 @@ extension CreateScreen {
         .init(id: "curves",  label: "Curves",  terms: ["slim figure", "softly curvy", "curvy", "very curvy"]),
         .init(id: "height",  label: "Height",  terms: ["short", "average height", "tall", "very tall"]),
     ]
-
-    /// Worth showing only when the recipe is about a person (its quick picks include a body group).
-    /// 11-19: hidden by default: every slider term is also a chip in the Body section (Build, Figure, Fitness,
-    /// Height), whose add sheet now covers them; the owner found the two duplicating each other. phone_config.json
-    /// "make_body_sliders": "on" brings the panel back without an app update.
-    var showBodyPanel: Bool {
-        guard RemoteConfig.string("make_body_sliders") == "on" else { return false }
-        let bodyIDs: Set<String> = ["body", "body_size", "fitness", "height"]
-        return activeGroups.contains { bodyIDs.contains($0.id) }
-    }
 
     /// Position for an axis: 0 = none, 1...n = the active term. Read back from the prompt each render, so the slider
     /// reflects a term set by a chip too.
@@ -48,7 +38,7 @@ extension CreateScreen {
     }
 
     var bodyPanel: some View {
-        VStack(spacing: 16) {
+        FxSheetRows {
             ForEach(Self.bodyAxes) { axis in
                 BodyAxisSlider(label: axis.label, terms: axis.terms, value: bodyAxisValue(axis)) { idx in
                     commitBodyAxis(axis, idx)
@@ -73,13 +63,13 @@ struct BodyAxisSlider: View {
     private var shown: Int { Int((live ?? Double(value)).rounded()) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Space.half) {
             HStack {
-                Text(label).font(.footnote.weight(.semibold))
+                Text(label).font(FxFont.body).foregroundStyle(Fx.text)
                 Spacer()
-                Text(shown == 0 ? "—" : terms[shown - 1])
-                    .font(.footnote)
-                    .foregroundStyle(shown == 0 ? Fx.secondaryText : Fx.accentSoftText)
+                Text(shown == 0 ? "Standard" : terms[shown - 1])
+                    .font(FxFont.body)
+                    .foregroundStyle(shown == 0 ? Fx.text3 : Fx.accentText)
             }
             Slider(
                 value: Binding(
@@ -100,7 +90,8 @@ struct BodyAxisSlider: View {
             )
             .tint(Fx.accent)
             .accessibilityLabel(label)
-            .accessibilityValue(shown == 0 ? "not set" : terms[shown - 1])
+            .accessibilityValue(shown == 0 ? "Standard" : terms[shown - 1])
         }
+        .padding(.vertical, 8)
     }
 }

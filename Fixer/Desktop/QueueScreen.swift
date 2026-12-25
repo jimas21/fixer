@@ -2,19 +2,18 @@ import SwiftUI
 
 /// Everything the computer is doing or holding for the phone (11-17, "it keeps getting backed up and I can't do
 /// anything"): what's being made now with its progress, what waits in line (stop, move up, run next), finished work
-/// waiting to be collected, how full the graphics card and memory are, Stop everything, Free up my computer and Erase everything.
+/// waiting to be collected, how full the graphics card and memory are, Stop Everything and Free Up Computer.
 struct QueueScreen: View {
     var inSheet = false
-    var chat: Chat?                              // 11-18: for Erase everything; nil where the screen has none
-    @EnvironmentObject private var router: AppRouter
+    var chat: Chat?                              // handed to the free-up flow; nil where the screen has none
     @ObservedObject private var desktop = Desktop.shared
-    @Environment(\.dismiss) private var dismiss
     @State private var queue: PCQueue?
     @State private var failed: String?
     @State private var oldComputer = false
     @State private var confirmStop = false
     @State private var note: String?
     @State private var working = false
+    @State private var ask: TidyAsk?
 
     private var running: [PCJob] { (queue?.jobs ?? []).filter { $0.state == "running" } }
     private var waiting: [PCJob] {
@@ -23,34 +22,8 @@ struct QueueScreen: View {
     private var held: [PCJob] { (queue?.jobs ?? []).filter { $0.state == "ready" || $0.state == "failed" } }
 
     var body: some View {
-        Form {
-            if !desktop.isOn {
-                Text("Your computer isn't connected.")
-            } else if oldComputer {
-                Section {
-                    Text("Update Fixer Desktop on your computer to see its work here.")
-                    Button("Stop everything", role: .destructive) { desktop.stopAll() }
-                }
-            } else {
-                if let note {
-                    Section { Text(note).font(.footnote).foregroundStyle(.secondary) }
-                } else if let failed, queue == nil {
-                    Section { Text(failed).font(.footnote).foregroundStyle(.secondary) }
-                }
-                nowSection
-                lineSection
-                if !held.isEmpty { heldSection }
-                computerSection
-                recentSection
-                actionsSection
-            }
-        }
-        .navigationTitle("Your computer's work")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if inSheet {
-                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
-            }
+        FxPage("Queue", leading: inSheet ? .close : .back) {
+            page
         }
         .task {
             while !Task.isCancelled {
@@ -59,146 +32,174 @@ struct QueueScreen: View {
             }
         }
         .refreshable { await refresh() }
-        .confirmationDialog("Stop everything?", isPresented: $confirmStop, titleVisibility: .visible) {
-            Button("Stop everything", role: .destructive) { act { _ = try await desktop.stopAllNow() } }
+        .confirmationDialog("Stop Everything?", isPresented: $confirmStop, titleVisibility: .visible) {
+            Button("Stop Everything", role: .destructive) { stopAll() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Everything being made or waiting on your computer stops. Finished work it was holding is dropped.")
+            Text("Finished work the computer was holding is dropped.")
         }
+        .tidyFlow($ask, chat: chat, onDone: { words in
+            note = words
+            Task { await refresh() }
+        })
     }
 
     // MARK: sections
 
-    @ViewBuilder private var nowSection: some View {
-        Section("Now") {
-            if running.isEmpty {
-                Text("Nothing is being made right now.").foregroundStyle(.secondary)
+    @ViewBuilder private var page: some View {
+        if !desktop.isOn {
+            FxEmpty("Not Connected", icon: "desktopcomputer")
+        } else if oldComputer {
+            FxGroup {
+                FxRow("Update Fixer Desktop")
+                FxButtonRow("Stop Everything", icon: "stop.fill", tint: Fx.danger) { desktop.stopAll() }
             }
-            ForEach(running) { job in
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(Self.kindWord(job.kind) + ": " + job.label).lineLimit(2)
-                    if let p = job.progress { ProgressView(value: min(max(p, 0), 1)) }
-                    HStack {
-                        Text(job.status).font(.footnote).foregroundStyle(.secondary)
-                        if let eta = job.etaSeconds, eta > 0 {
-                            Text("· about \(max(1, Int((Double(eta) / 60).rounded()))) min left")
-                                .font(.footnote).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Stop", role: .destructive) { act { _ = try await desktop.cancelJobs([job.id]) } }
-                            .buttonStyle(.bordered)
-                            .disabled(working)
-                    }
-                }
-            }
+        } else {
+            message
+            nowSection
+            if !waiting.isEmpty { lineSection }
+            if !held.isEmpty { heldSection }
+            computerSection
+            recentSection
+            actionsSection
         }
     }
 
-    @ViewBuilder private var lineSection: some View {
-        if !waiting.isEmpty {
-            Section {
-                ForEach(waiting) { job in
-                    HStack(spacing: 10) {
-                        Text(Self.ordinal(job.position ?? 0)).font(.footnote.bold()).foregroundStyle(.secondary)
-                            .frame(minWidth: 34, alignment: .leading)
-                        Text(Self.kindWord(job.kind) + ": " + job.label).lineLimit(2)
-                    }
-                    .swipeActions(edge: .trailing) {
-                        Button(role: .destructive) { act { _ = try await desktop.cancelJobs([job.id]) } } label: {
-                            Label("Stop", systemImage: "xmark")
-                        }
-                    }
-                    .swipeActions(edge: .leading) {
-                        Button { act { _ = try await desktop.moveJob(job.id, to: 1) } } label: {
-                            Label("Next", systemImage: "arrow.up.to.line")
-                        }
-                        .tint(.blue)
-                    }
-                    .contextMenu {
-                        Button("Make it next") { act { _ = try await desktop.moveJob(job.id, to: 1) } }
-                        Button("Move up") { act { _ = try await desktop.moveJob(job.id, to: max(1, (job.position ?? 1) - 1)) } }
-                        Button("Move down") { act { _ = try await desktop.moveJob(job.id, to: (job.position ?? 1) + 1) } }
-                        Button("Stop", role: .destructive) { act { _ = try await desktop.cancelJobs([job.id]) } }
-                    }
-                }
-            } header: {
-                Text("In line")
-            } footer: {
-                Text("Pictures, edits and videos are made one at a time. A new request from the same chat or Make card replaces its own unfinished one.")
-            }
+    @ViewBuilder private var message: some View {
+        if let note {
+            Text(note).font(FxFont.sub).foregroundStyle(Fx.text2)
+        } else if let failed, queue == nil {
+            Text(failed).font(FxFont.sub).foregroundStyle(Fx.text2)
         }
     }
 
-    @ViewBuilder private var heldSection: some View {
-        Section("Finished, not collected") {
-            ForEach(held) { job in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(Self.kindWord(job.kind) + ": " + job.label).lineLimit(2)
-                        Spacer()
-                        if job.state == "ready", job.mine {
-                            Button("Get it") { Task { await JobInbox.shared.sweep() } }
-                                .buttonStyle(.bordered)
-                        }
-                    }
-                    if job.state == "failed" {
-                        Text(job.error ?? "It didn't work.").font(.footnote).foregroundStyle(.secondary)
-                    } else if let keep = job.keepSeconds {
-                        Text("Kept for \(max(1, Int((Double(keep) / 60).rounded()))) more min")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
-                .swipeActions(edge: .trailing) {
-                    Button(role: .destructive) { act { _ = try await desktop.cancelJobs([job.id]) } } label: {
-                        Label("Remove", systemImage: "trash")
-                    }
-                }
+    private var nowSection: some View {
+        FxGroup("Now") {
+            if running.isEmpty { FxRow("Nothing Running", tint: Fx.text3) }
+            ForEach(running) { job in runningRow(job) }
+        }
+    }
+
+    private func runningRow(_ job: PCJob) -> some View {
+        VStack(alignment: .leading, spacing: Space.tight) {
+            Text(title(job)).font(FxFont.body).foregroundStyle(Fx.text).lineLimit(2)
+            if let p = job.progress { FxProgressBar(p) }
+            HStack(spacing: Space.tight) {
+                Text(progressLine(job)).font(FxFont.sub).foregroundStyle(Fx.text3).lineLimit(2)
+                Spacer(minLength: 0)
+                FxButton("Stop", kind: .quiet) { stop(job) }
+                    .disabled(working)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, Space.compact)
+    }
+
+    private func progressLine(_ job: PCJob) -> String {
+        guard let eta = job.etaSeconds, eta > 0 else { return job.status }
+        return "\(job.status) · \(max(1, Int((Double(eta) / 60).rounded()))) min left"
+    }
+
+    private var lineSection: some View {
+        FxGroup("Waiting") {
+            ForEach(waiting) { job in waitingRow(job) }
+        }
+    }
+
+    private func waitingRow(_ job: PCJob) -> some View {
+        HStack(spacing: Space.compact) {
+            FxCount(job.position ?? 0)
+                .accessibilityLabel(Self.ordinal(job.position ?? 0))
+            Text(title(job)).font(FxFont.body).foregroundStyle(Fx.text).lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: Size.row)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button("Run Next", systemImage: "arrow.up.to.line") { move(job, to: 1) }
+            Button("Move Up", systemImage: "arrow.up") { move(job, to: max(1, (job.position ?? 1) - 1)) }
+            Button("Move Down", systemImage: "arrow.down") { move(job, to: (job.position ?? 1) + 1) }
+            Button("Stop", systemImage: "xmark", role: .destructive) { stop(job) }
+        }
+        .swipeToDelete(job.label) { stop(job) }
+        .accessibilityElement(children: .combine)
+        .accessibilityAction(named: "Run Next") { move(job, to: 1) }
+    }
+
+    private var heldSection: some View {
+        FxGroup("Finished") {
+            ForEach(held) { job in heldRow(job) }
+        }
+    }
+
+    private func heldRow(_ job: PCJob) -> some View {
+        VStack(alignment: .leading, spacing: Space.half) {
+            HStack(spacing: Space.tight) {
+                Text(title(job)).font(FxFont.body).foregroundStyle(Fx.text).lineLimit(2)
+                Spacer(minLength: 0)
+                if job.state != "failed", let keep = job.keepSeconds {
+                    Text("\(max(1, Int((Double(keep) / 60).rounded()))) min")
+                        .font(FxFont.body).foregroundStyle(Fx.text3).lineLimit(1)
+                        .accessibilityLabel("Kept for \(max(1, Int((Double(keep) / 60).rounded()))) more minutes")
+                }
+                if job.state == "ready", job.mine {
+                    FxButton("Collect", kind: .small) { Task { await JobInbox.shared.sweep() } }
+                }
+            }
+            if job.state == "failed" {
+                Text(job.error ?? "It didn’t work.").font(FxFont.small).foregroundStyle(Fx.errorText)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: Size.row, alignment: .leading)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button("Remove", systemImage: "trash", role: .destructive) { stop(job) }
+        }
+        .swipeToDelete(job.label) { stop(job) }
     }
 
     @ViewBuilder private var computerSection: some View {
         if let q = queue {
-            Section("Your computer") {
-                VStack(alignment: .leading, spacing: 6) {
-                    LabeledContent("Graphics card memory", value: "\(Self.fmt(q.cardUsed)) of \(Self.fmt(q.cardTotal)) GB in use")
-                    ProgressView(value: min(q.cardUsed, max(q.cardTotal, 0.1)), total: max(q.cardTotal, 0.1))
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    LabeledContent("Memory", value: "\(Self.fmt(q.memUsed)) of \(Self.fmt(q.memTotal)) GB in use")
-                    ProgressView(value: min(q.memUsed, max(q.memTotal, 0.1)), total: max(q.memTotal, 0.1))
-                }
-                LabeledContent("Chat", value: brainText(q))
+            FxGroup("Computer") {
+                meter("Graphics Memory", used: q.cardUsed, total: q.cardTotal)
+                meter("Memory", used: q.memUsed, total: q.memTotal)
+                FxRow("Chat", value: brainText(q))
             }
         }
+    }
+
+    private func meter(_ name: String, used: Double, total: Double) -> some View {
+        VStack(alignment: .leading, spacing: Space.tight) {
+            HStack(spacing: Space.tight) {
+                Text(name).font(FxFont.body).foregroundStyle(Fx.text)
+                Spacer(minLength: 0)
+                Text("\(Self.fmt(used)) of \(Self.fmt(total)) GB").font(FxFont.body).foregroundStyle(Fx.text3)
+                    .lineLimit(1)
+            }
+            FxProgressBar(used / max(total, 0.1))
+        }
+        .padding(.vertical, Space.compact)
+        .accessibilityElement(children: .combine)
     }
 
     /// How long things really took on this computer since it started (11-17), so models can be compared on speed.
     @ViewBuilder private var recentSection: some View {
         if let q = queue, !q.averages.isEmpty || !q.recent.isEmpty {
-            Section {
+            FxGroup("Recent") {
                 ForEach(q.averages) { a in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(a.model + " · " + a.kind + (a.explicit ? " · explicit add-on" : "")).lineLimit(2)
-                        Text(averageLine(a)).font(.footnote).foregroundStyle(.secondary)
-                    }
+                    FxRow(averageTitle(a), value: Self.secs(a.totalS))
+                        .accessibilityHint(averageLine(a))
+                        .contextMenu { Text(averageLine(a)) }
                 }
                 if !q.recent.isEmpty {
-                    DisclosureGroup("Last \(q.recent.count) jobs") {
-                        ForEach(q.recent) { t in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(timingTitle(t)).font(.footnote).lineLimit(2)
-                                Text(timingLine(t)).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
+                    FxLinkRow("Last \(q.recent.count) Jobs") { QueueJobsPage(jobs: q.recent) }
                 }
-            } header: {
-                Text("Recent (this computer, since it started)")
-            } footer: {
-                Text("Measured from the work it really did, never from test runs. “Had to load a model” means that job waited for a model to be read from disk.")
             }
         }
+    }
+
+    private func averageTitle(_ a: PCTimingAverage) -> String {
+        a.model + " · " + a.kind + (a.explicit ? " · 18+" : "")
     }
 
     private func averageLine(_ a: PCTimingAverage) -> String {
@@ -208,37 +209,13 @@ struct QueueScreen: View {
         return line
     }
 
-    private func timingTitle(_ t: PCTiming) -> String {
-        var parts = [t.model.isEmpty ? Self.kindWord(t.kind) : t.model, Self.kindWord(t.kind).lowercased()]
-        if let mp = t.mp { parts.append("\(Self.fmt(mp)) MP") }
-        if let steps = t.steps { parts.append("\(steps) steps") }
-        if t.explicit { parts.append("explicit add-on") }
-        return parts.joined(separator: " · ")
-    }
-
-    private func timingLine(_ t: PCTiming) -> String {
-        var parts = [Self.secs(t.totalS)]
-        if t.loadS >= 0.5 { parts.append("loading \(Self.secs(t.loadS))") }
-        if t.drawS >= 0.5 { parts.append("drawing \(Self.secs(t.drawS))") }
-        if t.enhance, t.enhanceS >= 0.5 { parts.append("enhancing \(Self.secs(t.enhanceS))") }
-        if t.loaded { parts.append("had to load a model") }
-        if !t.ok { parts.append("didn't finish") }
-        return parts.joined(separator: " · ")
-    }
-
-    @ViewBuilder private var actionsSection: some View {
-        Section {
-            Button("Stop everything", role: .destructive) {
-                if running.isEmpty && waiting.isEmpty && held.isEmpty { act { _ = try await desktop.stopAllNow() } }
-                else { confirmStop = true }
+    private var actionsSection: some View {
+        FxGroup {
+            FxButtonRow("Stop Everything", icon: "stop.fill", tint: Fx.danger) {
+                if running.isEmpty && waiting.isEmpty && held.isEmpty { stopAll() } else { confirmStop = true }
             }
             .disabled(working)
-        } footer: {
-            Text("Stops everything being made or waiting on your computer. Finished work it was holding is dropped.")
-        }
-        TidyFreeSection(onDone: { Task { await refresh() } })
-        if let chat {
-            TidyEraseSection(chat: chat, onClear: { router.clearedCount += 1 })
+            FxButtonRow("Free Up Computer", icon: "memorychip") { ask = .free }
         }
     }
 
@@ -248,8 +225,8 @@ struct QueueScreen: View {
         switch q.brainState {
         case "ready": return "Ready"
         case "loading": return "Starting…"
-        case "paused": return "Paused while a video is made"
-        default: return "Off (starts with your next message)"
+        case "paused": return "Paused"
+        default: return "Off"
         }
     }
 
@@ -267,6 +244,12 @@ struct QueueScreen: View {
         }
     }
 
+    private func stop(_ job: PCJob) { act { _ = try await desktop.cancelJobs([job.id]) } }
+
+    private func move(_ job: PCJob, to position: Int) { act { _ = try await desktop.moveJob(job.id, to: position) } }
+
+    private func stopAll() { act { _ = try await desktop.stopAllNow() } }
+
     /// Runs one action, shows its error if it failed, and refreshes.
     private func act(_ work: @escaping () async throws -> Void) {
         Task {
@@ -280,22 +263,24 @@ struct QueueScreen: View {
 
     // MARK: words
 
+    private func title(_ job: PCJob) -> String { Self.kindWord(job.kind) + ": " + job.label }
+
     static func kindWord(_ kind: String) -> String {
         switch kind {
         case "picture": return "Picture"
         case "pictures": return "Pictures"
-        case "edit": return "Photo edit"
+        case "edit": return "Photo Edit"
         case "change": return "Change"
         case "video": return "Video"
         case "song": return "Song"
-        case "video_scan": return "Video scan"
-        case "hunt": return "Picture hunt"
+        case "video_scan": return "Video Scan"
+        case "hunt": return "Picture Hunt"
         case "chat": return "Reply"
         case "album": return "Album"
         case "artwork": return "Artwork"
         case "cutout": return "Cut-out"
-        case "upscale": return "Sharpen and enlarge"
-        case "remove": return "Removing a model"
+        case "upscale": return "Sharpen and Enlarge"
+        case "remove": return "Removing a Model"
         default: return "Work"
         }
     }
@@ -315,4 +300,48 @@ struct QueueScreen: View {
 
     /// "9.4 s" for short times, "41 s" once it is past a hundred.
     static func secs(_ x: Double) -> String { x >= 100 ? "\(Int(x.rounded())) s" : "\(fmt(x)) s" }
+}
+
+/// The last jobs one by one: what each was and where its time went.
+private struct QueueJobsPage: View {
+    let jobs: [PCTiming]
+
+    var body: some View {
+        FxPage("Last \(jobs.count) Jobs") {
+            FxGroup {
+                ForEach(jobs) { t in row(t) }
+            }
+        }
+    }
+
+    private func row(_ t: PCTiming) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: Space.tight) {
+                Text(heading(t)).font(FxFont.sub).foregroundStyle(Fx.text).lineLimit(2)
+                Spacer(minLength: 0)
+                Text(QueueScreen.secs(t.totalS)).font(FxFont.sub).foregroundStyle(Fx.text3).lineLimit(1)
+            }
+            Text(parts(t)).font(FxFont.tiny).foregroundStyle(Fx.text3)
+        }
+        .frame(maxWidth: .infinity, minHeight: Size.row, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func heading(_ t: PCTiming) -> String {
+        var words = [t.model.isEmpty ? QueueScreen.kindWord(t.kind) : t.model, QueueScreen.kindWord(t.kind).lowercased()]
+        if let mp = t.mp { words.append("\(QueueScreen.fmt(mp)) MP") }
+        if let steps = t.steps { words.append("\(steps) steps") }
+        if t.explicit { words.append("18+") }
+        return words.joined(separator: " · ")
+    }
+
+    private func parts(_ t: PCTiming) -> String {
+        var words: [String] = []
+        if t.loadS >= 0.5 { words.append("loading \(QueueScreen.secs(t.loadS))") }
+        if t.drawS >= 0.5 { words.append("drawing \(QueueScreen.secs(t.drawS))") }
+        if t.enhance, t.enhanceS >= 0.5 { words.append("enhancing \(QueueScreen.secs(t.enhanceS))") }
+        if t.loaded { words.append("had to load a model") }
+        if !t.ok { words.append("didn’t finish") }
+        return words.joined(separator: " · ")
+    }
 }

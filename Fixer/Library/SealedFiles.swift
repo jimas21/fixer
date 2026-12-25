@@ -53,6 +53,16 @@ enum SealedFiles {
         removeTempCopies()
     }
 
+    /// Forgets the keys this run kept for the files in a folder and its subfolders (the chats, when Fixer locks): they
+    /// open again with Face ID or the passcode. Songs and memories keep theirs, so music goes on.
+    static func forgetKept(under root: URL) {
+        let folder = name(root) + "/"
+        lock.withLock {
+            kept = kept.filter { !$0.key.hasPrefix(folder) }
+            opened = opened.filter { !$0.key.hasPrefix(folder) }
+        }
+    }
+
     private static var generation = 0          // bumped by every lock: a key opened before it is not remembered after
 
     // MARK: parsing

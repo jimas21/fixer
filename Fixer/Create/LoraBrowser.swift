@@ -200,7 +200,6 @@ struct LoraBrowser: View {
     let family: String
     let modelName: String
     var onAdded: (LoraEntry) -> Void = { _ in }
-    @Environment(\.dismiss) private var dismiss
     @State private var tab = "browse"
     @State private var source = "civitai"
     @State private var query = ""
@@ -210,6 +209,7 @@ struct LoraBrowser: View {
     @State private var results: [LoraSearchResult] = []
     @State private var cursor: String?
     @State private var searching = false
+    @State private var searchedWords = ""      // the words of the last search
     @State private var searchNote: String?
     @State private var searchRun = 0
     @State private var loadedKey: String?          // the facets the list on screen was loaded for
@@ -230,25 +230,14 @@ struct LoraBrowser: View {
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                Picker("How to find it", selection: $tab) {
-                    Text("Browse").tag("browse")
-                    Text("Paste link").tag("paste")
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+        FxSheetStack {
+            FxPage("Add-ons", leading: .close) {
+                FxSegmented("How to Find It", [FxOption("browse", "Browse"), FxOption("paste", "Link")], selection: $tab)
                 if tab == "browse" {
                     browsePage
                 } else {
                     pastePage
                 }
-            }
-            .navigationTitle("Add a LoRA")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
             }
             .navigationDestination(item: $request) { r in
                 LoraCardView(request: r, onAdded: onAdded)
@@ -259,7 +248,7 @@ struct LoraBrowser: View {
     // MARK: browse
 
     private var browsePage: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             browseControls
             browseResults
         }
@@ -268,75 +257,50 @@ struct LoraBrowser: View {
             await search(reset: true)
             if !Task.isCancelled { loadedKey = facetKey }
         }
+        // The search field's clear button.
+        .onChange(of: query) { _, now in
+            if now.isEmpty, !searchedWords.isEmpty { Task { await search(reset: true) } }
+        }
     }
 
-    /// Source, search, engines, sort and categories: pinned above the results, which scroll underneath.
+    /// Source, search, engines, sort and categories, above the results.
     private var browseControls: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Picker("From", selection: $source) {
-                Text("Civitai").tag("civitai")
-                Text("Hugging Face").tag("hf")
-            }
-            .pickerStyle(.segmented)
-            HStack {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search add-ons", text: $query)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.search)
-                    .onSubmit { category = ""; Task { await search(reset: true) } }
-                if !query.isEmpty {
-                    Button { query = ""; Task { await search(reset: true) } } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                if searching { ProgressView() }
-            }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Fx.tile))
+        VStack(alignment: .leading, spacing: Space.compact) {
+            FxSegmented("From", [FxOption("civitai", "Civitai"), FxOption("hf", "Hugging Face")], selection: $source)
+            FxSearch("Search Add-ons", text: $query,
+                     onSubmit: { category = ""; Task { await search(reset: true) } })
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
             if source == "civitai" {
                 engineChips
-                Picker("Sort", selection: $sort) {
-                    Text("Popular").tag("popular")
-                    Text("Trending").tag("trending")
-                    Text("Top rated").tag("rated")
-                    Text("Newest").tag("new")
-                }
-                .pickerStyle(.segmented)
+                FxSegmented("Sort", [FxOption("popular", "Popular"), FxOption("trending", "Trending"),
+                                     FxOption("rated", "Top Rated"), FxOption("new", "New")], selection: $sort)
                 categoryChips
             } else {
-                Text("Hugging Face add-ons for \(modelName).")
-                    .font(.footnote).foregroundStyle(.secondary)
+                FxLabel(modelName)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 8)
+        .padding(.top, Space.compact)
     }
 
-    private var browseResults: some View {
-        List {
-            if let searchNote {
-                Section {
-                    Text(searchNote).font(.footnote).foregroundStyle(.secondary)
+    @ViewBuilder private var browseResults: some View {
+        if let searchNote {
+            Text(searchNote).font(FxFont.sub).foregroundStyle(Fx.text2).padding(.top, Space.gap)
+        }
+        LazyVStack(spacing: 0) {
+            ForEach(results) { r in
+                Button {
+                    request = LoraRequest(link: nil, ref: r.ref, title: r.name)
+                } label: {
+                    resultRow(r)
                 }
-            }
-            if !results.isEmpty {
-                Section("Add-ons") {
-                    ForEach(results) { r in
-                        Button {
-                            request = LoraRequest(link: nil, ref: r.ref, title: r.name)
-                        } label: {
-                            resultRow(r)
-                        }
-                        .buttonStyle(.plain)
-                        .onAppear {
-                            if r.id == results.last?.id { Task { await search(reset: false) } }
-                        }
-                    }
+                .buttonStyle(FxPressStyle())
+                .onAppear {
+                    if r.id == results.last?.id { Task { await search(reset: false) } }
                 }
             }
         }
+        if searching { FxLoading().frame(maxWidth: .infinity).padding(.top, Space.gap) }
     }
 
     /// A change to the engines, category, sort or source re-runs the search from the first page.
@@ -345,48 +309,30 @@ struct LoraBrowser: View {
     }
 
     private var engineChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(LoraEntry.families, id: \.self) { f in
-                    facetChip(Self.engineShort(f), on: engines.contains(f)) {
-                        if engines.contains(f) {
-                            if engines.count > 1 { engines.remove(f) }   // keep at least one engine selected
-                        } else {
-                            engines.insert(f)
-                        }
+        FxChipRow {
+            ForEach(LoraEntry.families, id: \.self) { f in
+                FxChip(Self.engineShort(f), on: engines.contains(f)) {
+                    if engines.contains(f) {
+                        if engines.count > 1 { engines.remove(f) }   // keep at least one engine selected
+                    } else {
+                        engines.insert(f)
                     }
                 }
             }
-            .padding(.vertical, 2)
         }
     }
 
     private var categoryChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                facetChip("All", on: category.isEmpty) { category = "" }
-                ForEach(categories.indices, id: \.self) { i in
-                    let c = categories[i]
-                    facetChip(c.0, on: category == c.1) {
-                        query = ""
-                        category = (category == c.1) ? "" : c.1
-                    }
+        FxChipRow {
+            FxChip("All", on: category.isEmpty) { category = "" }
+            ForEach(categories.indices, id: \.self) { i in
+                let c = categories[i]
+                FxChip(c.0, on: category == c.1) {
+                    query = ""
+                    category = (category == c.1) ? "" : c.1
                 }
             }
-            .padding(.vertical, 2)
         }
-    }
-
-    private func facetChip(_ label: String, on: Bool, _ tap: @escaping () -> Void) -> some View {
-        Button(action: tap) {
-            Text(label)
-                .font(.footnote.weight(.medium))
-                .padding(.horizontal, 12).padding(.vertical, 7)
-                .background(Capsule().fill(on ? Fx.accent.opacity(0.18) : Fx.tile))
-                .overlay(Capsule().strokeBorder(on ? Fx.accent : Fx.hairline, lineWidth: on ? 1 : 0.5))
-                .foregroundStyle(on ? Fx.accent : Fx.secondaryText)
-        }
-        .buttonStyle(.plain)
     }
 
     static func engineShort(_ f: String) -> String {
@@ -401,34 +347,16 @@ struct LoraBrowser: View {
     }
 
     private func resultRow(_ r: LoraSearchResult) -> some View {
-        HStack(spacing: 12) {
-            LoraThumbView(thumb: r.thumb)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(r.name).lineLimit(2)
-                HStack(spacing: 6) {
-                    // 11-22: always show which model this add-on is for, so compatibility is never a mystery.
-                    if !r.engineLabel.isEmpty {
-                        Text(r.engineLabel)
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(Capsule().fill(r.fits ? Fx.tile : Color.orange.opacity(0.18)))
-                            .foregroundStyle(r.fits ? Fx.secondaryText : .orange)
-                    }
-                    if !r.fits {
-                        Text("other model").font(.caption2).foregroundStyle(.orange)
-                    }
-                    Text(resultDetail(r)).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
-            Spacer(minLength: 0)
-            Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
-        }
-        .frame(minHeight: 76)
-        .contentShape(Rectangle())
+        FxPlainRow(r.name, detail: resultDetail(r), leading: { LoraThumbView(thumb: r.thumb) }, trailing: {
+            // 11-22: always show which model this add-on is for, so compatibility is never a mystery.
+            if !r.fits { FxBadge("Other Model", icon: nil, .waiting) }
+            FxIcon("chevron.right", .s).foregroundStyle(Fx.offDot)
+        })
     }
 
     private func resultDetail(_ r: LoraSearchResult) -> String {
         var parts: [String] = []
+        if !r.engineLabel.isEmpty { parts.append(r.engineLabel) }
         if r.size > 0 { parts.append(LoraEntry.sizeText(r.size)) }
         if r.downloads > 0 { parts.append("\(r.downloads) downloads") }
         return parts.joined(separator: " · ")
@@ -442,6 +370,7 @@ struct LoraBrowser: View {
         let from = reset ? nil : cursor
         let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
         searching = true
+        searchedWords = words
         if reset { searchNote = nil; cursor = nil }      // the old cursor belongs to the old query and filters
         let (apiSort, period): (String, String?) =
             sort == "trending" ? ("popular", "week") :
@@ -460,7 +389,7 @@ struct LoraBrowser: View {
                 results.append(contentsOf: page.results.filter { !have.contains($0.id) })
             }
             cursor = page.cursor
-            searchNote = results.isEmpty ? "Nothing here. Try other engines, a category, or words." : nil
+            searchNote = results.isEmpty ? "No Results" : nil
         } catch {
             guard run == searchRun else { return }
             if reset { results = [] }                      // not the old search's list under the new error note
@@ -473,27 +402,22 @@ struct LoraBrowser: View {
 
     private var pastePage: some View {
         let trimmed = linkText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return Form {
-            Section {
-                TextField("https://…", text: $linkText, axis: .vertical)
-                    .lineLimit(1...4)
+        return VStack(spacing: 0) {
+            FxGroup {
+                FxFieldRow("Link", text: $linkText, lines: 1...4)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                Button {
+                    .accessibilityHint("A Civitai or Hugging Face page, or a direct link to a .safetensors file")
+                FxButtonRow("Paste", icon: "doc.on.clipboard") {
                     if let s = UIPasteboard.general.string { linkText = s }
-                } label: {
-                    Label("Paste", systemImage: "doc.on.clipboard")
                 }
-            } footer: {
-                Text("A Civitai or Hugging Face page, or a direct link to a .safetensors file.")
             }
-            Section {
-                Button("Look it up") {
-                    request = LoraRequest(link: trimmed, ref: nil, title: "Add-on")
-                }
-                .disabled(trimmed.isEmpty)
+            FxButton("Look Up", wide: true) {
+                request = LoraRequest(link: trimmed, ref: nil, title: "Add-on")
             }
+            .disabled(trimmed.isEmpty)
+            .padding(.top, Space.gap)
         }
     }
 }
@@ -505,15 +429,15 @@ private struct LoraThumbView: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Fx.tile)
+            Fx.tile
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {
-                Image(systemName: "photo").foregroundStyle(Fx.secondaryText)
+                FxIcon("photo").foregroundStyle(Fx.text2)
             }
         }
-        .frame(width: 76, height: 76)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .frame(width: Size.thumb, height: Size.thumb)
+        .clipShape(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
         .task(id: thumb) {
             image = nil
             guard let thumb else { return }
@@ -532,14 +456,11 @@ private struct LoraDescription: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(text)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+                .font(FxFont.small)
+                .foregroundStyle(Fx.text2)
                 .lineLimit(open ? nil : 4)
             if text.count > 160 {
-                Button(open ? "Less" : "More") { open.toggle() }
-                    .font(.footnote.weight(.medium))
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Fx.accent)
+                FxButton(open ? "Less" : "More", kind: .text) { open.toggle() }
             }
         }
     }
@@ -556,7 +477,7 @@ private struct LoraGalleryImage: View {
             if let image {
                 Image(uiImage: image).resizable().scaledToFit()
             } else {
-                ProgressView()
+                FxSpinner()
             }
         }
         .task(id: url) {
@@ -586,145 +507,124 @@ struct LoraCardView: View {
     @State private var added: LoraEntry?
 
     var body: some View {
-        Form {
-            if loading {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("Looking it up…").foregroundStyle(.secondary)
-                }
-            }
-            if let note {
-                Text(note).font(.footnote).foregroundStyle(Fx.danger)
-            }
-            if card == nil, !choices.isEmpty {
-                Section("Which file?") {
-                    ForEach(choices) { c in
-                        Button(c.name) {
-                            pickedLink = c.id
-                            Task { await inspect() }
-                        }
-                    }
-                }
-            }
+        FxPage(card?.name ?? request.title) {
+            if loading { FxLoading().frame(maxWidth: .infinity) }
+            if let note { FxErrorRow(note) }
+            if card == nil, !choices.isEmpty { fileChoices }
             if let card {
                 details(card)
+                facts(card)
                 questions(card)
                 actions(card)
             }
         }
-        .navigationTitle(card?.name ?? request.title)
-        .navigationBarTitleDisplayMode(.inline)
         .task { await inspect() }
         .onDisappear { adding?.cancel() }
+    }
+
+    private var fileChoices: some View {
+        FxGroup("Files") {
+            ForEach(choices) { c in
+                FxButtonRow(c.name) {
+                    pickedLink = c.id
+                    Task { await inspect() }
+                }
+            }
+        }
     }
 
     @ViewBuilder
     private func details(_ c: LoraCard) -> some View {
         if !c.gallery.isEmpty {
-            Section {
-                TabView {
-                    ForEach(c.gallery, id: \.self) { u in LoraGalleryImage(url: u) }
-                }
-                .tabViewStyle(.page)
-                .frame(height: 320)
-                .listRowInsets(EdgeInsets())
+            TabView {
+                ForEach(c.gallery, id: \.self) { u in LoraGalleryImage(url: u) }
             }
+            .tabViewStyle(.page)
+            .frame(height: 320)
+            .clipShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         }
-        if !c.description.isEmpty || !c.creator.isEmpty || !c.tags.isEmpty || c.up + c.down + c.downloads > 0 {
-            Section {
-                if !c.creator.isEmpty { LabeledContent("By", value: c.creator) }
-                if c.up + c.down + c.downloads > 0 {
-                    HStack(spacing: 14) {
-                        Text("👍 \(c.up)")
-                        Text("👎 \(c.down)")
-                        if c.downloads > 0 { Text("\(c.downloads) downloads").foregroundStyle(.secondary) }
-                    }
-                    .font(.subheadline)
-                }
-                if let s = c.strength {
-                    LabeledContent("Suggested strength", value: String(format: "%.1f", s))
-                }
+        if !c.description.isEmpty || !c.tags.isEmpty {
+            FxCard {
                 if !c.tags.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(c.tags, id: \.self) { t in
-                                Text(t)
-                                    .font(.caption)
-                                    .padding(.horizontal, 8).padding(.vertical, 4)
-                                    .background(Capsule().fill(Fx.tile))
-                                    .foregroundStyle(Fx.secondaryText)
-                            }
-                        }
+                    FlowRows {
+                        ForEach(c.tags, id: \.self) { t in FxBadge(t) }
                     }
                 }
                 if !c.description.isEmpty { LoraDescription(text: c.description) }
             }
+            .padding(.top, Space.gap)
         }
-        Section {
-            LabeledContent("Size", value: LoraEntry.sizeText(c.size))
-            LabeledContent("Works with", value: fitsText(c))
-            if c.files.count > 1 {
-                LabeledContent("Files", value: String(c.files.count))
+    }
+
+    private func facts(_ c: LoraCard) -> some View {
+        VStack(spacing: 0) {
+            FxGroup {
+                if !c.creator.isEmpty { FxRow("Creator", value: c.creator) }
+                if c.downloads > 0 { FxRow("Downloads", value: "\(c.downloads)") }
+                if c.up + c.down > 0 { FxRow("Rating", value: "\(c.up) up · \(c.down) down") }
+                if let s = c.strength { FxRow("Strength", value: String(format: "%.1f", s)) }
+                FxRow("Size", value: LoraEntry.sizeText(c.size))
+                FxRow("Works With", value: fitsText(c))
+                if c.files.count > 1 { FxRow("Files", value: String(c.files.count)) }
+                if !c.triggers.isEmpty { triggerRow(c.triggers) }
             }
-            if !c.triggers.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Trigger words")
-                    Text(c.triggers.joined(separator: ", ")).font(.footnote).foregroundStyle(.secondary)
-                }
-            }
-        } footer: {
-            if !c.triggers.isEmpty {
-                Text("Trigger words are added to your prompt for you whenever this add-on is used.")
-            }
+            ForEach(c.warnings, id: \.self) { w in FxErrorRow(w) }
         }
-        if !c.warnings.isEmpty {
-            Section("Before you add it") {
-                ForEach(c.warnings, id: \.self) { w in
-                    Label(w, systemImage: "exclamationmark.triangle").font(.footnote)
-                }
-            }
+    }
+
+    private func triggerRow(_ words: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Trigger Words").font(FxFont.body).foregroundStyle(Fx.text)
+            Text(words.joined(separator: ", ")).font(FxFont.small).foregroundStyle(Fx.text3).textSelection(.enabled)
         }
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Added to the prompt whenever this add-on is used")
     }
 
     @ViewBuilder
     private func questions(_ c: LoraCard) -> some View {
         if c.askFamily {
-            Section {
-                Picker("Made for", selection: $family) {
-                    Text("Choose…").tag("")
-                    ForEach(LoraEntry.families, id: \.self) { f in Text(LoraEntry.familyName(f)).tag(f) }
-                }
-            } footer: {
-                Text("Your computer couldn't tell which model this add-on was made for. It only works with that one.")
+            FxGroup {
+                FxChoiceRow("Made For",
+                            options: [FxOption("", "Choose")]
+                                + LoraEntry.families.map { FxOption($0, LoraEntry.familyName($0)) },
+                            selection: $family)
             }
+            .disabled(adding != nil)          // leaving the page would stop the download
         }
     }
 
     @ViewBuilder
     private func actions(_ c: LoraCard) -> some View {
-        Section {
+        Group {
             if let added {
-                Label("Added: \(added.name)", systemImage: "checkmark.circle.fill")
+                FxGroup { FxRow("Added", icon: "checkmark", value: added.name) }
             } else if adding != nil {
-                VStack(alignment: .leading, spacing: 6) {
-                    ProgressView(value: Swift.min(1, Swift.max(0, progress)))
-                    Text(status ?? "Downloading…").font(.footnote).foregroundStyle(.secondary)
-                }
-                Button("Cancel", role: .cancel) { cancelAdd() }
+                downloading
             } else if c.refused {
-                Text("It was made for a model that isn't on your computer, so it can't be added.")
-                    .foregroundStyle(.secondary)
+                FxErrorRow("No matching model on the computer.")
             } else {
-                Button("Add to your computer") { add(c) }
+                FxButton("Add", wide: true) { add(c) }
                     .disabled(!ready(c))
             }
+        }
+        .padding(.top, Space.gap)
+    }
+
+    private var downloading: some View {
+        VStack(alignment: .leading, spacing: Space.tight) {
+            FxProgressBar(progress)
+            Text(status ?? "Downloading…").font(FxFont.small).foregroundStyle(Fx.text2)
+            FxButton("Cancel", kind: .quiet) { cancelAdd() }
         }
     }
 
     private func fitsText(_ c: LoraCard) -> String {
         if !c.fits.isEmpty { return c.fits }
-        if c.askFamily { return "Not known yet" }
-        return c.family.isEmpty ? "No model on your computer" : LoraEntry.familyName(c.family)
+        if c.askFamily { return "Unknown" }
+        return c.family.isEmpty ? "None" : LoraEntry.familyName(c.family)
     }
 
     private func ready(_ c: LoraCard) -> Bool {

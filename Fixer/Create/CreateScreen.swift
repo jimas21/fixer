@@ -481,7 +481,6 @@ struct CreateScreen: View {
     @State var videoLoraFamily = "wan22"
     @State var showLoraBrowser = false
     @State var showLoraManager = false                 // 12-19: Manage add-ons (remove many at once)
-    @AppStorage("make.loraListOpen") var loraListOpen = false     // the installed add-ons list: collapsed until opened
     @AppStorage("make.useOriginalLoras") var useOriginalLoras = true   // a redraw reuses the picture's own add-ons
     @State var loading = true
     @State var failed: String?
@@ -542,11 +541,7 @@ struct CreateScreen: View {
     @State var quickExpanded: Set<String> = []        // open quick-pick sections (lives here: the card's offset in composeStack shifts)
     @State var quickSheet: QuickGroup?                 // 11-19: the group open in the "see all" sheet
     @State var sheetAdult = false                      // 11-20: that sheet shows only its row's side (everyday or 18+)
-    @State var adultStylesOpen = false                 // 11-20: the 18+ style row is folded until its + is tapped
     @State var tipSheet: PromptToggleGroup?            // 11-19: the style-tip group open in it
-    @State var createSignature = ""                    // the form as it was when the run started
-    @State var reviseSignature = ""
-    @State var videoSignature = ""
     @State var startTick = 0
     @State var stopTick = 0
     @State var noteDismissed: String?
@@ -554,6 +549,16 @@ struct CreateScreen: View {
     @State var macroName = "My macro"
     @State var macroResult: String?                    // its outcome: "Saved as a macro" or why not
     @AppStorage("make.offTriggers") var offTriggersRaw = ""   // trigger words switched off (one per line, lowercased)
+
+    @ObservedObject var modes = Modes.shared
+    @ObservedObject var lock = AppLock.shared
+    @State var makePage: MakePage?                     // the page in the sheet (MakePages.swift)
+    @State var modeMenuOpen = false
+    @State var makeToast: FxToast?                     // the quiet line under the header
+    @State var toastOpensModes = false                 // its action: "Modes" (else "Undo")
+    @State var tidyAsk: TidyAsk?                       // Free Up Computer, from Options
+    @State var optionsQueue = false                    // the Queue, opened from inside Options
+    @State var queueCount: Int?                        // what is running or waiting, for Options
 
     struct LoraPick: Identifiable { let id = UUID(); var name: String; var strength: Double }
 
@@ -580,7 +585,7 @@ struct CreateScreen: View {
 
     var body: some View {
         NavigationStack {
-            screenEffects
+            screenModes
         }
     }
 
@@ -590,14 +595,14 @@ struct CreateScreen: View {
                 Fx.canvas.ignoresSafeArea()
                 if !desktop.isPaired {
                     unpairedCard
+                        .safeAreaInset(edge: .top, spacing: 0) { makeHeader }
                 } else {
                     makeComposeStage
                 }
             }
-            .tabBarClearance()
-            .alert(macroResult ?? "", isPresented: Binding(get: { macroResult != nil }, set: { if !$0 { macroResult = nil } })) {
-                Button("OK", role: .cancel) {}
-            }
+            .tabBarClearance(fade: false)
+            .modeMenu(isPresented: $modeMenuOpen)
+            .modifier(macroAlerts(active: makePage == nil))
             .toolbar(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
@@ -672,24 +677,13 @@ struct CreateScreen: View {
             }
             .onChange(of: startTick) { _, _ in noteDismissed = nil }
             .onChange(of: rawNote) { _, n in if n == nil { noteDismissed = nil } }
-            .sheet(isPresented: $showQueue) { NavigationStack { QueueScreen(inSheet: true, chat: chat) } }
-            .alert("Save as macro", isPresented: $askMacroName) {
-                TextField("Name", text: $macroName)
-                Button("Cancel", role: .cancel) {}
-                Button("Save") { saveCurrentAsMacro() }
-            } message: {
-                Text("Keeps your words, add-ons and settings so you can add them to any picture later.")
-            }
+            .sheet(isPresented: $showQueue) { FxSheetStack { QueueScreen(inSheet: true, chat: chat) } }
             .sheet(isPresented: $showModels) { MakeModelSheet(recipes: shownRecipes, chosen: modelChoice) }
-            // 11-22: the whole macro menu, in Make. The Macros row opens it; "Use in Make" (from the list or the
-            // editor) sets router.useMacro, which the onChange below catches to close this and load the macro.
-            .sheet(isPresented: $showMacroManager, onDismiss: { Task { await refreshMacros() } }) {
-                NavigationStack { MacroList() }
-            }
-            .sheet(item: $quickSheet) { g in quickPickSheet(g) }     // 11-19: every option of one group at once
-            .sheet(item: $tipSheet) { g in tipPickSheet(g) }
+            // One sheet for every page of Make; what a page opens is attached inside that page (MakePages.swift).
+            .sheet(item: $makePage) { page in makePageView(page) }
             .onChange(of: router.clearedCount) { _, _ in
                 workingID = nil; changeText = ""
+                makePage = nil
                 running?.cancel(); running = nil; runToken = nil
                 photo = nil; morePhotos = []; preview = nil; status = nil; viewing = nil
                 videoPhoto = nil; videoPhotoID = nil
@@ -706,13 +700,69 @@ struct CreateScreen: View {
                 if meta != nil { applyMakeAgain() }
             }
             .onChange(of: router.useMacro) { _, m in
-                if m != nil { showMacroManager = false; applyPendingMacro() }
+                // "Use in Make" closes the page it was tapped in first, then the macro is loaded.
+                if m != nil { showMacroManager = false; makePage = nil; applyPendingMacro() }
             }
             .sensoryFeedback(.impact, trigger: startTick)
             .sensoryFeedback(.impact(weight: .light), trigger: stopTick)
             .sensoryFeedback(.success, trigger: store.results.count)
             .sensoryFeedback(.selection, trigger: applied?.id)
             .sensoryFeedback(.selection, trigger: quickTick)
+    }
+
+    /// What follows the app's mode, and the other screens' requests. Nothing here ever changes the mode back.
+    var screenModes: some View {
+        screenEffects
+            .onAppear { takeSongRequest() }
+            .onChange(of: router.songRequest) { _, _ in takeSongRequest() }
+            .onChange(of: showMacroManager) { _, open in
+                if open { showMacroManager = false; makePage = .macros }
+            }
+            .onChange(of: modes.switched) { _, now in showSwitched(now) }
+    }
+
+    /// Edit and Remake / Start New Song: the song form takes the request itself.
+    private func takeSongRequest() {
+        guard router.songRequest != nil else { return }
+        makePage = nil
+        mode = "song"
+    }
+
+    /// Fixer switched into an 18+ mode by itself: one line with Undo. It goes when the mode is picked by hand.
+    private func showSwitched(_ now: Modes.Switched?) {
+        guard let now else {
+            if makeToast?.action == "Undo" { makeToast = nil }
+            return
+        }
+        let title = modes.list.first { $0.name == now.to }?.title ?? now.to
+        toastOpensModes = false
+        makeToast = FxToast("Switched to \(title)", action: "Undo")
+    }
+
+    func toastAction() {
+        if toastOpensModes { router.openSettings(.modes) } else { modes.undoSwitch() }
+    }
+
+    /// Something that needs 18+ was tapped. True: the mode is 18+ now. False: there is no 18+ mode, and a line says so.
+    func needAdultMode() -> Bool {
+        if Modes.shared.needAdult() { return true }
+        toastOpensModes = true
+        makeToast = FxToast("No 18+ Mode", action: "Modes")
+        return false
+    }
+
+    /// Whether a saved picture or video was made with something only an 18+ mode has.
+    private func itemNeedsAdult(recipeID id: String?, loras used: [LoraSetting], video: String?) -> Bool {
+        let names = Set(used.map(\.name))
+        return recipes.contains { $0.id == id && $0.adult }
+            || loraLibrary.contains { $0.explicit && names.contains($0.file) }
+            || video == "on"
+    }
+
+    /// 18+ for an item before it goes into the form. True: the mode was switched just now.
+    private func switchForItem(_ needs: Bool) -> Bool {
+        guard needs, !makeExplicit else { return false }
+        return needAdultMode()
     }
 
     /// "Make another" from the Library or chat: applied once the models have loaded, so the model and seed restore.
@@ -724,6 +774,10 @@ struct CreateScreen: View {
 
     /// Back into the form exactly as that picture was made, same seed: change words, redo.
     func fill(from res: CreateResult) {
+        let turned = switchForItem(itemNeedsAdult(recipeID: res.recipeID, loras: res.loras,
+                                                  video: res.videoURL != nil ? res.explicit : nil))
+        // The mode coming on would swap an everyday model for an 18+ one: the item's model stays.
+        defer { if turned { macroModelKept = recipeID } }
         if res.videoURL != nil {
             mode = "video"
             target = .new
@@ -764,6 +818,9 @@ struct CreateScreen: View {
 
     /// The same, from a Library item (a Make picture keeps its whole form; a chat picture keeps its words and seed).
     func fill(from meta: LibraryMeta) {
+        let turned = switchForItem(itemNeedsAdult(recipeID: meta.recipeID, loras: meta.loras ?? [],
+                                                  video: meta.kind == .video ? meta.explicitVideo : nil))
+        defer { if turned { macroModelKept = recipeID } }
         if meta.kind == .video {
             mode = "video"
             target = .new
@@ -814,72 +871,6 @@ struct CreateScreen: View {
         changeText = ""
     }
 
-    @ViewBuilder
-    func advancedControl(_ c: CreateControl) -> some View {
-        switch c.kind {
-        case "text":
-            VStack(alignment: .leading) {
-                Text(c.label).font(.footnote).foregroundStyle(.secondary)
-                TextEditor(text: Binding(get: { texts[c.key] ?? "" }, set: { texts[c.key] = $0 })).frame(minHeight: 70)
-                if let h = c.help { Text(h).font(.caption).foregroundStyle(.secondary) }
-            }
-        case "seed":
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Seed")
-                    Spacer()
-                    if let s = fixedSeed {
-                        Text(String(s)).monospacedDigit().foregroundStyle(.secondary)
-                        Button("Random") { fixedSeed = nil }.buttonStyle(.borderless)
-                    } else {
-                        Text("Random").foregroundStyle(.secondary)
-                    }
-                }
-                if let h = c.help { Text(h).font(.caption).foregroundStyle(.secondary) }
-            }
-        default:
-            numberOrMenu(c)
-        }
-    }
-
-    @ViewBuilder
-    func numberOrMenu(_ c: CreateControl) -> some View {
-        if c.kind == "menu" {
-            VStack(alignment: .leading, spacing: 2) {
-                Picker(c.label, selection: Binding(get: { menus[c.key] ?? c.defaultText ?? c.options.first ?? "" },
-                                                   set: { menus[c.key] = $0 })) {
-                    ForEach(c.options, id: \.self) { Text($0).tag($0) }
-                }
-                .pickerStyle(.menu)
-                if let h = c.help { Text(h).font(.caption).foregroundStyle(.secondary) }
-            }
-        } else {
-            let value = Binding(get: { numbers[c.key] ?? c.defaultNumber ?? c.min }, set: { numbers[c.key] = $0 })
-            VStack(alignment: .leading, spacing: 2) {
-                HStack {
-                    Text(c.label)
-                    Spacer()
-                    Text(c.kind == "int" ? String(Int(value.wrappedValue)) : String(format: "%.1f", value.wrappedValue))
-                        .monospacedDigit().foregroundStyle(.secondary)
-                }
-                if c.kind == "int", c.max - c.min <= 10 {
-                    Stepper(c.label, value: value, in: c.min...c.max, step: c.step).labelsHidden()
-                } else {
-                    Slider(value: value, in: c.min...c.max, step: c.step)
-                    if c.left != nil || c.right != nil {
-                        HStack {
-                            Text("← \(c.left ?? "")")
-                            Spacer()
-                            Text("\(c.right ?? "") →")
-                        }
-                        .font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
-                if let h = c.help { Text(h).font(.caption).foregroundStyle(.secondary) }
-            }
-        }
-    }
-
     /// With a photo, any model can work on it (11-17: "if I upload a pic, let me choose the model"): an editor keeps
     /// the rest of the photo; a picture model redraws it from the photo ("Start from it", with the strength slider).
     var photoModelChoice: Binding<String> {
@@ -893,30 +884,6 @@ struct CreateScreen: View {
                         if photoMode == "start" { photoMode = "edit" }
                     }
                 })
-    }
-
-    var photoModelPicker: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Picker("Model for this photo", selection: photoModelChoice) {
-                Section("Keep the rest of the photo") {
-                    Text("Auto").tag("auto")
-                    Text("Qwen Edit").tag("qwen")
-                    if makeExplicit { Text("Qwen Edit Explicit").tag("qwen-explicit") }
-                    if hasQwen21 { Text("Qwen-Image 2.1").tag("qwen21") }
-                    if hasMossEdit { Text("MOSS edit").tag("moss") }
-                }
-                Section("Redraw it with") {
-                    ForEach(shownRecipes) { r in Text(r.name).tag("recipe:" + r.id) }
-                }
-            }
-            .pickerStyle(.menu)
-            Text(photoMode == "start"
-                 ? "Redraws your photo with \(recipe?.name ?? "this model"): its look and strengths, keeping the layout. "
-                   + "Set how much changes below. Poses rarely change this way; use an editor for that."
-                 : editorHelp)
-                .font(.caption).foregroundStyle(.secondary)
-            if photoMode != "start" { explicitAddonPicker }
-        }
     }
 
     /// Whether the computer has Qwen-Image 2.1 (the editor choice and its Explicit add-on only show then).
@@ -947,43 +914,6 @@ struct CreateScreen: View {
     /// The saved switch, kept to what the computer offers right now.
     var addonValue: String { addonOptions.contains(explicitAddon) ? explicitAddon : (addonOptions.first ?? "Off") }
 
-    /// The Explicit add-on for a photo edit with Qwen-Image 2.1. (Making a picture with 2.1 has its own switch among the
-    /// settings; this one is for the photo editor.)
-    @ViewBuilder
-    var explicitAddonPicker: some View {
-        if editor == "qwen21", makeExplicit, qwen21HasAddon {
-            VStack(alignment: .leading, spacing: 2) {
-                if addonOptions.count > 1 {
-                    Picker("Explicit add-on", selection: Binding(get: { addonValue }, set: { explicitAddon = $0 })) {
-                        ForEach(addonOptions, id: \.self) { Text($0).tag($0) }
-                    }
-                    .pickerStyle(.menu)
-                    Text("On loads the explicit add-on for nudity and sex; Off never does. Auto uses it only when the picture you change was made with it on. Your words are never changed.")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text("The explicit add-on isn't on your computer yet, so Qwen-Image 2.1 edits without it.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    /// Which editor changes a photo, with what each is for.
-    var editorPicker: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Picker("Editor", selection: $editor) {
-                Text("Auto").tag("auto")
-                Text("Qwen Edit").tag("qwen")
-                if makeExplicit { Text("Qwen Edit Explicit").tag("qwen-explicit") }
-                if hasQwen21 { Text("Qwen-Image 2.1").tag("qwen21") }
-                if hasMossEdit { Text("MOSS edit").tag("moss") }
-            }
-            .pickerStyle(.menu)
-            Text(editorHelp).font(.caption).foregroundStyle(.secondary)
-            explicitAddonPicker
-        }
-    }
-
     var editorHelp: String {
         switch editor {
         case "qwen": "Best at following you: poses, clothes, backgrounds, and combining up to 3 photos. About 20-40 s."
@@ -996,36 +926,11 @@ struct CreateScreen: View {
         }
     }
 
-    func numbered(_ ui: UIImage, _ n: Int, remove: (() -> Void)?) -> some View {
-        Image(uiImage: ui).resizable().scaledToFill().frame(width: 64, height: 64).clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay(alignment: .topLeading) {
-                Text("\(n)").font(.caption.bold()).padding(4).background(.ultraThinMaterial, in: Circle()).padding(3)
-            }
-            .overlay(alignment: .topTrailing) {
-                if let remove {
-                    Button(action: remove) { Image(systemName: "xmark.circle.fill").foregroundStyle(.white, .black.opacity(0.6)) }
-                        .buttonStyle(.borderless).padding(2)
-                        .accessibilityLabel("Remove photo \(n)")
-                }
-            }
-            .accessibilityLabel("Photo \(n)")
-    }
-
     var photoHelp: String {
         switch photoMode {
         case "start": "Redraws your photo with the recipe above. Low: barely touched. High: only the rough layout stays."
         case "reference": "A new picture in the shape below that borrows the person, outfit, object or style from your photos."
         default: "Say what to change: a pose (\"make her sit on the bed\"), clothes, the background, the light. Everything you don't mention stays."
-        }
-    }
-
-    func shapeIcon(_ s: String) -> String {
-        switch s {
-        case "portrait": "rectangle.portrait"
-        case "landscape": "rectangle"
-        case "wallpaper": "iphone"
-        default: "square"
         }
     }
 
@@ -1041,7 +946,7 @@ struct CreateScreen: View {
         do {
             apply(try await Desktop.shared.createRecipes())
         } catch {
-            if recipes.isEmpty { failed = "Couldn't reach your computer. Check that Fixer Desktop is on." }
+            if recipes.isEmpty { failed = "Can’t Reach Computer" }
         }
         loading = false
         if let g = try? await Desktop.shared.macrosGet() {     // 11-21: fill the in-Make Macros card
@@ -1140,7 +1045,6 @@ struct CreateScreen: View {
         preview = nil
         progress = 0
         status = "Starting…"
-        createSignature = formSignature
         startTick += 1
         store.blockedNote = nil
         let hasPhoto = photo != nil
@@ -1213,77 +1117,28 @@ struct CreateScreen: View {
     }
 }
 
-/// "Enhance" beside a prompt box: filled when on, one tap toggles. The computer's chat model adds detail to the words
-/// before drawing and never softens or drops anything asked for.
-struct EnhanceChip: View {
-    @Binding var isOn: Bool
-
-    var body: some View {
-        Button { isOn.toggle() } label: {
-            Label("Enhance", systemImage: "sparkles")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(isOn ? Color.white : Color.accentColor)
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(Capsule().fill(isOn ? Color.accentColor : Color.accentColor.opacity(0.14)))
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.borderless)
-        .accessibilityLabel("Enhance my prompt")
-        .accessibilityValue(isOn ? "On" : "Off")
-        .accessibilityHint("Detailed words are drawn as you wrote them. Short ones stay as they are, with a little added after them.")
-    }
-}
-
-/// The models to choose from in Make, as cards: a name and one line about each. (No Auto here: choices are explicit.)
+/// The models to choose from in Make. (No Auto here: choices are explicit.)
 struct MakeModelSheet: View {
     let recipes: [CreateRecipe]
     @Binding var chosen: String
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            List {
-                // 11-19: the 18+ models (listed only while 18+ is on) in their own flame section.
-                // 12-17: a both-modes model sits under 18+ while 18+ is on, and with the everyday ones otherwise.
-                let on = Rules.shared.explicitNow
-                Section { ForEach(recipes.filter { !$0.adult && !($0.both && on) }) { r in row(r) } }
-                let adult = recipes.filter { $0.adult || ($0.both && on) }
-                if !adult.isEmpty {
-                    Section {
-                        ForEach(adult) { r in row(r) }
-                    } header: {
-                        Label("18+", systemImage: "flame.fill").foregroundStyle(Fx.explicitText)
-                    }
-                }
+        // 12-17: a both-modes model sits under 18+ while 18+ is on, and with the everyday ones otherwise.
+        let on = Rules.shared.explicitNow
+        let everyday = recipes.filter { !$0.adult && !($0.both && on) }
+        let adult = recipes.filter { $0.adult || ($0.both && on) }
+        FxSheet("Model") {
+            FxSheetRows { ForEach(everyday) { r in row(r) } }
+            if !adult.isEmpty {
+                FxSheetRows("18+") { ForEach(adult) { r in row(r) } }
             }
-            .safeAreaInset(edge: .bottom) {
-                Text("Picking a model sets it for the pictures you create here, with its recommended settings. "
-                     + "Changes under a picture use that picture's model to redraw, or a photo editor to keep the rest.")
-                    .font(.footnote).foregroundStyle(.secondary)
-                    .padding().frame(maxWidth: .infinity, alignment: .leading).background(.bar)
-            }
-            .navigationTitle("Model")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
         }
-        .presentationDetents([.large])
     }
 
     private func row(_ r: CreateRecipe) -> some View {
-        Button { chosen = r.id; dismiss() } label: {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(r.name).foregroundStyle(.primary)
-                    if let note = r.note { Text(note).font(.footnote).foregroundStyle(.secondary) }
-                }
-                Spacer()
-                if chosen == r.id { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
-            }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .accessibilityAddTraits(chosen == r.id ? .isSelected : [])
+        FxPickRow(r.name, on: chosen == r.id) { chosen = r.id; dismiss() }
+            .accessibilityHint(r.note ?? "")
     }
 }
 

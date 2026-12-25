@@ -145,6 +145,7 @@ struct MediaViewer: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @ObservedObject private var library = LibraryStore.shared
+    @ObservedObject private var lock = AppLock.shared
     @StateObject private var loader = MediaLoader()
     @State private var painting = false
     @State private var erasing = false
@@ -158,6 +159,7 @@ struct MediaViewer: View {
     @State private var confirmDelete = false
     @State private var askAnimate = false
     @State private var animateWords = ""
+    @State private var askMore = false
     @FocusState private var typing: Bool
 
     private var item: MediaItem? { items.first { $0.id == current } }
@@ -173,7 +175,7 @@ struct MediaViewer: View {
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            Color.black.ignoresSafeArea()
+            Fx.black.ignoresSafeArea()
             if painting, let image {
                 BrushCanvas(image: image, maskOverlay: paintOverlay, painting: busy == nil, erasing: erasing,
                             brushSize: brush, strokes: $strokes)
@@ -184,16 +186,15 @@ struct MediaViewer: View {
                 .tabViewStyle(.page(indexDisplayMode: items.count > 1 ? .automatic : .never))
                 .ignoresSafeArea()
             }
-            Button { dismiss() } label: {
-                Text("Done").font(.body.weight(.semibold)).padding(.horizontal, 14)
-                    .frame(minHeight: 44)
-                    .background(.ultraThinMaterial, in: Capsule())
-            }
-            .padding(.trailing, 12).padding(.top, 4)
-            .accessibilityLabel("Done")
+            FxButton("Done") { dismiss() }
+                .padding(.trailing, Space.page).padding(.top, 4)
         }
-        .environment(\.colorScheme, .dark)
         .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
+        .environment(\.colorScheme, .dark)
+        // What was locked away does not stay on screen.
+        .onChange(of: lock.hiddenChat) { _, hidden in if hidden != nil { dismiss() } }
+        .onChange(of: lock.sessionHidden) { _, hidden in if hidden { dismiss() } }
+        .onChange(of: library.state) { old, now in if old == .unlocked, now != .unlocked { dismiss() } }
         .onChange(of: strokes) { _, s in
             guard let image,
                   let m = BrushMask.render(s, size: CGSize(width: image.size.width * image.scale,
@@ -215,7 +216,7 @@ struct MediaViewer: View {
             Button("Delete", role: .destructive) { deleteCurrent() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This can't be undone.")
+            Text("This can’t be undone.")
         }
         .sheet(isPresented: $askAnimate) { animateSheet }
     }
@@ -223,8 +224,8 @@ struct MediaViewer: View {
     // MARK: pages
 
     private func failedMessage(_ it: MediaItem) -> String {
-        if case .sessionPicture = it.source { return "The full picture is no longer available." }
-        return "That item couldn't be opened."
+        if case .sessionPicture = it.source { return "No Longer Available" }
+        return "Couldn’t Open"
     }
 
     @ViewBuilder private func page(_ it: MediaItem) -> some View {
@@ -234,9 +235,9 @@ struct MediaViewer: View {
             } else if it.kind == .video, let url = loader.videos[it.id] {
                 VideoPage(url: url, active: it.id == current).id(loader.clipRound)
             } else if loader.failed.contains(it.id) {
-                Text(failedMessage(it)).foregroundStyle(.white.opacity(0.7))
+                Text(failedMessage(it)).font(FxFont.body).foregroundStyle(Fx.overText)
             } else {
-                ProgressView().tint(.white)
+                FxSpinner()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -246,178 +247,180 @@ struct MediaViewer: View {
     // MARK: bottom bar
 
     private var bottomBar: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             if let caption = item?.note {
-                Text(caption).font(.caption).foregroundStyle(.white.opacity(0.7)).lineLimit(2)
+                Text(caption).font(FxFont.small).foregroundStyle(Fx.overText).lineLimit(2)
             }
-            if let enhanced = item?.enhanced, !enhanced.isEmpty, !painting {
-                DisclosureGroup {
-                    ScrollView { Text(enhanced).font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                        .frame(maxHeight: 140)
-                } label: {
-                    Label("Drawn from these words", systemImage: "text.quote").font(.footnote).foregroundStyle(.white.opacity(0.8))
-                }
-                .padding(.horizontal)
-            }
-            if busy != nil || (localNote ?? note) != nil {
-                HStack(spacing: 8) {
-                    if let busy {
-                        ProgressView().tint(.white)
-                        Text(busy).font(.footnote)
-                        if let cancel = actions.cancel {
-                            Button { cancel() } label: { Image(systemName: "stop.circle.fill").iconButton() }
-                                .accessibilityLabel("Stop")
-                        }
-                    } else if let text = localNote ?? note {
-                        Text(text).font(.footnote).foregroundStyle(.white.opacity(0.85))
-                    }
-                }
-            }
+            if let enhanced = item?.enhanced, !enhanced.isEmpty, !painting { promptUsed(enhanced) }
+            if busy != nil || (localNote ?? note) != nil { status }
             if painting { paintControls }
             chips
         }
-        .padding(.top, 10).padding(.bottom, 6)
+        .padding(.vertical, 12).padding(.horizontal, Space.page)
         .frame(maxWidth: .infinity)
-        .background(.ultraThinMaterial)
+        .background(Fx.over)
+    }
+
+    private func promptUsed(_ words: String) -> some View {
+        DisclosureGroup {
+            ScrollView {
+                Text(words).font(FxFont.small).foregroundStyle(Fx.overText).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 140)
+        } label: {
+            Text("Prompt Used").font(FxFont.small).foregroundStyle(Fx.overText)
+        }
+        .tint(Fx.overText)
+    }
+
+    private var status: some View {
+        HStack(spacing: Space.tight) {
+            if let busy {
+                FxSpinner()
+                Text(busy).font(FxFont.small).foregroundStyle(Fx.overText)
+                if let cancel = actions.cancel {
+                    FxStopButton { cancel() }
+                }
+            } else if let text = localNote ?? note {
+                Text(text).font(FxFont.small).foregroundStyle(Fx.overText)
+            }
+        }
     }
 
     private var paintControls: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 10) {
-                Picker("Brush", selection: $erasing) {
-                    Text("Paint").tag(false)
-                    Text("Erase").tag(true)
-                }
-                .pickerStyle(.segmented).frame(width: 150)
-                Slider(value: $brush, in: 12...120)
-                Button { strokes = [] } label: { Image(systemName: "xmark.circle").iconButton() }
-                    .disabled(strokes.isEmpty)
-                    .accessibilityLabel("Clear painting")
-            }
+        VStack(spacing: 10) {
+            brushLine
             if actions.change != nil, item?.recipeID != nil, strokes.isEmpty {
-                Picker("How", selection: $changeMode) {
-                    Text("Auto").tag("auto")
-                    Text("Keep the rest").tag("edit")
-                    Text("Its own model").tag("redraw")
-                }
-                .pickerStyle(.segmented)
+                FxSegmented("How", [FxOption("auto", "Auto"), FxOption("edit", "Keep Rest"), FxOption("redraw", "Redraw")],
+                            selection: $changeMode)
             }
             // Qwen-Image 2.1 repaints the spot at full strength (it has no "how much" setting).
-            if let recipe = item?.recipeID, recipe != "qwen21", !strokes.isEmpty, actions.change != nil {
-                HStack(spacing: 8) {
-                    Text("Change").font(.caption).foregroundStyle(.white.opacity(0.8))
-                    Slider(value: Binding(get: { amount ?? 0.9 }, set: { amount = $0 }), in: 0.3...1.0, step: 0.05)
-                    Text(amount.map { "\(Int($0 * 100))%" } ?? "Auto").font(.caption).monospacedDigit()
-                        .foregroundStyle(.white.opacity(0.8)).frame(width: 40)
-                }
-            }
-            HStack(spacing: 8) {
-                TextField(strokes.isEmpty ? "What’s off? Say it in your own words"
-                                          : (actions.remove != nil ? "What goes here? Empty removes it" : "What goes here?"),
-                          text: $words)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($typing)
-                    .submitLabel(.send)
-                    .onSubmit { submit() }
-                Button { submit() } label: { Image(systemName: "arrow.up.circle.fill").font(.title2).iconButton() }
-                    .disabled(busy != nil)
-                    .accessibilityLabel("Make the change")
-            }
+            if let recipe = item?.recipeID, recipe != "qwen21", !strokes.isEmpty, actions.change != nil { amountLine }
+            wordsLine
         }
-        .padding(.horizontal)
+    }
+
+    private var brushLine: some View {
+        HStack(spacing: Space.gap) {
+            FxSegmented("Brush", [FxOption(false, "Paint"), FxOption(true, "Erase")], selection: $erasing)
+                .frame(width: 150)
+            Slider(value: $brush, in: 12...120)
+                .tint(Fx.accent)
+                .accessibilityLabel("Brush Size")
+            FxCircleButton("xmark", label: "Clear Painting", overPicture: true) { strokes = [] }
+                .disabled(strokes.isEmpty)
+        }
+    }
+
+    private var amountLine: some View {
+        HStack(spacing: Space.gap) {
+            Text("Change").font(FxFont.small).foregroundStyle(Fx.text2)
+            Slider(value: Binding(get: { amount ?? 0.9 }, set: { amount = $0 }), in: 0.3...1.0, step: 0.05)
+                .tint(Fx.accent)
+                .accessibilityLabel("Change")
+            Text(amount.map { "\(Int($0 * 100))%" } ?? "Auto").font(FxFont.small).monospacedDigit()
+                .foregroundStyle(Fx.text2).frame(minWidth: 40)
+        }
+    }
+
+    private var wordsLine: some View {
+        HStack(spacing: Space.tight) {
+            TextField("Describe the change", text: $words,
+                      prompt: Text("Describe the change").foregroundStyle(Fx.text4))
+                .font(FxFont.body)
+                .foregroundStyle(Fx.text)
+                .tint(Fx.accentText)
+                .focused($typing)
+                .submitLabel(.send)
+                .onSubmit { submit() }
+                .padding(.leading, Space.compact)
+            FxRoundButton("arrow.up", .send, label: "Make the Change", enabled: busy == nil) { submit() }
+        }
+        .padding(5)
+        .background(Capsule().fill(Fx.tile))
     }
 
     private var chips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                if let item {
-                    if item.kind == .picture {
-                        if actions.change != nil {
-                            ToolChip(title: painting ? "Cancel" : "Change", icon: painting ? "xmark" : "paintbrush.pointed",
-                                     on: painting) { togglePainting() }
-                        }
-                        if let undo = actions.undo, actions.canUndo {
-                            ToolChip(title: "Undo", icon: "arrow.uturn.backward", on: false) { undo(); finish() }
-                        }
-                        if actions.remove != nil {
-                            ToolChip(title: "Remove", icon: "eraser", on: false) { removeTapped(item) }
-                        }
-                        if let cutOut = actions.cutOut {
-                            ToolChip(title: "Cut out", icon: "person.crop.rectangle", on: false) {
-                                cutOut(item, currentMask()); finish()
-                            }
-                        }
-                        if let upscale = actions.upscale {
-                            ToolChip(title: "Upscale", icon: "arrow.up.left.and.arrow.down.right", on: false) {
-                                upscale(item); finish()
-                            }
-                        }
-                        if actions.animate != nil {
-                            ToolChip(title: "Animate", icon: "play.circle", on: false) { animateWords = ""; askAnimate = true }
-                        }
-                        if let toChat = actions.toChat {
-                            ToolChip(title: "To chat", icon: "bubble.left.and.bubble.right", on: false) {
-                                toChat(item); finish()
-                            }
-                        }
-                    }
-                    if item.kind == .picture, let more = actions.moreLike {
-                        Menu {
-                            Button("Subtle: nearly the same") { more(item, false); finish() }
-                            Button("Strong: same layout, new details") { more(item, true); finish() }
-                        } label: {
-                            Label("More like this", systemImage: "square.on.square")
-                                .font(.subheadline)
-                                .padding(.horizontal, 12).padding(.vertical, 7)
-                                .background(Color(.secondarySystemBackground))
-                                .clipShape(Capsule())
-                        }
-                        .accessibilityHint("Makes two variations of this picture")
-                    }
-                    if let again = actions.makeAnother {
-                        ToolChip(title: "Make another", icon: "slider.horizontal.3", on: false) { again(item); finish() }
-                    }
-                    if let image, item.kind == .picture {
-                        ToolChip(title: "Copy", icon: "doc.on.doc", on: false) { Clip.copy(image); localNote = "Copied." }
-                    }
-                    ToolChip(title: "Save", icon: "square.and.arrow.down", on: false) { save() }
-                    if let lid = item.libraryID {
-                        let kept = isProtected(lid)
-                        ToolChip(title: kept ? "Unprotect" : "Protect", icon: kept ? "lock.open" : "lock", on: kept) {
-                            if !library.setProtected(lid, !kept) { localNote = "Unlock the Library to unprotect." }
-                        }
-                    }
-                    if actions.delete != nil {
-                        ToolChip(title: "Delete", icon: "trash", on: false) { confirmDelete = true }
-                    }
-                }
+        FxChipRow {
+            if let item {
+                if item.kind == .picture { pictureChips(item) }
+                sharedChips(item)
             }
-            .padding(.horizontal)
         }
         .disabled(busy != nil)
+        .confirmationDialog("More Like This", isPresented: $askMore, titleVisibility: .visible) {
+            Button("Subtle") { more(strong: false) }
+            Button("Strong") { more(strong: true) }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder private func pictureChips(_ item: MediaItem) -> some View {
+        if actions.change != nil {
+            FxChip(painting ? "Cancel" : "Change", on: painting) { togglePainting() }
+        }
+        if let undo = actions.undo, actions.canUndo {
+            FxChip("Undo") { undo(); finish() }
+        }
+        if actions.remove != nil {
+            FxChip("Remove") { removeTapped(item) }
+        }
+        if let cutOut = actions.cutOut {
+            FxChip("Cut Out") { cutOut(item, currentMask()); finish() }
+        }
+        if let upscale = actions.upscale {
+            FxChip("Upscale") { upscale(item); finish() }
+        }
+        if actions.animate != nil {
+            FxChip("Animate") { animateWords = ""; askAnimate = true }
+        }
+        if let toChat = actions.toChat {
+            FxChip("To Chat") { toChat(item); finish() }
+        }
+        if actions.moreLike != nil {
+            FxChip("More Like This") { askMore = true }
+                .accessibilityHint("Makes two variations of this picture")
+        }
+    }
+
+    @ViewBuilder private func sharedChips(_ item: MediaItem) -> some View {
+        if let again = actions.makeAnother {
+            FxChip("Make Another") { again(item); finish() }
+        }
+        if let image, item.kind == .picture {
+            FxChip("Copy") { Clip.copy(image); localNote = "Copied" }
+        }
+        FxChip("Save") { save() }
+        if let lid = item.libraryID {
+            let kept = isProtected(lid)
+            FxChip(kept ? "Unprotect" : "Protect", on: kept) {
+                if !library.setProtected(lid, !kept) { localNote = "Library Locked" }
+            }
+        }
+        if actions.delete != nil {
+            FxButton("Delete", kind: .dangerText) { confirmDelete = true }
+        }
+    }
+
+    private func more(strong: Bool) {
+        guard let item, let like = actions.moreLike else { return }
+        like(item, strong)
+        finish()
     }
 
     private var animateSheet: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("What should move? (optional)", text: $animateWords, axis: .vertical)
-                } footer: {
-                    Text("About 2–3 minutes on your computer.")
-                }
-                Section {
-                    Button("Make video") {
-                        askAnimate = false
-                        if let item { actions.animate?(item, animateWords.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                        finish()
-                    }
-                }
+        FxSheet("Animate", done: "Cancel") {
+            FxSheetRows {
+                FxFieldRow("Movement (Optional)", text: $animateWords, lines: 1...4)
             }
-            .navigationTitle("Animate")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .topBarLeading) { Button("Cancel") { askAnimate = false } } }
+            FxButton("Make Video", wide: true) {
+                askAnimate = false
+                if let item { actions.animate?(item, animateWords.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                finish()
+            }
+            .padding(.top, Space.compact)
         }
-        .presentationDetents([.medium])
     }
 
     // MARK: actions
@@ -434,7 +437,7 @@ struct MediaViewer: View {
             finish()
         } else {
             painting = true
-            localNote = "Paint over what to remove, then tap Remove."
+            localNote = "Paint an area first"
         }
     }
 
@@ -444,7 +447,7 @@ struct MediaViewer: View {
         let mask = currentMask()
         if text.isEmpty {
             guard let mask, let remove = actions.remove else {
-                localNote = actions.remove == nil ? "Say what to change." : "Paint the spot first, or say what to change."
+                localNote = actions.remove == nil ? "Describe the change" : "Paint an area first"
                 return
             }
             remove(item, mask)
@@ -479,8 +482,8 @@ struct MediaViewer: View {
     }
 
     private var deleteTitle: String {
-        if let lid = item?.libraryID, isProtected(lid) { return "It's protected. Delete anyway?" }
-        return "Delete this?"
+        if let lid = item?.libraryID, isProtected(lid) { return "Delete Protected Item?" }
+        return "Delete Item?"
     }
 
     private func deleteCurrent() {
@@ -500,7 +503,7 @@ struct MediaViewer: View {
         let video = loader.videos[item.id]
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
-                Task { @MainActor in localNote = "Allow Fixer to add photos in iOS Settings to save." }
+                Task { @MainActor in localNote = "Allow Photos Access in iOS Settings" }
                 return
             }
             PHPhotoLibrary.shared().performChanges({
@@ -509,7 +512,7 @@ struct MediaViewer: View {
                 } else if let video {
                     PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: video, options: nil)
                 }
-            }) { ok, _ in Task { @MainActor in localNote = ok ? "Saved to Photos." : "Couldn't save." } }
+            }) { ok, _ in Task { @MainActor in localNote = ok ? "Saved" : "Couldn’t Save" } }
         }
     }
 }
@@ -570,17 +573,17 @@ struct VideoPage: View {
                 .onTapGesture { if holder.playing { holder.pause() } else { holder.play() } }
             HStack(spacing: 10) {
                 Button { if holder.playing { holder.pause() } else { holder.play() } } label: {
-                    Image(systemName: holder.playing ? "pause.fill" : "play.fill").iconButton()
+                    FxIcon(holder.playing ? "pause.fill" : "play.fill").foregroundStyle(Fx.overText).iconButton()
                 }
                 .accessibilityLabel(holder.playing ? "Pause" : "Play")
                 Slider(value: Binding(get: { scrubbing ? scrubTo : holder.position },
                                       set: { scrubTo = $0; holder.seek($0) }),
                        in: 0...max(0.1, holder.duration),
                        onEditingChanged: { scrubbing = $0 })
-                    .tint(.white)
+                    .tint(Fx.overText)
             }
             .padding(.horizontal, 12)
-            .background(.black.opacity(0.35))
+            .background(Fx.scrim)
         }
         .task(id: url) {
             await holder.start(url)

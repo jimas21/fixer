@@ -7,6 +7,9 @@ import UIKit
 final class KeyboardObserver: ObservableObject {
     @Published private(set) var visible = false
     @Published private(set) var height: CGFloat = 0
+    /// The home indicator's height. It is 0 until the window is up: the tab bar and the room kept for it are laid out
+    /// again when it is known.
+    @Published private(set) var safeBottom: CGFloat = 0
     private var tokens: [NSObjectProtocol] = []
 
     init() {
@@ -26,6 +29,11 @@ final class KeyboardObserver: ObservableObject {
                 self?.visible = false
             }
         })
+    }
+
+    func measure() {
+        let now = FloatingTabBar.safeBottom
+        if now != safeBottom { safeBottom = now }
     }
 
     deinit {

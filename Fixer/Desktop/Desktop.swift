@@ -67,14 +67,14 @@ enum PCError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .notPaired: "Fixer Desktop isn't connected. Connect it in Settings."
-        case .unreachable: "Can't reach your computer. Check that Fixer Desktop is on."
-        case .refused: "Your computer didn't accept this iPhone. Pair it again in Settings."
+        case .notPaired: "Computer not connected."
+        case .unreachable: "Can’t reach \(PCLink.load()?.name ?? "the computer")."
+        case .refused: "This iPhone isn’t paired. Pair it in Settings."
         case .server(let s): s
         case .bad: "Got an unreadable response from your computer. Try again."
-        case .dropped: "Lost the connection to your computer. Try again."
+        case .dropped: "Connection lost."
         case .stopped(let s): s
-        case .paused(let s): s
+        case .paused: "Paused while a video is being made."
         case .gone(let s): s
         }
     }

@@ -1,28 +1,13 @@
 import SwiftUI
 import UIKit
 
-/// Make, "focus mode": the picture fills the room above a short panel, with a roll of this session's pictures under
-/// it; the settings are pages in a drawer the panel opens. This file holds the layout and the small rules every part
-/// shares (what is running, what the prompt is, what a recipe sets).
+/// Make is one page with the picture at the top; settings open as pages in a sheet. This file holds the small rules
+/// every part shares (what is running, what the prompt is, what a recipe sets).
 extension CreateScreen {
     // MARK: layout
 
     var unpairedCard: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "desktopcomputer").font(.system(size: 34)).foregroundStyle(Fx.secondaryText)
-            Text("Make runs on your computer, and this iPhone isn't connected to one yet.")
-                .font(.headline)
-                .multilineTextAlignment(.center)
-            Text("Open Fixer Desktop on your computer, choose Pair a Phone, and scan the code in Settings.")
-                .font(.footnote)
-                .foregroundStyle(Fx.secondaryText)
-                .multilineTextAlignment(.center)
-            Button("Go to Settings") { router.tab = .settings }
-                .buttonStyle(.borderedProminent)
-                .frame(minHeight: 44)
-        }
-        .padding(24)
-        .frame(maxWidth: 420)
+        FxEmpty("No Computer", icon: "desktopcomputer", button: "Pair Computer") { router.openSettings(.computer) }
     }
 
     /// The still pictures made this session, oldest first (videos left out).
@@ -119,31 +104,6 @@ extension CreateScreen {
     var assembledVideoPrompt: String {
         joined(prefix: videoPrefix, words: videoPrompt, suffix: videoSuffix)
     }
-
-    /// The form as a string, to tell "Create instead" (something changed) from "Stop drawing" (same as running).
-    var formSignature: String {
-        let nums = numbers.keys.sorted().map { "\($0)=\(numbers[$0] ?? 0)" }.joined(separator: ",")
-        let mens = menus.keys.sorted().map { "\($0)=\(menus[$0] ?? "")" }.joined(separator: ",")
-        let others = texts.keys.filter { $0 != "prompt" }.sorted().map { "\($0)=\(texts[$0] ?? "")" }.joined(separator: ",")
-        return [assembledPrompt, recipeID, shape, photo == nil ? "nophoto" : "photo", photoMode, String(strength), editor,
-                nums, mens, others, String(fixedSeed ?? -1), loraSignature, chosen.sorted().joined(separator: ","),
-                String(morePhotos.count)].joined(separator: "|")
-    }
-
-    var videoFormSignature: String {
-        [assembledVideoPrompt, videoPhoto == nil ? "nophoto" : "photo", rules.explicitVideo,
-         loraSignature].joined(separator: "|")
-    }
-
-    /// Each add-on in use with its strength and extra words, so changing any of them counts as a change.
-    var loraSignature: String {
-        activeLoras.map { p in
-            let words = (loraExtra[p.name] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return "\(p.name)@\(p.strength)+\(words)"
-        }.joined(separator: ";") + "~" + offTriggersRaw
-    }
-
-    var changeFormSignature: String { [changeText, changeMode, editor].joined(separator: "|") }
 
     // MARK: models
 
@@ -248,6 +208,10 @@ extension CreateScreen {
     /// Taps a recipe: sets the model, shape, steps, guidance, sampler, schedule, shift, add-on, "leave out" and the
     /// opening and closing words. It never touches the owner's own words.
     func applyStyle(_ s: StyleRecipe) {
+        if s.explicit, !makeExplicit {
+            guard needAdultMode() else { return }
+            macroModelKept = recipeID                 // a style never changes the model, 18+ coming on included
+        }
         target = .new
         styleNote = nil
         var numberKeys: [String] = []
@@ -433,7 +397,7 @@ extension CreateScreen {
         var missingModel = false
         var unfitAddons = 0
         let turnedExplicitOn = m.explicit && !makeExplicit
-        if turnedExplicitOn { rules.explicitNow = true }
+        if turnedExplicitOn, !needAdultMode() { return }          // no 18+ mode: the macro is left unloaded
         macroModelKept = nil
         if let id = m.model, !id.isEmpty {
             if shownRecipes.contains(where: { $0.id == id }) {
@@ -463,13 +427,11 @@ extension CreateScreen {
         appliedMacroID = m.macroID.isEmpty ? nil : m.macroID   // so "Update this macro" knows which one to overwrite
         let name = m.name.isEmpty ? "Macro" : m.name
         var notes: [String] = []
-        if missingModel { notes.append("its model isn't installed here") }
+        if missingModel { notes.append("Model Not Installed") }
         if unfitAddons > 0 {
-            notes.append(unfitAddons == 1 ? "1 add-on doesn’t fit this model"
-                                          : "\(unfitAddons) add-ons don’t fit this model")
+            notes.append(unfitAddons == 1 ? "1 Add-on Not Used" : "\(unfitAddons) Add-ons Not Used")
         }
-        macroResult = notes.isEmpty ? "“\(name)” is loaded in Make."
-            : "“\(name)” is loaded in Make — " + notes.joined(separator: ", ") + "."
+        macroResult = (["Loaded “\(name)”"] + notes).joined(separator: ", ")
     }
 
     func tapQuick(_ option: String) {

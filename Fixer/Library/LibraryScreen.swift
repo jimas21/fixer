@@ -3,76 +3,110 @@ import Photos
 import SwiftUI
 import UIKit
 
-/// Everything Fixer made, kept sealed on this iPhone. Opens with Face ID or the passcode, once; locks again when the
-/// app leaves the screen.
+/// Everything Fixer made, kept sealed on this iPhone. Face ID is asked when Fixer opens (AppLock); songs have their
+/// own list in here.
 struct LibraryScreen: View {
     @ObservedObject var chat: Chat
     @ObservedObject private var store = LibraryStore.shared
+    @ObservedObject private var songs = SongStore.shared
+    @ObservedObject private var desktop = Desktop.shared
     @EnvironmentObject private var router: AppRouter
-    @Environment(\.scenePhase) private var phase
 
     enum Filter: String, CaseIterable, Identifiable {
-        case all = "All", pictures = "Pictures", videos = "Videos", protected = "Protected"
+        case all = "All", pictures = "Pictures", videos = "Videos", songs = "Songs", protected = "Protected"
         var id: String { rawValue }
     }
 
     @State private var filter = Filter.all
     @State private var viewing: LibraryEntry?
+    @State private var menuOpen = false
+    @State private var tidy: TidyAsk?
+    @State private var toast: FxToast?
+    @State private var query = ""
 
-    private let columns = [GridItem(.adaptive(minimum: 104), spacing: 6)]
+    private let columns = [GridItem(.adaptive(minimum: 110), spacing: 4)]
 
     var body: some View {
         NavigationStack {
-            Group {
-                switch store.state {
-                case .unlocked: grid
-                case .unavailable(let why): notice(why, button: nil)
-                case .locked, .unlocking: locked
+            page
+                .fxMenu(isPresented: $menuOpen, alignment: .topTrailing,
+                        insets: EdgeInsets(top: 52, leading: 0, bottom: 0, trailing: Space.page)) { menuRows }
+                .tidyFlow($tidy, chat: chat, onClear: { router.clearedCount += 1 },
+                          onDone: { toast = FxToast($0) })
+                // Automatic: a prompt he turned down at opening does not come back by itself.
+                .task(id: router.tab) { if router.tab == .library { await store.unlock(automatic: true) } }
+                .onChange(of: store.state) { _, now in if now != .unlocked { viewing = nil } }
+                .fullScreenCover(item: $viewing) { entry in
+                    LibraryMediaViewer(start: entry.id, filter: filter, chat: chat, router: router)
                 }
-            }
-            .tabBarClearance()
-            .navigationTitle("Library")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    TidyMenu(chat: chat, onClear: { router.clearedCount += 1 }) { TidyCircleLabel() }
-                }
-            }
-            .task(id: router.tab) { if router.tab == .library { await store.unlock() } }
-            .onChange(of: phase) { _, now in
-                if now == .active, router.tab == .library { Task { await store.unlock(automatic: true) } }
-            }
-            .onChange(of: store.state) { _, now in if now != .unlocked { viewing = nil } }
-            .fullScreenCover(item: $viewing) { entry in
-                LibraryMediaViewer(start: entry.id, filter: filter, chat: chat, router: router)
+        }
+    }
+
+    private var page: some View {
+        FxPage("Library", leading: .none, trailing: {
+            FxCircleButton("ellipsis", label: "Options") { menuOpen = true }
+        }) {
+            Color.clear.frame(height: 0).fxToast($toast).padding(.horizontal, -Space.page)
+            chips
+            if filter == .songs { songPage } else { picturePage }
+        }
+    }
+
+    @ViewBuilder private var menuRows: some View {
+        if desktop.isOn {
+            FxMenuRow("Free Up Computer", icon: "memorychip") { tidy = .free }
+        }
+        FxMenuRow("Erase Everything", icon: "trash", tint: Fx.danger) { tidy = .erase }
+    }
+
+    private var chips: some View {
+        FxChipRow {
+            ForEach(Filter.allCases) { f in
+                FxChip(f.rawValue, on: filter == f) { filter = f }
             }
         }
     }
 
-    // MARK: locked
+    // MARK: songs
 
-    private var locked: some View {
-        let n = store.counts
-        return notice(n.items == 0 ? "Everything Fixer makes is kept here, locked. Nothing is saved yet."
-                                   : "\(n.items) \(n.items == 1 ? "item" : "items") kept locked. Unlock with Face ID or your passcode to see them.",
-                      button: store.state == .unlocking ? nil : "Unlock Library")
+    /// The song list handles its own locked and empty states. What a remake from here is doing shows above it.
+    @ViewBuilder private var songPage: some View {
+        FxSearch("Search Songs", text: $query)
+            .padding(.top, Space.gap)
+        if let status = songs.status { songProgress(status) }
+        if let note = songs.note { FxErrorRow(note) }
+        SongList(query: query)
     }
 
-    private func notice(_ text: String, button: String?) -> some View {
-        VStack(spacing: 16) {
-            Image(systemName: "lock.fill").font(.system(size: 40)).foregroundStyle(.secondary)
-            Text(text).multilineTextAlignment(.center).foregroundStyle(.secondary)
-            if let message = store.message { Text(message).font(.footnote).foregroundStyle(.red) }
-            if store.state == .unlocking { ProgressView() }
-            if let button {
-                Button(button) { Task { await store.unlock() } }.buttonStyle(.borderedProminent)
+    private func songProgress(_ status: String) -> some View {
+        VStack(alignment: .leading, spacing: Space.tight) {
+            HStack(spacing: Space.compact) {
+                FxSpinner()
+                Text(status).font(FxFont.sub).foregroundStyle(Fx.text2)
+                Spacer(minLength: 0)
+                FxStopButton { songs.cancel() }
             }
+            FxProgressBar(songs.progress)
         }
-        .padding(32)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.top, Space.compact)
     }
 
-    // MARK: open
+    // MARK: pictures and videos
+
+    @ViewBuilder private var picturePage: some View {
+        switch store.state {
+        case .unlocked: grid
+        case .unavailable(let why):
+            centred(FxEmpty(why, icon: "lock"))
+        case .locked, .unlocking:
+            centred(FxEmpty("Library Locked", icon: "lock", button: "Unlock", working: store.state == .unlocking,
+                            note: store.message) { Task { await store.unlock() } })
+        }
+    }
+
+    private func centred(_ empty: FxEmpty) -> some View {
+        empty.containerRelativeFrame(.vertical) { height, _ in height * 0.7 }
+    }
 
     static func visible(_ entries: [LibraryEntry], _ filter: Filter) -> [LibraryEntry] {
         entries.filter { e in
@@ -80,6 +114,7 @@ struct LibraryScreen: View {
             case .all: true
             case .pictures: e.meta.kind == .picture
             case .videos: e.meta.kind == .video
+            case .songs: false
             case .protected: e.isProtected
             }
         }
@@ -87,62 +122,54 @@ struct LibraryScreen: View {
 
     private var shown: [LibraryEntry] { Self.visible(store.entries, filter) }
 
-    private var grid: some View {
-        let kept = store.entries.filter(\.isProtected).count
-        let erased = store.entries.count - kept
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                Picker("Show", selection: $filter) {
-                    ForEach(Filter.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                Text("\(kept) protected · \(erased) will be erased by Erase everything")
-                    .font(.footnote).foregroundStyle(.secondary)
-                if store.entries.isEmpty {
-                    Text("Nothing here yet. Pictures and videos you make show up here.")
-                        .foregroundStyle(.secondary).padding(.top, 40).frame(maxWidth: .infinity)
-                } else if shown.isEmpty {
-                    Text("Nothing in this view.").foregroundStyle(.secondary).padding(.top, 40).frame(maxWidth: .infinity)
-                }
-                LazyVGrid(columns: columns, spacing: 6) {
-                    ForEach(shown) { e in tile(e) }
-                }
+    @ViewBuilder private var grid: some View {
+        if shown.isEmpty {
+            centred(FxEmpty("No Items", icon: "photo.stack"))
+        } else {
+            LazyVGrid(columns: columns, spacing: 4) {
+                ForEach(shown) { e in tile(e) }
             }
-            .padding(.horizontal, 12).padding(.vertical, 8)
+            .padding(.top, Space.compact)
         }
     }
 
     private func tile(_ e: LibraryEntry) -> some View {
         Button { viewing = e } label: {
-            Color(.secondarySystemBackground)
+            Fx.tile
                 .aspectRatio(1, contentMode: .fit)
-                .overlay {
-                    if let thumb = store.thumbnail(for: e) {
-                        Image(uiImage: thumb).resizable().scaledToFill()
-                    } else {
-                        Image(systemName: e.meta.kind == .video ? "film" : "photo").foregroundStyle(.secondary)
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(alignment: .bottomLeading) { badge(e) }
+                .overlay { picture(e) }
+                .clipShape(RoundedRectangle(cornerRadius: Radius.grid, style: .continuous))
+                .overlay(alignment: .bottomLeading) { badge(e).padding(4) }
                 .overlay(alignment: .topTrailing) {
-                    if e.meta.kind == .video {
-                        Image(systemName: "play.fill").font(.caption2).foregroundStyle(.white)
-                            .padding(5).background(.black.opacity(0.5), in: Circle()).padding(4)
-                    }
+                    if e.meta.kind == .video { playMark }
                 }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(e.meta.kind == .video ? "Video" : "Picture"), \(e.isProtected ? "protected" : "will be erased by Erase everything")")
+        .buttonStyle(FxPressStyle())
+        .accessibilityLabel("\(e.meta.kind == .video ? "Video" : "Picture"), \(e.isProtected ? "Protected" : "Erases")")
     }
 
-    private func badge(_ e: LibraryEntry) -> some View {
-        Label(e.isProtected ? "Protected" : "Erases", systemImage: e.isProtected ? "lock.fill" : "trash")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 6).padding(.vertical, 3)
-            .background((e.isProtected ? Color.green : Color.gray).opacity(0.85), in: Capsule())
+    @ViewBuilder private func picture(_ e: LibraryEntry) -> some View {
+        if let thumb = store.thumbnail(for: e) {
+            Image(uiImage: thumb).resizable().scaledToFill()
+        } else {
+            FxIcon(e.meta.kind == .video ? "film" : "photo").foregroundStyle(Fx.text2)
+        }
+    }
+
+    private var playMark: some View {
+        FxIcon("play.fill", .xs)
+            .foregroundStyle(Fx.overText)
+            .frame(width: 22, height: 22)
+            .background(Circle().fill(Fx.scrim))
             .padding(4)
+    }
+
+    @ViewBuilder private func badge(_ e: LibraryEntry) -> some View {
+        if e.isProtected {
+            FxBadge("Protected", icon: "lock", .good)
+        } else {
+            FxBadge("Erases", icon: "trash", .picture)
+        }
     }
 }
 

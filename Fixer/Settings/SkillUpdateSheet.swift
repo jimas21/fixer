@@ -11,61 +11,67 @@ struct SkillUpdateSheet: View {
     @State private var working = false
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 4) {
-                    if let note { Text(note).font(.footnote).foregroundStyle(.secondary) }
-                    if let card {
-                        Text(verbatim: card.says).font(.subheadline.weight(.semibold))
-                        if !card.whyNot.isEmpty {
-                            Text(verbatim: card.whyNot).font(.footnote).foregroundStyle(Fx.danger)
-                        }
-                        ForEach(card.findings.filter { $0.serious }) { f in
-                            Text(verbatim: "\(f.file) line \(f.line): \(f.kind)\n\(f.text)")
-                                .font(.caption.monospaced()).foregroundStyle(Fx.danger)
-                        }
-                        if edited {
-                            Text("You or Fixer changed your copy. Replace puts the new one over it.")
-                                .font(.footnote).foregroundStyle(.orange)
-                        }
-                        // The + and - at the start of a line say what the colour says.
-                        ForEach(Array(diff.enumerated()), id: \.offset) { _, line in
-                            Text(verbatim: line.isEmpty ? " " : line)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(line.hasPrefix("+") ? Color.green : line.hasPrefix("-") ? Fx.danger : Fx.secondaryText)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    } else if note == nil {
-                        ProgressView()
-                    }
-                }
-                .padding(16)
+        FxSheetStack {
+            FxPage("Update", leading: .close) {
+                content
             }
-            .navigationTitle("Update")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
-            }
-            .safeAreaInset(edge: .bottom) { buttons }
+            .safeAreaInset(edge: .bottom, spacing: 0) { buttons }
             .task { await load() }
         }
     }
 
-    @ViewBuilder private var buttons: some View {
+    @ViewBuilder private var content: some View {
+        if let note { Text(note).font(FxFont.small).foregroundStyle(Fx.text3).padding(.bottom, Space.compact) }
         if let card {
-            HStack(spacing: 12) {
-                Button(edited ? "Keep mine" : "Skip this version") { skip(card) }
-                    .buttonStyle(.bordered)
-                if card.canGet {
-                    Button(edited ? "Replace" : "Update") { apply(card) }
-                        .buttonStyle(.borderedProminent)
+            summary(card)
+            changes
+        } else if note == nil {
+            FxLoading()
+        }
+    }
+
+    private func summary(_ card: SkillDetail) -> some View {
+        FxCard {
+            VStack(alignment: .leading, spacing: Space.tight) {
+                Text(verbatim: card.says).font(FxFont.subBold).foregroundStyle(Fx.text)
+                if !card.whyNot.isEmpty {
+                    Text(verbatim: card.whyNot).font(FxFont.small).foregroundStyle(Fx.danger)
+                }
+                ForEach(card.findings.filter { $0.serious }) { f in
+                    Text(verbatim: "\(f.file) line \(f.line): \(f.kind)\n\(f.text)")
+                        .font(FxFont.code).foregroundStyle(Fx.danger)
+                }
+                if edited {
+                    Text("Your Copy Was Changed").font(FxFont.small).foregroundStyle(Fx.pending)
                 }
             }
-            .controlSize(.large)
-            .disabled(working)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .background(.bar)
+        }
+    }
+
+    /// The + and - at the start of a line say what the colour says.
+    private var changes: some View {
+        LazyVStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(diff.enumerated()), id: \.offset) { _, line in
+                Text(verbatim: line.isEmpty ? " " : line)
+                    .font(FxFont.code)
+                    .foregroundStyle(line.hasPrefix("+") ? Fx.online : line.hasPrefix("-") ? Fx.danger : Fx.text2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.top, Space.gap)
+    }
+
+    @ViewBuilder private var buttons: some View {
+        if let card {
+            FxDock {
+                HStack(spacing: Space.compact) {
+                    FxButton(edited ? "Keep Mine" : "Skip", kind: .quiet) { skip(card) }
+                    if card.canGet {
+                        FxButton(edited ? "Replace" : "Update", wide: true) { apply(card) }
+                    }
+                }
+                .disabled(working)
+            }
         }
     }
 
@@ -90,7 +96,7 @@ struct SkillUpdateSheet: View {
                 if f["installed"] != nil {
                     dismiss()
                 } else {
-                    note = "It changed again while you were reading, so nothing was updated. This is the newest."
+                    note = "Changed Again. Nothing Updated."
                     await load()
                 }
             } catch {

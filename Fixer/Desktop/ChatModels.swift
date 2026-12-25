@@ -71,7 +71,13 @@ final class ChatModels: ObservableObject {
     private var changes = 0                          // an answer asked for before the latest change is dropped
     private var rawSlots: [String: Any] = [:]
     private var rawModels: [[String: Any]] = []
+    private var telling: Task<Void, Never>?
     private static let key = "chat.models"
+    private static let modeKey = "chat.mode"         // the phone's choice, by slot name: it wins over the computer's
+    /// The effort chosen in Options, by mode name. A mode without one goes by its model's normal level.
+    @Published private(set) var effortNow = UserDefaults.standard.dictionary(forKey: "chat.effortNow") as? [String: String] ?? [:] {
+        didSet { UserDefaults.standard.set(effortNow, forKey: "chat.effortNow") }
+    }
 
     private init() {
         guard let data = UserDefaults.standard.data(forKey: Self.key),
@@ -86,7 +92,14 @@ final class ChatModels: ObservableObject {
     /// What a chat job asks for.
     var jobModel: String { slots.isEmpty ? Rules.shared.pcBrainID : "slot:" + active }
 
+    /// The level to send now: the current mode's own one from Options, else the model's normal one.
     func effort(_ m: InstalledModel) -> String? {
+        if m.id == answering?.id, let now = effortNow[active], m.efforts.contains(now) { return now }
+        return normalEffort(m)
+    }
+
+    /// The model's normal level (Settings > Modes).
+    func normalEffort(_ m: InstalledModel) -> String? {
         if let mine = Rules.shared.efforts[m.id], m.efforts.contains(mine) { return mine }
         return Rules.shared.thinkMode ? (m.effort ?? m.efforts.last) : m.efforts.first
     }
@@ -96,6 +109,25 @@ final class ChatModels: ObservableObject {
         Rules.shared.efforts[id] = level
     }
 
+    /// For the current mode only. nil, or the model's normal level, takes the change away.
+    func setEffortNow(_ level: String?) {
+        guard !active.isEmpty else { return }
+        let normal = answering.flatMap { normalEffort($0) }
+        effortNow[active] = level == normal ? nil : level
+    }
+
+    func moveEffortNow(from: String, to: String) {
+        guard from != to, let level = effortNow[from] else { return }
+        var next = effortNow
+        next[from] = nil
+        next[to] = level
+        effortNow = next
+    }
+
+    func dropEffortNow(_ name: String) {
+        if effortNow[name] != nil { effortNow[name] = nil }
+    }
+
     static func effortLabel(_ level: String) -> String {
         switch level {
         case "off": return "Off"
@@ -103,7 +135,7 @@ final class ChatModels: ObservableObject {
         case "low": return "Low"
         case "medium": return "Medium"
         case "high": return "High"
-        case "xhigh": return "Extra high"
+        case "xhigh": return "Extra High"
         case "max": return "Max"
         default: return level.capitalized
         }
@@ -120,13 +152,14 @@ final class ChatModels: ObservableObject {
             rawModels = installed.filter { $0["kind"] as? String == "chat" }
             apply(said)
             keep()
+            if !slots.isEmpty, said["active"] as? String != active { tell() }
         } catch {
             if Desktop.isOldComputer(error) {
                 old = true
                 apply([:])                           // an older computer must not be asked for a slot
                 keep()
             } else {
-                failed = "Couldn't reach your computer. Pull down to try again."
+                failed = "Can’t reach the computer."
             }
         }
     }
@@ -134,30 +167,40 @@ final class ChatModels: ObservableObject {
     /// The whole new list of slots, and which one is active.
     func save(_ next: [ChatSlot], active name: String) async throws {
         changes += 1
+        let mark = changes
         let list = next.map { s -> [String: Any] in
             var d: [String: Any] = ["name": s.name]
             if let m = s.model { d["model"] = m }
             return d
         }
-        apply(try await Desktop.shared.chatSlots(["action": "set", "slots": list, "active": name]))
+        let said = try await Desktop.shared.chatSlots(["action": "set", "slots": list, "active": name])
+        if mark == changes { UserDefaults.standard.set(name, forKey: Self.modeKey) }     // else: another one picked since
+        apply(said)
         keep()
     }
 
-    /// Switches the chat to another slot. It shows at once; the computer loads the model with the next message.
-    func use(_ name: String) async throws {
-        let before = active
-        guard name != before else { return }
+    /// The chat goes on in another slot. It shows at once and is kept here; the computer hears of it when it can be
+    /// reached, and never takes the choice back. Nothing is loaded: the next message names the slot, and that loads it.
+    func pick(_ name: String) {
+        guard name != active, slots.contains(where: { $0.name == name }) else { return }
         changes += 1
-        let mark = changes
+        UserDefaults.standard.set(name, forKey: Self.modeKey)
         active = name
-        do {
-            let said = try await Desktop.shared.chatSlots(["action": "set", "active": name])
-            guard mark == changes else { return }
-            apply(said)
-            keep()
-        } catch {
-            if mark == changes { active = before }
-            throw error
+        keep()
+        tell()
+    }
+
+    /// The older callers' way in.
+    func use(_ name: String) async throws { pick(name) }
+
+    /// Tells the computer which slot is the active one, one message after another, so the last choice is the last heard.
+    private func tell() {
+        guard Desktop.shared.isOn else { return }
+        let name = active, before = telling
+        telling = Task { @MainActor [weak self] in
+            await before?.value
+            guard let self, name == self.active else { return }
+            _ = try? await Desktop.shared.chatSlots(["action": "set", "active": name])
         }
     }
 
@@ -166,7 +209,13 @@ final class ChatModels: ObservableObject {
         slots = (d["slots"] as? [[String: Any]] ?? []).compactMap { s in
             (s["name"] as? String).map { ChatSlot(name: $0, model: s["model"] as? String) }
         }
-        active = d["active"] as? String ?? ""
+        let said = d["active"] as? String ?? ""
+        if let mine = UserDefaults.standard.string(forKey: Self.modeKey), slots.contains(where: { $0.name == mine }) {
+            active = mine                                 // the phone's own choice wins
+        } else {
+            active = slots.contains { $0.name == said } ? said : slots.first?.name ?? ""
+            if !active.isEmpty { UserDefaults.standard.set(active, forKey: Self.modeKey) }
+        }
         usable = d["models"] as? [String] ?? []
         max = (d["max"] as? NSNumber)?.intValue ?? 8
         models = rawModels.compactMap { entry -> InstalledModel? in

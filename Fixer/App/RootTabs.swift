@@ -3,6 +3,15 @@ import SwiftUI
 /// The tabs at the bottom of the app. (Never name a type `Tab`: iOS 18 has one.)
 enum RootTab: Hashable { case chat, make, library, settings }
 
+/// A page of Settings another screen can open.
+enum SettingsPage: String, Identifiable {
+    case computer, modes, instructions, memory, skills, responses, pictures, video, privacy, storage, about
+    var id: String { rawValue }
+}
+
+/// Edit and Remake, or Start New Song, asked for in the song list (Make's or the Library's).
+enum SongRequest: Equatable { case edit(SongItem), startFrom(SongItem) }
+
 /// Lets one screen send the owner to another tab, and tells the chat when "Clear everything" has run.
 @MainActor
 final class AppRouter: ObservableObject {
@@ -13,6 +22,14 @@ final class AppRouter: ObservableObject {
     @Published var makeAgain: LibraryMeta?
     /// Set by Settings → Macros ("Use in Make"): a saved macro for Make to load into its form, then clear.
     @Published var useMacro: MacroApply?
+    /// The page of Settings to show, from anywhere in the app.
+    @Published var settingsPage: SettingsPage?
+    /// Set by the song list; Make takes it and clears it.
+    @Published var songRequest: SongRequest?
+
+    // A change of tab is never animated: no `withAnimation` around these.
+    func openSettings(_ page: SettingsPage) { settingsPage = page; tab = .settings }
+    func makeSong(_ request: SongRequest) { songRequest = request; tab = .make }
 }
 
 /// 11-21: a saved macro, ready for Make: its add-on roles already resolved to installed files.
@@ -55,6 +72,7 @@ struct RootTabs: View {
                 .toolbar(.hidden, for: .tabBar)
                 .tag(RootTab.settings)
         }
+        .tint(Fx.accent)
         // One floating bar for every screen, drawn over the tabs. Each screen reserves the room itself with
         // `tabBarClearance()` inside its own navigation stack (an inset on the TabView does not reach the tabs), and the
         // bar steps aside while the keyboard is up.
@@ -67,5 +85,14 @@ struct RootTabs: View {
         .fxAnimation(Motion.bar, value: keyboard.visible)
         .environmentObject(router)
         .environmentObject(keyboard)
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { _ in keyboard.measure() }
+        .onAppear {
+            keyboard.measure()
+            // What AppLock hides when Fixer locks: the open conversation, when there is something in it.
+            AppLock.shared.openChat = { [weak open = self.chat] () -> UUID? in
+                guard let now = open?.conversation, !now.messages.isEmpty else { return nil }
+                return now.id
+            }
+        }
     }
 }

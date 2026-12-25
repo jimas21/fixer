@@ -2,47 +2,62 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-/// A video in the conversation: plays inline at its own shape; the corner button (or a double-tap) opens it full
-/// screen. Long-press to share.
+/// A video in the conversation: plays inline at its own shape, as wide as the message column and at most 420 high; the
+/// corner button (or a double-tap) opens it full screen. Long-press to share.
 struct InlineVideo: View {
     let url: URL
     @State private var player: AVPlayer?
     @State private var aspect: CGFloat = 16 / 9            // width / height, read from the clip
     var onFull: () -> Void = {}                             // opens the shared viewer on this video
 
+    private var shape: CGFloat { max(0.2, aspect) }
+
     var body: some View {
-        let width: CGFloat = aspect >= 1 ? 260 : 200
         VideoPlayerLayerView(player: player)
-            .frame(width: width, height: width / max(0.2, aspect))
-            .background(Color.black)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .aspectRatio(shape, contentMode: .fit)
+            .background(Fx.black)
+            .clipShape(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
             .overlay(alignment: .bottomLeading) {
-                Image(systemName: "play.fill").font(.caption).foregroundStyle(.white.opacity(0.8)).padding(8)
+                FxIcon("play.fill", .s).foregroundStyle(Fx.overText).padding(8)
             }
-            .overlay(alignment: .topTrailing) {
-                Button { player?.pause(); onFull() } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.footnote.weight(.semibold)).foregroundStyle(.white)
-                        .padding(7).background(.black.opacity(0.45), in: Circle())
-                }
-                .padding(6)
-            }
-            .onTapGesture(count: 2) { player?.pause(); onFull() }
-            .onTapGesture {
-                guard let player else { return }
-                if player.timeControlStatus == .playing { player.pause(); return }
-                if let d = player.currentItem?.duration, d.isNumeric,
-                   player.currentTime() >= d - CMTime(value: 1, timescale: 30) {
-                    player.seek(to: .zero)                     // finished: play again from the start
-                }
-                player.play()
-            }
+            .overlay(alignment: .topTrailing) { fullButton }
+            .onTapGesture(count: 2) { openFull() }
+            .onTapGesture { togglePlay() }
             .task {
                 if player == nil { player = AVPlayer(url: url) }
                 if let a = await VideoKit.aspect(url) { aspect = a }
             }
             .onDisappear { player?.pause() }
             .contextMenu { ShareLink(item: url) }
+            .frame(maxWidth: 420 * shape)                    // so it is never more than 420 high
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var fullButton: some View {
+        Button { openFull() } label: {
+            FxIcon("arrow.up.left.and.arrow.down.right", .s)
+                .foregroundStyle(Fx.overText)
+                .frame(width: Size.small, height: Size.small)
+                .background(Circle().fill(Fx.scrim))
+                .iconButton()
+        }
+        .buttonStyle(FxPressStyle())
+        .accessibilityLabel("Full Screen")
+    }
+
+    private func openFull() {
+        player?.pause()
+        onFull()
+    }
+
+    private func togglePlay() {
+        guard let player else { return }
+        if player.timeControlStatus == .playing { player.pause(); return }
+        if let d = player.currentItem?.duration, d.isNumeric,
+           player.currentTime() >= d - CMTime(value: 1, timescale: 30) {
+            player.seek(to: .zero)                     // finished: play again from the start
+        }
+        player.play()
     }
 }
 

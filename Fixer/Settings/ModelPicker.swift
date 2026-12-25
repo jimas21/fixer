@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The model choices picked from a list. The computer's chat models are not among them: they are whatever the
-/// computer reports, chosen by slot (ChatModelsScreen).
+/// computer reports, chosen by mode (ModesPage).
 enum ModelSlot: String, CaseIterable, Identifiable {
     case phoneChat, phoneImage, desktopImage, desktopVideo
     var id: String { rawValue }
@@ -11,9 +11,9 @@ enum ModelSlot: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .phoneChat: "Chat model"
-        case .phoneImage, .desktopImage: "Image model"
-        case .desktopVideo: "Video model"
+        case .phoneChat: "Chat Model"
+        case .phoneImage, .desktopImage: "Picture Model"
+        case .desktopVideo: "Video Model"
         }
     }
 
@@ -34,20 +34,6 @@ enum ModelSlot: String, CaseIterable, Identifiable {
         case .phoneImage: 2.5e9
         case .desktopImage: 40e9
         case .desktopVideo: 60e9
-        }
-    }
-
-    /// What this choice does, in plain words (11-17: "when I choose a model I just don't know").
-    var explainer: String {
-        switch self {
-        case .phoneChat:
-            "The brain that answers on this iPhone when your computer can't be reached. The number (2B, 4B) is its size: bigger is cleverer but slower and uses more of the phone's memory. \"Uncensored\" versions don't refuse or soften requests."
-        case .phoneImage:
-            "Draws pictures on this iPhone when your computer can't be reached."
-        case .desktopImage:
-            "The picture model the chat uses when you pick it instead of Auto. Make has its own model menu. Each one is good at different things; see the line under each."
-        case .desktopVideo:
-            "The model that makes videos on your computer."
         }
     }
 
@@ -91,6 +77,11 @@ enum ModelSlot: String, CaseIterable, Identifiable {
             case .desktopVideo: r.pcVideoID = newValue
             }
         }
+    }
+
+    /// The chosen model by its own name.
+    @MainActor var currentName: String {
+        builtIn.first { $0.id == current }?.name ?? ModelEntry.displayName(current)
     }
 
     @MainActor static func image() -> ModelSlot { Desktop.shared.isOn ? .desktopImage : .phoneImage }
@@ -177,8 +168,8 @@ enum HubCatalog {
         var label: String {
             switch self {
             case .trending: "Trending"
-            case .downloads: "Most downloaded"
-            case .likes: "Most liked"
+            case .downloads: "Downloads"
+            case .likes: "Likes"
             }
         }
     }
@@ -249,84 +240,41 @@ struct ModelPicker: View {
     }
 
     private func row(_ m: ModelEntry) -> some View {
-        ModelRow(entry: m, slot: slot, inUse: m.id == slot.current, pcSize: slot.onPC ? installed[m.id] : nil)
+        ModelRow(entry: m, slot: slot, inUse: m.id == slot.current, pcSize: slot.onPC ? installed[m.id] : nil,
+                 choose: { slot.current = m.id })
             .contextMenu {
                 if slot.onPC, installed[m.id] != nil {
                     if m.id == slot.current {
-                        Text("In use: choose another model before removing this one")
+                        Button("In Use") {}.disabled(true)
                     } else {
                         Button(role: .destructive) { removing = m.id } label: {
-                            Label("Remove from computer", systemImage: "trash")
+                            Label("Remove from Computer", systemImage: "trash")
                         }
                     }
                 }
             }
     }
 
+    private var removingName: String { removing.map(ModelEntry.displayName) ?? "this model" }
+
     var body: some View {
-        List {
-            Section {
+        FxPage(slot.title) {
+            FxSearch("Search Models", text: $search, onSubmit: { Task { await load() } })
+            FxGroup("In Use") {
                 row(entry(slot.current))
-            } header: { Text("In use") } footer: { Text(slot.explainer) }
-
-            Section {
-                if favorites.ids(slot).isEmpty {
-                    Text("Tap the star on any model to keep it here.").foregroundStyle(.secondary)
-                }
-                ForEach(favorites.ids(slot), id: \.self) { id in
-                    Button { slot.current = id } label: { row(entry(id)) }
-                        .buttonStyle(.plain)
-                }
-                .onDelete { favorites.remove(at: $0, slot) }
-            } header: { Text("Favorites") } footer: {
-                if slot.onPC {
-                    Text("“On your computer” models are already downloaded. Press and hold one to remove it from the computer and free the space; choosing it again downloads it again.")
-                }
             }
-
-            Section {
-                Picker("Sort", selection: $sort) {
-                    ForEach(HubCatalog.Sort.allCases) { Text($0.label).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                if loading { HStack { ProgressView(); Text("Loading…").foregroundStyle(.secondary) } }
-                if let failed { Text(failed).font(.footnote).foregroundStyle(.secondary) }
-                ForEach(results) { m in
-                    Button { slot.current = m.id } label: { row(m) }
-                        .buttonStyle(.plain)
-                }
-            } header: {
-                Text(search.isEmpty ? "Popular on Hugging Face" : "Results")
-            } footer: {
-                Text("Models download the first time you use them.")
-            }
-
-            Section {
-                HStack {
-                    TextField("owner/model", text: $customID)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Button("Use") {
-                        let id = customID.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard id.contains("/") else { return }
-                        slot.current = id
-                        if !favorites.contains(id, slot) { favorites.toggle(id, slot) }
-                        customID = ""
-                    }
-                    .buttonStyle(.borderless)
-                }
-            } header: { Text("Use a model by ID") }
+            favoriteGroup
+            popular
+            byID
         }
-        .navigationTitle(slot.title)
-        .searchable(text: $search, prompt: "Search Hugging Face")
-        .onSubmit(of: .search) { Task { await load() } }
         .onChange(of: search) { _, s in if s.isEmpty { Task { await load() } } }
         .onChange(of: sort) { _, _ in Task { await load() } }
         .task { await load() }
         .refreshable { await load() }
-        .confirmationDialog("Remove \(removing.map(ModelEntry.displayName) ?? "this model") from your computer?",
+        .confirmationDialog("Remove \(removingName) from the computer?",
                             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible) {
-            Button("Remove from computer", role: .destructive) {
+            Button("Remove from Computer", role: .destructive) {
                 guard let id = removing else { return }
                 removing = nil
                 Task {
@@ -337,11 +285,61 @@ struct ModelPicker: View {
             }
             Button("Cancel", role: .cancel) { removing = nil }
         } message: {
-            Text("Frees its space on the computer. Choosing it again later downloads it again.")
+            Text("Choosing it again downloads it again.")
         }
         .alert("Fixer", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(notice ?? "") }
+    }
+
+    private var favoriteGroup: some View {
+        FxGroup("Favorites") {
+            if favorites.ids(slot).isEmpty {
+                FxRow("None", tint: Fx.text3)
+            }
+            ForEach(favorites.ids(slot), id: \.self) { id in
+                row(entry(id))
+                    .swipeToDelete(entry(id).name) {
+                        if favorites.contains(id, slot) { favorites.toggle(id, slot) }
+                    }
+            }
+        }
+    }
+
+    @ViewBuilder private var popular: some View {
+        FxLabel(search.isEmpty ? "Popular" : "Results")
+            .padding(.top, Space.group)
+            .padding(.bottom, Space.tight)
+        FxSegmented("Sort", HubCatalog.Sort.allCases.map { FxOption($0, $0.label) }, selection: $sort)
+        if loading { FxLoading().padding(.top, Space.gap) }
+        if let failed {
+            FxErrorRow(failed) {
+                FxButton("Try Again", kind: .small) { Task { await load() } }
+            }
+        }
+        if !results.isEmpty {
+            FxGroup {
+                ForEach(results) { m in row(m) }
+            }
+        }
+    }
+
+    private var byID: some View {
+        FxGroup("Use by ID") {
+            FxFieldRow("owner/model", text: $customID, onSubmit: { useCustom() })
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            FxButtonRow("Use") { useCustom() }
+                .disabled(!customID.contains("/"))
+        }
+    }
+
+    private func useCustom() {
+        let id = customID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard id.contains("/") else { return }
+        slot.current = id
+        if !favorites.contains(id, slot) { favorites.toggle(id, slot) }
+        customID = ""
     }
 
     private func load() async {
@@ -357,7 +355,7 @@ struct ModelPicker: View {
             results = found
         } catch {
             guard run == loadRun else { return }
-            failed = "Couldn't reach Hugging Face. Pull down to try again."
+            failed = "Can’t reach Hugging Face."
         }
         loading = false
     }
@@ -369,44 +367,59 @@ struct ModelPicker: View {
     }
 }
 
+/// A model: its name, its size, a tick on the one in use and a star for Favorites.
 struct ModelRow: View {
     let entry: ModelEntry
     let slot: ModelSlot
     let inUse: Bool
     var pcSize: Double? = nil          // bytes on the PC when it's downloaded there
+    var choose: () -> Void = {}
     @ObservedObject private var favorites = Favorites.shared
+    @Environment(\.fxRowHeight) private var height
+
+    private var size: String? {
+        (pcSize ?? entry.size).map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) }
+    }
+    private var tooLarge: Bool {
+        guard pcSize == nil, let s = entry.size else { return false }
+        return s > slot.fitLimit
+    }
 
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(entry.name).font(.body).lineLimit(1)
-                    if inUse { Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor) }
+        let starred = favorites.contains(entry.id, slot)
+        HStack(spacing: Space.compact) {
+            Button(action: choose) {
+                HStack(spacing: Space.compact) {
+                    words
+                    Spacer(minLength: 0)
+                    if let size { Text(size).font(FxFont.body).foregroundStyle(Fx.text3).lineLimit(1) }
+                    if inUse { FxIcon("checkmark").foregroundStyle(Fx.accent) }
                 }
-                if let note = entry.note { Text(note).font(.caption).foregroundStyle(.secondary) }
-                HStack(spacing: 8) {
-                    Text(entry.author).lineLimit(1)
-                    if let s = entry.size { Text(ByteCountFormatter.string(fromByteCount: Int64(s), countStyle: .file)) }
-                    if let d = entry.downloads { Label(d.formatted(.number.notation(.compactName)), systemImage: "arrow.down.circle") }
-                    if let l = entry.likes { Label(l.formatted(.number.notation(.compactName)), systemImage: "heart") }
-                }
-                .font(.caption).foregroundStyle(.secondary).labelStyle(.titleAndIcon)
-                if let s = pcSize {
-                    Label("On your computer · \(ByteCountFormatter.string(fromByteCount: Int64(s), countStyle: .file))",
-                          systemImage: "desktopcomputer")
-                        .font(.caption2).foregroundStyle(.green).labelStyle(.titleAndIcon)
-                }
-                if pcSize == nil, let s = entry.size, s > slot.fitLimit {
-                    Text("May be too large for this device").font(.caption2).foregroundStyle(.orange)
-                }
+                .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            Spacer()
+            .buttonStyle(FxPressStyle())
+            .accessibilityAddTraits(inUse ? .isSelected : [])
             Button { favorites.toggle(entry.id, slot) } label: {
-                Image(systemName: favorites.contains(entry.id, slot) ? "star.fill" : "star")
-                    .foregroundStyle(favorites.contains(entry.id, slot) ? Color.yellow : Color.secondary)
+                FxIcon(starred ? "star.fill" : "star")
+                    .foregroundStyle(starred ? Fx.accent : Fx.text3)
+                    .iconButton()
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(FxPressStyle())
+            .accessibilityLabel(starred ? "Remove from Favorites" : "Add to Favorites")
         }
-        .contentShape(Rectangle())
+    }
+
+    private var words: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(entry.name).font(FxFont.body).foregroundStyle(Fx.text).lineLimit(2).multilineTextAlignment(.leading)
+            if pcSize != nil || tooLarge {
+                HStack(spacing: 6) {
+                    if pcSize != nil { FxBadge("On Computer") }
+                    if tooLarge { FxBadge("Too Large", .waiting) }
+                }
+            }
+        }
+        .padding(.vertical, 8)
     }
 }

@@ -1,6 +1,7 @@
 import SwiftUI
+import UIKit
 
-/// The floating tab bar from the mock-up: Chat, Make, Library, Settings on every screen.
+/// The floating tab bar: Chat, Make, Library, Settings on every screen.
 struct FloatingTabBar: View {
     @Binding var tab: RootTab
 
@@ -20,59 +21,81 @@ struct FloatingTabBar: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            ForEach(items) { item in
-                Button {
-                    tab = item.tab
-                } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: item.icon).font(.system(size: 22))
-                        Text(item.title).font(.caption2.weight(.semibold)).lineLimit(1)
-                    }
-                    .foregroundStyle(tab == item.tab ? Fx.accentText : Fx.tabIdle)
-                    .frame(maxWidth: .infinity, minHeight: 52)
-                    .background {
-                        if tab == item.tab {
-                            Capsule().fill(Color.primary.opacity(0.10))
-                        }
-                    }
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(item.title)
-                .accessibilityAddTraits(tab == item.tab ? [.isButton, .isSelected] : .isButton)
-                .accessibilityShowsLargeContentViewer {
-                    Label(item.title, systemImage: item.icon)
-                }
-            }
+            ForEach(items) { item in button(item) }
         }
-        .padding(5)
-        .dynamicTypeSize(...DynamicTypeSize.xLarge)
-        .glass(radius: Fx.tabBarRadius, tint: Fx.bar)
-        .padding(.horizontal, 16)
-        .padding(.bottom, 2)
+        .padding(4)
+        .frame(minHeight: Size.tabBar)
+        .background {
+            Capsule().fill(Fx.canvas)                // the raised fill is see-through in light mode
+            Capsule().fill(Fx.raised)
+        }
+        .overlay { Capsule().strokeBorder(Fx.hairline, lineWidth: 1).allowsHitTesting(false) }
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        .padding(.horizontal, Space.page)
+        .padding(.bottom, Self.safeBottom == 0 ? 8 : -Self.drop)
         .sensoryFeedback(.selection, trigger: tab)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Tabs")
     }
+
+    private func button(_ item: Item) -> some View {
+        let on = tab == item.tab
+        return Button {
+            tab = item.tab
+        } label: {
+            VStack(spacing: 2) {
+                FxIcon(item.icon)
+                Text(item.title).font(FxFont.microBold).lineLimit(1)
+            }
+            .foregroundStyle(on ? Fx.onChip : Fx.text3)
+            .frame(maxWidth: .infinity, minHeight: Size.tabBar - 8)
+            .background { if on { Capsule().fill(Fx.chipOn) } }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(FxPressStyle())
+        .accessibilityLabel(item.title)
+        .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
+        .accessibilityShowsLargeContentViewer {
+            Label(item.title, systemImage: item.icon)
+        }
+    }
 }
 
 extension FloatingTabBar {
-    /// The room the bar takes above the home indicator: 52 pt items, 5 pt padding either side, 2 pt below.
-    static let clearance: CGFloat = 52 + 10 + 2
+    /// The height of the home indicator's area, 0 when unknown (or on an iPhone with a home button).
+    @MainActor static var safeBottom: CGFloat {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.compactMap { $0.keyWindow }.first ?? scenes.first?.windows.first
+        return window?.safeAreaInsets.bottom ?? 0
+    }
+    /// How far the bar sits into that area: its lower edge is 20 pt above the screen's edge.
+    @MainActor static var drop: CGFloat { max(0, safeBottom - 20) }
+    /// The room the bar takes above that area.
+    @MainActor static var clearance: CGFloat { Size.tabBar - drop + (safeBottom == 0 ? 8 : 0) }
 }
 
 /// Keeps a screen's content (and its own bottom controls) clear of the floating tab bar. Put it on the screen's root
-/// view inside its navigation stack; it gives the room back while the keyboard is up (the bar is hidden then).
+/// view inside its navigation stack; it gives the room back while the keyboard is up (the bar is hidden then), and
+/// takes none inside a sheet.
 private struct TabBarClearance: ViewModifier {
-    @EnvironmentObject private var keyboard: KeyboardObserver
+    let fade: Bool
+    @EnvironmentObject private var keyboard: KeyboardObserver      // it also says when the home indicator's height is known
+    @Environment(\.fxInSheet) private var inSheet
+
+    init(fade: Bool) { self.fade = fade }
+
+    private var room: CGFloat { inSheet || keyboard.visible ? 0 : FloatingTabBar.clearance }
 
     func body(content: Content) -> some View {
         content.safeAreaInset(edge: .bottom, spacing: 0) {
-            Color.clear.frame(height: keyboard.visible ? 0 : FloatingTabBar.clearance)
+            Color.clear
+                .frame(height: room)
+                .background { if fade && room > 0 { FxBottomFade(above: 26) } }
         }
     }
 }
 
 extension View {
-    func tabBarClearance() -> some View { modifier(TabBarClearance()) }
+    /// `fade`: false on a screen that has an `FxDock`, which draws its own.
+    func tabBarClearance(fade: Bool = true) -> some View { modifier(TabBarClearance(fade: fade)) }
 }

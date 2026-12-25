@@ -1,130 +1,218 @@
 import PhotosUI
 import SwiftUI
 
-/// The bodies of Make's control sections (the photo, style tips, add-ons, the model's settings, video and change
-/// help), plus `drawerSection`, the card they sit in. The compose sheet (MakeCompose.swift) lays these out inline;
-/// they used to be the pages of a settings drawer.
+/// The bodies of Make's pages (the photo, style tips, add-ons, the model's settings, the start photo and the words
+/// used), plus `drawerSection`. The rows on the Make screen open them in sheets (MakePages.swift).
 extension CreateScreen {
 
+    /// A block on one of Make's pages: an optional label over its content.
     func drawerSection<C: View>(_ title: String?, @ViewBuilder _ content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let title {
-                Text(title).font(.footnote.weight(.semibold)).foregroundStyle(Fx.secondaryText)
-            }
+        VStack(alignment: .leading, spacing: Space.tight) {
+            if let title { FxLabel(title, inset: 0) }
             content()
         }
-        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Fx.tile))
+        .padding(.top, Space.compact)
     }
 
     // MARK: picture
 
+    /// The Model Settings page: the model's settings, the recipe's closing words, Advanced and Reset.
     @ViewBuilder
     func pictureSettingsPage(_ r: CreateRecipe) -> some View {
         // 11-19: the model's own Explicit add-on menu only shows while Explicit is on this session.
         let settings = r.controls.filter { !$0.advanced && !["prompt", "shape", "count"].contains($0.key)
                                            && (makeExplicit || $0.key != "explicit") }
         if !settings.isEmpty {
-            drawerSection(nil) {
-                ForEach(settings) { c in
-                    if c.kind == "text" {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(c.label).font(.footnote).foregroundStyle(Fx.secondaryText)
-                            TextField(c.label, text: Binding(get: { texts[c.key] ?? "" }, set: { texts[c.key] = $0 }),
-                                      axis: .vertical)
-                                .lineLimit(2...5)
-                        }
-                    } else {
-                        numberOrMenu(c)
-                    }
-                }
+            FxSheetRows {
+                ForEach(settings) { c in settingRow(c) }
             }
         }
         recipeWords
-        drawerSection(nil) { advancedSection(r) }
-        if let note = r.note {
-            drawerSection("About this model") {
-                Text(note).font(.footnote).foregroundStyle(Fx.secondaryText)
+        advancedSection(r)
+    }
+
+    @ViewBuilder
+    private func settingRow(_ c: CreateControl) -> some View {
+        switch c.kind {
+        case "text": textSetting(c)
+        case "seed": seedSetting
+        case "menu": menuSetting(c)
+        default: numberSetting(c)
+        }
+    }
+
+    private func textSetting(_ c: CreateControl) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(c.label).font(FxFont.sub).foregroundStyle(Fx.text3).padding(.top, 8)
+            FxFieldRow(c.label, text: Binding(get: { texts[c.key] ?? "" }, set: { texts[c.key] = $0 }), lines: 2...5)
+        }
+    }
+
+    private var seedSetting: some View {
+        FxRow("Seed", value: fixedSeed.map { String($0) } ?? "Random") {
+            if fixedSeed != nil {
+                FxButton("Random", kind: .text) { fixedSeed = nil }
             }
         }
     }
 
+    private func menuSetting(_ c: CreateControl) -> some View {
+        let current = Binding(get: { menus[c.key] ?? c.defaultText ?? c.options.first ?? "" },
+                              set: { menus[c.key] = $0 })
+        return Menu {
+            Picker(c.label, selection: current) {
+                ForEach(c.options, id: \.self) { Text($0).tag($0) }
+            }
+        } label: {
+            FxRow(c.label, value: current.wrappedValue, chevron: true)
+        }
+    }
+
+    private func numberSetting(_ c: CreateControl) -> some View {
+        let value = Binding(get: { numbers[c.key] ?? c.defaultNumber ?? c.min }, set: { numbers[c.key] = $0 })
+        let whole = c.kind == "int"
+        return FxNumberRow(c.label, value: value, in: c.min...c.max, step: c.step,
+                           show: { v in whole ? String(Int(v)) : String(format: "%.1f", v) })
+    }
+
+    // MARK: the photo
+
+    /// The Photo page.
     @ViewBuilder var photoSection: some View {
         if let photo {
-            HStack(alignment: .top, spacing: 12) {
-                Image(uiImage: photo).resizable().scaledToFill().frame(width: 72, height: 72).clipped()
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                Picker("Use the photo", selection: $photoMode) {
-                    Text("Edit it").tag("edit")
-                    Text("Start from it").tag("start")
-                    Text("Reference").tag("reference")
-                }
-                .pickerStyle(.menu)
-                Spacer()
-                Button { self.photo = nil; morePhotos = [] } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(Fx.secondaryText).iconButton()
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Remove the photo")
-            }
-            photoModelPicker
-            if photoMode != "start" {
-                // 11-17: "use this from this one, that from that one": up to three photos, called photo 1, 2, 3.
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        numbered(photo, 1, remove: nil)
-                        ForEach(Array(morePhotos.enumerated()), id: \.offset) { i, ui in
-                            numbered(ui, i + 2) { morePhotos.remove(at: i) }
-                        }
-                        if morePhotos.count < 2 {
-                            PhotosPicker(selection: $morePick, matching: .images) {
-                                VStack(spacing: 4) {
-                                    Image(systemName: "plus").font(.title3)
-                                    Text("Photo \(morePhotos.count + 2)").font(.caption2)
-                                }
-                                .frame(width: 64, height: 64)
-                                .background(RoundedRectangle(cornerRadius: 8)
-                                    .strokeBorder(.secondary.opacity(0.5), style: StrokeStyle(lineWidth: 1, dash: [4])))
-                            }
-                            .accessibilityLabel("Add another photo")
-                        }
-                    }
-                }
-                if !morePhotos.isEmpty {
-                    Text("Combining \(1 + morePhotos.count) photos. Say which part comes from which: “Put the shirt from photo 2 on the person in photo 1, in the pose from photo 3. Keep the face from photo 1.”")
-                        .font(.caption).foregroundStyle(Fx.secondaryText)
-                }
-            }
-            if photoMode == "start" {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text("How much to change")
-                        Spacer()
-                        Text("\(Int(strength * 100))%").monospacedDigit().foregroundStyle(Fx.secondaryText)
-                    }
-                    Slider(value: $strength, in: 0.2...1.0, step: 0.05)
-                    HStack {
-                        Text("← Keep more of the photo")
-                        Spacer()
-                        Text("Change more →")
-                    }
-                    .font(.caption2).foregroundStyle(Fx.secondaryText)
-                }
-            }
-            Text(photoHelp).font(.caption).foregroundStyle(Fx.secondaryText)
+            chosenPhoto(photo)
         } else {
-            PhotosPicker(selection: $photoPicks, maxSelectionCount: 3, matching: .images) {
-                Label("Add photos", systemImage: "photo.badge.plus").frame(minHeight: 44)
+            VStack(alignment: .leading, spacing: Space.compact) {
+                PhotosPicker(selection: $photoPicks, maxSelectionCount: 3, matching: .images) {
+                    FxButtonLabel("Add Photos", icon: "photo", kind: .primary, wide: true)
+                }
+                .accessibilityHint("Add one to edit it, redraw it, or borrow from it. Add two or three to combine them.")
+                PastePictureButton { takePhotos([ImageKit.upright($0)]) }
             }
-            PastePictureButton { takePhotos([ImageKit.upright($0)]) }
-            Text("Add one to edit it, redraw it, or borrow a person, outfit or style from it. Add two or three to "
-                 + "combine them into one scene — then say which part comes from which.")
-                .font(.caption).foregroundStyle(Fx.secondaryText)
         }
     }
 
-    /// The style tips, right on the page: a row of tap-on / tap-off phrasings per group.
+    private func chosenPhoto(_ photo: UIImage) -> some View {
+        VStack(alignment: .leading, spacing: Space.compact) {
+            if photoMode == "start" {
+                HStack(spacing: Space.compact) {
+                    photoThumb(photo, 1, remove: nil)
+                    Spacer(minLength: 0)
+                    removePhotoButton
+                }
+            } else {
+                // 11-17: "use this from this one, that from that one": up to three photos, called photo 1, 2, 3.
+                HStack(spacing: Space.tight) {
+                    photoStrip(photo)
+                    removePhotoButton
+                }
+            }
+            FxSegmented("Use the Photo", [FxOption("edit", "Edit"), FxOption("start", "Start From"),
+                                          FxOption("reference", "Reference")], selection: $photoMode)
+                .accessibilityHint(photoHelp)
+            FxSheetRows {
+                photoModelRow
+                if photoMode != "start" { photoAddonRow }
+                if photoMode == "start" {
+                    FxNumberRow("Change", value: $strength, in: 0.2...1.0, step: 0.05,
+                                show: { v in "\(Int((v * 100).rounded()))%" })
+                }
+            }
+        }
+    }
+
+    private var removePhotoButton: some View {
+        FxRoundButton("xmark", .plus, label: "Remove Photos") { photo = nil; morePhotos = [] }
+    }
+
+    private func photoStrip(_ first: UIImage) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                photoThumb(first, 1, remove: nil)
+                ForEach(Array(morePhotos.enumerated()), id: \.offset) { i, ui in
+                    photoThumb(ui, i + 2) { morePhotos.remove(at: i) }
+                }
+                if morePhotos.count < 2 { addPhotoTile }
+            }
+        }
+    }
+
+    private var addPhotoTile: some View {
+        PhotosPicker(selection: $morePick, matching: .images) {
+            FxIcon("plus")
+                .foregroundStyle(Fx.text2)
+                .frame(width: 64, height: 64)
+                .background(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous).fill(Fx.tile))
+        }
+        .accessibilityLabel("Add Another Photo")
+    }
+
+    private func photoThumb(_ ui: UIImage, _ n: Int, remove: (() -> Void)?) -> some View {
+        Image(uiImage: ui)
+            .resizable()
+            .scaledToFill()
+            .frame(width: 64, height: 64)
+            .clipShape(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
+            .accessibilityLabel("Photo \(n)")
+            .overlay(alignment: .bottomLeading) { FxBadge("\(n)", .picture).padding(3) }
+            .overlay(alignment: .topTrailing) {
+                if let remove {
+                    Button(action: remove) {
+                        FxIcon("xmark", .xs)
+                            .foregroundStyle(Fx.overText)
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(Fx.scrim))
+                            .frame(width: Size.touch, height: Size.touch, alignment: .topTrailing)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(FxPressStyle())
+                    .padding(2)
+                    .accessibilityLabel("Remove photo \(n)")
+                }
+            }
+    }
+
+    /// With a photo, any model can work on it (11-17: "if I upload a pic, let me choose the model"): an editor keeps
+    /// the rest of the photo; a picture model redraws it from the photo.
+    private var photoModelRow: some View {
+        Menu {
+            Picker("Model", selection: photoModelChoice) {
+                Section("Keep the Rest") {
+                    Text("Auto").tag("auto")
+                    Text("Qwen Edit").tag("qwen")
+                    if makeExplicit { Text("Qwen Edit Explicit").tag("qwen-explicit") }
+                    if hasQwen21 { Text("Qwen-Image 2.1").tag("qwen21") }
+                    if hasMossEdit { Text("MOSS Edit").tag("moss") }
+                }
+                Section("Redraw With") {
+                    ForEach(shownRecipes) { r in Text(r.name).tag("recipe:" + r.id) }
+                }
+            }
+        } label: {
+            FxRow("Model", value: photoMode == "start" ? (recipe?.name ?? "None") : editorName, chevron: true)
+        }
+        .accessibilityHint(editorHelp)
+    }
+
+    /// The 18+ add-on of a Qwen-Image 2.1 photo edit.
+    @ViewBuilder private var photoAddonRow: some View {
+        if editor == "qwen21", makeExplicit, qwen21HasAddon {
+            if addonOptions.count > 1 {
+                Menu {
+                    Picker("18+ Add-on", selection: Binding(get: { addonValue }, set: { explicitAddon = $0 })) {
+                        ForEach(addonOptions, id: \.self) { Text($0).tag($0) }
+                    }
+                } label: {
+                    FxRow("18+ Add-on", value: addonValue, chevron: true)
+                }
+            } else {
+                FxRow("18+ Add-on", value: "Missing")
+            }
+        }
+    }
+
+    /// The style tips: a row of tap-on / tap-off phrasings per group.
     /// 11-19: the style-tip groups to show: 18+ tips only while 18+ is on, and no group left empty.
     func shownToggles(_ r: CreateRecipe) -> [PromptToggleGroup] {
         guard !makeExplicit else { return r.toggles }
@@ -134,80 +222,40 @@ extension CreateScreen {
         }
     }
 
-    /// One style-tip group's chips: a single scrolling row (its section header carries the group name). Shown inside
-    /// the quick-pick card by `quickSectionsCard(tips:)`.
-    /// 11-19: like the quick picks, a group's 18+ tips (shown only while 18+ is on) get their own flame strip under
-    /// the everyday ones instead of sitting at the end of the row.
-    /// 11-19: and, like a quick-pick row, only the tips that are ON show, after an add button that opens them all.
+    /// One style-tip group's chips (its section header carries the group name). Shown inside the quick-pick page by
+    /// `quickSectionsCard(tips:)`. 11-19: only the tips that are ON show, after an add chip that opens them all; a
+    /// group's 18+ tips have their own row underneath.
     func tipRow(_ g: PromptToggleGroup) -> some View {
         let everyday = g.items.filter { !$0.explicit }
         let adult = g.items.filter(\.explicit)
-        let name = g.name.isEmpty ? "Style tips" : g.name
+        let name = g.name.isEmpty ? "Style Tips" : g.name
         return VStack(alignment: .leading, spacing: 0) {
             if !everyday.isEmpty {
-                HStack(spacing: 0) {
-                    addButton(name, total: everyday.count) { sheetAdult = false; tipSheet = g }
-                    tipStrip(everyday.filter { chosen.contains($0.id) })
+                pickBlock(name, total: everyday.count, open: { sheetAdult = false; tipSheet = g }) {
+                    ForEach(everyday.filter { chosen.contains($0.id) }) { t in tipChip(t) }
                 }
             }
             if !adult.isEmpty {
-                HStack(spacing: 0) {
-                    flameTag
-                    addButton(name, total: adult.count, explicit: true) { sheetAdult = true; tipSheet = g }
-                    tipStrip(adult.filter { chosen.contains($0.id) })
+                pickBlock("\(name) · 18+", adult: true, total: adult.count,
+                          open: { sheetAdult = true; tipSheet = g }) {
+                    ForEach(adult.filter { chosen.contains($0.id) }) { t in tipChip(t) }
                 }
-                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
     }
 
-    private func tipStrip(_ items: [PromptToggle]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(items) { t in tipChip(t) }
-            }
-            .padding(.trailing, 12)
-        }
-        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-        .padding(.trailing, -12)
-    }
-
-    /// A tip chip is marked apart from a quick-pick chip: a leading sparkle, and a dashed outline while off (a tip is
-    /// added on Create, not written into the words). An 18+ tip takes the warm 18+ colours, like 18+ quick picks.
+    /// A tip chip is marked apart from a quick-pick chip by a leading sparkle: a tip is added on Create, not written
+    /// into the words.
     private func tipChip(_ t: PromptToggle) -> some View {
         let on = chosen.contains(t.id)
-        let tint = t.explicit ? Fx.explicitText : styleTint
-        let fill = t.explicit ? Fx.explicitFill : styleFill
-        let stroke = t.explicit ? Fx.explicitStroke : styleStroke
-        return Button {
+        return FxWrapChip(t.label, icon: "sparkles", on: on, adult: t.explicit) {
             if on { chosen.remove(t.id) } else { chosen.insert(t.id) }
             quickTick += 1
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "sparkle")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(on ? tint : Fx.secondaryText)
-                Text(t.label)
-                    .font(.system(size: 14, weight: on ? .semibold : .regular))
-                    .lineLimit(1)
-                    .foregroundStyle(on ? tint : Color.primary)
-            }
-            .padding(.horizontal, 11)
-            .frame(height: 32)
-            .background(Capsule().fill(on ? fill : Fx.tile))
-            .overlay(Capsule().strokeBorder(on ? stroke : Fx.hairline,
-                                            style: StrokeStyle(lineWidth: 1, dash: on ? [] : [3, 3])))
-            .frame(minHeight: 44)
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(t.label)
-        .accessibilityAddTraits(on ? .isSelected : [])
-        .accessibilityHint(t.explicit ? "Style tip, explicit" : "Style tip")
+        .accessibilityHint("Style tip")
     }
 
     // MARK: add-ons (LoRAs)
-
     /// Which LoRAs fit what the dock would make right now: the video model, the photo editor, or the picture model.
     var loraFamily: String {
         if mode == "video" { return videoLoraFamily }
@@ -350,100 +398,67 @@ extension CreateScreen {
         if e.family == loraFamily || e.family == "unknown" { setLora(e, on: true) }
     }
 
+    /// The Add-ons page.
     var loraSection: some View {
+        loraList
+            .sheet(isPresented: $showLoraBrowser) {
+                LoraBrowser(family: loraFamily, modelName: loraModelName, onAdded: { e in loraAdded(e) })
+            }
+            .sheet(isPresented: $showLoraManager) {
+                FxSheetStack {
+                    LoraManager(asSheet: true, onChanged: { left in
+                        let keep = Set(left.map(\.file))
+                        loras.removeAll { !keep.contains($0.name) }
+                        videoLoras.removeAll { !keep.contains($0.name) }
+                        loraLibrary = left
+                    })
+                }
+            }
+            .confirmationDialog("Remove \(removingLora?.name ?? "it")?",
+                                isPresented: Binding(get: { removingLora != nil },
+                                                     set: { if !$0 { removingLora = nil } }),
+                                titleVisibility: .visible) {
+                if let l = removingLora {
+                    Button("Remove from Computer", role: .destructive) { removeLora(l) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Adding it again later downloads it again.")
+            }
+    }
+
+    private var loraList: some View {
         let fitting = fittingLoras
-        let leftOut = loraLeftOut
-        return VStack(alignment: .leading, spacing: 12) {
-            if !leftOut.isEmpty {
-                Text("Only \(loraCap) add-ons can be used at once (a video pair counts as 2). Left out: "
-                     + leftOut.joined(separator: ", ") + ".")
-                    .font(.caption).foregroundStyle(.orange)
-            }
+        let leftOut = Set(loraLeftOut)
+        let everyday = fitting.filter { !$0.explicit }
+        let adult = fitting.filter(\.explicit)
+        return VStack(alignment: .leading, spacing: Space.compact) {
             if fitting.isEmpty {
-                Text("No add-ons for \(loraModelName) on your computer yet.")
-                    .font(.footnote).foregroundStyle(Fx.secondaryText)
+                Text("No Add-ons").font(FxFont.sub).foregroundStyle(Fx.text3)
+                    .accessibilityHint("None for \(loraModelName) on your computer yet")
             }
-            if !fitting.isEmpty {
-                let onCount = fitting.filter { isLoraOn($0) }.count
-                Button {
-                    withAnimation(.snappy(duration: 0.2)) { loraListOpen.toggle() }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold)).foregroundStyle(Fx.secondaryText)
-                            .rotationEffect(.degrees(loraListOpen ? 90 : 0))
-                        Text("Your add-ons (\(fitting.count))")
-                        if onCount > 0 {
-                            Text("\(onCount) on")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 7).padding(.vertical, 2)
-                                .background(Capsule().fill(Fx.accent.opacity(0.18)))
-                                .foregroundStyle(Fx.accent)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            // 11-19: the 18+ add-ons (listed only while 18+ is on) in their own flame block under the everyday ones.
-            if loraListOpen {
-            ForEach(fitting.filter { !$0.explicit }) { e in
-                SwipeToDelete(onDelete: { removingLora = e }) { loraRow(e) }
-            }
-            }
-            let adultLoras = fitting.filter(\.explicit)
-            if loraListOpen, !adultLoras.isEmpty {
-                HStack(spacing: 4) {
-                    Image(systemName: "flame.fill")
-                    Text("18+ add-ons").font(.footnote.weight(.semibold))
-                }
-                .foregroundStyle(Fx.explicitText)
-                .padding(.top, 4)
-                .transition(.opacity.combined(with: .move(edge: .top)))
-                ForEach(adultLoras) { e in
-                    SwipeToDelete(onDelete: { removingLora = e }) { loraRow(e) }
+            if !everyday.isEmpty { loraRows(everyday, leftOut: leftOut) }
+            if !adult.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("18+").font(FxFont.sub).foregroundStyle(Fx.adult).accessibilityAddTraits(.isHeader)
+                    loraRows(adult, leftOut: leftOut)
                 }
             }
-            HStack {
-                Button { showLoraBrowser = true } label: {
-                    Label("Add a LoRA", systemImage: "plus.circle").frame(minHeight: 44)
-                }
-                Spacer()
-                Button { showLoraManager = true } label: {          // 12-19: remove many at once
-                    Label("Manage", systemImage: "trash.circle").frame(minHeight: 44)
-                }
+            HStack(spacing: Space.tight) {
+                FxButton("Add", icon: "plus", kind: .small) { showLoraBrowser = true }
+                    .accessibilityLabel("Add a LoRA")
+                FxButton("Manage", icon: "list.bullet", kind: .quiet) { showLoraManager = true }   // 12-19
             }
-            Text("Small add-ons that teach the model one extra look, subject or detail. Strength 1 is the add-on as "
-                 + "made; lower blends it in gently, above 1.5 often distorts. Only add-ons made for "
-                 + "\(loraModelName) are listed, because others would not work with it. Swipe a row (or press and "
-                 + "hold it) to remove one; Manage removes many at once.")
-                .font(.caption).foregroundStyle(Fx.secondaryText)
+            .padding(.top, Space.tight)
         }
-        .sheet(isPresented: $showLoraBrowser) {
-            LoraBrowser(family: loraFamily, modelName: loraModelName, onAdded: { e in loraAdded(e) })
-        }
-        .sheet(isPresented: $showLoraManager) {
-            NavigationStack {
-                LoraManager(asSheet: true, onChanged: { left in
-                    let keep = Set(left.map(\.file))
-                    loras.removeAll { !keep.contains($0.name) }
-                    videoLoras.removeAll { !keep.contains($0.name) }
-                    loraLibrary = left
-                })
+    }
+
+    private func loraRows(_ entries: [LoraEntry], leftOut: Set<String>) -> some View {
+        FxSheetRows {
+            ForEach(entries) { e in
+                loraRow(e, leftOut: leftOut.contains(e.name))
+                    .swipeToDelete(e.name) { removingLora = e }
             }
-        }
-        .confirmationDialog("Remove \(removingLora?.name ?? "it") from your computer?",
-                            isPresented: Binding(get: { removingLora != nil },
-                                                 set: { if !$0 { removingLora = nil } }),
-                            titleVisibility: .visible) {
-            if let l = removingLora {
-                Button("Remove from computer", role: .destructive) { removeLora(l) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Frees its space on the computer. Adding it again later downloads it again.")
         }
     }
 
@@ -462,7 +477,7 @@ extension CreateScreen {
     }
 
     /// The activation words to send for an add-on: nil to use its own defaults, else its own words plus any the
-    /// user typed into the "extra activation words" box (so the computer adds exactly these).
+    /// user typed into the "activation words" box (so the computer adds exactly these).
     func loraSendTriggers(_ file: String) -> [String]? {
         let extra = (loraExtra[file] ?? "")
             .split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "\n" })
@@ -503,180 +518,139 @@ extension CreateScreen {
         return out
     }
 
-    /// A row of chips, one per trigger word of the add-ons that are on: lit = sent, dimmed = left out. Not there when
-    /// no add-on is on or none has trigger words.
+    /// A chip per trigger word of the add-ons that are on: lit = sent, struck through = left out. Not there when no
+    /// add-on is on or none has trigger words.
     @ViewBuilder var triggerRow: some View {
         let words = activeTriggerWords
         if !words.isEmpty {
             let off = offTriggers
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Add-on trigger words (tap to leave one out)")
-                    .font(.footnote).foregroundStyle(Fx.secondaryText)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(words, id: \.self) { w in
-                            let on = !off.contains(w.lowercased())
-                            Button { toggleTrigger(w) } label: {
-                                Text(w)
-                                    .font(.system(size: 14, weight: on ? .semibold : .regular))
-                                    .lineLimit(1)
-                                    .strikethrough(!on)
-                                    .foregroundStyle(on ? styleTint : Fx.secondaryText)
-                                    .padding(.horizontal, 11)
-                                    .frame(height: 32)
-                                    .background(Capsule().fill(on ? styleFill : Fx.tile))
-                                    .overlay(Capsule().strokeBorder(on ? styleStroke : Color.clear, lineWidth: 1))
-                                    .opacity(on ? 1 : 0.6)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(on ? .isSelected : [])
-                            .accessibilityHint(on ? "Sent with the add-on" : "Left out")
-                        }
-                    }
+            FlowRows(spacing: 6) {
+                ForEach(words, id: \.self) { w in
+                    let on = !off.contains(w.lowercased())
+                    FxWrapChip(w, on: on) { toggleTrigger(w) }
+                        .strikethrough(!on)
+                        .opacity(on ? 1 : 0.6)
+                        .accessibilityHint(on ? "Sent with the add-on" : "Left out")
                 }
-                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 4)
         }
     }
 
-    /// One add-on: an on/off switch, and a chevron that drops down its own options — strength, the extra activation
-    /// words some add-ons need, and "always use". One row is open at a time.
-    private func loraRow(_ e: LoraEntry) -> some View {
+    /// One add-on: its name, a switch, and a chevron that drops down its own options: strength, the activation words
+    /// some add-ons need, "always on" and 18+. One row is open at a time.
+    private func loraRow(_ e: LoraEntry, leftOut: Bool) -> some View {
         let expanded = expandedLora == e.file
-        let level = loraStrength(e)
-        let pct = Int((level.wrappedValue * 100).rounded())
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Space.tight) {
                 Button {
-                    withAnimation(.snappy(duration: 0.2)) { expandedLora = expanded ? nil : e.file }
+                    withAnimation(Motion.base) { expandedLora = expanded ? nil : e.file }
                 } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold)).foregroundStyle(Fx.secondaryText)
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(e.name).lineLimit(2)
-                            if !e.triggers.isEmpty {
-                                Text("Adds: " + e.triggers.joined(separator: ", "))
-                                    .font(.caption).foregroundStyle(Fx.secondaryText).lineLimit(1)
-                            }
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .contentShape(Rectangle())
+                    loraTitle(e, expanded: expanded, leftOut: leftOut)
                 }
-                .buttonStyle(.plain)
-                Toggle("", isOn: Binding(get: { isLoraOn(e) }, set: { setLora(e, on: $0) })).labelsHidden()
+                .buttonStyle(FxPressStyle())
+                .accessibilityHint(expanded ? "Collapse" : "Expand")
+                Toggle(e.name, isOn: Binding(get: { isLoraOn(e) }, set: { setLora(e, on: $0) }))
+                    .labelsHidden()
+                    .toggleStyle(FxToggleStyle(adult: e.explicit))
             }
-            .frame(minHeight: 44)
-            if expanded {
-                if isLoraOn(e) {
-                    HStack {
-                        Text("Strength").font(.footnote)
-                        Slider(value: level, in: 0...2, step: 0.05, onEditingChanged: { editing in
-                            if !editing, e.alwaysOn { saveLoraStrength(e) }
-                        })
-                        Text(pct == 100 ? "100% · Normal" : "\(pct)%")
-                            .font(.footnote).monospacedDigit().foregroundStyle(Fx.secondaryText)
-                    }
-                    HStack {
-                        Text("← weaker")
-                        Spacer()
-                        Text("Normal at 100%")
-                        Spacer()
-                        Text("stronger →")
-                    }
-                    .font(.caption).foregroundStyle(Fx.secondaryText)
-                } else {
-                    Text("Turn it on to set its strength.").font(.caption).foregroundStyle(Fx.secondaryText)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Extra activation words").font(.footnote).foregroundStyle(Fx.secondaryText)
-                    TextField("Words some add-ons need, comma-separated",
-                              text: Binding(get: { loraExtra[e.file] ?? "" }, set: { loraExtra[e.file] = $0 }),
-                              axis: .vertical)
-                        .lineLimit(1...3)
-                        .textFieldStyle(.roundedBorder)
-                    Text(e.triggers.isEmpty
-                         ? "This add-on lists no words of its own."
-                         : "It already adds its own: " + e.triggers.joined(separator: ", "))
-                        .font(.caption).foregroundStyle(Fx.secondaryText)
-                }
-                Toggle("Always use with this model", isOn: Binding(get: { e.alwaysOn }, set: { setLoraAlways(e, $0) }))
-                    .font(.footnote)
-                Toggle("18+ add-on", isOn: Binding(get: { e.explicit }, set: { setLoraExplicit(e, $0) }))
-                    .font(.footnote)
-                Text("18+ add-ons are hidden and never used while 18+ is off.")
-                    .font(.caption).foregroundStyle(Fx.secondaryText)
-            }
+            .frame(minHeight: Size.sheetRow)
+            if expanded { loraOptions(e) }
         }
         .contextMenu {
             Button(role: .destructive) { removingLora = e } label: {
-                Label("Remove from computer", systemImage: "trash")
+                Label("Remove from Computer", systemImage: "trash")
             }
         }
     }
 
-    func advancedSection(_ r: CreateRecipe) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            DisclosureGroup("Advanced") {
-                VStack(alignment: .leading, spacing: 12) {
-                    ForEach(r.controls.filter { $0.advanced && (makeExplicit || $0.key != "explicit") }) { c in advancedControl(c) }
+    private func loraTitle(_ e: LoraEntry, expanded: Bool, leftOut: Bool) -> some View {
+        HStack(spacing: Space.tight) {
+            FxIcon(expanded ? "chevron.down" : "chevron.right", .s).foregroundStyle(Fx.offDot)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(e.name).font(FxFont.body).foregroundStyle(Fx.text).lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                if leftOut || !e.triggers.isEmpty {
+                    FlowRows(spacing: 4) {
+                        if leftOut { FxBadge("Not Used", .waiting) }
+                        ForEach(Array(e.triggers.enumerated()), id: \.offset) { _, t in FxBadge(t) }
+                    }
                 }
-                .padding(.top, 8)
             }
-            Text("Every setting starts at the recommended value for this model. Most pictures never need these.")
-                .font(.caption).foregroundStyle(Fx.secondaryText)
-            Button("Reset to recommended") {
+            .padding(.vertical, 6)
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+    }
+
+    private func loraOptions(_ e: LoraEntry) -> some View {
+        FxDividedRows {
+            if isLoraOn(e) {
+                FxNumberRow("Strength", value: loraStrength(e), in: 0...2, step: 0.05,
+                            show: { v in "\(Int((v * 100).rounded()))%" },
+                            onEnd: { if e.alwaysOn { saveLoraStrength(e) } })
+            }
+            FxFieldRow("Activation Words",
+                       text: Binding(get: { loraExtra[e.file] ?? "" }, set: { loraExtra[e.file] = $0 }),
+                       lines: 1...3)
+            FxToggleRow("Always On", isOn: Binding(get: { e.alwaysOn }, set: { setLoraAlways(e, $0) }))
+            FxToggleRow("18+", isOn: Binding(get: { e.explicit }, set: { setLoraExplicit(e, $0) }), adult: true)
+        }
+        .padding(.leading, 28)
+    }
+
+    func advancedSection(_ r: CreateRecipe) -> some View {
+        let advanced = r.controls.filter { $0.advanced && (makeExplicit || $0.key != "explicit") }
+        let untouched = numbers.isEmpty && menus.isEmpty && fixedSeed == nil && texts.keys.allSatisfy { $0 == "prompt" }
+        return VStack(alignment: .leading, spacing: Space.compact) {
+            if !advanced.isEmpty {
+                MakeDisclosure(title: "Advanced") {
+                    ForEach(advanced) { c in settingRow(c) }
+                }
+            }
+            FxButton("Reset to Recommended", icon: "arrow.uturn.backward", kind: .quiet) {
                 let prompt = texts["prompt"]
                 numbers = [:]
                 menus = [:]
                 texts = prompt.map { ["prompt": $0] } ?? [:]
                 fixedSeed = nil
             }
-            .frame(minHeight: 44)
-            .disabled(numbers.isEmpty && menus.isEmpty && fixedSeed == nil && texts.keys.allSatisfy { $0 == "prompt" })
+            .disabled(untouched)
         }
+        .padding(.top, Space.compact)
     }
 
     // MARK: video
 
+    /// The Start Photo page.
     var videoPhotoPage: some View {
-        drawerSection(nil) {
+        VStack(alignment: .leading, spacing: Space.compact) {
             if let videoPhoto {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(uiImage: videoPhoto).resizable().scaledToFill().frame(width: 72, height: 72).clipped()
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    Text("The video starts from this photo. Say what should move, or leave the words empty.")
-                        .font(.footnote).foregroundStyle(Fx.secondaryText)
-                    Spacer()
-                    Button { self.videoPhoto = nil; videoPhotoID = nil } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(Fx.secondaryText).iconButton()
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("Remove the photo")
+                HStack(spacing: Space.compact) {
+                    Image(uiImage: videoPhoto).resizable().scaledToFill().frame(width: 72, height: 72)
+                        .clipShape(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
+                        .accessibilityLabel("Start photo")
+                    Spacer(minLength: 0)
+                    FxRoundButton("xmark", .plus, label: "Remove Photo") { self.videoPhoto = nil; videoPhotoID = nil }
                 }
-            } else {
-                Text("Start the video from a picture, or leave this empty and it is made from your words alone.")
-                    .font(.footnote).foregroundStyle(Fx.secondaryText)
             }
-            let stills = sessionStills
-            if !stills.isEmpty {
-                Text("Made this session").font(.footnote.weight(.semibold)).foregroundStyle(Fx.secondaryText)
+            sessionStillStrip
+            PhotosPicker(selection: $videoPhotoPick, matching: .images) {
+                FxButtonLabel("Choose Photo", icon: "photo", kind: .primary, wide: true)
+            }
+        }
+    }
+
+    @ViewBuilder private var sessionStillStrip: some View {
+        let stills = sessionStills
+        if !stills.isEmpty {
+            VStack(alignment: .leading, spacing: Space.tight) {
+                FxLabel("This Session", inset: 0)
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: Space.tight) {
                         ForEach(stills.reversed()) { r in sessionStill(r) }
                     }
-                    .padding(.trailing, 12)
                 }
-                .padding(.trailing, -12)
-            }
-            PhotosPicker(selection: $videoPhotoPick, matching: .images) {
-                Label("Pick from Photos", systemImage: "photo.badge.plus").frame(minHeight: 44)
             }
         }
     }
@@ -689,48 +663,22 @@ extension CreateScreen {
                 .resizable()
                 .scaledToFill()
                 .frame(width: 64, height: 64)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: Radius.inner, style: .continuous)
                         .strokeBorder(Fx.accent, lineWidth: on ? 2 : 0)
                 }
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(FxPressStyle())
         .accessibilityLabel("Picture made this session")
         .accessibilityHint("Starts the video from it")
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 
+    /// The video's own settings page. Its length and the 18+ switch are tiles on the Make screen.
     @ViewBuilder var videoSettingsPage: some View {
-        drawerSection("Length") {
-            Picker("Length", selection: $videoSeconds) {
-                Text("5 s").tag(5)
-                Text("10 s").tag(10)
-                Text("20 s").tag(20)
-                Text("30 s").tag(30)
-            }
-            .pickerStyle(.segmented)
-            Text("Longer videos are made five seconds at a time, each part continuing from the last, so a 30-second video takes about six times as long as a 5-second one.")
-                .font(.caption).foregroundStyle(Fx.secondaryText)
-        }
-        if makeExplicit {
-            drawerSection("Explicit videos") {
-                Picker("Explicit videos", selection: $rules.explicitVideo) {
-                    Text("Off").tag("off")
-                    Text("On").tag("on")
-                    Text("Auto").tag("auto")
-                }
-                .pickerStyle(.segmented)
-                Text("Off never uses the explicit add-on. On always does. Auto decides from your words. This is for videos made here; the chat always decides by your words.")
-                    .font(.caption).foregroundStyle(Fx.secondaryText)
-            }
-        }
         recipeWords
-        drawerSection(nil) {
-            Text("Made on your computer by a video model that turns words, or a photo, into a clip with natural motion. A 5-second clip takes about 2–3 minutes; longer ones take proportionally longer.")
-                .font(.footnote).foregroundStyle(Fx.secondaryText)
-        }
     }
 
     // MARK: shared
@@ -738,104 +686,57 @@ extension CreateScreen {
     /// The recipe's closing words, added after the owner's own.
     @ViewBuilder var recipeWords: some View {
         if effectiveTarget == .new, mode == "video", !videoSuffix.isEmpty {
-            drawerSection("Recipe words at the end") {
-                TextField("", text: $videoSuffix, axis: .vertical).foregroundStyle(styleTint)
-                Text("Added after your words.").font(.caption).foregroundStyle(Fx.secondaryText)
-            }
+            closingWords($videoSuffix)
         } else if effectiveTarget == .new, mode == "picture", !styleSuffix.isEmpty {
-            drawerSection("Recipe words at the end") {
-                TextField("", text: $styleSuffix, axis: .vertical).foregroundStyle(styleTint)
-                Text("Added after your words.").font(.caption).foregroundStyle(Fx.secondaryText)
+            closingWords($styleSuffix)
+        }
+    }
+
+    private func closingWords(_ text: Binding<String>) -> some View {
+        drawerSection("Closing Words") {
+            FxBox(minHeight: 44) {
+                TextField("Closing Words", text: text, axis: .vertical)
+                    .font(FxFont.body)
+                    .foregroundStyle(Fx.accentText)
+                    .accessibilityHint("Added after your words")
             }
-        }
-    }
-
-    /// Changing the picture on the canvas: what the two ways do, and what the chosen editor is good at.
-    @ViewBuilder var helpPage: some View {
-        drawerSection(nil) {
-            Text(changeHow).font(.footnote).foregroundStyle(Fx.secondaryText)
-        }
-        if canChange { drawerSection("How changes work") { changeHelp } }
-    }
-
-    private var changeHow: String {
-        switch changeMode {
-        case "edit": "Keep the rest: only what you ask for changes."
-        case "redraw": "Redraw it: the picture's own model draws it again with your change."
-        default: "Auto: changes are made in the picture, and the camera can be moved around it. To go back, pick an "
-            + "earlier picture above."
         }
     }
 
     /// 12-17: the exact words the picture on the canvas was drawn from, to read or to change by hand.
     @ViewBuilder var drawnFromCard: some View {
         if let w = working, w.videoURL == nil, !w.drawnWords.isEmpty {
-            drawerSection("Drawn from these words") {
-                Text(w.drawnWords).font(.footnote).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button { fill(from: w) } label: {
-                    Label("Edit the words", systemImage: "pencil").font(.footnote.weight(.semibold))
-                        .frame(minHeight: 44).contentShape(Rectangle())
+            VStack(alignment: .leading, spacing: Space.compact) {
+                FxBox {
+                    Text(w.drawnWords).font(FxFont.body).foregroundStyle(Fx.text).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .buttonStyle(.borderless)
-                .accessibilityHint("Puts them in the form with the same seed and settings")
+                FxButton("Edit Words", icon: "pencil", kind: .small) { fill(from: w) }
+                    .accessibilityHint("Puts them in the form with the same seed and settings")
             }
-        }
-    }
-
-    var changeHelp: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(editorHelp).font(.caption).foregroundStyle(Fx.secondaryText)
-            if changeMode != "redraw", editor == "qwen21" { explicitAddonPicker }
         }
     }
 }
 
-/// Swipe a row left to delete it. The add-ons card is a plain stack, not a List, so SwiftUI's own
-/// `.swipeActions` isn't available here. Drag left past halfway and it asks to remove the add-on, then the row
-/// springs back (the confirmation dialog does the rest). `.gesture` is low priority, so a drag that lands on the
-/// strength slider stays with the slider — swipe from the name. Long-press still offers Remove too.
-private struct SwipeToDelete<Content: View>: View {
-    var onDelete: () -> Void
+/// A row that opens more rows under it.
+private struct MakeDisclosure<Content: View>: View {
+    let title: String
     @ViewBuilder var content: () -> Content
-    @State private var offset: CGFloat = 0
-    @State private var horizontal = false         // this drag is a sideways swipe, not a scroll
-    @State private var dragStart: CGPoint?        // tells a new drag from the last, even one the system cancelled
-    private let reveal: CGFloat = 96
+    @State private var open = false
 
     var body: some View {
-        content()
-            .offset(x: offset)
-            .background(alignment: .trailing) {
-                // The tile is see-through, so the red is drawn only where the row has slid away.
-                if offset < 0 {
-                    Color.red
-                        .overlay(alignment: .trailing) {
-                            Image(systemName: "trash")
-                                .foregroundStyle(.white)
-                                .frame(width: reveal)
-                        }
-                        .frame(width: -offset)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        VStack(alignment: .leading, spacing: 0) {
+            Button { open.toggle() } label: {
+                FxRow(title) {
+                    FxIcon(open ? "chevron.up" : "chevron.down", .s).foregroundStyle(Fx.offDot)
                 }
             }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 24)
-                    .onChanged { v in
-                        if v.startLocation != dragStart {
-                            dragStart = v.startLocation
-                            horizontal = abs(v.translation.width) > abs(v.translation.height)
-                        }
-                        guard horizontal else { return }
-                        offset = max(-reveal, min(0, v.translation.width))
-                    }
-                    .onEnded { v in
-                        if horizontal, v.translation.width < -reveal / 2 { onDelete() }
-                        dragStart = nil
-                        horizontal = false
-                        withAnimation(.snappy(duration: 0.2)) { offset = 0 }
-                    }
-            )
+            .buttonStyle(FxPressStyle())
+            .accessibilityHint(open ? "Collapse" : "Expand")
+            if open {
+                FxDividedRows { content() }
+            }
+        }
+        .fxAnimation(Motion.base, value: open)
     }
 }

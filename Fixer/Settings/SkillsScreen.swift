@@ -11,45 +11,17 @@ struct SkillsScreen: View {
 
     private var shown: [SkillRow] {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return skills.rows }
+        guard !q.isEmpty, skills.rows.count >= 8 else { return skills.rows }
         return skills.rows.filter { ($0.title + " " + $0.name + " " + $0.description).localizedCaseInsensitiveContains(q) }
     }
 
     var body: some View {
-        List {
-            Section {
-                NavigationLink { SkillBrowser() } label: { Label("Browse skills", systemImage: "square.grid.2x2") }
-                if skills.rows.contains(where: { $0.state == "update" }) {
-                    Button(updating ? "Updating…" : "Update all") { updateAll() }
-                        .disabled(updating)
-                }
-            }
-            if let failed = skills.failed { Text(failed).font(.footnote).foregroundStyle(.secondary) }
-            if skills.loaded && skills.rows.isEmpty {
-                Text("No skills yet.").font(.footnote).foregroundStyle(.secondary)
-            }
-            group("Community", "community")
-            group("Made by Fixer", "fixer")
-            group("Added by you", "owner")
-            if !skills.notListed.isEmpty {
-                Section {
-                    Text(verbatim: skills.notListed.joined(separator: ", "))
-                } header: {
-                    Text("Not told to the model")
-                } footer: {
-                    Text("Too many are switched on. Switch some off and these are offered again.")
-                }
-            }
-            if options != nil {
-                Section("Options") {
-                    Toggle("Suggest skills in chat", isOn: option("suggest"))
-                    Toggle("Update by themselves when no warning signs are found", isOn: option("auto_update"))
-                    Toggle("Let me get skills that have warnings, after showing me the lines", isOn: option("warnings"))
-                }
-            }
+        FxPage("Skills", trailing: { FxBadge("\(skills.rows.filter { $0.on }.count) on") }) {
+            top
+            list
+            actions
+            optionRows
         }
-        .navigationTitle("Skills")
-        .searchable(text: $search, prompt: "Search your skills")
         .task { await load() }
         .refreshable { await load() }
         .confirmationDialog("Remove this skill from your computer?",
@@ -64,39 +36,91 @@ struct SkillsScreen: View {
         } message: { Text(notice ?? "") }
     }
 
-    @ViewBuilder private func group(_ title: String, _ origin: String) -> some View {
+    @ViewBuilder private var top: some View {
+        if skills.rows.count >= 8 {
+            FxSearch("Search Skills", text: $search)
+        }
+        if let failed = skills.failed {
+            Text(failed).font(FxFont.small).foregroundStyle(Fx.text3).padding(.top, Space.compact)
+        } else if !skills.loaded {
+            FxLoading().padding(.top, Space.compact)
+        } else if skills.rows.isEmpty {
+            Text("No Skills").font(FxFont.sub).foregroundStyle(Fx.text3)
+                .frame(maxWidth: .infinity)
+                .padding(.top, Space.compact)
+        }
+    }
+
+    /// Grouped by where they came from, with labels only when there is more than one source.
+    @ViewBuilder private var list: some View {
+        let labelled = Set(skills.rows.map(\.origin)).count > 1
+        group(labelled ? "Community" : nil, "community")
+        group(labelled ? "Made by Fixer" : nil, "fixer")
+        group(labelled ? "Added by You" : nil, "owner")
+        others(labelled)
+    }
+
+    /// Anything from a source this version doesn't know.
+    @ViewBuilder private func others(_ labelled: Bool) -> some View {
+        let rows = shown.filter { !["community", "fixer", "owner"].contains($0.origin) }
+        if !rows.isEmpty {
+            FxGroup(labelled ? "Other" : nil) {
+                ForEach(rows) { row in line(row) }
+            }
+        }
+    }
+
+    private var actions: some View {
+        FxGroup {
+            FxLinkRow("Browse Skills", icon: "magnifyingglass") { SkillBrowser() }
+            if skills.rows.contains(where: { $0.state == "update" }) {
+                FxButtonRow("Update All", icon: "arrow.up", working: updating) { updateAll() }
+            }
+        }
+    }
+
+    @ViewBuilder private var optionRows: some View {
+        if options != nil {
+            FxGroup("Options") {
+                FxToggleRow("Suggest in Chat", isOn: option("suggest"))
+                FxToggleRow("Automatic Updates", isOn: option("auto_update"))
+                FxToggleRow("Allow Skills with Warnings", isOn: option("warnings"))
+            }
+        }
+    }
+
+    @ViewBuilder private func group(_ title: String?, _ origin: String) -> some View {
         let rows = shown.filter { $0.origin == origin }
         if !rows.isEmpty {
-            Section(title) {
+            FxGroup(title) {
                 ForEach(rows) { row in line(row) }
             }
         }
     }
 
     private func line(_ row: SkillRow) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Space.gap) {
             NavigationLink { SkillCardScreen(mine: row.name) } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: row.title)
-                    Text(verbatim: row.description).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                    if !row.source.isEmpty {
-                        Text(verbatim: row.source).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    if let mark = row.mark {
-                        Text(mark).font(.caption2.weight(.semibold))
-                            .foregroundStyle(row.state == "withdrawn" ? Fx.danger : Fx.accentText)
-                    }
-                    if let problem = row.problem {
-                        Text(verbatim: problem).font(.caption2).foregroundStyle(.orange)
-                    }
-                }
+                FxRow(row.title) { badges(row) }
             }
-            Toggle("Use \(row.title)", isOn: Binding(get: { row.on }, set: { set(row.name, $0) }))
-                .labelsHidden()
-                .fixedSize()
+            .buttonStyle(FxPressStyle())
+            FxSwitch("Use \(row.title)", isOn: Binding(get: { row.on }, set: { set(row.name, $0) }))
         }
-        .swipeActions {
-            Button("Remove") { removing = row }.tint(.red)
+        .contextMenu {
+            Button(role: .destructive) { removing = row } label: { Label("Remove", systemImage: "trash") }
+        }
+        .swipeToDelete(row.title) { removing = row }
+    }
+
+    @ViewBuilder private func badges(_ row: SkillRow) -> some View {
+        if let badge = row.badge {
+            FxBadge(badge, row.state == "withdrawn" ? .danger : .muted)
+        }
+        if row.problem != nil {
+            FxBadge("Problem", .waiting)
+        }
+        if skills.notListed.contains(row.name) {        // switched on, but too many are: the model isn't told of it
+            FxBadge("Off for Now", .waiting)
         }
     }
 
@@ -161,7 +185,19 @@ struct SkillsScreen: View {
             }
             await skills.refresh()
             updating = false
-            if !left.isEmpty { notice = "Open these to look before updating: " + left.joined(separator: ", ") }
+            if !left.isEmpty { notice = "Needs Review: " + left.joined(separator: ", ") }
+        }
+    }
+}
+
+extension SkillRow {
+    /// The short word for a skill that needs a look.
+    var badge: String? {
+        switch state {
+        case "update": return "Update"
+        case "edited": return "Edited"
+        case "withdrawn": return "Withdrawn"
+        default: return nil
         }
     }
 }

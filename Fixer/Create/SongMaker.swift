@@ -780,58 +780,35 @@ struct SongShare: Transferable {
     }
 }
 
-// MARK: - Screen
+/// MARK: - Screen
 
+/// Make's Song part: New Song, New Album and the saved Songs. The header above it is Make's own; this view owns the
+/// scroll under it and the Make Song button.
 struct SongMakerView: View {
+    private enum SongPage: Hashable { case song, album, songs }
+
     @ObservedObject private var store = SongStore.shared
-    @ObservedObject private var player = SongPlayer.shared
+    @ObservedObject private var desktop = Desktop.shared
+    @EnvironmentObject private var router: AppRouter
+    @State private var page = SongPage.song
     @State private var pickGroup: SongPicks.Group?
-    @State private var shownLyrics: UUID?
-    @State private var openAlbums: Set<String> = []
-    @State private var more = false
     @State private var artistQuery = ""
     @State private var artistHits: [ArtistPick] = []
     @State private var artistNote: String?
     @State private var reference: SongReference?
     @State private var importing = false
-    @State private var artTarget: ArtTarget?                 // "Paint new artwork…" is asking for a wish
-    @State private var artWish = ""
-    @State private var photoKey: String?                     // "Choose from Photos" is open for this key
-    @State private var photoTarget: String?                  // the key the chosen photo is for (survives the picker closing)
-    @State private var photoItem: PhotosPickerItem?
+    @State private var songQuery = ""
     @FocusState private var focus: Bool
 
-    struct ArtTarget: Identifiable {
-        let id: String                                       // the artwork key
-        let title, tags, lyrics, idea: String
-    }
-
     private var d: Binding<SongDraft> { $store.draft }
-    private let lengths: [(String, Int)] = [("30 s", 30), ("1 min", 60), ("2 min", 120), ("3 min", 180),
-                                            ("4 min", 240), ("5 min", 300), ("6 min", 360)]
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 12) {
-                kindSwitch
-                form
-                if let s = store.status { statusCard(s) }
-                if let n = store.note { noteCard(n) }
-                if store.locked { lockedCard }
-                if store.songs.isEmpty && !store.running {
-                    if !store.locked { emptyCard }
-                } else {
-                    ForEach(store.entries) { e in
-                        switch e {
-                        case .song(let s): songRow(s).swipeToDelete(s.displayTitle) { store.delete(s) }
-                        case .album(let id, let title, let tracks):
-                            albumCard(id, title, tracks)
-                                .swipeToDelete(title, enabled: !openAlbums.contains(id)) { store.deleteAlbum(id) }
-                        }
-                    }
-                }
+            VStack(alignment: .leading, spacing: Space.compact) {
+                chips
+                pageBody
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, Space.page)
             .padding(.top, 4)
             .padding(.bottom, 16)
             .containerRelativeFrame(.horizontal)
@@ -840,7 +817,10 @@ struct SongMakerView: View {
         .scrollDismissesKeyboard(.interactively)
         .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-        .safeAreaInset(edge: .bottom) { bottomBar }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            Color.clear.frame(height: 0).fxToast(toast)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { dock }
         .sheet(item: $pickGroup) { g in
             QuickPickSheet(title: g.title,
                            options: g.options.map { PickOption(id: $0, label: $0, asset: nil, explicit: false) },
@@ -851,155 +831,119 @@ struct SongMakerView: View {
             if case .success(let url) = result { Task { await loadReference(url) } }
         }
         .task(id: artistQuery) { await searchArtists() }
-        .task { if store.locked { await LibraryStore.shared.unlock(automatic: true) } }   // once, when the list appears
+        .task { if store.locked { await LibraryStore.shared.unlock(automatic: true) } }   // once, when Song appears
         .onChange(of: store.erased) { _, _ in reference = nil; artistQuery = ""; artistHits = []; artistNote = nil }
-        .alert("Paint new artwork", isPresented: Binding(get: { artTarget != nil }, set: { if !$0 { artTarget = nil } })) {
-            TextField("Describe it (optional)", text: $artWish)
-            Button("Paint") {
-                if let t = artTarget {
-                    store.paintArt(key: t.id, title: t.title, tags: t.tags, lyrics: t.lyrics, idea: t.idea,
-                                   wish: artWish.trimmingCharacters(in: .whitespacesAndNewlines))
-                }
-                artTarget = nil
-            }
-            Button("Cancel", role: .cancel) { artTarget = nil }
-        } message: {
-            Text("Leave it empty and it's designed from the song.")
+        .onAppear {
+            if page != .songs { page = store.draft.album ? .album : .song }
+            takeRequest()
         }
-        .photosPicker(isPresented: Binding(get: { photoKey != nil }, set: { if !$0 { photoKey = nil } }),
-                      selection: $photoItem, matching: .images)
-        .onChange(of: photoItem) { _, item in
-            guard let item, let key = photoTarget else { return }     // photoKey may already be cleared by the picker closing
-            Task {
-                if let data = try? await item.loadTransferable(type: Data.self), let img = UIImage(data: data) {
-                    store.setArt(key, image: img)
-                }
-                photoItem = nil
-                photoKey = nil
-                photoTarget = nil
-            }
+        .onChange(of: router.songRequest) { _, _ in takeRequest() }
+    }
+
+    /// What the last run had to say, as one line under the header.
+    private var toast: Binding<FxToast?> {
+        Binding(get: { store.note.map { FxToast($0) } }, set: { if $0 == nil { store.note = nil } })
+    }
+
+    private var chips: some View {
+        FxChipRow {
+            FxChip("New Song", on: page == .song) { show(.song) }
+            FxChip("New Album", on: page == .album) { show(.album) }
+            FxChip("Songs", on: page == .songs, count: store.locked ? nil : store.songs.count) { show(.songs) }
         }
     }
 
-    private func paint(_ key: String, _ title: String, _ songs: [SongItem]) {
-        let first = songs.first
-        artWish = ""
-        artTarget = ArtTarget(id: key, title: title, tags: first?.tags ?? "",
-                              lyrics: songs.map(\.lyrics).filter { $0 != "[Instrumental]" }.joined(separator: "\n\n"),
-                              idea: first?.idea ?? "")
+    private func show(_ next: SongPage) {
+        focus = false
+        page = next
+        if next != .songs { store.draft.album = next == .album }
     }
 
-    @ViewBuilder private func artMenu(_ key: String, _ title: String, _ songs: [SongItem]) -> some View {
-        Button("Paint new artwork…", systemImage: "paintbrush") { paint(key, title, songs) }
-        Button("Choose artwork from Photos", systemImage: "photo") { photoTarget = key; photoKey = key }
-        if store.cover(key) != nil {
-            Button("Remove artwork", systemImage: "photo.badge.minus") { store.removeArt(key) }
+    @ViewBuilder private var pageBody: some View {
+        switch page {
+        case .song: songForm
+        case .album: albumForm
+        case .songs: songsPage
         }
-    }
-
-    /// The artwork (or a placeholder; a spinner while it is being painted).
-    private func artThumb(_ key: String, side: CGFloat, placeholder: String) -> some View {
-        ZStack {
-            if let c = store.cover(key) {
-                Image(uiImage: c).resizable().scaledToFill()
-            } else {
-                Fx.canvas
-                Image(systemName: placeholder).font(.system(size: side * 0.36)).foregroundStyle(Fx.secondaryText)
-            }
-            if store.painting.contains(key) {
-                Color.black.opacity(0.35)
-                ProgressView().tint(.white)
-            }
-        }
-        .frame(width: side, height: side)
-        .clipShape(RoundedRectangle(cornerRadius: side > 50 ? 10 : 7, style: .continuous))
-        .accessibilityHidden(true)
     }
 
     // MARK: form
 
-    private var kindSwitch: some View {
-        Picker("Make", selection: d.album) {
-            Text("Song").tag(false)
-            Text("Album").tag(true)
-        }
-        .pickerStyle(.segmented)
-        .frame(minHeight: 44)
-    }
-
-    private var form: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            field(store.draft.album ? "What's the album? A theme, a story, a feeling…"
-                                    : "What's the song? What it's about, the feel…", text: d.idea, lines: 2...6)
+    private var songForm: some View {
+        VStack(alignment: .leading, spacing: Space.compact) {
+            ideaBox("Describe the song")
             artistsSection
             soundSection
-            if store.draft.album {
-                albumOptions
-            } else {
-                lyricsSection
-                referenceSection
-                Toggle(isOn: d.artwork) {
-                    Label("Make artwork for it", systemImage: "photo.artframe").font(.subheadline.weight(.semibold))
-                }
-                .tint(Fx.accent)
-                .frame(minHeight: 44)
-            }
-            moreSection
+            lyricsSection
+            referenceSection
+            lastGroup(artwork: true)
         }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Fx.tile))
     }
 
-    private func field(_ prompt: String, text: Binding<String>, lines: ClosedRange<Int>) -> some View {
-        TextField(prompt, text: text, axis: .vertical)
-            .lineLimit(lines)
-            .focused($focus)
-            .padding(12)
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Fx.canvas))
+    private var albumForm: some View {
+        VStack(alignment: .leading, spacing: Space.compact) {
+            ideaBox("Describe the album")
+            artistsSection
+            soundSection
+            albumOptions
+            lastGroup(artwork: false)
+        }
     }
 
-    private func header(_ t: String, _ icon: String) -> some View {
-        Label(t, systemImage: icon).font(.subheadline.weight(.semibold)).padding(.top, 2)
+    private func ideaBox(_ prompt: String) -> some View {
+        FxBox {
+            TextField(prompt, text: d.idea, prompt: Text(prompt).foregroundStyle(Fx.text4), axis: .vertical)
+                .lineLimit(2...6)
+                .focused($focus)
+                .font(FxFont.body)
+                .foregroundStyle(Fx.text)
+                .tint(Fx.accentText)
+        }
     }
 
     // Sounds like (MusicBrainz)
     private var artistsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            header("Sounds like", "person.wave.2")
+        VStack(alignment: .leading, spacing: Space.tight) {
+            FxLabel("Sounds Like")
             if !store.draft.artists.isEmpty {
                 FlowRows(spacing: 6) {
                     ForEach(store.draft.artists) { a in
-                        chip(a.name, on: true) { store.draft.artists.removeAll { $0.id == a.id } }
+                        FxWrapChip(a.name, on: true, removable: true) {
+                            store.draft.artists.removeAll { $0.id == a.id }
+                        }
                     }
                 }
             }
             if store.draft.artists.count < 5 {
-                TextField("Search an artist or band", text: $artistQuery)
-                    .textInputAutocapitalization(.words)
-                    .autocorrectionDisabled()
-                    .focused($focus)
-                    .padding(12)
-                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Fx.canvas))
-                ForEach(artistHits) { a in
-                    Button {
-                        if !store.draft.artists.contains(where: { $0.id == a.id }) { store.draft.artists.append(a) }
-                        artistQuery = ""
-                        artistHits = []
-                    } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(a.name).font(.subheadline.weight(.semibold))
-                            let line = ([a.detail].compactMap { $0 } + [a.genres.prefix(3).joined(separator: ", ")])
-                                .filter { !$0.isEmpty }.joined(separator: " · ")
-                            if !line.isEmpty { Text(line).font(.caption).foregroundStyle(Fx.secondaryText).lineLimit(1) }
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                if let n = artistNote { Text(n).font(.caption).foregroundStyle(Fx.secondaryText) }
+                FxSearch("Search Artists", text: $artistQuery)
+                artistResults
             }
         }
+    }
+
+    private var artistResults: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(artistHits) { a in
+                Button { addArtist(a) } label: { artistRow(a) }
+                    .buttonStyle(FxPressStyle())
+            }
+            if let n = artistNote {
+                Text(n).font(FxFont.sub).foregroundStyle(Fx.text3).padding(.leading, 16)
+            }
+        }
+    }
+
+    private func artistRow(_ a: ArtistPick) -> some View {
+        let line = ([a.detail].compactMap { $0 } + [a.genres.prefix(3).joined(separator: ", ")])
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+        return FxPlainRow(a.name, detail: line.isEmpty ? nil : line, leading: { EmptyView() },
+                          trailing: { FxIcon("plus", .s).foregroundStyle(Fx.text2) })
+    }
+
+    private func addArtist(_ a: ArtistPick) {
+        if !store.draft.artists.contains(where: { $0.id == a.id }) { store.draft.artists.append(a) }
+        artistQuery = ""
+        artistHits = []
     }
 
     private func searchArtists() async {
@@ -1011,63 +955,38 @@ struct SongMakerView: View {
             let hits = try await MusicBrainz.search(q)
             guard !Task.isCancelled, q == artistQuery else { return }
             artistHits = hits
-            artistNote = hits.isEmpty ? "No artist found." : nil
+            artistNote = hits.isEmpty ? "No Artists" : nil
         } catch {
-            if !Task.isCancelled { artistNote = "Couldn't reach MusicBrainz." }
+            if !Task.isCancelled { artistNote = "Can’t reach MusicBrainz." }
         }
     }
 
     // Sound picks
     private var soundSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            header("Sound", "slider.horizontal.3")
-            ForEach(SongPicks.groups) { g in
-                let picked = store.draft.picks[g.id] ?? []
-                HStack(alignment: .top, spacing: 8) {
-                    Text(g.title)
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(Fx.secondaryText)
-                        .fixedSize()
-                        .frame(minWidth: 84, minHeight: 34, alignment: .leading)
-                    FlowRows(spacing: 6) {
-                        addButton(g)
-                        ForEach(picked, id: \.self) { o in chip(o, on: true) { togglePick(g.id, o) } }
-                    }
+        FxGroup("Sound") {
+            ForEach(SongPicks.groups) { g in soundRow(g) }
+        }
+    }
+
+    private func soundRow(_ g: SongPicks.Group) -> some View {
+        let picked = store.draft.picks[g.id] ?? []
+        return HStack(alignment: .top, spacing: Space.tight) {
+            Text(g.title)
+                .font(FxFont.sub)
+                .foregroundStyle(Fx.text2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(width: 92, alignment: .leading)
+                .frame(minHeight: Size.wrapChip)
+            FlowRows(spacing: 6) {
+                FxRoundButton("plus", .plus, size: Size.wrapChip, label: "Choose \(g.title)") { pickGroup = g }
+                ForEach(picked, id: \.self) { o in
+                    FxWrapChip(o, on: true, removable: true) { togglePick(g.id, o) }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-    }
-
-    private func addButton(_ g: SongPicks.Group) -> some View {
-        Button { pickGroup = g } label: {
-            Image(systemName: "square.grid.2x2")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Color.primary)
-                .frame(width: 44, height: 34)
-                .background(Capsule().fill(Fx.canvas))
-                .frame(minHeight: 44)
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Choose \(g.title)")
-    }
-
-    private func chip(_ t: String, on: Bool, tap: @escaping () -> Void) -> some View {
-        Button(action: tap) {
-            HStack(spacing: 5) {
-                Text(t).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                if on { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)) }
-            }
-            .foregroundStyle(on ? Fx.accentSoftText : Color.primary)
-            .padding(.horizontal, 12)
-            .frame(height: 34)
-            .background(Capsule().fill(on ? Fx.onTintStrong : Fx.canvas))
-            .overlay(Capsule().strokeBorder(on ? Fx.accent : .clear, lineWidth: 1))
-            .frame(minHeight: 44)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint(on ? "Remove" : "Add")
+        .padding(.vertical, 9)
     }
 
     private func togglePick(_ group: String, _ o: String) {
@@ -1078,102 +997,85 @@ struct SongMakerView: View {
 
     // Lyrics
     private var lyricsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            header("Lyrics", "text.quote")
-            Picker("Lyrics", selection: d.lyricMode) {
-                Text("Write them").tag(SongDraft.Lyrics.written)
-                Text("Mine").tag(SongDraft.Lyrics.mine)
-                Text("Instrumental").tag(SongDraft.Lyrics.none)
-            }
-            .pickerStyle(.segmented)
-            .frame(minHeight: 44)
-            switch store.draft.lyricMode {
-            case .written:
-                Button { Task { await store.writeFirst() } } label: {
-                    HStack(spacing: 8) {
-                        if store.writing { ProgressView() } else { Image(systemName: "pencil.and.scribble") }
-                        Text(store.writing ? "Writing…" : "Write them now, to read and change first")
-                            .font(.footnote.weight(.semibold))
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(Capsule().fill(Fx.canvas))
-                    .contentShape(Capsule())
+        VStack(alignment: .leading, spacing: Space.tight) {
+            FxLabel("Lyrics")
+            FxSegmented("Lyrics", [FxOption(SongDraft.Lyrics.written, "Auto"), FxOption(SongDraft.Lyrics.mine, "Custom"),
+                                   FxOption(SongDraft.Lyrics.none, "Instrumental")], selection: d.lyricMode)
+            if store.draft.lyricMode == .mine { lyricsBox }
+            if store.draft.lyricMode != .none { lyricsRows }
+        }
+    }
+
+    private var lyricsBox: some View {
+        FxBox {
+            TextField("Lyrics", text: d.lyrics, prompt: Text("Lyrics").foregroundStyle(Fx.text4), axis: .vertical)
+                .lineLimit(4...16)
+                .focused($focus)
+                .font(FxFont.body)
+                .foregroundStyle(Fx.text)
+                .tint(Fx.accentText)
+                .accessibilityHint("Section labels like [Verse], [Chorus], [Bridge] help.")
+        }
+    }
+
+    private var lyricsRows: some View {
+        FxGroup {
+            if store.draft.lyricMode == .written {
+                FxButtonRow("Write Lyrics", icon: "pencil", working: store.writing) {
+                    Task { await store.writeFirst() }
                 }
-                .buttonStyle(.plain)
-                .disabled(store.writing || (store.draft.idea.isEmpty && store.draft.tags.isEmpty))
-            case .mine:
-                field("Your lyrics. Section labels like [Verse], [Chorus], [Bridge] help.", text: d.lyrics, lines: 4...16)
-            case .none:
-                EmptyView()
+                .disabled(store.draft.idea.isEmpty && store.draft.tags.isEmpty)
+                .accessibilityHint("Writes them now, to read and change first")
             }
-            if store.draft.lyricMode != .none { explicitToggle }
+            explicitToggle
         }
     }
 
     /// 11-20: written lyrics may swear (and, while 18+ is on, go adult). One saved switch.
     private var explicitToggle: some View {
-        Toggle(isOn: d.explicitLyrics) {
-            Label("Explicit lyrics", systemImage: "e.square").font(.subheadline.weight(.semibold))
-        }
-        .tint(Fx.accent)
-        .frame(minHeight: 44)
-        .accessibilityHint("Off keeps written lyrics clean")
+        FxToggleRow("Explicit Lyrics", isOn: d.explicitLyrics)
+            .accessibilityHint("Off keeps written lyrics clean")
     }
 
     // Start from a recording
     private var referenceSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            header("Start from a recording", "waveform")
+        VStack(alignment: .leading, spacing: Space.tight) {
+            FxLabel("Start From")
             if let r = reference {
-                chip("\(r.name)\(r.seconds.map { " · \(Self.length($0))" } ?? "")", on: true) { reference = nil }
-            } else {
-                HStack(spacing: 8) {
-                    Button { importing = true } label: {
-                        Label("A file", systemImage: "folder").font(.footnote.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(Capsule().fill(Fx.canvas))
-                            .contentShape(Capsule())
+                FlowRows(spacing: 6) {
+                    FxWrapChip("\(r.name)\(r.seconds.map { " · \(Self.length($0))" } ?? "")", on: true, removable: true) {
+                        reference = nil
                     }
-                    .buttonStyle(.plain)
-                    Menu {
-                        ForEach(store.songs.prefix(30)) { s in
-                            Button(s.displayTitle) { useSong(s) }
-                        }
-                    } label: {
-                        Label("One of my songs", systemImage: "music.note.list").font(.footnote.weight(.semibold))
-                            .foregroundStyle(Color.primary)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(Capsule().fill(Fx.canvas))
-                            .contentShape(Capsule())
-                    }
-                    .disabled(store.songs.isEmpty)
                 }
-                TextField("…or a link (YouTube, SoundCloud, Bandcamp…)", text: d.link)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .focused($focus)
-                    .padding(12)
-                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Fx.canvas))
+            } else {
+                referencePickers
             }
             if reference != nil || !store.draft.link.trimmingCharacters(in: .whitespaces).isEmpty {
                 // 11-20: "Match its voice" was tried and taken out: the owner heard all three strengths come out as a
                 // different (male) singer from a female recording. The model can't copy a voice from audio here.
-                Picker("How close to the recording", selection: d.keep) {
-                    Text("Loose").tag("loose")
-                    Text("Balanced").tag("balanced")
-                    Text("Keep the singer").tag("close")
-                }
-                .pickerStyle(.segmented)
-                .frame(minHeight: 44)
-                Text("The song is written from your lyrics, picks and artists, then made starting from the recording, "
-                     + "in its tempo and key. Keep the singer keeps the recording's own voice (the words come through a "
-                     + "little less clearly); Balanced and Loose sing it with a new voice, which you can describe in "
-                     + "Voice picks or Sounds like.")
-                    .font(.caption).foregroundStyle(Fx.secondaryText)
-                Text("Used for this song only and deleted from your computer after.")
-                    .font(.caption).foregroundStyle(Fx.secondaryText)
+                FxSegmented("How Close", [FxOption("loose", "Loose"), FxOption("balanced", "Balanced"),
+                                          FxOption("close", "Keep Singer")], selection: d.keep)
+                    .accessibilityHint("Keep Singer keeps the recording's own voice. The recording is used for this "
+                                       + "song only and deleted from your computer after.")
             }
+        }
+    }
+
+    private var referencePickers: some View {
+        VStack(alignment: .leading, spacing: Space.tight) {
+            HStack(spacing: Space.tight) {
+                FxButton("File", icon: "folder", kind: .quiet, wide: true) { importing = true }
+                Menu {
+                    ForEach(store.songs.prefix(30)) { s in
+                        Button(s.displayTitle) { useSong(s) }
+                    }
+                } label: {
+                    FxButtonLabel("Song", icon: "music.note", kind: .quiet, wide: true)
+                }
+                .disabled(store.songs.isEmpty)
+            }
+            FxSearch("Paste Link", text: d.link, icon: "globe")
+                .keyboardType(.URL)
         }
     }
 
@@ -1197,241 +1099,6 @@ struct SongMakerView: View {
         store.draft.link = ""
     }
 
-    // Album
-    private var albumOptions: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Stepper(value: d.tracks, in: 2...12) {
-                Label("\(store.draft.tracks) tracks", systemImage: "square.stack").font(.subheadline.weight(.semibold))
-            }
-            .frame(minHeight: 44)
-            Toggle(isOn: Binding(get: { store.draft.lyricMode == .none },
-                                 set: { store.draft.lyricMode = $0 ? .none : .written })) {
-                Label("Instrumental album", systemImage: "pianokeys").font(.subheadline.weight(.semibold))
-            }
-            .tint(Fx.accent)
-            .frame(minHeight: 44)
-            if store.draft.lyricMode != .none { explicitToggle }
-            Text("Each track is written and sung in turn, with a cover; they arrive one by one, so the first ones "
-                 + "play while the rest are made. About 1–2 minutes a track.")
-                .font(.caption).foregroundStyle(Fx.secondaryText)
-        }
-    }
-
-    // Length, language, style line
-    private var moreSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button { withAnimation(Motion.pop) { more.toggle() } } label: {
-                HStack {
-                    Label("Length, language, style", systemImage: "gearshape").font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Text(store.draft.auto ? "Auto" : Self.length(store.draft.seconds))
-                        .font(.footnote).foregroundStyle(Fx.secondaryText)
-                    Image(systemName: more ? "chevron.up" : "chevron.down").font(.footnote.weight(.semibold))
-                }
-                .foregroundStyle(Color.primary)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            if more {
-                Toggle(isOn: d.auto) {
-                    Text(store.draft.album ? "Auto length for each track" : "Auto length (fits the song)")
-                        .font(.subheadline)
-                }
-                .tint(Fx.accent)
-                .frame(minHeight: 44)
-                if !store.draft.auto {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(Self.length(store.draft.seconds)).font(.footnote.weight(.semibold)).monospacedDigit()
-                        Slider(value: Binding(get: { Double(store.draft.seconds) },
-                                              set: { store.draft.seconds = Int(($0 / 15).rounded()) * 15 }),
-                               in: 15...360, step: 15)
-                            .tint(Fx.accent)
-                    }
-                }
-                Picker(selection: d.language) {
-                    ForEach(SongPicks.languages, id: \.0) { l in Text(l.1).tag(l.0) }
-                } label: {
-                    Text("Singing language").font(.subheadline)
-                }
-                .frame(minHeight: 44)
-                field("Style, in your own words (optional): \"dusty 70s soul, horn section, warm tape\"",
-                      text: d.style, lines: 1...4)
-            }
-        }
-    }
-
-    private func statusCard(_ s: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                ProgressView()
-                Text(s).font(.subheadline.weight(.semibold))
-                Spacer()
-            }
-            if store.progress > 0 { ProgressView(value: store.progress).tint(Fx.accent) }
-            if let plan = store.albumPlan {
-                Text(plan.title).font(.footnote.weight(.semibold))
-                ForEach(Array(plan.titles.enumerated()), id: \.offset) { i, t in
-                    Text("\(i + 1). \(t)").font(.caption).foregroundStyle(Fx.secondaryText)
-                }
-            }
-        }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Fx.tile))
-    }
-
-    private func noteCard(_ n: String) -> some View {
-        HStack(alignment: .top) {
-            Text(n).font(.footnote).foregroundStyle(Fx.secondaryText).padding(.vertical, 12)
-            Spacer()
-            Button { store.note = nil } label: { Image(systemName: "xmark").font(.footnote.weight(.bold)) }
-                .buttonStyle(.plain)
-                .frame(minWidth: 44, minHeight: 44)
-                .accessibilityLabel("Dismiss")
-        }
-        .padding(.leading, 14)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Fx.tile))
-    }
-
-    /// The saved songs are sealed and not open yet (same unlock as the Library).
-    private var lockedCard: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "lock.fill").font(.system(size: 28)).foregroundStyle(Fx.secondaryText)
-            Text("Your songs are locked").font(.subheadline.weight(.semibold))
-            Text("Unlock with Face ID or your passcode to see and play them.")
-                .font(.caption).foregroundStyle(Fx.secondaryText).multilineTextAlignment(.center)
-            Button { Task { await LibraryStore.shared.unlock() } } label: {
-                Text("Unlock").font(.footnote.weight(.semibold))
-                    .foregroundStyle(Fx.onSolid)
-                    .padding(.horizontal, 20).frame(minHeight: 44)
-                    .background(Capsule().fill(Fx.solid))
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(16)
-        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Fx.tile))
-    }
-
-    private var emptyCard: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "music.note").font(.system(size: 34, weight: .light)).foregroundStyle(Fx.secondaryText)
-            Text("Your songs show here").font(.subheadline).foregroundStyle(Fx.secondaryText)
-        }
-        .frame(maxWidth: .infinity, minHeight: 140)
-        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Fx.tile))
-    }
-
-    // MARK: list
-
-    private func albumCard(_ id: String, _ title: String, _ tracks: [SongItem]) -> some View {
-        let open = openAlbums.contains(id)
-        let total = tracks.reduce(0) { $0 + $1.seconds }
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                artThumb(id, side: 72, placeholder: "square.stack")
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.subheadline.weight(.semibold)).lineLimit(2)
-                    Text("Album · \(tracks.count) tracks · \(Self.length(total))")
-                        .font(.caption).foregroundStyle(Fx.secondaryText)
-                    HStack(spacing: 6) {
-                        Button { player.play(tracks) } label: {
-                            Label("Play all", systemImage: "play.fill").font(.footnote.weight(.semibold))
-                                .foregroundStyle(Fx.onSolid)
-                                .padding(.horizontal, 12).frame(minHeight: 34)
-                                .background(Capsule().fill(Fx.solid))
-                                .frame(minHeight: 44).contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        Button { withAnimation(Motion.pop) { if open { openAlbums.remove(id) } else { openAlbums.insert(id) } } } label: {
-                            Text(open ? "Hide tracks" : "Tracks").font(.footnote.weight(.semibold))
-                                .padding(.horizontal, 12).frame(minHeight: 34)
-                                .background(Capsule().fill(Fx.canvas))
-                                .frame(minHeight: 44).contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(Color.primary)
-                        Spacer(minLength: 0)
-                        Menu {
-                            artMenu(id, title, tracks)
-                            Button("Delete album", systemImage: "trash", role: .destructive) { store.deleteAlbum(id) }
-                        } label: {
-                            Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
-                        }
-                        .foregroundStyle(Color.primary)
-                        .accessibilityLabel("More for \(title)")
-                    }
-                }
-            }
-            if open {
-                ForEach(tracks) { s in songRow(s, inAlbum: true).swipeToDelete(s.displayTitle) { store.delete(s) } }
-            }
-        }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Fx.tile))
-    }
-
-    @ViewBuilder private func songRow(_ s: SongItem, inAlbum: Bool = false) -> some View {
-        let on = player.playing == s.id
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Button { player.toggle(s) } label: {
-                    Image(systemName: on ? "stop.fill" : "play.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(Fx.onSolid)
-                        .frame(width: 44, height: 44)
-                        .background(Circle().fill(Fx.solid))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(on ? "Stop \(s.displayTitle)" : "Play \(s.displayTitle)")
-                if !inAlbum { artThumb(s.artKey, side: 44, placeholder: "music.note") }
-                // 11-20 (the owner): tapping the song shows and hides its lyrics, no menu needed.
-                Button {
-                    guard !s.instrumental else { return }
-                    withAnimation(Motion.pop) { shownLyrics = shownLyrics == s.id ? nil : s.id }
-                } label: {
-                    HStack(spacing: 0) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text((s.track.map { "\($0). " } ?? "") + s.displayTitle)
-                                .font(.subheadline.weight(.semibold)).lineLimit(1)
-                            Text("\(Self.length(s.seconds)) · \(s.tags)").font(.caption)
-                                .foregroundStyle(Fx.secondaryText).lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint(s.instrumental ? "Instrumental" : (shownLyrics == s.id ? "Hides the lyrics" : "Shows the lyrics"))
-                ShareLink(item: SongShare(url: store.url(of: s)), preview: SharePreview(s.displayTitle)) {
-                    Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("Share \(s.displayTitle)")
-                Menu {
-                    Button("Another take", systemImage: "arrow.triangle.2.circlepath") { store.anotherTake(s) }
-                        .disabled(store.running)
-                    Button("Edit and remake", systemImage: "slider.horizontal.3") { editAndRemake(s) }
-                    Button("Start a new song from this one", systemImage: "waveform") { useSong(s) }
-                    if !inAlbum { artMenu(s.artKey, s.displayTitle, [s]) }
-                    Button("Delete", systemImage: "trash", role: .destructive) { store.delete(s) }
-                } label: {
-                    Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
-                }
-                .accessibilityLabel("More for \(s.displayTitle)")
-            }
-            .foregroundStyle(Color.primary)
-            if on { ProgressView(value: player.position).tint(Fx.accent) }
-            if shownLyrics == s.id {
-                Text(s.lyrics).font(.footnote).foregroundStyle(Fx.secondaryText).textSelection(.enabled)
-            }
-        }
-        .padding(inAlbum ? 0 : 12)
-        .background(Fx.tile)                         // opaque, so a swipe slides it over the red Delete
-        .clipShape(RoundedRectangle(cornerRadius: inAlbum ? 0 : 16, style: .continuous))
-    }
-
     /// The song's style and lyrics back in the form, to change and make again.
     private func editAndRemake(_ s: SongItem) {
         var dr = store.draft
@@ -1444,105 +1111,143 @@ struct SongMakerView: View {
         dr.seconds = max(15, min(360, s.seconds))
         if let l = s.language { dr.language = l }
         store.draft = dr
-        more = true
+    }
+
+    /// Edit and Remake / Start New Song, asked for from a song's menu here or in the Library.
+    private func takeRequest() {
+        guard let request = router.songRequest else { return }
+        router.songRequest = nil
+        switch request {
+        case .edit(let s): editAndRemake(s)
+        case .startFrom(let s): useSong(s)
+        }
+        page = .song
+        store.draft.album = false
+    }
+
+    // Album
+    private var albumOptions: some View {
+        FxGroup {
+            FxNumberRow("Tracks",
+                        value: Binding(get: { Double(store.draft.tracks) }, set: { store.draft.tracks = Int($0.rounded()) }),
+                        in: 2...12, step: 1, show: { v in String(Int(v.rounded())) })
+            FxToggleRow("Instrumental", isOn: Binding(get: { store.draft.lyricMode == .none },
+                                                      set: { store.draft.lyricMode = $0 ? .none : .written }))
+            if store.draft.lyricMode != .none { explicitToggle }
+        }
+    }
+
+    // Artwork, length, language, style line
+    private func lastGroup(artwork: Bool) -> some View {
+        FxGroup {
+            if artwork { FxToggleRow("Artwork", isOn: d.artwork) }
+            FxLinkRow("Length", value: store.draft.auto ? "Auto" : Self.length(store.draft.seconds)) {
+                SongLengthPage()
+            }
+            FxChoiceRow("Language", options: SongPicks.languages.map { FxOption($0.0, $0.1) }, selection: d.language)
+            FxLinkRow("Style", value: store.draft.style.isEmpty ? "Auto" : store.draft.style) {
+                SongStylePage()
+            }
+        }
+    }
+
+    // MARK: songs
+
+    private var songsPage: some View {
+        VStack(alignment: .leading, spacing: Space.compact) {
+            FxSearch("Search Songs", text: $songQuery)
+            if let s = store.status { runningCard(s, titles: true) }
+            SongList(query: songQuery)
+        }
+    }
+
+    /// The song being made: what it is doing, Stop (not in the dock, which has the round one), how far it is, and an album's track titles.
+    private func runningCard(_ status: String, titles: Bool, stop: Bool = true) -> some View {
+        FxCard {
+            VStack(alignment: .leading, spacing: Space.tight) {
+                HStack(spacing: Space.tight) {
+                    FxSpinner()
+                    Text(store.albumPlan?.title ?? status).font(FxFont.subBold).foregroundStyle(Fx.text).lineLimit(2)
+                    Spacer(minLength: 0)
+                    if stop { FxButton("Stop", kind: .quiet) { store.cancel() } }
+                }
+                if let plan = store.albumPlan {
+                    Text(status).font(FxFont.small).foregroundStyle(Fx.text3).lineLimit(1)
+                    if titles { trackTitles(plan.titles) }
+                }
+                if store.progress > 0 { FxProgressBar(store.progress) }
+            }
+        }
+    }
+
+    private func trackTitles(_ titles: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(titles.enumerated()), id: \.offset) { i, t in
+                Text("\(i + 1). \(t)").font(FxFont.tiny).foregroundStyle(Fx.text3)
+            }
+        }
     }
 
     static func length(_ s: Int) -> String { s >= 60 ? "\(s / 60):" + String(format: "%02d", s % 60) : "\(s) s" }
 
     // MARK: button
 
-    private var bottomBar: some View {
-        let stop = store.running
+    @ViewBuilder private var dock: some View {
+        if page != .songs {
+            FxDock {
+                VStack(spacing: Space.tight) {
+                    if let s = store.status { runningCard(s, titles: false, stop: false) }
+                    makeRow
+                }
+            }
+        }
+    }
+
+    private var makeRow: some View {
         let dr = store.draft
         let ready = !dr.idea.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !dr.tags.isEmpty
             || !dr.artists.isEmpty || (!dr.album && dr.lyricMode == .mine && !dr.lyrics.isEmpty)
-        return Button {
-            if stop { store.cancel(); return }
-            focus = false
-            store.make(store.draft, ref: store.draft.album ? nil : reference)
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: stop ? "stop.fill" : (dr.album ? "square.stack" : "music.note"))
-                    .font(.system(size: stop ? 12 : 16, weight: .semibold))
-                Text(stop ? "Stop" : (dr.album ? "Make album" : "Make song")).font(.body.weight(.semibold))
+        return HStack(spacing: 10) {
+            FxButton(dr.album ? "Make Album" : "Make Song", icon: "music.note", kind: .primary, wide: true) {
+                focus = false
+                store.make(store.draft, ref: store.draft.album ? nil : reference)
             }
-            .foregroundStyle(stop ? Color.primary : Fx.onSolid)
-            .frame(maxWidth: .infinity, minHeight: 50)
-            .background(Capsule().fill(stop ? Fx.solidSoft : Fx.solid))
-            .opacity(stop || ready ? 1 : 0.4)
-            .contentShape(Capsule())
+            .disabled(!ready || !desktop.isOn)
+            if store.running {
+                FxStopButton(size: Size.primary) { store.cancel() }
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(!stop && !ready)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.bar)
     }
 }
 
+/// Length: Auto, or a number of minutes and seconds.
+private struct SongLengthPage: View {
+    @ObservedObject private var store = SongStore.shared
 
-// MARK: - Swipe to delete
-
-/// 11-20 (the owner: "need to swipe to delete songs quickly"). The song list is not a List, so this is the iOS
-/// gesture by hand: swipe left to show Delete (tap it), or swipe all the way to delete at once. Vertical scrolling
-/// is untouched: only a mostly sideways drag moves the row.
-private struct SwipeToDelete: ViewModifier {
-    let title: String
-    let enabled: Bool
-    let onDelete: () -> Void
-    @State private var offset: CGFloat = 0
-    @State private var width: CGFloat = 320
-    private let reveal: CGFloat = 88
-
-    func body(content: Content) -> some View {
-        ZStack(alignment: .trailing) {
-            if offset < 0 {
-                Button(role: .destructive) { remove() } label: {
-                    Label("Delete", systemImage: "trash")
-                        .labelStyle(.iconOnly)
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: max(reveal, -offset), alignment: .center)
-                        .frame(maxHeight: .infinity)
+    var body: some View {
+        FxPage("Length") {
+            FxGroup {
+                FxToggleRow("Auto", isOn: $store.draft.auto)
+                if !store.draft.auto {
+                    FxNumberRow("Length",
+                                value: Binding(get: { Double(store.draft.seconds) },
+                                               set: { store.draft.seconds = Int(($0 / 15).rounded()) * 15 }),
+                                in: 15...360, step: 15, show: { v in SongMakerView.length(Int(v)) })
                 }
-                .buttonStyle(.plain)
-                .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Fx.danger))
-                .accessibilityLabel("Delete \(title)")
             }
-            content
-                .offset(x: offset)
-                .background(GeometryReader { g in Color.clear.onAppear { width = g.size.width } })
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 18)
-                        .onChanged { v in
-                            guard enabled, abs(v.translation.width) > abs(v.translation.height) * 1.4 else { return }
-                            let base: CGFloat = offset <= -reveal + 1 && v.translation.width > 0 ? -reveal : 0
-                            offset = min(0, base + v.translation.width)
-                        }
-                        .onEnded { v in
-                            guard enabled else { return }
-                            if offset < -width * 0.6 {
-                                remove()
-                            } else {
-                                withAnimation(Motion.pop) { offset = offset < -reveal * 0.5 ? -reveal : 0 }
-                            }
-                        }
-                )
-        }
-        .accessibilityAction(named: "Delete") { remove() }
-    }
-
-    private func remove() {
-        withAnimation(Motion.pop) { offset = -width }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            onDelete()
-            offset = 0
         }
     }
 }
 
-extension View {
-    func swipeToDelete(_ title: String, enabled: Bool = true, _ onDelete: @escaping () -> Void) -> some View {
-        modifier(SwipeToDelete(title: title, enabled: enabled, onDelete: onDelete))
+/// The style, in your own words.
+private struct SongStylePage: View {
+    @ObservedObject private var store = SongStore.shared
+
+    var body: some View {
+        FxPage("Style") {
+            FxGroup {
+                FxFieldRow("Style", text: $store.draft.style, lines: 1...4)
+            }
+        }
     }
 }

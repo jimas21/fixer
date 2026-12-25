@@ -50,12 +50,11 @@ extension CreateScreen {
         return options.reduce(0) { $0 + (PhraseList.contains(text, $1) ? 1 : 0) }
     }
 
-    /// Replaces the flat "Quick picks" card: one collapsible card per named section. Collapsed by default; each
-    /// header shows a count of what's switched on; expanded rows reuse `quickRowTiled` (tiles where pictograph art
-    /// exists, plain chips otherwise). 11-19: the style tips live here too, as their own collapsible sections after
-    /// the quick picks, marked apart (wand header, dashed outline, sparkle chips) because they work differently:
-    /// they never show in the words, the server adds them on Create, worded for the model. `tips` is empty where
-    /// tips don't apply (Change, video).
+    /// Replaces the flat "Quick picks" card: one collapsible group per named section. Collapsed by default; each
+    /// header shows a count of what's switched on and its names; expanded rows reuse `quickRowTiled`. 11-19: the style
+    /// tips live here too, as their own collapsible sections after the quick picks, marked apart (their own label,
+    /// sparkle chips) because they work differently: they never show in the words, the server adds them on Create,
+    /// worded for the model. `tips` is empty where tips don't apply (Change, video).
     func quickSectionsCard(tips: [PromptToggleGroup]) -> some View {
         MakeSectionsCard(
             sections: quickSections,
@@ -67,7 +66,15 @@ extension CreateScreen {
             clearTips: chosen.isEmpty ? nil : { chosen.removeAll() },
             expanded: $quickExpanded
         )
-        .fxAnimation(Motion.pop, value: makeExplicit)   // 11-19: the 18+ strips slide in / out, the rest shifts
+        .fxAnimation(Motion.base, value: makeExplicit)   // 11-19: the 18+ rows slide in / out, the rest shifts
+    }
+
+    /// The body of the 18+ Quick Picks page: every group that has 18+ options, its 18+ side only.
+    var adultPicksPage: some View {
+        let groups = activeGroups.filter { !$0.explicitOptions.isEmpty }
+        return FxSheetRows {
+            ForEach(groups) { g in adultPickRow(g) }
+        }
     }
 
     /// 11-19: the picks switched on in a group, in the group's own order (everyday first, then 18+ while it's on).
@@ -77,8 +84,8 @@ extension CreateScreen {
             .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
     }
 
-    /// 11-19: the "see all" sheet for one group (opened from its add button): every option, with its pictograph
-    /// where one exists, 18+ ones (only while 18+ is on) in their own flame block.
+    /// 11-19: the "see all" sheet for one group (opened from its add chip): every option, with its pictograph
+    /// where one exists, 18+ ones (only while 18+ is on) in their own block.
     /// 11-20 (the owner): each row's sheet shows only its own side, the everyday options or the 18+ ones.
     func quickPickSheet(_ g: QuickGroup) -> some View {
         let everydaySet = Set(g.options.map { $0.lowercased() })
@@ -97,7 +104,7 @@ extension CreateScreen {
     func tipPickSheet(_ g: PromptToggleGroup) -> some View {
         let side = g.items.filter { $0.explicit == sheetAdult }
         let items = side.isEmpty ? g.items : side
-        let name = g.name.isEmpty ? "Style tips" : g.name
+        let name = g.name.isEmpty ? "Style Tips" : g.name
         return QuickPickSheet(title: sheetAdult && !side.isEmpty ? "\(name) · 18+" : name,
                        options: items.map { PickOption(id: $0.id, label: $0.label, asset: nil, explicit: $0.explicit) },
                        isOn: { chosen.contains($0) },
@@ -107,57 +114,11 @@ extension CreateScreen {
                        })
     }
 
-    // MARK: tiled rows (Goal 2 plumbing)
-
-    /// Like `quickRow`, but renders the group's options as pictograph tiles IF any visible option has art; otherwise
-    /// it is exactly the plain chip row. Taps go through the same `tapQuick`, so selection logic is shared.
+    /// Every row is the group's name, an add chip and the picks that are on; the pictographs show in the add sheet
+    /// (`QuickPickSheet`), where there is room to see them all.
     @ViewBuilder
     func quickRowTiled(_ g: QuickGroup) -> some View {
-        // 11-19: every row is now name + add button + the picks that are on; the pictographs show in the add sheet
-        // (QuickPickSheet), where there is room to see them all.
         quickRow(g)
-    }
-
-    /// The tile layout for one group: the group label over ONE horizontally scrolling strip of `PictographTile`s —
-    /// the same shape as a chip row, so a 24-option group stays one row tall instead of a six-row grid. The warm
-    /// explicit colours are applied per tile, the same way `quickRow` colours its explicit chips.
-    private func tiledGroup(_ g: QuickGroup, options: [String]) -> some View {
-        let explicitSet = Set(g.explicitOptions)
-        let text = quickBinding.wrappedValue
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text(g.label).font(.footnote).foregroundStyle(Fx.secondaryText).lineLimit(1)
-                Spacer(minLength: 8)
-                Button { sheetAdult = false; quickSheet = g } label: {   // 11-19: the same "see all" as chip rows
-                    HStack(spacing: 2) {
-                        Image(systemName: "square.grid.2x2").font(.system(size: 9, weight: .semibold))
-                        Text("all \(g.options.count + (makeExplicit ? g.explicitOptions.count : 0))")
-                            .font(.system(size: 11))
-                    }
-                    .foregroundStyle(Fx.accentSoftText)
-                    .frame(minHeight: 32)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(g.label): see all")
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 8) {
-                    ForEach(options, id: \.self) { o in
-                        PictographTile(
-                            asset: Pictograph.asset(groupID: g.id, option: o),
-                            label: o,
-                            selected: PhraseList.contains(text, o),
-                            explicit: explicitSet.contains(o)
-                        ) { tapQuick(o) }
-                    }
-                }
-                .padding(.trailing, 12)
-            }
-            .padding(.trailing, -12)
-        }
-        .padding(.vertical, 4)
-        .accessibilityElement(children: .contain)
     }
 }
 
@@ -177,7 +138,7 @@ struct QuickSection: Identifiable {
 /// shut. Everything a row draws comes in through closures, so this file never reimplements a chip.
 struct MakeSectionsCard: View {
     let sections: [QuickSection]
-    /// 11-19: what's picked in a group, shown under the section's name (a count alone said nothing).
+    /// 11-19: what's picked in a group, shown beside the section's name (a count alone said nothing).
     let selectedNames: (QuickGroup) -> [String]
     let row: (QuickGroup) -> AnyView
     /// The style-tip groups, each its own collapsible section after the quick picks (empty: none shown).
@@ -190,111 +151,55 @@ struct MakeSectionsCard: View {
     @Binding var expanded: Set<String>
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 0) {
             ForEach(sections) { section in
-                card(key: section.name, name: section.name,
-                     picked: section.groups.flatMap { selectedNames($0) }, tip: false) {
-                    AnyView(VStack(spacing: 0) { ForEach(section.groups) { g in row(g) } })
+                FxGroup {
+                    header(key: section.name, name: section.name,
+                           picked: section.groups.flatMap { selectedNames($0) })
+                    if expanded.contains(section.name) {
+                        ForEach(section.groups) { g in row(g) }
+                    }
                 }
             }
-            if !tips.isEmpty {
-                tipsLabel
-                ForEach(Array(tips.enumerated()), id: \.offset) { i, g in
-                    let name = g.name.isEmpty ? "Tips \(i + 1)" : g.name      // an unnamed group still gets a header
-                    card(key: "tip:" + name, name: name, picked: tipNames(g), tip: true) { tipRow(g) }
-                }
-            }
+            if !tips.isEmpty { tipGroup }
         }
     }
 
-    /// Sets the tips apart from the quick picks above them: what they are, and a way to turn them all off.
-    private var tipsLabel: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "wand.and.stars").font(.caption)
-            Text("Style tips · added when you create, worded for this model")
-                .font(.caption)
-                .lineLimit(2)
-            Spacer(minLength: 8)
+    private var tipGroup: some View {
+        FxGroup("Style Tips") {
+            ForEach(Array(tips.enumerated()), id: \.offset) { i, g in
+                let name = g.name.isEmpty ? "Tips \(i + 1)" : g.name      // an unnamed group still gets a header
+                header(key: "tip:" + name, name: name, picked: tipNames(g))
+                if expanded.contains("tip:" + name) { tipRow(g) }
+            }
             if let clearTips {
-                Button("Clear", action: clearTips)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Fx.accent)
-                    .frame(minHeight: 44)
+                FxButtonRow("Clear Style Tips", icon: "xmark", action: clearTips)
             }
         }
-        .foregroundStyle(Fx.secondaryText)
-        .padding(.horizontal, 4)
-        .padding(.top, 4)
     }
 
-    private func card(key: String, name: String, picked: [String], tip: Bool,
-                      content: () -> AnyView) -> some View {
-        let count = picked.count
+    private func header(key: String, name: String, picked: [String]) -> some View {
         let isOpen = expanded.contains(key)
-        let rows: AnyView? = isOpen ? content() : nil
-        return VStack(alignment: .leading, spacing: 8) {
-            Button {
-                if expanded.contains(key) { expanded.remove(key) } else { expanded.insert(key) }
-            } label: {
-                header(name: name, count: count, isOpen: isOpen, tip: tip)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel((tip ? "Style tips, " : "") + (count > 0 ? "\(name), \(count) selected" : name))
-            .accessibilityHint(isOpen ? "Collapse" : "Expand")
-            if !picked.isEmpty, !isOpen {
-                // 11-19: what's on, in view while closed (open rows show the picks themselves): no scrolling 40 chips to remember what was picked.
-                Text(picked.joined(separator: " · "))
-                    .font(.caption)
-                    .foregroundStyle(tip ? Fx.secondaryText : Fx.accentSoftText)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityHidden(true)               // the header already says how many
-            }
-            if let rows { rows }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Fx.tile))
-        .overlay {
-            if tip {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Fx.hairline, style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+        let count = picked.count
+        return Button {
+            if expanded.contains(key) { expanded.remove(key) } else { expanded.insert(key) }
+        } label: {
+            // 11-19: what's on stays in view while closed: no scrolling 40 chips to remember what was picked.
+            FxRow(name, value: isOpen || picked.isEmpty ? nil : picked.joined(separator: ", ")) {
+                if count > 0 { FxCount(count) }
+                FxIcon(isOpen ? "chevron.up" : "chevron.down", .s).foregroundStyle(Fx.offDot)
             }
         }
-        .fxAnimation(Motion.pop, value: isOpen)
-    }
-
-    private func header(name: String, count: Int, isOpen: Bool, tip: Bool) -> some View {
-        HStack(spacing: 8) {
-            if tip {
-                Image(systemName: "wand.and.stars")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Fx.secondaryText)
-            }
-            Text(name).font(.footnote.weight(.semibold)).foregroundStyle(Fx.secondaryText)
-            if count > 0 {
-                Text(String(count))
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(Fx.accentSoftText)
-                    .frame(minWidth: 18, minHeight: 18)
-                    .padding(.horizontal, 4)
-                    .background(Capsule().fill(Fx.onTintStrong))
-            }
-            Spacer(minLength: 8)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Fx.secondaryText)
-                .rotationEffect(.degrees(isOpen ? 90 : 0))
-        }
-        .frame(minHeight: 32)
-        .contentShape(Rectangle())
+        .buttonStyle(FxPressStyle())
+        .accessibilityLabel(count > 0 ? "\(name), \(count) selected" : name)
+        .accessibilityHint(isOpen ? "Collapse" : "Expand")
     }
 }
 
 // MARK: - Pictograph tile (Goal 2)
 
 /// Looks up the pictograph art for a quick-pick option, by group id and option text. Returns nil when there is no
-/// drawing for that option — the row then stays plain chips (see `quickRowTiled`).
+/// drawing for that option — the option is then a plain chip.
 ///
 /// The art and its `table` are GENERATED by `tools/pictographs.py`: it draws every icon (monochrome line art, template
 /// images in Assets.xcassets/Pictographs, named "pg_<group>_<slug>") and writes `PictographTable.swift`. To add or
@@ -310,10 +215,8 @@ enum Pictograph {
     }
 }
 
-/// A selectable tile: a pictograph over its label, a fixed 76pt wide in the group's scrolling strip. Selected /
-/// unselected styling matches the chips (`quickRow`): the everyday accent, or the warm explicit colours when
-/// `explicit` is set. An option with no drawing (one added to the catalogue after the art was made) is the same
-/// tile with its words alone, so the strip never shows a placeholder glyph.
+/// A selectable tile: a pictograph over its label, a fixed 76pt wide. An option with no drawing (one added to the
+/// catalogue after the art was made) is the same tile with its words alone, so there is never a placeholder glyph.
 struct PictographTile: View {
     let asset: String?
     let label: String
@@ -321,10 +224,7 @@ struct PictographTile: View {
     var explicit = false
     let action: () -> Void
 
-    private var tint: Color { explicit ? Fx.explicitText : Fx.accentSoftText }
-    private var fill: Color { explicit ? Fx.explicitFill : Fx.onTintStrong }
-    private var stroke: Color { explicit ? Fx.explicitStroke : Fx.accent }
-    private var idleStroke: Color { explicit ? Fx.explicitStroke.opacity(0.4) : Fx.hairline }
+    private var ink: Color { explicit ? Fx.adult : Fx.text }
 
     var body: some View {
         Button(action: action) {
@@ -333,25 +233,26 @@ struct PictographTile: View {
                     picto.frame(width: 44, height: 44)
                 }
                 Text(label)
-                    .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                    .font(selected ? FxFont.microBold : FxFont.micro)
                     .multilineTextAlignment(.center)
                     .lineLimit(hasArt ? 2 : 4)
                     .minimumScaleFactor(0.85)
-                    .foregroundStyle(selected ? tint : Color.primary)
-                    .frame(height: hasArt ? 28 : 76, alignment: hasArt ? .top : .center)
+                    .foregroundStyle(ink)
+                    .frame(minHeight: hasArt ? 28 : 76, alignment: hasArt ? .top : .center)
             }
             .frame(width: 76)
             .padding(.vertical, 8)
             .padding(.horizontal, 4)
-            .background(RoundedRectangle(cornerRadius: Fx.tileRadius, style: .continuous).fill(selected ? fill : Fx.tile))
-            .overlay(RoundedRectangle(cornerRadius: Fx.tileRadius, style: .continuous)
-                .strokeBorder(selected ? stroke : idleStroke, lineWidth: 1))
-            .contentShape(RoundedRectangle(cornerRadius: Fx.tileRadius, style: .continuous))
+            .background(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous)
+                .fill(selected ? Fx.selected : Fx.tile))
+            .overlay(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous)
+                .strokeBorder(selected ? Fx.accent : Color.clear, lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(FxPressStyle())
         .accessibilityLabel(label)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-        .accessibilityHint(explicit ? "Explicit" : "")
+        .accessibilityHint(explicit ? "18+" : "")
     }
 
     /// True when the named drawing is really in the asset catalogue.
@@ -360,10 +261,10 @@ struct PictographTile: View {
         return UIImage(named: asset) != nil
     }
 
-    /// The drawing. The art is template (monochrome) images, so it takes the tile's tint when selected.
+    /// The drawing. The art is template (monochrome) images, so it takes the tile's ink.
     private var picto: some View {
         Image(asset ?? "").resizable().scaledToFit()
-            .foregroundStyle(selected ? tint : Color.primary)
+            .foregroundStyle(ink)
             .accessibilityHidden(true)
     }
 }
@@ -380,14 +281,13 @@ struct PickOption: Hashable {
 }
 
 /// Every option of one group at once, wrapped instead of in one long strip: what's picked sits at the top, a search
-/// narrows the rest, and the 18+ options (passed only while 18+ is on) have their own flame-marked block. Taps switch
-/// picks straight away (the same toggles as the rows); Done just closes.
+/// narrows the rest, and the 18+ options (passed only while 18+ is on) have their own block. Taps switch picks
+/// straight away (the same toggles as the rows); Done just closes.
 struct QuickPickSheet: View {
     let title: String
     let options: [PickOption]
     let isOn: (String) -> Bool
     let toggle: (String) -> Void
-    @Environment(\.dismiss) private var dismiss
     @State private var search = ""
 
     private func matches(_ o: PickOption) -> Bool {
@@ -399,38 +299,22 @@ struct QuickPickSheet: View {
         let picked = options.filter { isOn($0.id) }
         let everyday = options.filter { !$0.explicit }
         let adult = options.filter(\.explicit)
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    block(picked.isEmpty ? "Nothing picked yet" : "Picked (\(picked.count))", picked,
-                          empty: "Tap any option below.")
-                    block("Options", everyday.filter(matches), empty: "No match.")
-                    if !adult.isEmpty {
-                        block("18+", adult.filter(matches), empty: "No match.", flame: true)
-                    }
-                }
-                .padding(16)
-            }
-            .background(Fx.canvas.ignoresSafeArea())
-            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search \(title)")
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+        FxSheet(title) {
+            VStack(alignment: .leading, spacing: Space.group) {
+                FxSearch("Search", text: $search)
+                if !picked.isEmpty { block("Picked", picked) }
+                if !everyday.isEmpty { block("Options", everyday.filter(matches)) }
+                if !adult.isEmpty { block("18+", adult.filter(matches), adult: true) }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
     }
 
-    private func block(_ head: String, _ items: [PickOption], empty: String, flame: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 4) {
-                if flame { Image(systemName: "flame.fill").foregroundStyle(Fx.explicitText) }
-                Text(head).font(.footnote.weight(.semibold)).foregroundStyle(Fx.secondaryText)
-            }
+    private func block(_ head: String, _ items: [PickOption], adult: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: Space.tight) {
+            Text(head).font(FxFont.sub).foregroundStyle(adult ? Fx.adult : Fx.text3)
+                .accessibilityAddTraits(.isHeader)
             if items.isEmpty {
-                Text(empty).font(.footnote).foregroundStyle(Fx.secondaryText)
+                Text("No Matches").font(FxFont.sub).foregroundStyle(Fx.text3)
             } else {
                 FlowRows(spacing: 6) {
                     ForEach(items, id: \.self) { o in item(o) }
@@ -445,52 +329,7 @@ struct QuickPickSheet: View {
         if let asset = o.asset, UIImage(named: asset) != nil {
             PictographTile(asset: asset, label: o.label, selected: on, explicit: o.explicit) { toggle(o.id) }
         } else {
-            Button { toggle(o.id) } label: {
-                Text(o.label)
-                    .font(.system(size: 14, weight: on ? .semibold : .regular))
-                    .lineLimit(1)
-                    .foregroundStyle(on ? (o.explicit ? Fx.explicitText : Fx.accentSoftText) : Color.primary)
-                    .padding(.horizontal, 11)
-                    .frame(height: 32)
-                    .background(Capsule().fill(on ? (o.explicit ? Fx.explicitFill : Fx.onTintStrong) : Fx.tile))
-                    .overlay(Capsule().strokeBorder(on ? (o.explicit ? Fx.explicitStroke : Fx.accent)
-                                                       : (o.explicit ? Fx.explicitStroke.opacity(0.4) : Color.clear),
-                                                    lineWidth: 1))
-                    .frame(minHeight: 44)
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(on ? .isSelected : [])
-            .accessibilityHint(o.explicit ? "Explicit" : "")
-        }
-    }
-}
-
-/// Lays chips out left to right, wrapping onto new lines (a plain flow layout).
-struct FlowRows: Layout {
-    var spacing: CGFloat = 6
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width ?? .infinity
-        var x: CGFloat = 0, y: CGFloat = 0, line: CGFloat = 0, widest: CGFloat = 0
-        for s in subviews {
-            let size = s.sizeThatFits(.unspecified)
-            if x > 0, x + size.width > width { y += line + spacing; x = 0; line = 0 }
-            x += size.width + spacing
-            line = max(line, size.height)
-            widest = max(widest, x - spacing)
-        }
-        return CGSize(width: proposal.width ?? widest, height: y + line)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX, y = bounds.minY, line: CGFloat = 0
-        for s in subviews {
-            let size = s.sizeThatFits(.unspecified)
-            if x > bounds.minX, x + size.width > bounds.maxX { y += line + spacing; x = bounds.minX; line = 0 }
-            s.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            x += size.width + spacing
-            line = max(line, size.height)
+            FxWrapChip(o.label, on: on, adult: o.explicit) { toggle(o.id) }
         }
     }
 }

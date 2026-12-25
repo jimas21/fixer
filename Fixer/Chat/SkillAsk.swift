@@ -41,7 +41,7 @@ struct SkillAsk: Codable, Equatable {
     }
 }
 
-/// The question as a card: what it is, what the check found, its text folded away, and Get it / No thanks.
+/// The question as a card: what it is, what the check found, its text folded away, and No / Get.
 struct SkillAskCard: View {
     let ask: SkillAsk
     let open: Bool                  // still the question being asked
@@ -50,44 +50,68 @@ struct SkillAskCard: View {
     @State private var reading = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: ask.name).font(.headline)
-            if !ask.reason.isEmpty { Text(verbatim: ask.reason).font(.subheadline) }
-            if !ask.summary.isEmpty { Text(verbatim: ask.summary).font(.footnote).foregroundStyle(.secondary) }
-            if !ask.source.isEmpty { Text(verbatim: ask.source).font(.caption2).foregroundStyle(.secondary) }
-            Text(verbatim: ask.says).font(.footnote.weight(.semibold))
-            ForEach(Array(ask.flagged.enumerated()), id: \.offset) { _, line in
-                Text(verbatim: line).font(.caption.monospaced()).foregroundStyle(Fx.danger)
+        if let yes = ask.answered {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(yes ? "Added" : "Not Added").font(FxFont.small).foregroundStyle(Fx.text3)
             }
-            if !ask.needs.isEmpty {
-                Text("Needs things Fixer doesn't have").font(.footnote.weight(.semibold)).foregroundStyle(.orange)
-                Text(verbatim: ask.needs.joined(separator: "\n")).font(.footnote)
-            }
-            DisclosureGroup("Read it", isExpanded: $reading) {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(ask.text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
-                            Text(verbatim: line.isEmpty ? " " : line)
-                                .font(.caption.monospaced())
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                }
-                .frame(height: 260)
-            }
-            .font(.footnote)
-            if let yes = ask.answered {
-                Text(yes ? "You said yes." : "You said no.").font(.footnote).foregroundStyle(.secondary)
-            } else if open {
-                HStack(spacing: 12) {
-                    Button("Get it") { onAnswer(true) }.buttonStyle(.borderedProminent)
-                    Button("No thanks") { onAnswer(false) }.buttonStyle(.bordered)
-                }
-                .disabled(!canAnswer)
-                .frame(minHeight: 44)
+        } else {
+            card
+        }
+    }
+
+    private var card: some View {
+        FxCard {
+            VStack(alignment: .leading, spacing: 6) {
+                about
+                checked
+                instructions
+                if open { answers }
             }
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: Fx.cardRadius, style: .continuous).fill(Fx.card))
+    }
+
+    @ViewBuilder private var about: some View {
+        Text(verbatim: ask.name).font(FxFont.title).foregroundStyle(Fx.text)
+        if !ask.reason.isEmpty { Text(verbatim: ask.reason).font(FxFont.sub).foregroundStyle(Fx.text) }
+        if !ask.summary.isEmpty { Text(verbatim: ask.summary).font(FxFont.small).foregroundStyle(Fx.text2) }
+        if !ask.source.isEmpty { Text(verbatim: ask.source).font(FxFont.micro).foregroundStyle(Fx.text3) }
+    }
+
+    @ViewBuilder private var checked: some View {
+        Text(verbatim: ask.says).font(FxFont.smallBold).foregroundStyle(Fx.text)
+        ForEach(Array(ask.flagged.enumerated()), id: \.offset) { _, line in
+            Text(verbatim: line).font(FxFont.code).foregroundStyle(Fx.danger)
+        }
+        if !ask.needs.isEmpty {
+            Text("Needs").font(FxFont.smallBold).foregroundStyle(Fx.pending)
+            Text(verbatim: ask.needs.joined(separator: "\n")).font(FxFont.small).foregroundStyle(Fx.pending)
+        }
+    }
+
+    private var instructions: some View {
+        DisclosureGroup("Instructions", isExpanded: $reading) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(ask.text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                        Text(verbatim: line.isEmpty ? " " : line)
+                            .font(FxFont.code)
+                            .foregroundStyle(Fx.text2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            .frame(height: 260)
+        }
+        .font(FxFont.small)
+        .tint(Fx.text2)
+    }
+
+    private var answers: some View {
+        HStack(spacing: Space.tight) {
+            FxButton("No", kind: .text) { onAnswer(false) }
+            FxButton("Get") { onAnswer(true) }
+        }
+        .disabled(!canAnswer)
+        .frame(maxWidth: .infinity, alignment: .trailing)
     }
 }

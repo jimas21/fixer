@@ -14,37 +14,41 @@ struct RolesMacros: View {
 
     /// The built-in roles, in the order shown, with their labels.
     private static let known: [(name: String, label: String)] = [
-        ("realism", "Realism look"),
-        ("skin-detail", "Skin detail"),
-        ("undress-helper", "Undress helper"),
-        ("qwen-explicit-addon", "Qwen explicit add-on"),
+        ("realism", "Realism"),
+        ("skin-detail", "Skin Detail"),
+        ("undress-helper", "Undress Helper"),
+        ("qwen-explicit-addon", "Qwen Explicit"),
     ]
 
     var body: some View {
-        Form {
-            if loading {
-                Section { ProgressView() }
-            } else if let failed {
-                Section {
-                    Text(failed).foregroundStyle(.secondary)
-                    Button("Try again") { Task { await load() } }
-                }
-            } else {
-                ForEach(Self.known, id: \.name) { item in
-                    if let i = roles.firstIndex(where: { $0.name == item.name }) {
-                        roleSection(item.label, index: i)
-                    }
-                }
-                Section {
-                    Button(saving ? "Saving…" : "Save") { Task { await save() } }
-                        .disabled(saving)
-                    if let notice { Text(notice).font(.footnote).foregroundStyle(.secondary) }
+        FxPage("Add-on Roles") {
+            content
+        }
+        // Once: coming back from a choice page must not reload over an unsaved choice.
+        .task { if loading { await load() } }
+    }
+
+    @ViewBuilder private var content: some View {
+        if loading {
+            FxLoading().frame(maxWidth: .infinity)
+        } else if let failed {
+            FxErrorRow(failed) {
+                FxButton("Try Again", kind: .small) { Task { await load() } }
+            }
+        } else {
+            ForEach(Self.known, id: \.name) { item in
+                if let i = roles.firstIndex(where: { $0.name == item.name }) {
+                    roleGroup(item.label, index: i)
                 }
             }
+            FxButton("Save", wide: true, working: saving) { Task { await save() } }
+                .disabled(saving)
+                .padding(.top, Space.group)
+            if let notice {
+                Text(notice).font(FxFont.sub).foregroundStyle(Fx.text2)
+                    .frame(maxWidth: .infinity).padding(.top, Space.tight)
+            }
         }
-        .navigationTitle("Add-on roles")
-        .navigationBarTitleDisplayMode(.inline)
-        .task { await load() }
     }
 
     /// Installed LoRAs this role may use. The current choice is always kept so the picker never loses it.
@@ -57,30 +61,27 @@ struct RolesMacros: View {
         return list
     }
 
-    @ViewBuilder private func roleSection(_ label: String, index i: Int) -> some View {
-        Section(label) {
-            Picker("Add-on", selection: $roles[i].file) {
-                Text("None").tag("")
-                ForEach(choices(for: roles[i])) { l in
-                    Text("\(l.name) · \(LoraEntry.familyName(l.family))").tag(l.file)
-                }
-            }
-            VStack(alignment: .leading) {
-                LabeledContent("Strength", value: String(format: "%.2f", roles[i].strength))
-                Slider(value: $roles[i].strength, in: 0...2, step: 0.05)
-            }
-            Toggle("Enabled", isOn: $roles[i].enabled)
+    private func roleGroup(_ label: String, index i: Int) -> some View {
+        FxGroup(label) {
+            FxChoiceRow("Add-on",
+                        options: [FxOption("", "None")] + choices(for: roles[i]).map {
+                            FxOption($0.file, "\($0.name) · \(LoraEntry.familyName($0.family))")
+                        },
+                        selection: $roles[i].file)
+            FxNumberRow("Strength", value: $roles[i].strength, in: 0...2, step: 0.05,
+                        show: { String(format: "%.2f", $0) })
+            FxToggleRow("On", isOn: $roles[i].enabled)
         }
     }
 
     private func load() async {
-        guard desktop.isPaired else { failed = "Your computer isn't connected."; loading = false; return }
-        loading = true; failed = nil
+        guard desktop.isPaired else { failed = "Computer not connected."; loading = false; return }
+        loading = true; failed = nil          // Try Again shows the spinner
         do {
             let r = try await desktop.macrosGet()
             roles = r.roles; macros = r.macros; library = r.library
         } catch {
-            failed = "Couldn't reach your computer."
+            failed = "Can’t reach the computer."
         }
         loading = false
     }
@@ -90,9 +91,9 @@ struct RolesMacros: View {
         do {
             let r = try await desktop.saveRoles(roles)
             roles = r.roles; macros = r.macros; library = r.library
-            notice = "Saved."
+            notice = "Saved"
         } catch {
-            notice = "Couldn't save. Try again."
+            notice = "Couldn’t Save"
         }
         saving = false
     }

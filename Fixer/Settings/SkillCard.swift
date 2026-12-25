@@ -24,26 +24,23 @@ struct SkillCardScreen: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                if let card {
-                    facts(card)
-                    check(card)
-                    if let row { controls(row) }
-                    text(card)
-                } else if let failed {
-                    Text(failed).font(.footnote).foregroundStyle(.secondary)
-                } else {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text(verbatim: status.isEmpty ? "Reading…" : status).font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
+            LazyVStack(alignment: .leading, spacing: 0) {
+                content
             }
-            .padding(16)
+            .padding(.horizontal, Space.page)
+            .padding(.bottom, 24)
+            .frame(maxWidth: 680)
+            .frame(maxWidth: .infinity)
         }
-        .navigationTitle(row?.title ?? card?.name ?? "Skill")
-        .navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .bottom) { getButton }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            FxHeader(row?.title ?? card?.name ?? "Skill", leading: .back, onLeading: { dismiss() }) { EmptyView() }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { getButton }
+        .tabBarClearance(fade: false)
+        .background(Fx.canvas.ignoresSafeArea())
+        .background { SwipeBack() }
+        .toolbar(.hidden, for: .navigationBar)
+        .navigationBarBackButtonHidden()
         .task {
             if card == nil { await load() }
             if !skills.loaded { await skills.refresh() }
@@ -59,107 +56,129 @@ struct SkillCardScreen: View {
         } message: { Text(notice ?? "") }
     }
 
-    private func box<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) { content() }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(RoundedRectangle(cornerRadius: Fx.cardRadius, style: .continuous).fill(Fx.tile))
+    @ViewBuilder private var content: some View {
+        if let card {
+            facts(card)
+            check(card)
+            if let row { controls(row) }
+            text(card)
+        } else if let failed {
+            Text(failed).font(FxFont.small).foregroundStyle(Fx.text3)
+        } else {
+            FxLoading(status.isEmpty ? "Loading" : status)
+        }
     }
 
-    private func facts(_ c: SkillDetail) -> some View {
-        box {
-            Text(verbatim: c.name).font(.headline)
-            if !c.author.isEmpty { Text(verbatim: "By " + c.author).font(.footnote).foregroundStyle(.secondary) }
+    @ViewBuilder private func facts(_ c: SkillDetail) -> some View {
+        FxGroup {
+            FxRow("Name", value: c.name)
+            if !c.author.isEmpty { FxRow("Author", value: c.author) }
             if !c.source.isEmpty {
-                Text(verbatim: "From " + c.source + " · " + FoundSkill.trustLabel(c.trust))
-                    .font(.footnote).foregroundStyle(.secondary)
+                FxRow("Source", value: c.source)
+                FxRow("Trust", value: FoundSkill.trustLabel(c.trust))
             }
-            Text(verbatim: "Licence: " + (c.licence.isEmpty ? "not stated" : c.licence))
-                .font(.footnote).foregroundStyle(.secondary)
-            Text(verbatim: "\(c.fileCount) file\(c.fileCount == 1 ? "" : "s"), "
-                 + ByteCountFormatter.string(fromByteCount: Int64(c.bytes), countStyle: .file))
-                .font(.footnote).foregroundStyle(.secondary)
+            FxRow("Licence", value: c.licence.isEmpty ? "Not Stated" : c.licence)
+            FxRow("Files", value: "\(c.fileCount), "
+                  + ByteCountFormatter.string(fromByteCount: Int64(c.bytes), countStyle: .file))
             if c.url.hasPrefix("https://github.com/"), let url = URL(string: c.url) {
-                Link("Open the source page", destination: url).font(.footnote)
+                Link(destination: url) { FxRow("Source Page", chevron: true) }
+                    .buttonStyle(FxPressStyle())
             }
-            if !c.description.isEmpty {
-                Text("The line Fixer always sees").font(.footnote.weight(.semibold)).padding(.top, 4)
-                Text(verbatim: c.description).font(.footnote)
+        }
+        if !c.description.isEmpty {
+            FxLabel("Summary").padding(.top, Space.group).padding(.bottom, Space.tight)
+            FxCard {
+                Text(verbatim: c.description).font(FxFont.sub).foregroundStyle(Fx.text)
             }
         }
     }
 
-    private func check(_ c: SkillDetail) -> some View {
-        box {
-            Text(verbatim: c.says).font(.subheadline.weight(.semibold))
-            if !c.whyNot.isEmpty { Text(verbatim: c.whyNot).font(.footnote).foregroundStyle(Fx.danger) }
-            ForEach(c.findings) { f in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: "\(f.file) line \(f.line): \(f.kind)")
-                        .font(.caption2).foregroundStyle(f.serious ? Fx.danger : Fx.secondaryText)
-                    Text(verbatim: f.text).font(.caption.monospaced())
+    @ViewBuilder private func check(_ c: SkillDetail) -> some View {
+        FxLabel("Check").padding(.top, Space.group).padding(.bottom, Space.tight)
+        FxCard {
+            VStack(alignment: .leading, spacing: Space.tight) {
+                Text(verbatim: c.says).font(FxFont.subBold).foregroundStyle(Fx.text)
+                if !c.whyNot.isEmpty { Text(verbatim: c.whyNot).font(FxFont.small).foregroundStyle(Fx.danger) }
+                findings(c)
+                needs(c)
+                if !c.unsaved.isEmpty {
+                    Text(verbatim: "Not Saved: " + c.unsaved.joined(separator: ", "))
+                        .font(FxFont.small).foregroundStyle(Fx.text3)
+                }
+                if !c.sites.isEmpty {
+                    Text(verbatim: "Websites: " + c.sites.joined(separator: ", "))
+                        .font(FxFont.small).foregroundStyle(Fx.text2)
                 }
             }
-            if !c.needs.isEmpty {
-                Text("Needs things Fixer doesn't have").font(.footnote.weight(.semibold)).foregroundStyle(.orange)
-                Text(verbatim: c.needs.joined(separator: "\n")).font(.footnote)
-            }
-            if !c.unsaved.isEmpty {
-                Text(verbatim: "Not saved: " + c.unsaved.joined(separator: ", ")).font(.footnote).foregroundStyle(.secondary)
-            }
-            if !c.sites.isEmpty {
-                Text(verbatim: "Websites it names: " + c.sites.joined(separator: ", ")).font(.footnote)
+        }
+    }
+
+    private func findings(_ c: SkillDetail) -> some View {
+        ForEach(c.findings) { f in
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: "\(f.file) line \(f.line): \(f.kind)")
+                    .font(FxFont.micro).foregroundStyle(f.serious ? Fx.danger : Fx.text2)
+                Text(verbatim: f.text).font(FxFont.code).foregroundStyle(Fx.text)
             }
         }
     }
 
-    private func controls(_ row: SkillRow) -> some View {
-        box {
-            Toggle("Switched on", isOn: Binding(get: { row.on }, set: { set(row.name, $0) }))
-            if let mark = row.mark { Text(mark).font(.footnote).foregroundStyle(.secondary) }
+    @ViewBuilder private func needs(_ c: SkillDetail) -> some View {
+        if !c.needs.isEmpty {
+            FxBadge("Missing Tools", .waiting)
+            Text(verbatim: c.needs.joined(separator: "\n")).font(FxFont.small).foregroundStyle(Fx.pending)
+        }
+    }
+
+    @ViewBuilder private func controls(_ row: SkillRow) -> some View {
+        FxGroup {
+            FxToggleRow("Switched On", isOn: Binding(get: { row.on }, set: { set(row.name, $0) }))
+            if let badge = row.badge { FxRow("Status", value: badge) }
             if row.origin == "community", row.state == "update" || row.state == "edited" {
-                Button("Update") { updating = true }
+                FxButtonRow("Update", chevron: true) { updating = true }
             }
-            Button("Remove", role: .destructive) { asking = true }
+            FxButtonRow("Remove", tint: Fx.danger) { asking = true }
+        }
+        if let problem = row.problem {
+            FxErrorRow(problem).padding(.top, Space.compact)
         }
     }
 
     /// The whole instruction text, as plain text: nothing in it is a link or formatting.
     @ViewBuilder private func text(_ c: SkillDetail) -> some View {
         HStack {
-            Text("Its instructions").font(.headline)
-            Spacer()
-            Button("Copy text") { Clip.copy(c.text) }.font(.footnote)
+            FxLabel("Instructions")
+            FxButton("Copy", icon: "doc.on.doc", kind: .text) { Clip.copy(c.text) }
         }
+        .padding(.top, Space.compact)
         let first = 40
-        LazyVStack(alignment: .leading, spacing: 2) {
-            ForEach(Array((whole ? lines : Array(lines.prefix(first))).enumerated()), id: \.offset) { _, line in
-                Text(verbatim: line.isEmpty ? " " : line)
-                    .font(.caption.monospaced())
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        FxCard {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                ForEach(Array((whole ? lines : Array(lines.prefix(first))).enumerated()), id: \.offset) { _, line in
+                    Text(verbatim: line.isEmpty ? " " : line)
+                        .font(FxFont.code)
+                        .foregroundStyle(Fx.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
         if !whole && lines.count > first {
-            Button("Show all \(lines.count) lines") { whole = true }.font(.footnote)
+            FxButton("Show All", kind: .text) { whole = true }
+                .frame(maxWidth: .infinity)
+                .accessibilityHint("\(lines.count) lines")
         }
     }
 
     @ViewBuilder private var getButton: some View {
         if found != nil, let card, !card.installed, card.canGet {
-            Button { add(card) } label: {
-                Text(working ? "Adding…" : "Get").font(.headline).frame(maxWidth: .infinity)
+            FxDock {
+                FxButton("Get", wide: true, working: working) { add(card) }
+                    .disabled(working)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(working)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(.bar)
         } else if found != nil, card?.installed == true {
-            Text("Added").font(.footnote).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .background(.bar)
+            FxDock {
+                FxBadge("Added", .good)
+            }
         }
     }
 
@@ -188,7 +207,7 @@ struct SkillCardScreen: View {
                 if let changed = f["changed"] as? [String: Any] {
                     whole = false
                     show(SkillDetail(changed))
-                    notice = "It changed since you opened it, so nothing was added. This is the new text."
+                    notice = "Changed Since Opened. Nothing Added."
                 } else if f["installed"] != nil {
                     card?.installed = true
                     await skills.refresh()

@@ -1,0 +1,274 @@
+import Combine
+import Foundation
+
+/// One of the computer's named chat slots plus one flag kept on the phone: 18+ or not.
+struct AppMode: Identifiable, Equatable {
+    let name: String                 // the slot's name, as the computer knows it
+    var modelID: String?
+    var modelName: String            // "" when it has none or it isn't on the computer
+    var adult: Bool
+    var id: String { name }
+    var title: String { Modes.oldTitles[name.lowercased()] ?? name }
+}
+
+/// The app's one mode. Chat, Make and Settings show the same one; no screen keeps its own.
+///
+/// The owner, 12-24 ("we can't just jump back to default and ping pong or we'll constantly load unload model"):
+///   * Fixer switches by itself in ONE direction only: into the 18+ mode, when something that needs it is tapped or
+///     asked for. It never switches back: not after the picture, not on the next message, not when a screen closes, not
+///     at app start. The mode stays until he picks another one, or taps Undo on the line that announced the switch.
+///   * Changing the mode loads no model. It only decides which slot the next chat request names.
+///   * No request carries another mode's slot than the current one.
+/// `Rules.explicitNow` stays the flag every request and filter reads. Only this class writes it.
+@MainActor
+final class Modes: ObservableObject {
+    static let shared = Modes()
+    /// Names of an older computer.
+    nonisolated static let oldTitles = ["sfw": "Default", "uncensored": "Open", "nsfw": "Private"]
+
+    @Published private(set) var list: [AppMode] = []
+    @Published private(set) var current: AppMode
+    /// The computer has told no slots (never connected, or an older one): two modes of the phone's own.
+    @Published private(set) var isLocal = true
+    /// Fixer switched by itself: the line to show ("Switched to Private", Undo). nil when gone, undone, or after a pick
+    /// by hand.
+    @Published var switched: Switched?
+    struct Switched: Equatable { let from: String; let to: String }      // slot names
+
+    /// Minutes away after which 18+ goes off. 0 = Never, the default. Only the row "Turn Off 18+" changes it.
+    @Published var offAfter: Int { didSet { Self.d.set(offAfter, forKey: "modes.offAfter") } }
+    static let offChoices = [0, 5, 15, 60]
+    static func offTitle(_ minutes: Int) -> String {
+        switch minutes {
+        case ..<1: return "Never"
+        case 1: return "After 1 minute"
+        case 60: return "After 1 hour"
+        default: return "After \(minutes) minutes"
+        }
+    }
+
+    private static let d = UserDefaults.standard
+    private var adultNames: Set<String>          // lower case
+    private var watch: AnyCancellable?
+    private var leftAt: Date?
+    private var carry: String?                   // an 18+ mode the computer's list has just been entered with (`rebuild`)
+
+    private init() {
+        let kept = Self.d.stringArray(forKey: "modes.adult")
+        adultNames = Set(kept ?? ["private", "nsfw"])
+        offAfter = Self.d.integer(forKey: "modes.offAfter")
+        current = AppMode(name: "Default", modelID: nil, modelName: "", adult: false)
+        if kept == nil { keepAdultNames() }
+        // The old "Always explicit" and the flame are gone. A stored one needs nothing more: 18+ no longer goes off by
+        // itself, and the first launch opens in the mode the computer last reported (ChatModels).
+        Self.d.set(true, forKey: "modes.v1")
+        let models = ChatModels.shared
+        // The values handed over are the new ones; the properties still hold the old ones at that moment.
+        watch = models.$slots.combineLatest(models.$active, models.$models).sink { [weak self] slots, active, installed in
+            self?.rebuild(slots, active, installed)
+        }
+    }
+
+    var isAdult: Bool { current.adult }
+    var canAdd: Bool { !isLocal && list.count < ChatModels.shared.max }
+
+    // MARK: Choosing
+
+    /// He picked a mode. Shows at once; a computer that can't be reached hears of it later.
+    func choose(_ name: String) {
+        switched = nil
+        go(name)
+    }
+
+    /// Something that needs 18+ was tapped. True: the current mode is 18+ now (switching if needed). False: there is no
+    /// 18+ mode.
+    @discardableResult
+    func needAdult() -> Bool {
+        if current.adult { return true }
+        let last = Self.d.string(forKey: "modes.lastAdult")
+        guard let to = list.first(where: { $0.adult && $0.name == last }) ?? list.first(where: { $0.adult }) else { return false }
+        let from = current.name
+        go(to.name)
+        switched = Switched(from: from, to: to.name)
+        return current.adult
+    }
+
+    func undoSwitch() {
+        guard let s = switched else { return }
+        switched = nil
+        go(s.from)
+    }
+
+    func setAdult(_ on: Bool, for name: String) {
+        if on { adultNames.insert(name.lowercased()) } else { adultNames.remove(name.lowercased()) }
+        keepAdultNames()
+        list = list.map { mode in
+            var m = mode
+            m.adult = adultNames.contains(m.name.lowercased())
+            return m
+        }
+        if let mine = list.first(where: { $0.name == current.name }) { settle(on: mine) }
+    }
+
+    private func go(_ name: String) {
+        guard let to = list.first(where: { $0.name == name }) else { return }
+        carry = nil
+        if isLocal {
+            Self.d.set(name, forKey: "modes.local")
+        } else {
+            ChatModels.shared.pick(name)             // the sink below hears of it at once
+        }
+        settle(on: to)
+    }
+
+    // MARK: Changes to the list. Each carries the 18+ flag and the effort chosen in Options along.
+
+    /// Adds a mode with the current mode's model; returns its name.
+    func add() async throws -> String {
+        let slots = try known()
+        let taken = Set(slots.map { $0.name.lowercased() })
+        var name = "Mode"
+        var n = 2
+        while taken.contains(name.lowercased()) { name = "Mode \(n)"; n += 1 }
+        adultNames.remove(name.lowercased())
+        keepAdultNames()
+        try await ChatModels.shared.save(slots + [ChatSlot(name: name, model: current.modelID)], active: ChatModels.shared.active)
+        return name
+    }
+
+    func rename(_ name: String, to new: String) async throws {
+        var slots = try known()
+        let title = new.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let problem = Self.nameProblem(title, renaming: name, in: list) { throw PCError.server(problem) }
+        guard title != name, let i = slots.firstIndex(where: { $0.name == name }) else { return }
+        slots[i].name = title
+        let old = name.lowercased(), now = title.lowercased()
+        let adult = adultNames.contains(old)
+        if old != now {
+            // Under the new name before the list changes, so an 18+ mode is never without its flag for a moment.
+            if adult { adultNames.insert(now) } else { adultNames.remove(now) }
+            keepAdultNames()
+        }
+        do {
+            let active = ChatModels.shared.active
+            try await ChatModels.shared.save(slots, active: active == name ? title : active)
+        } catch {
+            if old != now { adultNames.remove(now); keepAdultNames() }
+            throw error
+        }
+        if old != now { adultNames.remove(old); keepAdultNames() }
+        ChatModels.shared.moveEffortNow(from: name, to: title)
+        for key in ["modes.lastAdult", "modes.lastPlain"] where Self.d.string(forKey: key) == name {
+            Self.d.set(title, forKey: key)
+        }
+        if let s = switched, s.from == name || s.to == name {
+            switched = Switched(from: s.from == name ? title : s.from, to: s.to == name ? title : s.to)
+        }
+    }
+
+    func setModel(_ id: String, for name: String) async throws {
+        var slots = try known()
+        guard let i = slots.firstIndex(where: { $0.name == name }) else { return }
+        slots[i].model = id
+        try await ChatModels.shared.save(slots, active: ChatModels.shared.active)
+    }
+
+    func move(_ name: String, by step: Int) async throws {
+        var slots = try known()
+        guard let i = slots.firstIndex(where: { $0.name == name }), slots.indices.contains(i + step) else { return }
+        slots.swapAt(i, i + step)
+        try await ChatModels.shared.save(slots, active: ChatModels.shared.active)
+    }
+
+    /// Never the last one. Removing the current one picks the first.
+    func remove(_ name: String) async throws {
+        var slots = try known()
+        guard slots.count > 1, let i = slots.firstIndex(where: { $0.name == name }) else { return }
+        slots.remove(at: i)
+        let active = ChatModels.shared.active
+        try await ChatModels.shared.save(slots, active: active == name ? slots[0].name : active)
+        adultNames.remove(name.lowercased())
+        keepAdultNames()
+        ChatModels.shared.dropEffortNow(name)
+        if let s = switched, s.from == name || s.to == name { switched = nil }
+    }
+
+    /// What is wrong with a new name, or nil: 1 to 24 characters, not taken.
+    static func nameProblem(_ new: String, renaming old: String, in list: [AppMode]) -> String? {
+        let name = new.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty || name.count > 24 { return "1 to 24 Characters" }
+        if list.contains(where: { $0.name != old && $0.name.lowercased() == name.lowercased() }) { return "Name Already Used" }
+        return nil
+    }
+
+    private func known() throws -> [ChatSlot] {
+        let slots = ChatModels.shared.slots
+        guard !slots.isEmpty else { throw PCError.notPaired }
+        return slots
+    }
+
+    // MARK: Away and back
+
+    /// The app went to the background.
+    func noteLeft() { leftAt = Date() }
+
+    /// The app is back. Only with "Turn Off 18+" set, and that long away, does this change anything.
+    func noteBack() {
+        defer { leftAt = nil }
+        guard offAfter > 0, current.adult, let leftAt,
+              Date().timeIntervalSince(leftAt) >= Double(offAfter * 60) else { return }
+        let last = Self.d.string(forKey: "modes.lastPlain")
+        guard let to = list.first(where: { !$0.adult && $0.name == last }) ?? list.first(where: { !$0.adult }) else { return }
+        choose(to.name)
+    }
+
+    // MARK: Keeping up with the computer
+
+    private func rebuild(_ slots: [ChatSlot], _ active: String, _ installed: [InstalledModel]) {
+        if slots.isEmpty { rebuildLocal(); return }
+        let all = slots.map { slot -> AppMode in
+            AppMode(name: slot.name, modelID: slot.model,
+                    modelName: installed.first(where: { $0.id == slot.model })?.name ?? "",
+                    adult: adultNames.contains(slot.name.lowercased()))
+        }
+        // The slots arrive a moment before the active one: a name that isn't there yet is on its way.
+        guard let mine = all.first(where: { $0.name == carry }) ?? all.first(where: { $0.name == active }) else { return }
+        let arrived = isLocal && !list.isEmpty       // the first slots of this run: the phone's own two modes go
+        list = all
+        isLocal = false
+        // 18+ never goes off by itself, so it carries over from the phone's own mode to the computer's.
+        if arrived, current.adult, !mine.adult, let adult = all.first(where: { $0.adult }) {
+            carry = adult.name                        // until ChatModels has it too (it is still taking the list in)
+            settle(on: adult)
+            Task { @MainActor [weak self] in
+                guard let self, let name = self.carry else { return }
+                ChatModels.shared.pick(name)
+                self.carry = nil
+            }
+            return
+        }
+        settle(on: mine)
+    }
+
+    private func rebuildLocal() {
+        let was = list.isEmpty || isLocal ? nil : current
+        list = ["Default", "Private"].map { name in
+            AppMode(name: name, modelID: nil, modelName: "", adult: adultNames.contains(name.lowercased()))
+        }
+        isLocal = true
+        var name = Self.d.string(forKey: "modes.local") ?? "Default"
+        // From the computer's modes to the phone's own: 18+ stays as it was.
+        if let was, let same = list.first(where: { $0.adult == was.adult }) { name = same.name }
+        Self.d.set(name, forKey: "modes.local")
+        settle(on: list.first(where: { $0.name == name }) ?? list[0])
+    }
+
+    /// The current mode, and everything that follows from it.
+    private func settle(on mode: AppMode) {
+        if current != mode { current = mode }
+        Self.d.set(mode.name, forKey: mode.adult ? "modes.lastAdult" : "modes.lastPlain")
+        if Rules.shared.explicitNow != mode.adult { Rules.shared.explicitNow = mode.adult }
+    }
+
+    private func keepAdultNames() { Self.d.set(adultNames.sorted(), forKey: "modes.adult") }
+}

@@ -51,7 +51,7 @@
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Fixer saves the photos you edit to your library.</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>Fixer uses Face ID to open your Library.</string>
+	<string>Unlock your chats, pictures and songs.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Fixer can take a photo to edit.</string>
 	<key>UIApplicationSceneManifest</key>

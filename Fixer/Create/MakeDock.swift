@@ -1,193 +1,127 @@
 import PhotosUI
 import SwiftUI
 
-/// The compose-sheet building blocks: the recipe-chip row, the prompt box, the tile rows and the one wide Make
-/// button (MakeCompose.swift arranges them). The explicit chips are coloured per chip here.
+/// The compose-sheet building blocks: the style chips, the prompt box, the tile rows and the Make button with its
+/// round Stop (MakeCompose.swift arranges them). Everything 18+ is marked in `Fx.adult`.
 extension CreateScreen {
     /// The prompt box is two lines at rest, so the picture keeps the room, and grows while it is being typed in.
     var wordLines: ClosedRange<Int> { focus == .words ? 3...6 : 2...3 }
 
     // MARK: recipe row
 
-    var hasRecipeRow: Bool {
-        canChange || (effectiveTarget == .new && (!visibleStyles.isEmpty || applied != nil || (fixedSeed != nil && mode == "picture")))
+    /// The macros pinned to Make. An 18+ one is only there in an 18+ mode.
+    private var pinnedMacros: [Desktop.Macro] {
+        savedMacros.filter { $0.pinned && (makeExplicit || !$0.explicit) }
     }
 
-    /// 11-19: the styles under the picture. A "Style" row with the everyday ones, swiping left and right (the owner:
-    /// the one place a long swipe row is fine), and, only while 18+ is on, its own flame row underneath with the 18+
-    /// ones; with 18+ off that row goes and everything below moves up. (They used to share one row, the 18+ ones at
-    /// its far end.) New / Change this sits above them: it chooses what the sheet does, it isn't a style.
+    var hasRecipeRow: Bool {
+        if canChange || makeExplicit { return true }
+        if !visibleStyles.isEmpty || applied != nil { return true }
+        return mode == "picture" && (fixedSeed != nil || !pinnedMacros.isEmpty)
+    }
+
+    /// Under the picture: New / Change (it chooses what the form does, it isn't a style), the styles in one sideways
+    /// strip, the pinned macros, and in an 18+ mode the three chips that open the 18+ pages.
     var recipeRow: some View {
-        let everyday = visibleStyles.filter { !$0.explicit }
-        let adult = visibleStyles.filter(\.explicit)
-        return VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: Space.compact) {
             if canChange { targetSwitch }
             if effectiveTarget == .new {
-                // 11-20: an 18+ model has no everyday styles, so its Style row can be empty: then it isn't shown.
-                if !everyday.isEmpty || styleIsCustom || (mode == "picture" && fixedSeed != nil) {
-                    HStack(spacing: 0) {
-                        groupTag("Style")
-                        styleStrip {
-                            if styleIsCustom { customChip }
-                            ForEach(everyday) { s in styleChip(s) }
-                            if mode == "picture", let seed = fixedSeed { seedChip(seed) }
-                        }
-                    }
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Style")
-                }
-                if !adult.isEmpty {
-                    // 11-20 (the owner): folded to the left until its + is tapped; folded, only the 18+ style in use
-                    // shows, so you can still see and tap it off.
-                    let inUse = adult.filter { applied?.id == $0.id && !styleIsCustom }
-                    HStack(spacing: 0) {
-                        flameTag
-                        Button { withAnimation(Motion.pop) { adultStylesOpen.toggle() } } label: {
-                            Image(systemName: adultStylesOpen ? "chevron.left" : "plus")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(Fx.explicitText)
-                                .frame(width: 40, height: 32)
-                                .background(Capsule().fill(Fx.tile))
-                                .overlay(Capsule().strokeBorder(Fx.explicitStroke.opacity(0.4), lineWidth: 1))
-                                .frame(minHeight: 44)
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.trailing, 6)
-                        .accessibilityLabel(adultStylesOpen ? "Hide 18+ styles" : "Show \(adult.count) 18+ styles")
-                        if adultStylesOpen {
-                            styleStrip { ForEach(adult) { s in styleChip(s) } }
-                        } else {
-                            ForEach(inUse) { s in styleChip(s) }
-                            Spacer(minLength: 0)
-                        }
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("18+ style")
-                }
-            } else if let w = working {
-                let list = store.results
-                let index = (list.firstIndex(where: { $0.id == w.id }) ?? list.count - 1) + 1
-                Text("Changing picture \(index) of \(list.count)")
-                    .font(.footnote)
-                    .foregroundStyle(Fx.secondaryText)
-                    .padding(.horizontal, 6)
-                    .frame(minHeight: 44)
+                styleRow
+                if mode == "picture" { pinnedMacrosStrip }
             }
+            if makeExplicit { adultRow }
         }
-        .fxAnimation(Motion.pop, value: makeExplicit)
-    }
-
-    private func styleStrip<C: View>(@ViewBuilder _ content: () -> C) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) { content() }
-                .padding(.trailing, 12)
-        }
-        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-        .padding(.trailing, -12)
-        .frame(minHeight: 44)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fxAnimation(Motion.base, value: makeExplicit)
     }
 
     var targetSwitch: some View {
-        HStack(spacing: 0) {
-            targetSegment("New", .new)
-            targetSegment("Change this", .change)
+        HStack(spacing: Space.compact) {
+            FxSegmented("Change", [FxOption(MakeTarget.new, "New"), FxOption(MakeTarget.change, "Change")],
+                        selection: Binding(get: { effectiveTarget }, set: { target = $0 }))
+            if let place = changePlace {
+                Text(place).font(FxFont.sub).foregroundStyle(Fx.text3).lineLimit(1)
+                    .accessibilityLabel("Changing picture \(place)")
+            }
         }
-        .padding(3)
-        .frame(height: 38)
-        .background(Capsule().fill(Fx.tile))
-        .fxAnimation(Motion.pop, value: target)
     }
 
-    private func targetSegment(_ title: String, _ value: MakeTarget) -> some View {
-        Button { target = value } label: {
-            Text(title)
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(effectiveTarget == value ? Color.primary : Fx.secondaryText)
-                .padding(.horizontal, 12)
-                .frame(maxHeight: .infinity)
-                .background { if effectiveTarget == value { Capsule().fill(Fx.segment) } }
-                .frame(minHeight: 44)
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(effectiveTarget == value ? .isSelected : [])
+    /// Which of this session's pictures is being changed: "2 of 5".
+    private var changePlace: String? {
+        guard effectiveTarget == .change, let w = working else { return nil }
+        let list = store.results
+        let index = (list.firstIndex(where: { $0.id == w.id }) ?? list.count - 1) + 1
+        return "\(index) of \(list.count)"
     }
 
-    // The everyday (accent) colours. Explicit chips and explicit quick picks get their own warm colours, per chip,
-    // so when "Explicit options in Make" is on they read as a distinct kind among the everyday ones (11-18).
-    var styleTint: Color { Fx.accentSoftText }
-    var styleFill: Color { Fx.onTintStrong }
-    var styleStroke: Color { Fx.accent }
-
-    private func recipeChipBody(_ title: String, on: Bool, check: Bool, explicit: Bool = false) -> some View {
-        let tint = explicit ? Fx.explicitText : Fx.accentSoftText
-        let fill = explicit ? Fx.explicitFill : Fx.onTintStrong
-        let stroke = explicit ? Fx.explicitStroke : Fx.accent
-        // An explicit chip keeps a faint warm outline even unselected, so it is recognisable in the row.
-        let idleStroke = explicit ? Fx.explicitStroke.opacity(0.5) : Color.clear
-        return HStack(spacing: 5) {
-            if check { Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)) }
-            Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+    /// The everyday styles. An 18+ style in use shows here too, so it can be seen and tapped off.
+    /// 11-20: an 18+ model has no everyday styles, so the strip can be empty: then it isn't shown.
+    @ViewBuilder private var styleRow: some View {
+        let shown = visibleStyles.filter { !$0.explicit || (applied?.id == $0.id && !styleIsCustom) }
+        if !shown.isEmpty || styleIsCustom || (mode == "picture" && fixedSeed != nil) {
+            FxChipRow {
+                if styleIsCustom { customChip }
+                ForEach(shown) { s in styleChip(s) }
+                if mode == "picture", let seed = fixedSeed { seedChip(seed) }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Style")
         }
-        .foregroundStyle(on ? tint : Color.primary)
-        .padding(.horizontal, 13)
-        .frame(height: 34)
-        .background(Capsule().fill(on ? fill : Fx.tile))
-        .overlay(Capsule().strokeBorder(on ? stroke : idleStroke, lineWidth: 1))
-        .frame(minHeight: 44)
-        .contentShape(Capsule())
+    }
+
+    private var adultRow: some View {
+        FxChipRow {
+            if effectiveTarget == .new, visibleStyles.contains(where: { $0.explicit }) {
+                FxChip("18+ Styles", adult: true) { focus = nil; makePage = .adultStyles }
+            }
+            if recipeStore.catalog != nil, activeGroups.contains(where: { !$0.explicitOptions.isEmpty }) {
+                FxChip("18+ Quick Picks", adult: true) { focus = nil; makePage = .adultPicks }
+            }
+            if effectiveTarget == .new, mode == "picture" {
+                FxChip("18+ Macros", adult: true) { focus = nil; makePage = .adultMacros }
+            }
+        }
+    }
+
+    /// The body of the 18+ Styles page.
+    var adultStylesPage: some View {
+        let adult = visibleStyles.filter(\.explicit)
+        return VStack(alignment: .leading, spacing: Space.compact) {
+            if adult.isEmpty { Text("No Styles").font(FxFont.sub).foregroundStyle(Fx.text3) }
+            FlowRows(spacing: 6) {
+                ForEach(adult) { s in adultStyleChip(s) }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func adultStyleChip(_ s: StyleRecipe) -> some View {
+        let on = applied?.id == s.id && !styleIsCustom
+        return FxWrapChip(s.name, icon: on ? "checkmark" : nil, on: on, adult: true) {
+            if on { removeStyle() } else { applyStyle(s) }
+        }
+        .accessibilityHint(s.note ?? "")
     }
 
     private func styleChip(_ s: StyleRecipe) -> some View {
         let on = applied?.id == s.id && !styleIsCustom
         // Tapping the style in use lets it go (11-19); tapping another one switches to it.
-        return Button { if on { removeStyle() } else { applyStyle(s) } } label: {
-            recipeChipBody(s.name, on: on, check: on, explicit: s.explicit)
+        return FxChip(s.name, icon: on ? "checkmark" : nil, on: on, adult: s.explicit) {
+            if on { removeStyle() } else { applyStyle(s) }
         }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(on ? .isSelected : [])
-            .accessibilityHint(on ? "Tap to remove this style" : (s.explicit ? "Explicit. \(s.note ?? "")" : (s.note ?? "")))
+        .accessibilityHint(on ? "Tap to remove this style" : (s.note ?? ""))
     }
 
     /// The style was changed by hand after it was picked; tapping this lets go of it too.
     private var customChip: some View {
-        Button { removeStyle() } label: {
-            HStack(spacing: 5) {
-                Text("Custom").font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
-            }
-            .foregroundStyle(Fx.accentSoftText)
-            .padding(.horizontal, 13)
-            .frame(height: 34)
-            .background(Capsule().fill(Fx.onTintStrong))
-            .overlay(Capsule().strokeBorder(Fx.accent, lineWidth: 1))
-            .frame(minHeight: 44)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Custom")
-        .accessibilityHint("Settings were changed by hand after the style. Tap to remove the style")
-        .accessibilityAddTraits(.isSelected)
+        FxChip("Custom", icon: "xmark", on: true) { removeStyle() }
+            .accessibilityHint("Settings were changed by hand after the style. Tap to remove the style")
     }
 
     private func seedChip(_ seed: Int) -> some View {
-        Button { fixedSeed = nil } label: {
-            HStack(spacing: 5) {
-                Text("Seed \(String(seed))").font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
-            }
-            .foregroundStyle(Color.primary)
-            .padding(.horizontal, 13)
-            .frame(height: 34)
-            .background(Capsule().fill(Fx.tile))
-            .frame(minHeight: 44)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Same seed \(String(seed))")
-        .accessibilityHint("Use a random seed again")
+        FxChip("Seed \(String(seed))", icon: "xmark") { fixedSeed = nil }
+            .accessibilityLabel("Same seed \(String(seed))")
+            .accessibilityHint("Use a random seed again")
     }
 
     // MARK: prompt box
@@ -197,189 +131,132 @@ extension CreateScreen {
     }
 
     var promptBox: some View {
-        HStack(alignment: .top, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                if effectiveTarget == .change {
-                    TextField("What’s off? “lower angle”, “bring back the street behind her”…", text: $changeText, axis: .vertical)
-                        .lineLimit(2...5)
-                        .submitLabel(.go)
-                        .focused($focus, equals: .change)
-                        .onSubmit { if let w = working { startChange(w) } }
-                } else if mode == "video" {
-                    if !videoPrefix.isEmpty {
-                        TextField("", text: $videoPrefix, axis: .vertical)
-                            .font(.system(size: 16))
-                            .foregroundStyle(styleTint)
-                            .focused($focus, equals: .prefix)
-                    }
-                    TextField("What should the video show?", text: $videoPrompt, axis: .vertical)
-                        .lineLimit(wordLines)
-                        .focused($focus, equals: .words)
-                } else {
-                    if !stylePrefix.isEmpty {
-                        TextField("", text: $stylePrefix, axis: .vertical)
-                            .font(.system(size: 16))
-                            .foregroundStyle(styleTint)
-                            .focused($focus, equals: .prefix)
-                    }
-                    TextField("What should the picture show?", text: promptBinding, axis: .vertical)
-                        .lineLimit(wordLines)
-                        .focused($focus, equals: .words)
-                }
-            }
-            .font(.body)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            // The photo lives in the Photo card below the words (compose layout, 11-18), where one or several can be
-            // added at once; no separate photo button here.
+        FxBox {
+            VStack(alignment: .leading, spacing: 2) { promptFields }
+                .font(FxFont.body)
+                .foregroundStyle(Fx.text)
+                .tint(Fx.accentText)
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: Fx.promptRadius, style: .continuous).fill(Fx.fieldWell))
-        .overlay(RoundedRectangle(cornerRadius: Fx.promptRadius, style: .continuous).strokeBorder(Fx.wellStroke, lineWidth: 0.5))
+    }
+
+    private func promptHint(_ words: String) -> Text { Text(words).foregroundStyle(Fx.text4) }
+
+    @ViewBuilder private var promptFields: some View {
+        if effectiveTarget == .change {
+            TextField("Describe the change", text: $changeText, prompt: promptHint("Describe the change"),
+                      axis: .vertical)
+                .lineLimit(2...5)
+                .submitLabel(.go)
+                .focused($focus, equals: .change)
+                .onSubmit { if let w = working { startChange(w) } }
+        } else if mode == "video" {
+            if !videoPrefix.isEmpty {
+                TextField("Opening Words", text: $videoPrefix, axis: .vertical)
+                    .foregroundStyle(Fx.accentText)
+                    .focused($focus, equals: .prefix)
+            }
+            TextField("Describe the video", text: $videoPrompt, prompt: promptHint("Describe the video"),
+                      axis: .vertical)
+                .lineLimit(wordLines)
+                .focused($focus, equals: .words)
+        } else {
+            if !stylePrefix.isEmpty {
+                TextField("Opening Words", text: $stylePrefix, axis: .vertical)
+                    .foregroundStyle(Fx.accentText)
+                    .focused($focus, equals: .prefix)
+            }
+            TextField("Describe the picture", text: promptBinding, prompt: promptHint("Describe the picture"),
+                      axis: .vertical)
+                .lineLimit(wordLines)
+                .focused($focus, equals: .words)
+        }
+        // The photo lives on its own page (the Photo row), where one or several can be added at once.
     }
 
     // MARK: quick picks
 
-    /// One quick-pick group. 11-19: a row is now just the group's name, an add button, and the picks that are ON (no
-    /// long strip of everything to hunt through). The add button, always first after the name, opens every option
-    /// in a sheet with a search (`QuickPickSheet`). While 18+ is on, the group's 18+ options get their own flame row
-    /// underneath with its own add button; with 18+ off that row isn't there and everything below moves up.
+    /// One quick-pick group. 11-19: a row is just the group's name, an add chip, and the picks that are ON (no long
+    /// strip of everything to hunt through). The add chip opens every option in a sheet with a search
+    /// (`QuickPickSheet`). In an 18+ mode the group's 18+ options have their own row underneath.
     func quickRow(_ g: QuickGroup) -> some View {
-        let text = quickBinding.wrappedValue
-        let everyday = g.options
-        let shownEveryday = Set(everyday.map { $0.lowercased() })
-        let adult = makeExplicit ? g.explicitOptions.filter { !shownEveryday.contains($0.lowercased()) } : []
-        let pickedEveryday = everyday.filter { PhraseList.contains(text, $0) }
-        let pickedAdult = adult.filter { PhraseList.contains(text, $0) }
-        return VStack(alignment: .leading, spacing: 0) {
-            if !everyday.isEmpty {
-                HStack(spacing: 0) {
-                    groupTag(g.label)
-                    addButton(g.label, total: everyday.count) { sheetAdult = false; quickSheet = g }
-                    chipStrip(pickedEveryday, explicit: false)
+        VStack(alignment: .leading, spacing: 0) {
+            if !g.options.isEmpty {
+                let text = quickBinding.wrappedValue
+                let picked = g.options.filter { PhraseList.contains(text, $0) }
+                pickBlock(g.label, total: g.options.count, open: { sheetAdult = false; quickSheet = g }) {
+                    ForEach(picked, id: \.self) { o in pickedChip(o, adult: false) }
                 }
             }
-            if !adult.isEmpty {
-                HStack(spacing: 0) {
-                    if everyday.isEmpty {
-                        groupTag(g.label, flame: true)                  // an 18+-only group: its name, with the flame
-                    } else {
-                        flameTag
-                    }
-                    addButton(g.label, total: adult.count, explicit: true) { sheetAdult = true; quickSheet = g }
-                    chipStrip(pickedAdult, explicit: true)
-                }
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
+            if makeExplicit { adultPickRow(g) }
         }
         .accessibilityElement(children: .contain)
     }
 
-    /// The group's name, fixed at the left.
-    func groupTag(_ label: String, flame: Bool = false) -> some View {
-        HStack(spacing: 3) {
-            if flame {
-                Image(systemName: "flame.fill").font(.system(size: 10)).foregroundStyle(Fx.explicitText)
+    /// The group's 18+ options, when it has any.
+    @ViewBuilder func adultPickRow(_ g: QuickGroup) -> some View {
+        let shownEveryday = Set(g.options.map { $0.lowercased() })
+        let adult = g.explicitOptions.filter { !shownEveryday.contains($0.lowercased()) }
+        if !adult.isEmpty {
+            let text = quickBinding.wrappedValue
+            let picked = adult.filter { PhraseList.contains(text, $0) }
+            pickBlock("\(g.label) · 18+", adult: true, total: adult.count,
+                      open: { sheetAdult = true; quickSheet = g }) {
+                ForEach(picked, id: \.self) { o in pickedChip(o, adult: true) }
             }
-            Text(label).font(.footnote).foregroundStyle(Fx.secondaryText).lineLimit(1)
         }
-        // 11-19: never cut short ("Anatomy (F)" read "Anatom…"): at least the usual width, wider when the name needs it.
-        .fixedSize(horizontal: true, vertical: false)
-        .frame(minWidth: 66, alignment: .leading)
-        .padding(.trailing, 6)
     }
 
-    /// Always the first thing after the name: opens every option of the group (search, picks at the top).
-    func addButton(_ label: String, total: Int, explicit: Bool = false, open: @escaping () -> Void) -> some View {
-        Button(action: open) {
-            HStack(spacing: 2) {
-                Image(systemName: "square.grid.2x2").font(.system(size: 11, weight: .semibold))
-                Image(systemName: "plus").font(.system(size: 9, weight: .bold))
+    /// A name over its chips; the add chip comes first.
+    func pickBlock<C: View>(_ title: String, adult: Bool = false, total: Int, open: @escaping () -> Void,
+                            @ViewBuilder chips: () -> C) -> some View {
+        let picked = chips()
+        return VStack(alignment: .leading, spacing: Space.tight) {
+            Text(title).font(FxFont.sub).foregroundStyle(adult ? Fx.adult : Fx.text2)
+            FlowRows(spacing: 6) {
+                FxWrapChip("Add", icon: "plus", adult: adult, action: open)
+                    .accessibilityLabel("\(title): choose from all \(total)")
+                picked
             }
-            .foregroundStyle(explicit ? Fx.explicitText : Fx.accentSoftText)
-            .padding(.horizontal, 10)
-            .frame(height: 32)
-            .background(Capsule().fill(Fx.tile))
-            .overlay(Capsule().strokeBorder(explicit ? Fx.explicitStroke.opacity(0.4) : Fx.hairline, lineWidth: 1))
-            .frame(minHeight: 44)
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .padding(.trailing, 6)
-        .accessibilityLabel("\(label): choose from all \(total)")
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 10)
     }
 
-    /// The tag in front of a group's own 18+ strip.
-    var flameTag: some View {
-        HStack(spacing: 3) {
-            Image(systemName: "flame.fill").font(.system(size: 11))
-            Text("18+").font(.system(size: 10, weight: .semibold))
-        }
-        .foregroundStyle(Fx.explicitText)
-        .frame(width: 66, alignment: .leading)
-        .accessibilityLabel("18+")
-    }
-
-    /// The picks that are on, as chips (everyday, or the warm 18+ colours); tapping one takes it off. It scrolls only
-    /// when there are more than fit.
-    func chipStrip(_ options: [String], explicit exp: Bool) -> some View {
+    /// A pick that is on: tapping takes it off, pressing and holding gives it more or less weight.
+    private func pickedChip(_ o: String, adult: Bool) -> some View {
         let text = quickBinding.wrappedValue
-        let tint = exp ? Fx.explicitText : styleTint
-        let fill = exp ? Fx.explicitFill : styleFill
-        let stroke = exp ? Fx.explicitStroke : styleStroke
-        let idleStroke = exp ? Fx.explicitStroke.opacity(0.4) : Color.clear
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(options, id: \.self) { o in
-                    let on = PhraseList.contains(text, o)
-                    let w = on ? PhraseList.weight(text, o) : 1
-                    Button { tapQuick(o) } label: {
-                        Text(abs(w - 1) < 0.001 ? o : "\(o) ×\(String(format: "%.1f", w))")
-                            .font(.system(size: 14, weight: on ? .semibold : .regular))
-                            .lineLimit(1)
-                            .foregroundStyle(on ? tint : Color.primary)
-                            .padding(.horizontal, 11)
-                            .frame(height: 32)
-                            .background(Capsule().fill(on ? fill : Fx.tile))
-                            .overlay(Capsule().strokeBorder(on ? stroke : idleStroke, lineWidth: 1))
-                            .frame(minHeight: 44)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {                              // press and hold a pick that is on: more or less emphasis
-                        if on {
-                            Button { nudgeQuick(o, by: 0.1) } label: { Label("Stronger", systemImage: "plus") }
-                                .disabled(w >= 1.5)
-                            Button { nudgeQuick(o, by: -0.1) } label: { Label("Weaker", systemImage: "minus") }
-                                .disabled(w <= 0.8)
-                            if abs(w - 1) >= 0.001 {
-                                Button { nudgeQuick(o, by: 1 - w) } label: { Label("Back to normal", systemImage: "arrow.uturn.backward") }
-                            }
+        let on = PhraseList.contains(text, o)
+        let w: Double = on ? PhraseList.weight(text, o) : 1
+        let title = abs(w - 1) < 0.001 ? o : "\(o) ×\(String(format: "%.1f", w))"
+        return FxWrapChip(title, on: on, adult: adult) { tapQuick(o) }
+            .contextMenu {
+                if on {
+                    Button { nudgeQuick(o, by: 0.1) } label: { Label("Stronger", systemImage: "plus") }
+                        .disabled(w >= 1.5)
+                    Button { nudgeQuick(o, by: -0.1) } label: { Label("Weaker", systemImage: "minus") }
+                        .disabled(w <= 0.8)
+                    if abs(w - 1) >= 0.001 {
+                        Button { nudgeQuick(o, by: 1 - w) } label: {
+                            Label("Back to Normal", systemImage: "arrow.uturn.backward")
                         }
                     }
-                    .accessibilityAddTraits(on ? .isSelected : [])
-                    .accessibilityHint(exp ? "Explicit" : "")
                 }
             }
-            .padding(.trailing, 12)
-        }
-        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-        .padding(.trailing, -12)
     }
 
     // MARK: tiles
 
     func pictureTiles(_ r: CreateRecipe) -> some View {
-        let enhanceOn = promptEnhance.wrappedValue
-        return TileRow(weights: [1.6, 1, 1, 1]) {
+        TileRow(weights: [1.6, 1, 1]) {
             Button { if recipes.count > 1 { showModels = true } } label: {
-                MakeTile(caption: "Model", value: r.name)
+                FxTile("Model", r.name)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(FxPressStyle())
             .contextMenu {                                  // press and hold the Model tile
                 Button {
                     macroName = "My macro"
                     askMacroName = true
-                } label: { Label("Save as macro", systemImage: "square.and.arrow.down") }
+                } label: { Label("Save as Macro", systemImage: "bookmark") }
                 .disabled(!canSaveMacro)
             }
             .accessibilityLabel("Model: \(r.name)")
@@ -388,47 +265,14 @@ extension CreateScreen {
                 Picker("Shape", selection: $shape) {
                     ForEach(shapeOptions, id: \.self) { o in Text(o.capitalized).tag(o) }
                 }
-            } label: { MakeTile(caption: "Shape", value: shape.capitalized) }
+            } label: { FxTile("Shape", shape.capitalized) }
                 .accessibilityLabel("Shape: \(shape)")
             Menu {
-                Picker("How many", selection: pictureCount) {
+                Picker("Pictures", selection: pictureCount) {
                     ForEach(Array(countRange), id: \.self) { n in Text(String(n)).tag(n) }
                 }
-            } label: { MakeTile(caption: "Pictures", value: String(pictureCount.wrappedValue)) }
+            } label: { FxTile("Pictures", String(pictureCount.wrappedValue)) }
                 .accessibilityLabel("Pictures: \(pictureCount.wrappedValue)")
-            Button { promptEnhance.wrappedValue.toggle() } label: {
-                MakeTile(caption: "Enhance", value: exactWords ? "Exact" : enhanceOn ? "On" : "Off",
-                         systemImage: "sparkles", on: enhanceOn && !exactWords)
-            }
-            .buttonStyle(.plain)
-            .disabled(exactWords)                    // the same seed: the words in the box are drawn exactly as they are
-            .accessibilityLabel("Enhance my prompt")
-            .accessibilityValue(exactWords ? "Exact words" : enhanceOn ? "On" : "Off")
-            .accessibilityHint(enhanceHint)
-        }
-    }
-
-    /// 12-17: the look afterwards, two saved switches for new pictures. Both off = nothing extra happens and no time
-    /// is added. Check compares the picture with your words and fixes one clear miss (you get both pictures); Faces
-    /// redraws faces that came out too small to be sharp.
-    var afterTiles: some View {
-        TileRow(weights: [1, 1]) {
-            Button { checkOn.toggle() } label: {
-                MakeTile(caption: "Check against my words", value: checkOn ? "On" : "Off", systemImage: "checkmark.seal",
-                         on: checkOn)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Check the picture against my words")
-            .accessibilityValue(checkOn ? "On" : "Off")
-            .accessibilityHint("Your computer looks at the finished picture and fixes one thing that is missing or wrong. Takes longer.")
-            Button { facesOn.toggle() } label: {
-                MakeTile(caption: "Sharpen small faces", value: facesOn ? "On" : "Off", systemImage: "face.smiling",
-                         on: facesOn)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Sharpen small faces")
-            .accessibilityValue(facesOn ? "On" : "Off")
-            .accessibilityHint("Faces too small to come out well are drawn again on their own. Takes longer when there is one.")
         }
     }
 
@@ -444,89 +288,21 @@ extension CreateScreen {
         return !words.isEmpty || !activeLoras.isEmpty
     }
 
-    /// 11-22: pinned macros as one-tap favorite chips, right above the Macros row. Tap one to load it (recipe-replace);
-    /// the one currently loaded is highlighted. Pin/unpin from the manager. Hidden when nothing is pinned.
+    /// 11-22: pinned macros as one-tap chips. Tap one to load it (recipe-replace); the one loaded now is highlighted.
+    /// Pin and unpin from the macro list. Hidden when nothing is pinned.
     @ViewBuilder var pinnedMacrosStrip: some View {
-        let pins = savedMacros.filter(\.pinned)
+        let pins = pinnedMacros
         if !pins.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(pins) { m in
-                        Button { router.useMacro = m.forMake(roles: macroRoles) } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "pin.fill").font(.system(size: 9))
-                                Text(m.name.isEmpty ? "Untitled" : m.name).font(.caption.weight(.semibold)).lineLimit(1)
-                            }
-                            .padding(.horizontal, 10).padding(.vertical, 7)
-                            .background(Capsule().fill(appliedMacroID == m.id ? Fx.onTintStrong : Fx.tile))
-                            .foregroundStyle(appliedMacroID == m.id ? Fx.accentSoftText : Fx.secondaryText)
-                            .overlay(Capsule().strokeBorder(Fx.hairline, lineWidth: 0.5))
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Macro \(m.name.isEmpty ? "untitled" : m.name)")
-                        .accessibilityHint("Load this macro")
+            FxChipRow {
+                ForEach(pins) { m in
+                    FxChip(m.name.isEmpty ? "Untitled" : m.name, icon: "pin", on: appliedMacroID == m.id,
+                           adult: m.explicit) {
+                        router.useMacro = m.forMake(roles: macroRoles)
                     }
+                    .accessibilityHint("Load this macro")
                 }
-                .padding(.horizontal, 1)
             }
         }
-    }
-
-    /// 11-22: a compact Macros row, right in Make. One tap opens the full macro manager as a sheet — use, edit,
-    /// delete, suggest and make a new one, all from one menu — so the saved list never grows down the form and
-    /// pushes the rest of the controls off-screen. (The owner, 11-22: "their list becomes long fast and it pushes
-    /// everything down… edit, delete, suggest, make all from a single menu in make.") The old always-open inline
-    /// list lived here before; the manager it opens is `MacroList` (Settings → Macros), reused as a sheet.
-    @ViewBuilder var macrosCard: some View {
-      VStack(spacing: 8) {
-        pinnedMacrosStrip
-        Button { showMacroManager = true } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "wand.and.stars")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Fx.secondaryText)
-                Text("Macros").font(.footnote.weight(.semibold)).foregroundStyle(Fx.secondaryText)
-                if !savedMacros.isEmpty {
-                    Text(String(savedMacros.count))
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(Fx.accentSoftText)
-                        .frame(minWidth: 18, minHeight: 18)
-                        .padding(.horizontal, 4)
-                        .background(Capsule().fill(Fx.onTintStrong))
-                }
-                Spacer(minLength: 8)
-                Text(savedMacros.isEmpty ? "Set up & suggest" : "Use · edit · suggest")
-                    .font(.caption).foregroundStyle(Fx.secondaryText).lineLimit(1)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Fx.secondaryText)
-            }
-            .frame(minHeight: 32)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Fx.tile))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(savedMacros.isEmpty ? "Macros, none saved" : "Macros, \(savedMacros.count) saved")
-        .accessibilityHint("Opens the macro manager to use, edit, delete or suggest macros")
-        .accessibilityAddTraits(.isButton)
-        if let id = appliedMacroID, savedMacros.contains(where: { $0.id == id }) {
-            Button { updateCurrentMacro() } label: {
-                Label("Update this macro", systemImage: "arrow.triangle.2.circlepath")
-                    .font(.footnote.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Fx.accent.opacity(0.15)))
-                    .foregroundStyle(Fx.accent)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint("Saves your current words, add-ons and settings back onto the loaded macro")
-        }
-      }
     }
 
     /// Builds a macro from the form as it is now (the user's own words, not the recipe's prefix/suffix) and saves it.
@@ -544,8 +320,8 @@ extension CreateScreen {
         let toSave = macro
         Task {
             do {
-                savedMacros = try await Desktop.shared.saveMacro(toSave)   // 11-21: show it in the Macros card at once
-                macroResult = "Saved as a macro"
+                savedMacros = try await Desktop.shared.saveMacro(toSave)   // 11-21: listed at once
+                macroResult = "Macro Saved"
             } catch {
                 macroResult = "Couldn't save the macro. Check that your computer is on."
             }
@@ -567,7 +343,7 @@ extension CreateScreen {
         Task {
             do {
                 savedMacros = try await Desktop.shared.saveMacro(toSave)
-                macroResult = "Updated “\(toSave.name.isEmpty ? "macro" : toSave.name)”"
+                macroResult = "Macro Updated"
             } catch {
                 macroResult = "Couldn't update the macro. Check that your computer is on."
             }
@@ -591,45 +367,54 @@ extension CreateScreen {
                 set: { numbers["count"] = Double($0) })
     }
 
+    /// The video's tiles and, under them, its length.
     var videoTiles: some View {
-        TileRow(weights: [1.6, 1, 1]) {
-            MakeTile(caption: "Model", value: "Wan 2.2 14B")
-                .accessibilityLabel("Video model: Wan 2.2 14B")
-                .accessibilityHint("The explicit add-on is decided by your words")
-            // The start photo comes from what was just made here as readily as from Photos: nothing has to be
-            // saved to the phone first.
-            Menu {
-                if let w = working, w.videoURL == nil {
-                    Button { useForVideo(w) } label: { Label("Use the picture showing", systemImage: "photo") }
-                }
-                // Picking from this session's pictures is on the video Photo card just below, which is always in view.
-                Button { showVideoPhotos = true } label: {
-                    Label("Pick from Photos", systemImage: "photo.on.rectangle")
-                }
-                if videoPhoto != nil {
-                    Button(role: .destructive) { videoPhoto = nil; videoPhotoID = nil } label: {
-                        Label("Remove the photo", systemImage: "xmark")
-                    }
-                }
-            } label: {
-                MakeTile(caption: "Photo", value: videoPhoto == nil ? "None" : "Added", systemImage: "photo")
+        VStack(alignment: .leading, spacing: Space.compact) {
+            TileRow(weights: makeExplicit ? [1.6, 1, 1] : [1.6, 1]) {
+                FxTile("Model", "Wan 2.2 14B")
+                    .accessibilityHint("The 18+ add-on is decided by your words")
+                videoPhotoTile
+                if makeExplicit { videoAdultTile }
             }
-            .photosPicker(isPresented: $showVideoPhotos, selection: $videoPhotoPick, matching: .images)
-            .accessibilityLabel("Start photo: \(videoPhoto == nil ? "none" : "added")")
-            Menu {
-                if makeExplicit {
-                    Picker("Explicit videos", selection: $rules.explicitVideo) {
-                        Text("Off").tag("off")
-                        Text("On").tag("on")
-                        Text("Auto").tag("auto")
-                    }
-                } else {
-                    Text("18+ is off for this session")
-                    Button { rules.explicitNow = true } label: { Text("Turn on 18+") }
-                }
-            } label: { MakeTile(caption: "Explicit", value: rules.videoExplicitNow.capitalized) }
-                .accessibilityLabel("Explicit videos: \(rules.videoExplicitNow)")
+            VStack(alignment: .leading, spacing: Space.tight) {
+                FxLabel("Length", inset: 4)
+                FxSegmented("Length", [FxOption(5, "5 s"), FxOption(10, "10 s"), FxOption(20, "20 s"),
+                                       FxOption(30, "30 s")], selection: $videoSeconds)
+            }
         }
+    }
+
+    /// The start photo comes from what was just made here as readily as from Photos: nothing has to be saved to the
+    /// phone first.
+    private var videoPhotoTile: some View {
+        Menu {
+            if let w = working, w.videoURL == nil {
+                Button { useForVideo(w) } label: { Label("Use This Picture", systemImage: "photo") }
+            }
+            Button { showVideoPhotos = true } label: {
+                Label("Choose Photo", systemImage: "photo.on.rectangle")
+            }
+            if videoPhoto != nil {
+                Button(role: .destructive) { videoPhoto = nil; videoPhotoID = nil } label: {
+                    Label("Remove Photo", systemImage: "xmark")
+                }
+            }
+        } label: {
+            FxTile("Photo", videoPhoto == nil ? "None" : "Added")
+        }
+        .photosPicker(isPresented: $showVideoPhotos, selection: $videoPhotoPick, matching: .images)
+        .accessibilityLabel("Start photo: \(videoPhoto == nil ? "none" : "added")")
+    }
+
+    private var videoAdultTile: some View {
+        Menu {
+            Picker("Explicit", selection: $rules.explicitVideo) {
+                Text("Off").tag("off")
+                Text("On").tag("on")
+                Text("Auto").tag("auto")
+            }
+        } label: { FxTile("Explicit", rules.videoExplicitNow.capitalized, adult: true) }
+            .accessibilityLabel("Explicit videos: \(rules.videoExplicitNow)")
     }
 
     var changeTiles: some View {
@@ -641,19 +426,19 @@ extension CreateScreen {
                     Text("Qwen Edit").tag("qwen")
                     if makeExplicit { Text("Qwen Edit Explicit").tag("qwen-explicit") }
                     if hasQwen21 { Text("Qwen-Image 2.1").tag("qwen21") }
-                    if hasMossEdit { Text("MOSS edit").tag("moss") }
+                    if hasMossEdit { Text("MOSS Edit").tag("moss") }
                 }
                 if editor == "qwen21", makeExplicit, qwen21HasAddon {
                     if addonOptions.count > 1 {
-                        Picker("Explicit add-on", selection: Binding(get: { addonValue }, set: { explicitAddon = $0 })) {
+                        Picker("18+ Add-on", selection: Binding(get: { addonValue }, set: { explicitAddon = $0 })) {
                             ForEach(addonOptions, id: \.self) { Text($0).tag($0) }
                         }
                     } else {
-                        Text("The explicit add-on isn't on your computer yet")
+                        Text("18+ Add-on Missing")
                     }
                 }
             } label: {
-                MakeTile(caption: "Editor", value: redraw ? "Its own model" : editorName)
+                FxTile("Editor", redraw ? "Own Model" : editorName)
             }
             .disabled(redraw)
             .accessibilityLabel("Editor: \(redraw ? "the picture's own model" : editorName)")
@@ -661,15 +446,15 @@ extension CreateScreen {
             Menu {
                 Picker("How", selection: $changeMode) {
                     Text("Auto").tag("auto")
-                    Text("Keep the rest").tag("edit")
-                    Text("Redraw it").tag("redraw")
+                    Text("Keep the Rest").tag("edit")
+                    Text("Redraw").tag("redraw")
                 }
-            } label: { MakeTile(caption: "How", value: howName) }
+            } label: { FxTile("How", howName) }
                 .accessibilityLabel("How: \(howName)")
             Button { useOriginalLoras.toggle() } label: {
-                MakeTile(caption: "Add-ons", value: useOriginalLoras ? "Original's" : "None", on: useOriginalLoras)
+                FxTile("Add-ons", useOriginalLoras ? "Original" : "None", on: useOriginalLoras)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(FxPressStyle())
             .accessibilityLabel("Use the original's add-ons")
             .accessibilityValue(useOriginalLoras ? "On" : "Off")
         }
@@ -677,8 +462,8 @@ extension CreateScreen {
 
     var howName: String {
         switch changeMode {
-        case "edit": "Keep the rest"
-        case "redraw": "Redraw it"
+        case "edit": "Keep the Rest"
+        case "redraw": "Redraw"
         default: "Auto"
         }
     }
@@ -688,90 +473,58 @@ extension CreateScreen {
         case "qwen": "Qwen Edit"
         case "qwen-explicit": "Qwen Edit Explicit"
         case "qwen21": "Qwen-Image 2.1"
-        case "moss": "MOSS edit"
+        case "moss": "MOSS Edit"
         default: "Auto"
         }
     }
 
-    // MARK: the one wide button
-
-    private enum MainStyle { case go, stop }
+    // MARK: the bottom button
 
     private struct MainSpec {
         var title: String
         var systemImage: String
-        var style: MainStyle
         var enabled: Bool
         var action: () -> Void
     }
 
+    /// The main button always starts; a new start replaces the unfinished one.
     private var mainSpec: MainSpec {
         if effectiveTarget == .change, let w = working {
             let empty = changeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if !changeRunning {
-                return MainSpec(title: "Change it", systemImage: "wand.and.rays", style: .go, enabled: !empty,
-                                action: { startChange(w) })
-            }
-            if empty || changeFormSignature == reviseSignature {
-                return MainSpec(title: "Stop changing", systemImage: "stop.fill", style: .stop, enabled: true,
-                                action: { stopTick += 1; store.cancelChange() })
-            }
-            return MainSpec(title: "Change it instead", systemImage: "wand.and.rays", style: .go, enabled: true,
+            return MainSpec(title: "Change", systemImage: "wand.and.stars", enabled: !empty,
                             action: { startChange(w) })
         }
         if mode == "video" {
             let empty = videoPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && videoPhoto == nil
-            if !store.videoRunning {
-                return MainSpec(title: "Make video", systemImage: "film", style: .go, enabled: !empty,
-                                action: { startVideoNow() })
-            }
-            if videoFormSignature == videoSignature {
-                return MainSpec(title: "Stop video", systemImage: "stop.fill", style: .stop, enabled: true,
-                                action: { stopTick += 1; store.cancelVideo() })
-            }
-            return MainSpec(title: "Make video instead", systemImage: "film", style: .go, enabled: !empty,
-                            action: { startVideoNow() })
+            return MainSpec(title: "Make Video", systemImage: "film", enabled: !empty, action: { startVideoNow() })
         }
         let empty = (texts["prompt"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if !createRunning {
-            return MainSpec(title: "Create", systemImage: "wand.and.stars", style: .go, enabled: !empty && recipe != nil,
-                            action: { if let r = recipe { generate(r) } })
-        }
-        if formSignature == createSignature {
-            return MainSpec(title: "Stop drawing", systemImage: "stop.fill", style: .stop, enabled: true,
-                            action: { stopWhatRuns() })
-        }
-        return MainSpec(title: "Create instead", systemImage: "wand.and.stars", style: .go, enabled: !empty && recipe != nil,
+        return MainSpec(title: "Create", systemImage: "wand.and.stars", enabled: !empty && recipe != nil,
                         action: { if let r = recipe { generate(r) } })
     }
 
     var mainButton: some View {
         let spec = mainSpec
-        return Button(action: spec.action) {
-            HStack(spacing: 8) {
-                Image(systemName: spec.systemImage).font(.system(size: spec.style == .stop ? 12 : 16, weight: .semibold))
-                Text(spec.title).font(.body.weight(.semibold))
+        return FxButton(spec.title, icon: spec.systemImage, kind: .primary, wide: true, action: spec.action)
+            .disabled(!spec.enabled || !desktop.isOn)
+    }
+
+    /// Create, with the round Stop beside it while something is being made.
+    var mainRow: some View {
+        HStack(spacing: 10) {
+            mainButton
+            if createRunning || changeRunning || store.videoRunning {
+                FxStopButton(size: Size.primary) { stopWhatRuns() }
             }
-            .foregroundStyle(spec.style == .stop ? Color.primary : Fx.onSolid)
-            .frame(maxWidth: .infinity, minHeight: 50)
-            .background(Capsule().fill(spec.style == .stop ? Fx.solidSoft : Fx.solid))
-            .opacity(spec.enabled ? 1 : 0.4)
-            .contentShape(Capsule())
-            .fxAnimation(Motion.fade, value: spec.title)
         }
-        .buttonStyle(.plain)
-        .disabled(!spec.enabled)
-        .accessibilityLabel(spec.title)
     }
 
     func startChange(_ w: CreateResult) {
-        reviseSignature = changeFormSignature
         startTick += 1
         applyChange(w)
     }
 
     func startVideoNow() {
-        videoSignature = videoFormSignature
         startTick += 1
         Self.hideKeyboard()
         let style = applied?.kind == "video" ? applied?.id : nil
@@ -785,30 +538,7 @@ extension CreateScreen {
 
 // MARK: - Tiles
 
-/// One of the dock's small boxes: a caption over a value.
-struct MakeTile: View {
-    let caption: String
-    let value: String
-    var systemImage: String? = nil
-    var on = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(caption).font(.caption2).foregroundStyle(on ? Fx.accentSoftText : Fx.secondaryText).lineLimit(1)
-            HStack(spacing: 3) {
-                if let systemImage { Image(systemName: systemImage).font(.system(size: 12, weight: .semibold)) }
-                Text(value).font(.footnote.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
-            }
-            .foregroundStyle(on ? Fx.accentText : Color.primary)
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: Fx.tileRadius, style: .continuous).fill(on ? Fx.onTint : Fx.tile))
-        .contentShape(RoundedRectangle(cornerRadius: Fx.tileRadius, style: .continuous))
-    }
-}
-
-/// Four boxes in a row, widths 1.6 : 1 : 1 : 1. At the biggest text sizes they become two by two.
+/// Tiles in a row, widths by weight. At the biggest text sizes they become two by two.
 struct TileRow<Content: View>: View {
     let weights: [CGFloat]
     let content: Content

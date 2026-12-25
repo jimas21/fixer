@@ -125,7 +125,7 @@ struct ScanLive {
 
 /// 12-20: the live view of a video scan: what it looks for, the bar and times, every video (why it was picked and
 /// how it went), every step of the current one (a checkmark, its own time, a counter, why it does what it does),
-/// the double-check's counts, what was changed from the chat, and the suspects found so far. "Stop and show me"
+/// the double-check's counts, what was changed from the chat, and the suspects found so far. "Show Results"
 /// keeps what was found; Stop throws the scan away. Both act on the scan only, never on a chat reply.
 /// 12-21 (the owner: "I'd sure like to see the suspected results as it identifies them ... I can even be of
 /// assistance"): each sighting is a tile with its close-up and two buttons, "that's it" and "not it"; the answer
@@ -142,113 +142,135 @@ struct ScanCard: View {
     @State private var showVideos = false
 
     var body: some View {
+        FxCard {
+            VStack(alignment: .leading, spacing: 10) {
+                head
+                videosPart
+                notPickedPart
+                stepsPart
+                countsPart
+                suspects
+                buttons
+            }
+        }
+    }
+
+    private var head: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {                // what the computer is doing right now, from the first second
-                ProgressView().controlSize(.small)
+                FxSpinner()
                 Text(live.status.isEmpty ? "Asking your computer to watch…" : live.status)
-                    .font(.subheadline).lineLimit(2, reservesSpace: true)
+                    .font(FxFont.sub).foregroundStyle(Fx.text).lineLimit(2, reservesSpace: true)
             }
             if !live.looking.isEmpty {
-                Label("Looking for \(live.looking)", systemImage: "eye")
-                    .font(.subheadline.weight(.semibold))
+                HStack(spacing: 6) {
+                    FxIcon("eye", .s).foregroundStyle(Fx.text2)
+                    Text("Looking for \(live.looking)").font(FxFont.subBold).foregroundStyle(Fx.text)
+                }
             }
             VStack(alignment: .leading, spacing: 4) {
-                ProgressView(value: live.frac)
+                FxProgressBar(live.frac)
                 HStack {
                     Text("\(ScanLive.clock(live.elapsed)) so far")
                     Spacer()
                     Text(live.left.map { "about \(ScanLive.clock($0)) left" } ?? "working out the time left…")
                 }
-                .font(.caption).foregroundStyle(.secondary)
+                .font(FxFont.tiny).foregroundStyle(Fx.text3)
             }
-
-            // 12-20: the card keeps its height while it works (a card that grew and shrank every second made the
-            // chat jump): one line for the video being watched, the whole list folded away.
-            if !live.videos.isEmpty {
-                let cur = live.videos.indices.contains(live.current) ? live.videos[live.current] : live.videos[0]
-                HStack(spacing: 8) {
-                    Text(live.videos.count > 1 ? "Video \(cur.id + 1) of \(live.videos.count): \(cur.title)" : cur.title)
-                        .font(.footnote.weight(.semibold)).lineLimit(1)
-                    Spacer(minLength: 0)
-                    if live.videos.count > 1 {
-                        Button("Skip", action: onSkip)
-                            .font(.footnote).buttonStyle(.bordered).controlSize(.small)
-                            .accessibilityLabel("Skip this video")
-                    }
-                }
-                Text(cur.why.isEmpty ? " " : "why: \(cur.why)")
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                DisclosureGroup(isExpanded: $showVideos) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(live.videos) { v in videoRow(v) }
-                    }
-                } label: {
-                    Text("All videos (\(live.videos.filter { $0.state == "done" }.count) done"
-                         + "\(live.videos.contains { $0.state == "skipped" } ? ", some skipped" : ""))").font(.caption)
-                }
-            }
-            if !live.notPicked.isEmpty {
-                DisclosureGroup(isExpanded: $showWhyNot) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(live.notPicked.enumerated()), id: \.offset) { _, n in
-                            Text("“\(n.title)”: \(n.why)").font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                } label: {
-                    Text("Not picked (\(live.notPicked.count))").font(.caption)
-                }
-            }
-
-            if !live.steps.isEmpty {
-                Divider()
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(live.steps) { s in stepRow(s) }
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(counts.isEmpty ? "Nothing found yet" : counts)
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(2, reservesSpace: true)
-                if let last = live.changes.last {       // what the chat changed while it ran (the newest)
-                    Label(live.changes.count > 1 ? "Changed \(live.changes.count) times. Last: \(last)" : "Changed: \(last)",
-                          systemImage: "arrow.triangle.2.circlepath")
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(3)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text(live.live.isEmpty ? "Suspects" : "Suspects (\(live.live.count)): is this it?")
-                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Group {
-                    if live.live.isEmpty {
-                        Text("Each sighting appears here the moment it's found")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                    } else {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(alignment: .top, spacing: 10) {
-                                ForEach(live.live) { f in suspectTile(f) }
-                            }
-                        }
-                    }
-                }
-                .frame(height: 204)
-            }
-
-            HStack {
-                Button(action: onFinish) {
-                    Label(live.finishing ? "Wrapping up…" : "Stop and show me", systemImage: "checkmark.circle")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(live.finishing)
-                Button(role: .destructive, action: onStop) { Text("Stop") }
-                    .buttonStyle(.bordered)
-            }
-            .frame(minHeight: 44)
         }
-        .padding(12)
-        .background(Fx.bubbleFixer)
-        .clipShape(RoundedRectangle(cornerRadius: Fx.bubbleRadius, style: .continuous))
+    }
+
+    // 12-20: the card keeps its height while it works (a card that grew and shrank every second made the
+    // chat jump): one line for the video being watched, the whole list folded away.
+    @ViewBuilder private var videosPart: some View {
+        if !live.videos.isEmpty {
+            let cur = live.videos.indices.contains(live.current) ? live.videos[live.current] : live.videos[0]
+            HStack(spacing: 8) {
+                Text(live.videos.count > 1 ? "Video \(cur.id + 1) of \(live.videos.count): \(cur.title)" : cur.title)
+                    .font(FxFont.smallBold).foregroundStyle(Fx.text).lineLimit(1)
+                Spacer(minLength: 0)
+                if live.videos.count > 1 {
+                    FxButton("Skip", kind: .quiet, action: onSkip)
+                        .accessibilityHint("Skips this video")
+                }
+            }
+            Text(cur.why.isEmpty ? " " : "why: \(cur.why)")
+                .font(FxFont.micro).foregroundStyle(Fx.text3).lineLimit(1)
+            DisclosureGroup(isExpanded: $showVideos) {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(live.videos) { v in videoRow(v) }
+                }
+            } label: {
+                Text("Videos (\(live.videos.filter { $0.state == "done" }.count) done"
+                     + "\(live.videos.contains { $0.state == "skipped" } ? ", some skipped" : ""))").font(FxFont.tiny)
+            }
+            .tint(Fx.text2)
+        }
+    }
+
+    @ViewBuilder private var notPickedPart: some View {
+        if !live.notPicked.isEmpty {
+            DisclosureGroup(isExpanded: $showWhyNot) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(live.notPicked.enumerated()), id: \.offset) { _, n in
+                        Text("“\(n.title)”: \(n.why)").font(FxFont.tiny).foregroundStyle(Fx.text3)
+                    }
+                }
+            } label: {
+                Text("Not Picked (\(live.notPicked.count))").font(FxFont.tiny)
+            }
+            .tint(Fx.text2)
+        }
+    }
+
+    @ViewBuilder private var stepsPart: some View {
+        if !live.steps.isEmpty {
+            Rectangle().fill(Fx.hairline).frame(height: 1)
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(live.steps) { s in stepRow(s) }
+            }
+        }
+    }
+
+    private var countsPart: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(counts.isEmpty ? "Nothing found yet" : counts)
+                .font(FxFont.tiny).foregroundStyle(Fx.text3).lineLimit(2, reservesSpace: true)
+            if let last = live.changes.last {       // what the chat changed while it ran (the newest)
+                Text(live.changes.count > 1 ? "Changed \(live.changes.count) times. Last: \(last)" : "Changed: \(last)")
+                    .font(FxFont.tiny).foregroundStyle(Fx.text3).lineLimit(3)
+            }
+        }
+    }
+
+    private var suspects: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(live.live.isEmpty ? "Suspects" : "Suspects (\(live.live.count))")
+                .font(FxFont.tinyBold).foregroundStyle(Fx.text3)
+            Group {
+                if live.live.isEmpty {
+                    Text("None yet")
+                        .font(FxFont.tiny).foregroundStyle(Fx.text3)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(alignment: .top, spacing: 10) {
+                            ForEach(live.live) { f in suspectTile(f) }
+                        }
+                    }
+                }
+            }
+            .frame(height: 204)
+        }
+    }
+
+    private var buttons: some View {
+        HStack(spacing: Space.tight) {
+            FxButton(live.finishing ? "Wrapping up…" : "Show Results", icon: "checkmark.circle", action: onFinish)
+                .disabled(live.finishing)
+            FxButton("Stop", kind: .dangerText, action: onStop)
+        }
+        .frame(minHeight: 44)
     }
 
     private var counts: String {
@@ -267,7 +289,7 @@ struct ScanCard: View {
             Button { onOpenLink(f.link) } label: {
                 Image(uiImage: f.image).resizable().scaledToFill()
                     .frame(width: 140, height: 140).clipped()
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
                     .contentShape(Rectangle())              // taps stay inside the tile (the filled image overflows it)
                     .opacity(f.verdict == false ? 0.4 : 1)
             }
@@ -275,19 +297,19 @@ struct ScanCard: View {
             .accessibilityLabel("\(f.phrase) at \(f.timestamp)")
             .accessibilityHint("Opens the video at that second")
             Text(live.videos.count > 1 ? "Video \(f.video + 1) · \(f.timestamp)" : f.timestamp)
-                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                .font(FxFont.micro.monospacedDigit()).foregroundStyle(Fx.text3).lineLimit(1)
             HStack(spacing: 10) {
                 Button { onJudge(f.key, true) } label: {
-                    Image(systemName: f.verdict == true ? "checkmark.circle.fill" : "checkmark.circle")
-                        .font(.title2).foregroundStyle(f.verdict == true ? Color.green : Color.secondary)
-                        .frame(width: 44, height: 36)
+                    FxIcon(f.verdict == true ? "checkmark.circle.fill" : "checkmark.circle", .l)
+                        .foregroundStyle(f.verdict == true ? Fx.online : Fx.text3)
+                        .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("That's it")
                 Button { onJudge(f.key, false) } label: {
-                    Image(systemName: f.verdict == false ? "xmark.circle.fill" : "xmark.circle")
-                        .font(.title2).foregroundStyle(f.verdict == false ? Color.red : Color.secondary)
-                        .frame(width: 44, height: 36)
+                    FxIcon(f.verdict == false ? "xmark.circle.fill" : "xmark.circle", .l)
+                        .foregroundStyle(f.verdict == false ? Fx.danger : Fx.text3)
+                        .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Not it")
@@ -298,18 +320,18 @@ struct ScanCard: View {
 
     @ViewBuilder private func videoRow(_ v: ScanLive.Video) -> some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: icon(v.state))
-                .foregroundStyle(v.state == "skipped" ? .orange : v.state == "done" ? .green : .secondary)
+            FxIcon(icon(v.state), .s)
+                .foregroundStyle(v.state == "skipped" ? Fx.pending : v.state == "done" ? Fx.online : Fx.text3)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
-                Text(v.title).font(.footnote.weight(v.id == live.current ? .semibold : .regular)).lineLimit(2)
+                Text(v.title).font(v.id == live.current ? FxFont.smallBold : FxFont.small).foregroundStyle(Fx.text).lineLimit(2)
                 let meta = [v.date, v.duration.map { ScanLive.clock($0) }, v.why.isEmpty ? nil : "why: \(v.why)"]
                     .compactMap { $0 }.joined(separator: " · ")
-                if !meta.isEmpty { Text(meta).font(.caption2).foregroundStyle(.secondary) }
+                if !meta.isEmpty { Text(meta).font(FxFont.micro).foregroundStyle(Fx.text3) }
                 if !v.note.isEmpty || v.seconds != nil {
                     Text([v.note, v.seconds.map { "took \(ScanLive.clock($0))" }].compactMap { $0 }
                         .filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.caption2).foregroundStyle(v.state == "skipped" ? .orange : .secondary)
+                        .font(FxFont.micro).foregroundStyle(v.state == "skipped" ? Fx.pending : Fx.text3)
                 }
             }
         }
@@ -318,22 +340,24 @@ struct ScanCard: View {
     @ViewBuilder private func stepRow(_ s: ScanLive.Step) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Group {
-                if s.state == "working" { ProgressView().controlSize(.mini) }
-                else { Image(systemName: s.state == "done" ? "checkmark.circle.fill" : "stop.circle") }
+                if s.state == "working" { FxSpinner() }
+                else { FxIcon(s.state == "done" ? "checkmark.circle.fill" : "stop.circle", .s) }
             }
-            .foregroundStyle(s.state == "done" ? .green : .secondary)
+            .foregroundStyle(s.state == "done" ? Fx.online : Fx.text3)
             .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
-                    Text(s.label).font(.footnote).lineLimit(1)
+                    Text(s.label).font(FxFont.small).foregroundStyle(Fx.text).lineLimit(1)
                     Spacer()
-                    if let sec = s.seconds { Text(ScanLive.clock(sec)).font(.caption2.monospacedDigit()) }
+                    if let sec = s.seconds {
+                        Text(ScanLive.clock(sec)).font(FxFont.micro.monospacedDigit()).foregroundStyle(Fx.text3)
+                    }
                 }
                 Text(s.total > 0 ? (s.detail.isEmpty ? "\(s.done) of \(s.total)" : "\(s.done) of \(s.total) · \(s.detail)")
                                  : (s.detail.isEmpty ? " " : s.detail))
-                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                    .font(FxFont.micro.monospacedDigit()).foregroundStyle(Fx.text3).lineLimit(1)
                 Text(s.why.isEmpty ? " " : s.why)
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(2, reservesSpace: true)
+                    .font(FxFont.micro).foregroundStyle(Fx.text3).lineLimit(2, reservesSpace: true)
             }
         }
     }
@@ -391,37 +415,15 @@ struct ScanPicker: View {
     @State private var picked: Set<String> = []
 
     var body: some View {
-        NavigationStack {
-            List(choice.candidates) { c in
-                Button {
-                    if picked.contains(c.url) { picked.remove(c.url) } else { picked.insert(c.url) }
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: picked.contains(c.url) ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(picked.contains(c.url) ? Color.accentColor : .secondary)
-                        if let t = c.thumb {
-                            Image(uiImage: t).resizable().scaledToFill().frame(width: 96, height: 54).clipped()
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(c.title).font(.subheadline).lineLimit(2)
-                            Text([c.date, c.duration.map { ScanLive.clock($0) }].compactMap { $0 }
-                                .joined(separator: " · "))
-                                .font(.caption2).foregroundStyle(.secondary)
-                            if !c.why.isEmpty {
-                                Text(c.why).font(.caption2).foregroundStyle(c.suggested ? Color.accentColor : .secondary)
-                            }
-                        }
-                    }
+        FxSheetStack {
+            FxPage(choice.source.isEmpty ? "Videos" : choice.source, leading: .close) {
+                LazyVStack(spacing: 0) {
+                    ForEach(choice.candidates) { c in row(c) }
                 }
-                .buttonStyle(.plain)
             }
-            .navigationTitle(choice.source.isEmpty ? "Pick the videos" : choice.source)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Watch \(picked.count)") {
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                FxDock {
+                    FxButton("Watch \(picked.count)", wide: true) {
                         let urls = choice.candidates.map(\.url).filter { picked.contains($0) }
                         dismiss()
                         onWatch(urls)
@@ -431,5 +433,41 @@ struct ScanPicker: View {
             }
             .onAppear { picked = Set(choice.candidates.filter(\.suggested).map(\.url)) }
         }
+    }
+
+    private func row(_ c: ScanChoice.Candidate) -> some View {
+        let on = picked.contains(c.url)
+        return Button {
+            if picked.contains(c.url) { picked.remove(c.url) } else { picked.insert(c.url) }
+        } label: {
+            HStack(spacing: 10) {
+                FxIcon(on ? "checkmark.circle.fill" : "circle", .l)
+                    .foregroundStyle(on ? Fx.accent : Fx.text3)
+                if let t = c.thumb {
+                    Image(uiImage: t).resizable().scaledToFill().frame(width: 96, height: 54).clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: Radius.badge, style: .continuous))
+                }
+                about(c)
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 8)
+            .frame(minHeight: Size.plainRow)
+            .overlay(alignment: .bottom) { Rectangle().fill(Fx.hairline).frame(height: 1) }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(FxPressStyle())
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    private func about(_ c: ScanChoice.Candidate) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(c.title).font(FxFont.sub).foregroundStyle(Fx.text).lineLimit(2)
+            Text([c.date, c.duration.map { ScanLive.clock($0) }].compactMap { $0 }.joined(separator: " · "))
+                .font(FxFont.micro).foregroundStyle(Fx.text3)
+            if !c.why.isEmpty {
+                Text(c.why).font(FxFont.micro).foregroundStyle(c.suggested ? Fx.accentText : Fx.text3)
+            }
+        }
+        .multilineTextAlignment(.leading)
     }
 }

@@ -57,6 +57,10 @@ struct Message: Identifiable, Codable, Equatable {
     var writer: String? = nil     // the model on the computer that wrote this answer
     var partial: UUID? = nil      // on an error: the half-written answer it left behind, which Retry takes away
     var skill: SkillAsk? = nil    // 12-24: a skill the computer asks me about in this answer
+    var steps: [WorkStep]? = nil        // what the turn did, from the computer's status lines
+    var workSeconds: Double? = nil      // from sending to the end of the answer, plus its picture's time
+    var stopped: Bool? = nil            // Stop was pressed
+    var onPhone: Bool? = nil            // this iPhone's own model wrote the answer
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -64,6 +68,19 @@ struct Conversation: Identifiable, Codable, Equatable {
     var title = "New chat"
     var updated = Date()
     var messages: [Message] = []
+    var pinned: Bool? = nil
+    var archived: Bool? = nil
+    var unread: Bool? = nil             // something arrived while another chat was open
+    var named: Bool? = nil              // renamed by hand: `save` leaves the title alone
+}
+
+/// A message sent while Fixer was busy. Kept in memory only, like the words in the bar.
+struct WaitingMessage: Identifiable, Equatable {
+    let id: UUID
+    let conversation: UUID
+    var text: String
+    var photos: [UIImage]
+    var files: [FileToSend]
 }
 
 /// Conversations saved on the phone: Application Support/Conversations/<id>/conversation.json + images.
@@ -167,6 +184,7 @@ enum History {
             taken.append(url)
         }
         guard !taken.isEmpty else { return c }
+        out.unread = true
         if let newest = out.messages.map({ $0.date }).max() { out.updated = max(out.updated, newest) }
         if save(out) {
             for url in taken {
@@ -349,7 +367,9 @@ final class Chat: ObservableObject {
     @Published var strokes: [Stroke] = [] { didSet { refreshMask() } }
     @Published var pickedMask: CGImage? { didSet { refreshMask() } }
     @Published private(set) var maskOverlay: UIImage?
-    @Published var busy: String?
+    @Published var busy: String? {
+        didSet { if busy == nil, oldValue != nil { scheduleNext() } }
+    }
     @Published var progress: Double?
     /// 12-20: a video scan in progress (drawn by ScanCard), and the checklist when "Let me pick the videos" is on.
     /// The scan runs in a task of its own (`scanTask`), beside the chat: `busy` and `task` belong to the chat's reply
@@ -364,7 +384,20 @@ final class Chat: ObservableObject {
     private var scanTask: Task<Void, Never>?
     private var scanRun: UUID?             // which run `scanLive` belongs to (an ended run must not clear a newer one)
     @Published var notice: String?
-    @Published var pendingPlan: Plan?
+    @Published var pendingPlan: Plan? {
+        didSet {
+            guard pendingPlan == nil else { return }
+            pendingPlanChat = nil
+            pendingPlanAnswer = nil
+            scheduleNext()
+        }
+    }
+    private(set) var pendingPlanChat: UUID?      // the chat whose question card this is
+    private(set) var pendingPlanAnswer: UUID?    // the answer that asked for it
+    @Published private(set) var waiting: [WaitingMessage] = []
+    @Published private(set) var held: Set<UUID> = []       // chats whose waiting messages stay until Send All
+    @Published private(set) var live: LiveWork?            // the turn being worked on now
+    private var carryPending = 0                           // looks at a finished picture that haven't started yet
     // Counters that drive haptics (each bump is one buzz).
     @Published private(set) var doneCount = 0
     @Published private(set) var errorCount = 0
@@ -388,9 +421,13 @@ final class Chat: ObservableObject {
         var pcID: String?
         var base: UIImage? = nil            // the photo it works on (nil for a new picture)
         var preview: UIImage? = nil         // the half-drawn picture, when the computer sends one
+        let started = Date()
+        var answer: UUID? = nil             // the answer that started it: its time and step go there
     }
     @Published private(set) var jobs: [Job] = []
-    @Published private(set) var phoneWork = false       // the phone itself is drawing (computer unreachable)
+    @Published private(set) var phoneWork = false {     // the phone itself is drawing (computer unreachable)
+        didSet { if oldValue, !phoneWork { scheduleNext() } }
+    }
     private var jobsStarted: [UUID: Int] = [:]           // per conversation, so a waiting follow-up knows of newer work
     private var carryScene: Onscreen?                    // what was on screen when the picture being looked at was done
     private var jobTasks: [UUID: Task<Void, Never>] = [:]
@@ -421,6 +458,7 @@ final class Chat: ObservableObject {
     // MARK: conversations
 
     func newChat() {
+        holdLine(conversation.id)
         stop()
         save()
         conversation = Conversation()
@@ -436,6 +474,9 @@ final class Chat: ObservableObject {
     /// next New chat or send can't write the deleted chat back.
     func deleteConversation(_ id: UUID) {
         if scanLive?.conversation == id { stopScan() }         // 12-20: its scan has nowhere to put what it finds
+        waiting.removeAll { $0.conversation == id }
+        held.remove(id)
+        if pendingPlanChat == id { pendingPlan = nil }
         if id == conversation.id {
             stopThisChat()
             stop()
@@ -454,9 +495,14 @@ final class Chat: ObservableObject {
 
     func open(_ c: Conversation) {
         History.keepOpen(c.id)        // keeps every key in its folder, so it stays readable after the Library re-locks
+        holdLine(conversation.id)
         stop()
         save()
         conversation = c
+        if c.unread == true {
+            conversation.unread = nil
+            History.save(conversation)         // without touching `updated`
+        }
         otherPhotos = []
         undoStack = []
         clearMask()
@@ -471,6 +517,8 @@ final class Chat: ObservableObject {
     /// in memory (replaced before the files go, so nothing saves the old conversation back). The other steps are
     /// run one by one by ClearEverythingView so each can be shown as it finishes.
     func wipeSession() {
+        waiting = []
+        held = []
         stop()
         conversation = Conversation()
         photo = nil
@@ -495,7 +543,7 @@ final class Chat: ObservableObject {
     func save() {
         guard !conversation.messages.isEmpty else { return }
         conversation.updated = Date()
-        if conversation.title == "New chat",
+        if conversation.named != true, conversation.title == "New chat",
            let first = conversation.messages.first(where: { $0.role == .me && !$0.text.isEmpty }) {
             conversation.title = String(first.text.prefix(48))
         }
@@ -511,6 +559,143 @@ final class Chat: ObservableObject {
         return m.id
     }
 
+    /// Pin, rename, archive and unread: the open chat in memory and saved, any other through its file. `updated` stays.
+    func change(_ id: UUID, _ edit: (inout Conversation) -> Void) {
+        if id == conversation.id {
+            edit(&conversation)
+            History.save(conversation)
+            return
+        }
+        guard var c = History.load(id) else { return }
+        edit(&c)
+        History.save(c)
+    }
+
+    // MARK: waiting messages
+
+    var waitingHere: [WaitingMessage] { waiting.filter { $0.conversation == conversation.id } }
+    var isHeld: Bool { held.contains(conversation.id) }
+    /// A message sent now would be answered now.
+    var goesNow: Bool { canSend && (waitingHere.isEmpty || isHeld) }
+
+    func enqueue(_ text: String, photos: [UIImage], files: [FileToSend], at index: Int? = nil) {
+        let message = WaitingMessage(id: UUID(), conversation: conversation.id, text: text, photos: photos, files: files)
+        let here = waiting.indices.filter { waiting[$0].conversation == conversation.id }
+        if let index, index >= 0, index < here.count { waiting.insert(message, at: here[index]) }
+        else { waiting.append(message) }
+        scheduleNext()
+    }
+
+    /// The pencil: out of the line and back into the bar.
+    func takeWaiting(_ id: UUID) -> (message: WaitingMessage, index: Int)? {
+        guard let i = waiting.firstIndex(where: { $0.id == id }) else { return nil }
+        let index = waitingHere.firstIndex(where: { $0.id == id }) ?? 0
+        let message = waiting.remove(at: i)
+        if waitingHere.isEmpty { held.remove(conversation.id) }
+        return (message: message, index: index)
+    }
+
+    func removeWaiting(_ id: UUID) {
+        waiting.removeAll { $0.id == id }
+        if waitingHere.isEmpty { held.remove(conversation.id) }
+    }
+
+    /// The line goes on, one after another, in order.
+    func sendAllWaiting() {
+        held.remove(conversation.id)
+        sendNextWaiting()
+    }
+
+    /// The bar's Stop. What waits stays until Send All.
+    func stopHere() {
+        let here = conversation.id
+        holdLine(here)
+        if busy != nil {
+            finishWork(stopped: true)
+            stop()
+        } else if jobs.contains(where: { $0.conversation == here }) {
+            for job in jobs where job.conversation == here { noteStopped(job) }
+            stopThisChat()
+        } else {
+            stop()
+        }
+    }
+
+    private func holdLine(_ id: UUID) {
+        if waiting.contains(where: { $0.conversation == id }) { held.insert(id) }
+    }
+
+    /// Later in the same moment, so the update that freed Fixer ends first.
+    private func scheduleNext() {
+        guard !waiting.isEmpty else { return }
+        Task { @MainActor [weak self] in self?.sendNextWaiting() }
+    }
+
+    /// A new request from a chat replaces its own unfinished picture on the computer, so a waiting message also waits
+    /// for this chat's jobs.
+    private func sendNextWaiting() {
+        guard canSend, !isHeld, carryPending == 0, pendingPlan == nil || pendingPlanChat != conversation.id,
+              !jobs.contains(where: { $0.conversation == conversation.id }),
+              let i = waiting.firstIndex(where: { $0.conversation == conversation.id }) else { return }
+        let next = waiting.remove(at: i)
+        send(next.text, attachments: next.photos, files: next.files)
+        if busy == nil { scheduleNext() }          // it needed no answer ("undo"): the one after it goes
+    }
+
+    // MARK: what a turn did
+
+    private func beginWork(_ reply: UUID) {
+        live = LiveWork(message: reply, started: Date())
+    }
+
+    /// The step under way is over: it is kept with its answer.
+    private func closeStep() {
+        guard let work = live, var step = work.step else { return }
+        step.seconds = Date().timeIntervalSince(work.stepStarted)
+        if let i = conversation.messages.firstIndex(where: { $0.id == work.message }) {
+            conversation.messages[i].steps = (conversation.messages[i].steps ?? []) + [step]
+        }
+        live?.step = nil
+    }
+
+    /// A status line from the computer: the ones that name a tool become steps.
+    private func noteStatus(_ line: String, into reply: UUID) {
+        guard let work = live, work.message == reply else { return }
+        let next = WorkStep.from(status: line)
+        if let next, let now = work.step, now.kind == next.kind, now.detail == next.detail { return }
+        closeStep()
+        live?.step = next
+        live?.stepStarted = Date()          // also for a line that is not kept: it is shown while it runs
+    }
+
+    private func finishWork(_ only: UUID? = nil, stopped: Bool = false) {
+        guard let work = live, only == nil || only == work.message else { return }
+        closeStep()
+        if let i = conversation.messages.firstIndex(where: { $0.id == work.message }) {
+            conversation.messages[i].workSeconds = Date().timeIntervalSince(work.started)
+            if stopped { conversation.messages[i].stopped = true }
+        }
+        live = nil
+    }
+
+    /// A finished picture or video counts to the answer that started it.
+    private func noteMade(_ job: Job, video: Bool) {
+        guard let answer = job.answer else { return }
+        let took = Date().timeIntervalSince(job.started)
+        change(job.conversation) { c in
+            guard let i = c.messages.firstIndex(where: { $0.id == answer }) else { return }
+            let step = WorkStep(kind: video ? .video : .picture, title: video ? "Video" : "Picture", seconds: took)
+            c.messages[i].steps = (c.messages[i].steps ?? []) + [step]
+            c.messages[i].workSeconds = (c.messages[i].workSeconds ?? 0) + took
+        }
+    }
+
+    private func noteStopped(_ job: Job) {
+        guard let answer = job.answer, let i = conversation.messages.firstIndex(where: { $0.id == answer }) else { return }
+        conversation.messages[i].workSeconds = (conversation.messages[i].workSeconds ?? 0) + Date().timeIntervalSince(job.started)
+        conversation.messages[i].stopped = true
+    }
+
     func say(_ text: String) { append(Message(role: .fixer, text: text)) }
 
     /// A failed request shows as a red bubble in the conversation, with a Retry button when there is text to resend.
@@ -520,6 +705,7 @@ final class Chat: ObservableObject {
         m.error = true
         m.retry = retry
         m.partial = partial
+        holdLine(conv ?? conversation.id)
         if let p = error as? PCError, case .paused = p { m.queueLink = true }
         if let conv, conv != conversation.id { post(m, to: conv) } else { append(m) }
         errorCount += 1
@@ -536,6 +722,7 @@ final class Chat: ObservableObject {
         }
         c.messages.append(m)
         c.updated = Date()
+        c.unread = true
         History.save(c)
     }
 
@@ -553,6 +740,7 @@ final class Chat: ObservableObject {
         }
         c.messages.append(contentsOf: ms)
         c.updated = Date()
+        c.unread = true
         History.save(c)
     }
 
@@ -570,7 +758,9 @@ final class Chat: ObservableObject {
     private func dropIfEmpty(_ id: UUID) {
         if let i = conversation.messages.firstIndex(where: { $0.id == id }),
            conversation.messages[i].text.isEmpty || conversation.messages[i].text == "…" {
-            conversation.messages.remove(at: i)
+            // a stopped one stays, for its "Stopped after" line
+            if conversation.messages[i].stopped == true { conversation.messages[i].text = "" }
+            else { conversation.messages.remove(at: i) }
         }
     }
 
@@ -762,7 +952,7 @@ final class Chat: ObservableObject {
     // MARK: computer work (11-17)
 
     /// Starts a plan's picture/video work on the computer as a background job: the conversation stays usable meanwhile.
-    func startJob(_ plan: Plan) {
+    func startJob(_ plan: Plan, answer: UUID? = nil) {
         let conv = conversation.id
         let slot = plan.lineUp ? "chat:\(conv.uuidString):\(UUID().uuidString.prefix(8))" : "chat:\(conv.uuidString)"
         if !plan.lineUp {                                   // same place: the computer replaces it; drop our watcher
@@ -770,6 +960,7 @@ final class Chat: ObservableObject {
             jobs.removeAll { $0.slot == slot }
         }
         var made = Job(conversation: conv, slot: slot, title: Agent.title(plan))
+        made.answer = answer
         if let first = plan.actions.first(where: { !$0.isQueueControl }) {
             switch first {
             case .redraw, .remove, .cutout, .upscale: made.base = photo
@@ -786,9 +977,13 @@ final class Chat: ObservableObject {
         let number = jobsStarted[conv] ?? 0
         jobTasks[job.id] = Task {
             var ended: Carried?                             // what a model waiting to see this is told
+            let wantsVideo = plan.actions.contains { if case .video = $0 { return true } else { return false } }
             do {
                 let shown = try await Agent.run(plan, chat: self, job: ctx)
-                if !Task.isCancelled, !shown.pictures.isEmpty || shown.video { ended = Carried(outcome: "shown", shown: shown) }
+                if !Task.isCancelled, !shown.pictures.isEmpty || shown.video {
+                    ended = Carried(outcome: "shown", shown: shown)
+                    noteMade(job, video: wantsVideo || shown.video)
+                }
             }
             catch is CancellationError {}
             catch PCError.stopped(_) {}                     // replaced or stopped on the computer: nothing to show
@@ -824,6 +1019,7 @@ final class Chat: ObservableObject {
         jobTasks[id]?.cancel()
         jobTasks[id] = nil
         jobs.removeAll { $0.id == id }
+        scheduleNext()
         if let pc = j.pcID { Task { _ = try? await Desktop.shared.cancelJobs([pc]) } }
         else { Desktop.shared.cancel(slot: j.slot) }        // not in line yet (or an old computer): by place
     }
@@ -838,6 +1034,7 @@ final class Chat: ObservableObject {
     private func endJob(_ id: UUID) {
         jobTasks[id] = nil
         jobs.removeAll { $0.id == id }
+        scheduleNext()
     }
 
     // MARK: the model looks at what it made (12-24)
@@ -867,6 +1064,8 @@ final class Chat: ObservableObject {
     /// Never for a chat that isn't open, or after I've written, undone, painted or started something else. It never
     /// answers on this iPhone, and whatever goes wrong ends without a word: I asked for nothing just now.
     private func carryOn(_ turn: String, _ ended: Carried, conv: UUID, sent: Int, job: Int) async {
+        carryPending += 1
+        defer { carryPending -= 1; scheduleNext() }
         let scene = Onscreen(conv: conv, sent: sent, job: job, photo: photo, mask: mask)
         var outcome = ended.outcome
         var images: [String] = []
@@ -934,9 +1133,13 @@ final class Chat: ObservableObject {
         plan.lineUp = true                             // never in place of work that is already running
         let hasVideo = plan.actions.contains { if case .video = $0 { return true } else { return false } }
         if Rules.shared.askBeforeVideo, hasVideo {
-            if pendingPlan == nil { pendingPlan = plan }
+            if pendingPlan == nil {
+                pendingPlanChat = conversation.id
+                pendingPlanAnswer = id
+                pendingPlan = plan
+            }
         } else {
-            startJob(plan)
+            startJob(plan, answer: id)
         }
     }
 
@@ -1085,6 +1288,7 @@ final class Chat: ObservableObject {
                         if let ask { c.messages[i].skill = ask }
                         if let writer { c.messages[i].writer = writer }
                         keepFinished(place, in: &c.messages)
+                        c.unread = true
                         History.save(c)
                     }
                 } else {
@@ -1149,6 +1353,7 @@ final class Chat: ObservableObject {
     /// Stops the chat's own reply (the composer's Stop, a new chat, opening another one). 12-20: a running video
     /// scan is NOT stopped here: it carries on beside the chat, and its card has its own Stop (`stopScan`).
     func stop() {
+        finishWork()
         scanChoice = nil
         task?.cancel()
         task = nil
@@ -1205,6 +1410,7 @@ final class Chat: ObservableObject {
         let recapText = recap()
         let firstReplyID = append(Message(role: .fixer, text: ""))
         busy = pc ? "Thinking…" : "Thinking…"
+        beginWork(firstReplyID)
         sendGen += 1
         let gen = sendGen
         let words = text
@@ -1266,7 +1472,9 @@ final class Chat: ObservableObject {
                     rounds += 1
                     update(replyID, text: "Searching the web for “\(query)”…")
                     busy = "Searching…"
+                    noteStatus("Searching: \(query)", into: replyID)
                     let results = try await WebSearch.run(query)
+                    closeStep()
                     busy = pc ? "Thinking…" : "Thinking…"
                     let followUp = "Web results for \"\(query)\":\n\(results)\n\nUse these to answer my last message. Mention the sources you used."
                     full = try await think(followUp, image: nil, history: pc ? pcHistory() : [], recap: "", pc: pc, into: replyID)
@@ -1359,9 +1567,11 @@ final class Chat: ObservableObject {
                     // Photo changes just run. Only a video (minutes of the computer's time) asks first.
                     let hasVideo = work.actions.contains { if case .video = $0 { return true } else { return false } }
                     if Rules.shared.askBeforeVideo, hasVideo {
+                        pendingPlanChat = conversation.id
+                        pendingPlanAnswer = replyID
                         pendingPlan = work
                     } else if pcOn {
-                        startJob(work)                      // the computer works, the chat stays free
+                        startJob(work, answer: replyID)     // the computer works, the chat stays free
                     } else {
                         try await Agent.run(work, chat: self)   // on the phone: one thing at a time, as before
                     }
@@ -1373,6 +1583,7 @@ final class Chat: ObservableObject {
                 let left = !answered && conversation.messages.contains(where: { $0.id == replyID })
                 fail(error, retry: text, partial: left ? replyID : nil)
             }
+            finishWork(replyID)
             // A stopped send must not clear the busy state of a newer one that is already running.
             if gen == sendGen {
                 busy = nil
@@ -1534,6 +1745,8 @@ final class Chat: ObservableObject {
     /// does an answer that failed or was stopped before a word came (the findings took minutes to get).
     private func answerScan(_ findings: String, asked: String, pc: Bool, conv: UUID) async {
         let id = append(Message(role: .fixer, text: ""))
+        beginWork(id)
+        defer { finishWork(id) }
         let plain = "Here's what the scan found:\n\n" + findings
         let what = asked.isEmpty ? "what I asked the scan for" : "what I asked the scan for (“\(asked.prefix(400))”)"
         let followUp = "The video scan has finished. What it found:\n\(findings)\n\nUse this to answer \(what). Give the "
@@ -1750,6 +1963,7 @@ final class Chat: ObservableObject {
             }
         }
         setWriter(replyID, nil)                        // and no model on the computer wrote it
+        if let i = conversation.messages.firstIndex(where: { $0.id == replyID }) { conversation.messages[i].onPhone = true }
         agentTurn = false                              // the iPhone's own model answers now: the old rules apply to it
         return try await streamTurn(prompt, image: image, history: history, recap: recap, pc: false, into: replyID)
     }
@@ -1770,7 +1984,10 @@ final class Chat: ObservableObject {
                                              files: filesNow.map { (name: $0.name, data: $0.data) },
                                              others: image == nil ? [] : otherPhotos.compactMap { ImageKit.cgImage($0) },
                                              carry: carry,
-                                             status: { [weak self] s in self?.busy = s },
+                                             status: { [weak self] s in
+                                                 self?.busy = s
+                                                 self?.noteStatus(s, into: replyID)
+                                             },
                                              thought: { [weak self] t in
                                                  thought += t
                                                  self?.setThought(replyID, thought, seconds: Date().timeIntervalSince(started))
@@ -1808,14 +2025,17 @@ final class Chat: ObservableObject {
                 busy = thinkingLabel
             }
             full += chunk
+            if live?.step != nil, live?.message == replyID, !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                closeStep()                            // the answer's words have started
+            }
             update(replyID, text: Self.visible(full, agent: agentTurn))
         }
         return full
     }
 
     /// Runs a plan directly (quick buttons, or after "ask before changing" is confirmed).
-    func run(_ plan: Plan) {
-        if Desktop.shared.isOn { startJob(plan); return }       // 11-17: the computer works, the chat stays free
+    func run(_ plan: Plan, answer: UUID? = nil) {
+        if Desktop.shared.isOn { startJob(plan, answer: answer); return }       // 11-17: the computer works, the chat stays free
         guard busy == nil else { return }
         busy = "Working…"
         task = Task {

@@ -393,11 +393,12 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         if used:                                         # before any of them runs: what an answer takes in decides what it may install
             for c in calls:
                 # a note or a shown prompt brings nothing in
-                # A skill is a folder I put there myself: my instruction, not outside content, so opening one leaves the
-                # chat clean for the self-change rules (fixer_self.py). What it has you fetch from the web still counts, by
-                # that tool's own call.
+                # A skill I wrote or put there myself is my instruction, not outside content, so opening one leaves the
+                # chat clean for the self-change rules (fixer_self.py). One someone else wrote is outside text like a web
+                # page. What a skill has you fetch from the web counts by that tool's own call.
                 if (parsed[c["id"]] is not None and c["name"] in names and c["name"] not in brain_memory.NAMES
-                        and c["name"] not in brain_skills.NAMES and c["name"] != SHOW):
+                        and (c["name"] not in brain_skills.NAMES or (skills and skills.outside(parsed[c["id"]])))
+                        and c["name"] != SHOW):
                     used(c["name"])
         for c in calls:
             name, args = c["name"], parsed[c["id"]]
@@ -420,7 +421,12 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 results[c["id"]] = notes.handle(name, args, read_web or seen_outside)
             elif skills and name == brain_skills.OPEN:
                 rounds = max(rounds, DESK_ROUNDS)
+                seen_outside = seen_outside or skills.outside(args)
                 results[c["id"]] = skills.open(args, room - spent - sum(map(len, results.values())))
+            elif skills and skills.shop and name in skills.shop.tool_names:
+                rounds = max(rounds, DESK_ROUNDS)
+                seen_outside = True                      # what strangers wrote about their skills
+                results[c["id"]] = skills.shop.handle(name, args, skills.slot, emit)
             elif name == "look_at_photo":
                 results[c["id"]] = "It follows below." if photo else "You have already seen it."
                 shown, photo = photo or shown, None

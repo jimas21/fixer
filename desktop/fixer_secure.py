@@ -205,7 +205,7 @@ def confined() -> bool:
 STYLE = 4                                  # 2: this version reads sealed settings and hidden folders. 3: skills have their own.
                                            # 4: an add-on's file has a random name (cover_addons)
 SETTINGS = ("recipes.json", "recipes.example.json", "prompt_toggles.json", "phone_config.json", "local.json",
-            "model_settings.json", "scan_memory.json")
+            "model_settings.json", "scan_memory.json", "community_skills.json")
 HIDDEN = ("models", ".fixer-private", "skills")   # folders that last (the picture models, the add-ons, my skills); see tuck()
 SKILLS, SKILLS_BEFORE = "skills/My skills", ".fixer-private/skills"   # where they are, and where STYLE 2 kept them
 LOG_MARK = b"FXL1:"

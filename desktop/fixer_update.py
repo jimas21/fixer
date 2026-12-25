@@ -82,7 +82,7 @@ NO_WINDOW, BELOW_NORMAL = 0x08000000, 0x00004000
 SUITES = "checks"                # the test suites, beside the code in the install
 # only the owner changes these: what goes back, what proves, what holds the door, what decides which chat may install
 PROTECTED = {"fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_self.py", "fixer_secure.py", "pair.py",
-             "comfy_guard.py", "uninstall.ps1", "run_tests.py"}
+             "comfy_guard.py", "uninstall.ps1", "run_tests.py", "skill_store.py"}
 KERNEL_FILES = ("fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_secure.py", "pair.py")
 # suites the chat cannot change: the safety behaviour and the going-back itself (run from the frozen kernel's copies)
 PINNED = {"explicit_safe_test.py", "guard_test.py", "session_test.py", "lookup_test.py", "tray_test.py", "uninstall_test.py",
@@ -512,6 +512,14 @@ def ask_owner(kind: str, slot: str = "", why: str = "") -> dict:
     return {"ok": True, "kind": kind}
 
 
+def ask_skill(slot: str, ident: str, name: str, commit: str, digest: str) -> None:
+    """A skill someone else wrote, shown to the owner in the chat `slot`, that waits for his yes: exactly this text. Only
+    his yes there adds it (skill_store.py); nothing here ever does."""
+    _save(SELF / "ask.json", {"kind": "skill", "id": ident, "name": name, "commit": commit, "digest": digest,
+                              "at": time.time(), "slot": slot})
+    _log("asked the owner: skill")
+
+
 def waiting() -> dict | None:
     """The request that is waiting for the owner's yes, if one is (it waits for half an hour)."""
     a = _load(SELF / "ask.json")
@@ -590,6 +598,8 @@ def approve() -> dict:
     if not a:
         return {"ok": False, "why": "nothing is waiting for your yes (a request waits for half an hour)"}
     kind = a.get("kind") or ("service" if a.get("service") else "packages")
+    if kind not in ("install", "undo", "packages", "service"):      # a skill's yes is the server's own business; never a package
+        return {"ok": False, "kind": kind, "why": "that request is not one that is approved here"}
     if kind == "undo":
         return {"ok": True, "kind": "undo"}
     if kind == "install":

@@ -29,7 +29,13 @@ Protocol (version "fixer1"):
                   (ids or slot), reorder, acknowledge a collected result. Never waits for the card.
   skills          POST /v1/skills {"action": list (default) | set ("name", "on") | remove ("name")}: the owner's skill
                   folders (brain_skills.py). Replies {"t":"info","skills":[{"name","title","description","size","on",
-                  "problem"?}],"listed":40}; "listed" is how many the model is told about.
+                  "problem"?,"origin": owner|community,"source","state": ok|update|edited|withdrawn,"id"}],"listed":40,
+                  "not_listed":[names]}; "listed" is how many the model is told about, "not_listed" the switched-on ones
+                  it isn't. Skills other people wrote (skill_store.py), each answering with one "info" frame ("status"
+                  while fetching): skills_search {"q","source": all|official|github,"category","page","refresh"};
+                  skills_inspect {"id"} or {"name"}; skills_get {"id","commit","digest"} (my yes: "installed" or, when
+                  the text is not what I was shown, "changed"); skills_update {"action": check|preview|apply|skip,
+                  "name","digest","replace_edited"}; skills_options {"action": get|set,"values"}.
   free_memory     stop everything and unload every model (ComfyUI, the chat model, the helper); reports the figures.
   chat "caps":["queue"] adds the queue tools and a live note of the line to that chat turn.
   11-18 additions:
@@ -149,6 +155,7 @@ import brain_agent  # noqa: E402
 import brain_files  # noqa: E402
 import brain_memory  # noqa: E402
 import brain_skills  # noqa: E402
+import skill_store  # noqa: E402
 import capabilities  # noqa: E402
 import fixer_self  # noqa: E402
 import fixer_update  # noqa: E402
@@ -1093,6 +1100,19 @@ def job_chat_slots(p: dict, emit, cancel):
     emit({"t": "info", "chat_slots": {**_slots(), "models": list(packs), "max": MAX_SLOTS}})
 
 
+_SKILL_PROBLEMS: set[tuple] = set()                  # said in the log once each
+
+
+def _skill_records() -> tuple[dict, set]:
+    """({name casefolded: record}, the ones switched off because they were withdrawn). Unreadable: none, and the folder's
+    own mark still says which are someone else's."""
+    try:
+        have = {n.casefold(): r for n, r in STORE.records_by_name().items()}
+    except brain_skills.Refused:
+        return {}, set()
+    return have, {n for n, r in have.items() if r.get("withdrawn")}
+
+
 def job_skills(p: dict, emit, cancel):
     """My skills, for the phone: {"action": "list"}, {"action": "set", "name", "on"} or {"action": "remove", "name"}.
     Every one answers with the whole list."""
@@ -1114,9 +1134,12 @@ def job_skills(p: dict, emit, cancel):
             on = p.get("on")
             if action == "set" and not isinstance(on, bool):
                 raise UserFacing("Say whether that skill should be on or off.")
+            if action == "set" and on and found.casefold() in _skill_records()[1]:
+                raise UserFacing("That skill has been withdrawn, so it stays off. You can remove it.")
             if action == "remove":
                 try:
                     brain_skills.remove(SKILLS_DIR, found)
+                    STORE.forget(found)
                 except brain_skills.Refused as e:
                     raise UserFacing(str(e))
                 on = True                                # gone: nothing to remember about it
@@ -1130,14 +1153,91 @@ def job_skills(p: dict, emit, cancel):
                 _save_owner(everything)
                 off = {n.casefold() for n in kept}
     out = []
-    for s in brain_skills.find(SKILLS_DIR):
+    records, gone = _skill_records()
+    found = brain_skills.find(SKILLS_DIR)
+    for s in found:
         try:
             big = brain_skills.size(SKILLS_DIR, s["name"])
         except brain_skills.Refused:                     # taken out this moment
             continue
+        r = records.get(s["name"].casefold()) or {}
+        state = STORE.state(s["name"], r) if r else "ok"
+        problem = s["problem"]
+        if state == "withdrawn":
+            problem = "Withdrawn, so it is switched off: " + r.get("withdrawn", "")
+        elif problem and (s["name"], problem) not in _SKILL_PROBLEMS:
+            _SKILL_PROBLEMS.add((s["name"], problem))
+            log.warning("skill %s can't be used: %s", s["name"], problem)     # names files, never what is in them
         out.append({"name": s["name"], "title": s["title"], "description": s["description"], "size": big,
-                    "on": s["name"].casefold() not in off, **({"problem": s["problem"]} if s["problem"] else {})})
-    emit({"t": "info", "skills": out, "listed": brain_skills.LISTED})
+                    "on": s["name"].casefold() not in off | gone, "origin": "community" if r else s["origin"],
+                    "source": r.get("repo", ""), "state": state, "id": r.get("id", ""),
+                    **({"problem": problem} if problem else {})})
+    emit({"t": "info", "skills": out, "listed": brain_skills.LISTED,
+          "not_listed": brain_skills.told(found, off | gone)[1]})
+    try:
+        STORE.check_in_background()                      # updates and the withdrawn list, at most daily
+    except brain_skills.Refused:
+        pass
+
+
+def _skill_job(emit, work) -> None:
+    """One "info" frame from the skill store, its refusals in its own words."""
+    try:
+        got = work(lambda s: emit({"t": "status", "v": s}))
+    except brain_skills.Refused as e:
+        raise UserFacing(str(e)) from None
+    except OSError:
+        raise UserFacing("Your computer couldn't save that just now.") from None
+    emit({"t": "info", **got})
+
+
+def job_skills_search(p: dict, emit, cancel):
+    """The catalogue, searched on this computer. What is searched for is never logged or sent anywhere."""
+    _skill_job(emit, lambda status: STORE.search(p.get("q"), p.get("source") or "all", p.get("category") or "",
+                                                 p.get("page") or 1, p.get("refresh") is True, status))
+
+
+def job_skills_inspect(p: dict, emit, cancel):
+    def work(status):
+        if isinstance(p.get("id"), str) and p["id"]:
+            return {"skill": STORE.preview(p["id"], status=status)["card"]}
+        name = next((s["name"] for s in brain_skills.find(SKILLS_DIR)
+                     if isinstance(p.get("name"), str) and s["name"].casefold() == p["name"].casefold()), None)
+        if name is None:
+            raise brain_skills.Refused("There's no skill by that name on your computer.")
+        return {"skill": STORE.local_card(name)}
+    _skill_job(emit, work)
+
+
+def job_skills_get(p: dict, emit, cancel):
+    """His tap on Get: that is the yes, for exactly the text with that fingerprint."""
+    _skill_job(emit, lambda status: STORE.get(p.get("id"), p.get("commit"), p.get("digest"), status))
+
+
+def job_skills_update(p: dict, emit, cancel):
+    def work(status):
+        action, name = p.get("action") or "check", p.get("name")
+        if action == "check":
+            STORE.check([name] if name else None, skill_store.RETRY_S, status)
+            return {"states": {n: STORE.state(n, r) for n, r in STORE.records_by_name().items() if (SKILLS_DIR / n).is_dir()}}
+        if action == "preview":
+            return STORE.update_preview(name, status)
+        if action == "apply":
+            return STORE.update_apply(name, p.get("digest"), p.get("replace_edited") is True, status)
+        if action == "skip":
+            STORE.update_skip(name, p.get("digest"))
+            return {"skipped": True}
+        raise brain_skills.Refused("Your computer doesn't know that request.")
+    _skill_job(emit, work)
+
+
+def job_skills_options(p: dict, emit, cancel):
+    def work(status):
+        action = p.get("action") or "get"
+        if action not in ("get", "set"):
+            raise brain_skills.Refused("Your computer doesn't know that request.")
+        return {"options": STORE.set_options(p.get("values")) if action == "set" else STORE.options()}
+    _skill_job(emit, work)
 
 
 def _basalt_files(repo: str | None = None) -> tuple[Path, Path] | None:
@@ -3121,7 +3221,8 @@ def job_chat(p: dict, emit, cancel):
     # self-update, which must work when the model an update left behind no longer does, and his yes or no to something
     # he was asked to approve (an install written after outside text, packages, a service), which no model may give.
     said = fixer_self.owner_said(next((m.get("text") or "" for m in reversed(as_sent.get("messages") or [])
-                                       if isinstance(m, dict) and m.get("role") != "assistant"), ""), emit)
+                                       if isinstance(m, dict) and m.get("role") != "assistant"), ""), emit,
+                                 STORE, as_sent.get("slot"))
     if said is True:
         return
     if isinstance(said, str):                            # his yes, and the answer carries on as one he approved
@@ -3130,7 +3231,8 @@ def job_chat(p: dict, emit, cancel):
             if isinstance(m, dict) and m.get("role") != "assistant":
                 m["text"] = (m.get("text") or "") + "\n\n" + said
                 break
-        as_sent = {**as_sent, "messages": msgs, "_approved": True}
+        # a yes to a skill was for the skill only: it is never the yes that installs code
+        as_sent = {**as_sent, "messages": msgs, "_approved": getattr(said, "approved", True)}
     p = _without_meta(as_sent)
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
     named = p.get("model")
@@ -3239,6 +3341,7 @@ def _past_words(history: list) -> list[str]:
         text = m.get("text") or ""
         if m.get("role") == "assistant":
             text = fixer_self.mask(text)               # 12-23: never the approval code the owner was shown
+            text = skill_store.fold(text)              # nor a stranger's skill text, as if it were the model's own words
             if not MEDIA_LINE.match(text):
                 text = WAITING.sub("", text).strip()
                 text = "" if text == ON_IT else text
@@ -3263,13 +3366,23 @@ def _skills_off(everything: dict) -> set[str]:
     return {n.casefold() for n in off}
 
 
-def _skills(emit) -> brain_skills.Skills:
+def _skills(emit, slot=None) -> brain_skills.Skills:
     """This turn's skills. When my settings can't be read none are offered: that must never switch one on."""
     try:
-        return brain_skills.Skills(SKILLS_DIR, _skills_off(_read_owner()), emit)
+        off = _skills_off(_read_owner())
     except Exception as e:                               # noqa: BLE001
         log.warning("skills not offered: %s", e.__class__.__name__)
         return brain_skills.Skills(None)
+    try:
+        community, gone = STORE.community(), STORE.withdrawn()
+        suggest, readable = STORE.options()["suggest"] and str(slot or "") != "fixer_probe", True
+    except brain_skills.Refused as e:
+        log.warning("skills from others not offered: %s", e.__class__.__name__)
+        community, gone, suggest, readable = frozenset(), frozenset(), False, False
+    got = brain_skills.Skills(SKILLS_DIR, off | gone, emit, community, STORE, suggest, str(slot or "chat"))
+    if not readable:                                     # which were withdrawn can't be told, so none of theirs
+        got.list = [s for s in got.list if s["origin"] != "community"]
+    return got
 
 
 def _chat_agent(p: dict, emit, cancel, port: int) -> None:
@@ -3294,7 +3407,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     notes = brain_memory.Notes(p.pop("memory", None), turn_.get("text") or "", foreign, emit,
                                mine="\n".join(m.get("text") or "" for m in history if m.get("role") != "assistant"),
                                before=next((m.get("text") or "" for m in reversed(history[:-1]) if m.get("role") == "assistant"), ""))
-    skills = _skills(emit)
+    skills = _skills(emit, p.get("slot"))
     listed = skills.prompt()
     system = "\n\n".join([(p.get("instructions") or "").strip(), brain_agent.GUIDE, *([brain_files.HOW] if hands else []),
                           _about(p.get("_for") or ""),
@@ -10504,10 +10617,16 @@ def job_video_scan(p: dict, emit, cancel):
     emit({"t": "info", "scan": vs.summary_text(report)})
 
 
+# skills other people wrote: their list, their records, and the check before one is kept
+STORE = skill_store.Store(SKILLS_DIR, COMFY_LORAS / "skill-store", ROOT / "community_skills.json", ROOT, guard=_SongNetGuard)
+
+
 JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job_video, "search": job_search,
         "cutout": job_cutout, "upscale": job_upscale, "forget": job_forget,
         "remove_model": job_remove_model, "installed": job_installed, "warm": job_warm, "model_settings": job_model_settings,
-        "chat_slots": job_chat_slots, "skills": job_skills,
+        "chat_slots": job_chat_slots, "skills": job_skills, "skills_search": job_skills_search,
+        "skills_inspect": job_skills_inspect, "skills_get": job_skills_get, "skills_update": job_skills_update,
+        "skills_options": job_skills_options,
         "comfy_recipes": job_comfy_recipes, "comfy_run": job_comfy_run, "config": job_config,
         "make_recipes": job_make_recipes,
         "lora_search": job_lora_search, "lora_thumb": job_lora_thumb, "lora_inspect": job_lora_inspect,
@@ -10521,6 +10640,7 @@ JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job
 # 11-17: never wait for the line, stream as before. (comfy_recipes never needed the card: it waited behind videos and
 # left Make on "Asking your computer..." for minutes.)
 IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_recipes", "chat", "installed", "model_settings", "chat_slots", "skills",
+             "skills_search", "skills_inspect", "skills_get", "skills_update", "skills_options",
              "song_write", "uninstall", "macros_get",
              "lora_search", "lora_thumb", "lora_inspect",   # 11-21: read-only lookups, never queue behind a job
              "describe_photo", "analyze_macro", "recommend_macros"}   # brain prompt slot, like chat
@@ -11011,7 +11131,7 @@ def instruction_sections() -> list[dict]:
     cfg = _phone_cfg()
     every: dict[str, dict] = {}
     for t in (brain_agent.toolbox(True, False, True, True) + brain_agent.toolbox(True, True, True, True) + brain_files.TOOLS + brain_memory.TOOLS
-              + brain_skills.TOOLS + capabilities.extra_tools({"browser"})):
+              + brain_skills.TOOLS + skill_store.TOOLS + capabilities.extra_tools({"browser"})):
         every.setdefault(t["function"]["name"], t)
     S = lambda group, title, note, text: {"group": group, "title": title, "note": note, "text": str(text)}  # noqa: E731
     out = [
@@ -11023,6 +11143,7 @@ def instruction_sections() -> list[dict]:
         S("Chat", "Your memory", "Sent when memory is on, followed by your notes. Notes live only on your iPhone.",
           brain_memory.HOW + brain_memory.AUTO + brain_memory.NEVER + "\n\nWith \"Save by itself\" off, instead:" + brain_memory.ASKED_ONLY),
         S("Chat", "Your skills", "Sent when a skill is switched on, followed by their names.", brain_skills.HOW),
+        S("Chat", "Finding new skills", "Sent when Suggest skills in chat is on.", skill_store.HOW),
         S("Chat", "What Fixer is made of", "Sent with every message.", _about(_slots()["active"])),
         S("Chat", "Added by itself", "Not instructions, but the model sees them.",
           "Today's date. What the computer is working on right now. Files and pictures this chat already holds. A note when an "

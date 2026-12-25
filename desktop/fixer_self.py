@@ -45,6 +45,7 @@ NEVER = re.compile(r"(token|secret|credential|local[.]json|keys[.]json|macros[.]
 UNDO_WORDS = {"undo the last update", "undo your last update", "undo last update"}
 YES_WORDS = {"approve", "approved", "i approve", "yes", "yes approve", "yep", "ok", "okay", "go", "go ahead", "yes go ahead",
              "do it", "yes do it", "install", "install it", "yes install it", "approve it"}
+SKILL_YES = {"get it", "yes get it", "add it", "yes add it"}
 NO_WORDS = {"no", "nope", "cancel", "cancel it", "don't", "dont", "drop it", "leave it", "no thanks", "stop"}
 NO_WINDOW = 0x08000000
 # ------------------------------------------------------------------ the owner's switch, and which chats are clean
@@ -355,8 +356,11 @@ class Turn:
             if self.draft or (self.touched and not self.install):
                 self._hand_over()
             a = fu.waiting()
+            if a and a.get("kind") == "skill" and a.get("slot") != self.slot:
+                a = None                                 # asked in another chat, and only a yes there counts
             if a and time.time() - float(a.get("at") or 0) > 20:   # asked in an earlier answer and still open: say so, every time
-                self.emit({"t": "text", "v": "\n\n**Still waiting for your yes:** " + _request_words(a) + " Reply **approve**, or **no** to drop it."})
+                word = "yes" if a.get("kind") == "skill" else "approve"
+                self.emit({"t": "text", "v": "\n\n**Still waiting for your yes:** " + _request_words(a) + f" Reply **{word}**, or **no** to drop it."})
             if self.install or self.undo:
                 fu.spawn_kernel(["apply", self.install] if self.install else ["back"])
                 self.emit({"t": "text", "v": "\n\n**" + ("Installing now." if self.install else "Going back now.") +
@@ -554,6 +558,8 @@ def outcome_note(slot=None) -> str:
 
 def _request_words(a: dict) -> str:
     kind = a.get("kind") or ("service" if a.get("service") else "packages")
+    if kind == "skill":
+        return f"adding the skill \"{a.get('name')}\"."
     if kind == "packages":
         return "adding the packages " + ", ".join(a.get("packages") or []) + "."
     if kind == "service":
@@ -570,13 +576,14 @@ def _plain(text: str) -> str:
     return re.sub(r"[\s.!]+$", "", (text or "").split("\n(")[0].strip().lower())
 
 
-def owner_said(text: str, emit):
+def owner_said(text: str, emit, skills=None, slot=None):
     """The owner's own words that are acted on before any model runs: the brake on an update ("undo the last update"),
     and his yes or no to a request he was shown. Returns True when the message is fully dealt with (no model), False
     when it is an ordinary message, or a note for the model when his yes means the answer carries on (the packages are
     fetched, the service is noted: now finish what he asked for).
 
-    This is where his approval is good: a yes typed by him. Nothing a model writes and nothing a page says gets here."""
+    This is where his approval is good: a yes typed by him. Nothing a model writes and nothing a page says gets here.
+    `skills` (skill_store.Store) answers for a skill he was shown; such a yes counts in the chat `slot` it was asked in."""
     if undo_words(text):
         undo_now(emit)
         return True
@@ -584,6 +591,20 @@ def owner_said(text: str, emit):
     said = "approve" if re.fullmatch(r"approve\s+\d{4}", said) else said     # the earlier form, with a code
     if not a:
         return False
+    if a.get("kind") == "skill":                         # never the kernel's business: it must not fall through to packages
+        if skills is None or str(slot or "chat") != a.get("slot"):
+            return False
+        if said in NO_WORDS:
+            fu.drop_request()
+            try:
+                skills.decline(str(a.get("id") or ""))
+            except Exception:                            # noqa: BLE001 - the no stands either way
+                pass
+            emit({"t": "text", "v": "Dropped: " + _request_words(a).rstrip(".") + " will not happen.\n\n"})
+            return False
+        if said not in YES_WORDS | SKILL_YES:
+            return False
+        return skills.accept(a, emit)
     if said in NO_WORDS:
         fu.drop_request()
         emit({"t": "text", "v": "Dropped: " + _request_words(a).rstrip(".") + " will not happen.\n\n"})

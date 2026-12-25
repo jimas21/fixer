@@ -115,6 +115,11 @@ _, _, _, told = talk([[("web_search", {"query": "marathons zanzibar"})], "ok"], 
 check("private notes" not in told, "my own words may be searched")
 _, _, _, told = talk([[("change_code", {"path": "desktop/me.py", "replace": f"# {SECRET_WORDS} marathons"})], "ok"], memory=two)
 check("private notes" in told, "and none is written into its code")
+for act, key in (("note", "text"), ("job", "text")):         # 12-25: code work's notes and job are kept on the computer too
+    _, _, _, told = talk([[("my_code", {"action": act, key: f"{SECRET_WORDS} marathons"})], "ok"], memory=two)
+    check("private notes" in told, f"and none goes into its working {act}")
+_, _, _, told = talk([[("my_code", {"action": "list"})], "ok"], memory=two)
+check("private notes" not in told, "reading its code is not stopped by them")
 _, _, out, told = talk([[("remember", {"text": "Car is blue"}), ("remember", {"text": "Car is red", "replaces": 3})], "ok"], memory=two)
 check(len(out) == 1 and "only just saved" in told, "no double of a note corrected at once")
 _, _, out, _ = talk([[("remember", {"text": "Dog is Max", "replaces": "2"}), ("forget", {"numbers": ["1"]})], "ok"], memory=two)

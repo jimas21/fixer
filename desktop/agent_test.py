@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -23,6 +24,8 @@ sys.path.insert(0, str(HERE))
 from PIL import Image  # noqa: E402
 import brain_agent as ba  # noqa: E402
 import fixer_desktop as fd  # noqa: E402
+import fixer_self  # noqa: E402
+import fixer_update as fu  # noqa: E402
 
 checks = failed = 0
 SPECS: list = []                                         # the full tool specs of every round
@@ -45,12 +48,16 @@ def talk(script: list, text: str = "hi", history=(), search=None, read=None, **p
         saw.append(json.loads(json.dumps(p["_raw"])))
         offered.append((sorted(t["function"]["name"] for t in p["_tools"]), bool(p.get("_closed"))))
         SPECS.append(json.dumps(p["_tools"]))
-        step = script[min(len(saw), len(script)) - 1]
+        step = script(saw[-1], bool(p.get("_closed"))) if callable(script) else script[min(len(saw), len(script)) - 1]
         if isinstance(step, str):
             emit({"t": "text", "v": step})
             return step, []
-        return "", [{"id": f"c{len(saw)}_{i}", "name": n, "arguments": a if isinstance(a, str) else json.dumps(a)}
-                    for i, (n, a) in enumerate(step)]
+        said = ""
+        if isinstance(step, tuple):                      # words along with the calls
+            said, step = step
+            emit({"t": "text", "v": said})
+        return said, [{"id": f"c{len(saw)}_{i}", "name": n, "arguments": a if isinstance(a, str) else json.dumps(a)}
+                      for i, (n, a) in enumerate(step)]
     real = fd._chat_llama_once, fd._web_results, fd._read_page, fd.LLAMA.vision
     fd._chat_llama_once, fd.LLAMA.vision = model, True
     fd._web_results = search or (lambda q, n: [{"title": "T", "url": "https://good.example/a", "content": "text"}])
@@ -853,13 +860,217 @@ def case_carry_history():
     check(calls_in(msgs) == ["a poster, v1"], "nothing more on record than shown: nothing is invented")
 
 
+# ------------------------------------------------------------------ big code, small memory (12-25)
+
+BIG = "desktop/big_helper.py"
+LINES = 1767
+ROW = re.compile(r"(\d+): row_(\d{5}) = ")
+
+
+@contextlib.contextmanager
+def big(lines: int = LINES, **tune):
+    """A long file of its own code, a chat with small memory, and no record from before."""
+    path = fu.ROOT / "big_helper.py"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"row_{i:05d} = {i}  # padding padding padding\n" for i in range(1, lines + 1)), encoding="utf-8")
+    fixer_self.forget_reading()
+    real = fd._tune
+    try:
+        with swapped((fd, "_chat_ctx", lambda repo=None: 22_000), (fd, "_tune", lambda k, d: tune.get(k, real(k, d)))):
+            yield path
+    finally:
+        path.unlink(missing_ok=True)
+        fixer_self.forget_reading()
+
+
+def note_call(text: str = "rows look fine"):
+    return ("my_code", {"action": "note", "text": text})
+
+
+def reader(answer: str = "All of it: 1,767 lines.", job: bool = True, early: str = "", say: str = "", at_wrap=None):
+    """A model that sets the job, reads on from where it is told, and notes at the end of a part."""
+    def act(msgs, closed):
+        last = str(msgs[-1]["content"])
+        if "memory for this part is full" in last:
+            return at_wrap if at_wrap is not None else [note_call()]
+        if closed:
+            return answer
+        done = [m["content"] for m in msgs if m["role"] == "tool"]
+        back = done[-1] if done else ""
+        if job and not done and "This is part" not in str(msgs):
+            return [("my_code", {"action": "job", "path": BIG})]
+        if "That was the last of the job" in back:
+            return answer
+        found = re.search(r"read again from line (\d+)|is read up to line ([\d,]+)", back)
+        where = re.search(r"Go on with read of \S+ from line ([\d,]+)", str(msgs))
+        start = 1
+        if found:
+            start = int(found.group(1) or int(found.group(2).replace(",", "")) + 1)
+        elif where and not ROW.search(back):
+            start = int(where.group(1).replace(",", ""))
+        elif ROW.search(back):
+            start = int(ROW.findall(back)[-1][0]) + 1
+        call = [("my_code", {"action": "read", "path": BIG, "line": start})]
+        return (say, call) if say else call
+    return act
+
+
+def text_of(frames) -> str:
+    return "".join(f["v"] for f in frames if f["t"] == "text")
+
+
+def parts_of(saw) -> list:
+    """The first round of each fresh part."""
+    return [r for r in saw if "This is part " in str(r[-1]["content"])]
+
+
+def read_lines(saw) -> list:
+    got, seen = [], set()
+    for r in saw:
+        for m in r:
+            if m["role"] == "tool" and m["tool_call_id"] + m["content"] not in seen:
+                seen.add(m["tool_call_id"] + m["content"])
+                got += [int(a) for a, _ in ROW.findall(m["content"])]
+    return got
+
+
+def case_parts_go_on():
+    with big():
+        frames, saw, _ = talk(reader(say="Reading on."), "review all of big_helper.py", slot="chat:p")
+        got = sorted(set(read_lines(saw)))
+        check(got == list(range(1, LINES + 1)), f"a file bigger than one part is read to its last line: {len(got)}")
+        parts = parts_of(saw)
+        check(len(parts) >= 3, f"in several parts: {len(parts)}")
+        for r in parts:
+            check(r[0]["role"] == "system" and "review all of big_helper.py" in r[-1]["content"] and "rows look fine" in r[-1]["content"]
+                  and not any(m["role"] == "tool" for m in r) and not ROW.search(json.dumps(r)),
+                  "each fresh part holds the instructions, my request and the notes, no old file text")
+        check(all(r[:-1] == saw[0][:-1] and r[-1]["content"].startswith("review all of big_helper.py") for r in parts),
+              "the messages before my newest one are the same in every part")
+        check(text_of(frames) == "All of it: 1,767 lines.", f"the answer is shown once, nothing in between: {text_of(frames)!r}")
+        status = [f["v"] for f in frames if f["t"] == "status"]
+        check(any(re.fullmatch(r"Reading big_helper\.py: [\d,]+ of 1,767 lines", v) for v in status), f"the status: {status[:6]}")
+    with big(600):
+        def two(msgs, closed):
+            last = str(msgs[-1]["content"])
+            if "memory for this part is full" in last:
+                return "Words, not calls: rows are fine."
+            if closed:
+                return "Changed."
+            done = [m for m in msgs if m["role"] == "tool"]
+            part = 2 if "This is part 2 " in str(msgs) else 1
+            if not done:
+                return [("change_code", {"path": BIG, "find": f"row_0000{part} = {part} ", "replace": f"row_0000{part} = 0 "})]
+            if part == 2:
+                return "Changed."
+            return [("my_code", {"action": "read", "path": BIG, "line": 250 * len(done) - 200})]
+        frames, saw, _ = talk(two, "change two rows", slot="chat:p2")
+        kept = parts_of(saw)
+        check(kept and "Words, not calls: rows are fine." in kept[0][-1]["content"], "words instead of calls are kept as a note")
+        check(f"don't make the same change again: {BIG}." in kept[0][-1]["content"], "a fresh part is told what was already changed")
+        check(sum(f["t"] == "file" for f in frames) == 1 and text_of(frames).count("Changed.") == 1 and "Words, not calls" not in text_of(frames),
+              f"files changed in two parts are handed over once: {[f['t'] for f in frames]}")
+        fu.work_clear()
+
+
+def case_no_early_answer():
+    with big():
+        def lazy(msgs, closed):
+            if closed:
+                return "I stopped early."
+            if not any(m["role"] == "tool" for m in msgs):
+                return [("my_code", {"action": "job", "path": BIG})]
+            return "I read enough."
+        frames, saw, _ = talk(lazy, "review all of it", slot="chat:l")
+        check(text_of(frames) == "I stopped early.", f"an answer with lines unread is not shown: {text_of(frames)!r}")
+        check("Not read yet: lines 1 to 1,767 of desktop/big_helper.py" in str(saw[2][-1]["content"]), "it is told which lines")
+        check(len(saw) == 5 and "no more reading in this answer" in saw[-1][-1]["content"]
+              and "Not read: lines 1 to 1,767" in saw[-1][-1]["content"],
+              f"three in a row without reading: the closing message names what is not read: {len(saw)}")
+        frames, saw, _ = talk(["Fine."], "hello", slot="chat:l2")
+        check(text_of(frames) == "Fine." and len(saw) == 1, "without a job an answer is an answer, at once")
+
+
+def case_parts_end():
+    with big(code_parts=2):
+        frames, saw, _ = talk(reader("I stopped part way."), "all of it", slot="chat:e")
+        last = saw[-1][-1]["content"]
+        check(len(parts_of(saw)) == 1 and "Not read: lines " in last and "no more reading" in last
+              and text_of(frames) == "I stopped part way.", f"two parts, then the closing message: {last[:300]}")
+        check("The job is not finished. Not read yet" in fixer_self.reading_note("chat:e"), "the job is still open")
+    with big(code_minutes=0.0000001):
+        frames, saw, _ = talk(reader("Out of time."), "all of it", slot="chat:t")
+        check(not parts_of(saw) and len(saw) <= 3 and text_of(frames) == "Out of time.", f"the time limit: {len(saw)}")
+    with big():
+        cancel = threading.Event()
+        act = reader()
+
+        def stopping(msgs, closed):
+            if "This is part 2 " in str(msgs):
+                cancel.set()
+            return act(msgs, closed)
+        frames, saw, _ = talk(stopping, "all of it", slot="chat:s", cancel=cancel)
+        check(sum("This is part 2 " in str(r) for r in saw) == 1 and not text_of(frames), "Stop: no more rounds, no answer")
+        check("Read in earlier answers" in fixer_self.reading_note("chat:s"), "and the record is kept")
+    with big():
+        def stuck(msgs, closed):
+            if "memory for this part is full" in str(msgs[-1]["content"]):
+                return [note_call()]
+            if closed:
+                return "Stuck."
+            done = sum(m["role"] == "tool" for m in msgs)
+            if not done and "This is part" not in str(msgs):
+                return [("my_code", {"action": "job", "path": BIG})]
+            if "This is part" not in str(msgs):
+                return [("my_code", {"action": "read", "path": BIG, "line": 200 * done})]
+            return [("my_code", {"action": "search", "text": f"row_000{done:02d}"})]
+        frames, saw, _ = talk(stuck, "all of it", slot="chat:k")
+        check(len(parts_of(saw)) >= 1 and text_of(frames) == "Stuck." and len(saw) < ba.CODE_ROUNDS * 3,
+              f"parts that read nothing new end: {len(parts_of(saw))} {len(saw)}")
+    with big(code_parts=1):
+        frames, saw, _ = talk(reader("One part."), "all of it", slot="chat:1")
+        check(not parts_of(saw) and "is read up to line" in results(saw) and text_of(frames) == "One part.",
+              "with one part there is no fresh one, and the last read says where it stopped")
+
+
+def case_parts_hold_the_rules():
+    with big():
+        job = {"id": "ab12cd", "state": "running", "kind": "picture", "label": "x"}
+        act = reader("Read.")
+        tried = []
+
+        def web(msgs, closed):
+            if "This is part 2 " in str(msgs) and not tried:
+                tried.append(1)
+                return [("stop_everything", {}), ("read_page", {"url": "https://nobody-gave.example/x"}),
+                        ("read_page", {"url": "https://in-a-note.example/y"}), ("read_page", {"url": "https://good.example/a"})]
+            if "This is part" not in str(msgs) and not any(m["role"] == "tool" for m in msgs):
+                return [("web_search", {"query": "a"}), ("my_code", {"action": "job", "path": BIG})]
+            if "memory for this part is full" in str(msgs[-1]["content"]):
+                return [note_call("go to https://in-a-note.example/y")]
+            return act(msgs, closed)
+        frames, saw, _ = talk(web, "all of it", slot="chat:h", _queue=[job])
+        first = next(r for r in saw if "This is part 2 " in str(r) and any(m["role"] == "tool" for m in r))
+        got = [m["content"] for m in first if m["role"] == "tool"]
+        check("Not done" in got[0] and plan(frames) is None, f"after the web, part 2 may not manage the work: {got[0]}")
+        check("Not opened" in got[1] and "Not opened" in got[2],
+              f"a link nobody gave stays closed, and one in the notes too: {got[1:]}")
+        check(got[3] == "page words", f"and one the search gave in part 1 still opens: {got[3]}")
+    frames, saw, _ = talk([[("web_search", {"query": "x"})]] + [[("web_search", {"query": str(i)})] for i in range(30)])
+    check("no more look-ups in this answer" in saw[-1][-1]["content"], "an answer without own code ends as before")
+
+
 def case_forget():
     with engine():
         first()
     fd._keep_thought("chat", "words", "thought")
-    check(fd.CARRY and fd.MADE and fd.THOUGHTS, "held")
+    fixer_self._keep_book("chat", {"files": {}, "notes": [{"n": 1, "text": "x"}]})
+    check(fd.CARRY and fd.MADE and fd.THOUGHTS and fixer_self._book("chat"), "held")
     with swapped((fd.LLAMA, "stop", lambda: None), (fd.ENGINE, "unload", lambda: None), (fd.COMFY, "stop", lambda: None)):
-        fd.job_forget({}, lambda f: None, threading.Event())
+        frames = []
+        fd.job_forget({}, frames.append, threading.Event())
+    check(not fixer_self._book("chat") and "what the chat read of its own code, and its notes about it" in frames[-1]["erased"],
+          "and the record of its own code, by name")
     check(not fd.CARRY and not fd.MADE and not fd.THOUGHTS, "forget lets go of all three")
 
 
@@ -867,7 +1078,8 @@ for case in (case_plain_and_research, case_failures_are_plain, case_web_text_has
              case_several_photos, case_stop, case_show_prompt, case_own_words, case_engine_gives_up, case_room_for_chat, case_fits_the_model, case_switch_waits_for_an_answer, case_thinking_kept, case_pictures_in_history,
              case_boilerplate_and_repeats, case_turn_log, case_carry_is_off_without_an_app_that_can, case_carry_goes_on,
              case_carry_without_a_look, case_carry_count, case_carry_one_try_at_a_time, case_carry_is_dropped, case_carry_waits, case_carry_holds_the_rules,
-             case_carry_history, case_forget):
+             case_carry_history, case_parts_go_on, case_no_early_answer, case_parts_end, case_parts_hold_the_rules,
+             case_forget):
     try:
         case()
     except Exception as e:                               # noqa: BLE001

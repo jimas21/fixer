@@ -31,6 +31,8 @@ DESK_ROUNDS = 20              # the same once it looks for pictures or files: se
 CODE_ROUNDS = 40              # the same once it works on its own code: reading and changing takes many small steps
 PAGE_CHARS = 7000             # of one page
 RESULT_CHARS = 16000          # of one tool result
+PART_CHARS = 100_000          # of tool results in one part of work on its own code: leaves room for a long answer
+PART_END = 9000               # what is left of it when the part is wrapped up
 
 
 def _fn(name: str, description: str, props: dict | None = None, required: list[str] | None = None) -> dict:
@@ -90,14 +92,25 @@ RESEARCH = [
 ]
 RESEARCH.append(_fn(
     "my_code", "Your own source code, read-only: how you, Fixer, really work. Use it when I ask how you do something, why "
-    "something happened, what you can do, or what you're made of; read before you explain, and never guess. Start with "
-    "search or list, then read the part you need.", {
-        "action": {"type": "string", "enum": ["list", "search", "read"]},
-        "text": _s("search: the words to find"), "path": _s("read: the file; list or search: only paths containing this"),
-        "line": {"type": "integer", "description": "read: the line to start at"}}, ["action"]))
+    "something happened, what you can do, or what you're made of; read before you explain, and never guess. Your files are "
+    "bigger than your memory, so find first and read second: search for words, or outline a file to see its functions with "
+    "their lines, then read only the function or the lines you need. When I ask for all of something (a whole file, every "
+    "place that calls X), set it with job first: the computer counts what is read, and the work goes on by itself in fresh "
+    "parts until all of it is. Then \"I read enough\" is not yours to decide. While you work, keep what you find with note: "
+    "file, line, what you saw, what is left to do. The code is gone from your memory by my next message; your notes come "
+    "back. When you report on code, name the files and lines you read in this answer, and say what you did not read. Never "
+    "say you read something because an earlier answer did: read it again, or say it is from your notes.", {
+        "action": {"type": "string", "enum": ["list", "search", "outline", "read", "job", "note", "drop"]},
+        "path": _s("read, outline: the file; job: the file to read whole; list, search: only paths containing this"),
+        "text": _s("search: the words to find; outline: only entries with this; job: the text whose every place must be read; "
+                   "note: what to keep"),
+        "name": _s("read, outline: one function or class, for example check or Turn.read"),
+        "line": {"type": "integer", "description": "read, outline: the line to start at"},
+        "to": {"type": "integer", "description": "read: the last line you want"},
+        "number": {"type": "integer", "description": "drop: the note's number"}}, ["action"]))
 RESEARCH.append(_fn(
     "change_code", "Change your own code when I ask for a change to how you work. It edits a working copy that is kept, "
-    "never the running code; update_myself installs it. Read the code first, make the smallest change that does the job, "
+    "never the running code; update_myself installs it. Read the code first, in this answer, make the smallest change that does the job, "
     "check every place it touches, and read your result again. Then tell me in plain words what you changed, what to "
     "try, and what you're unsure of. Without update_myself nothing is installed: say so.", {
         "path": _s("the file, as my_code names it; a new name makes a new file"),
@@ -387,13 +400,14 @@ def _blocked(name: str, args: dict, read_web: bool, known: str, web_readers: fro
 def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emit, cancel, room: int = 24000,
         photo: dict | None = None, own=None, several: int = 0, desk=None,
         caps=None, cap_names: frozenset = frozenset(), cap_web: frozenset = frozenset(), used=None, notes=None,
-        skills=None, keep=None, resume: dict | None = None) -> None:
+        skills=None, keep=None, resume: dict | None = None, job=None) -> dict | None:
     """One answer. `turn(messages, tools, closed)` streams the model's words to the phone itself and returns (text, tool calls),
     each call {"id", "name", "arguments"}, and after those, if it has it, the thinking behind them. The rest are the helpers behind the research tools (text in, text out).
     `photo`: the open picture as a message part, shown only when the model asks to look. `room`: characters all tool results together may take in the model's memory.
     `several`: how many photos came with this message, when more than one. `desk`: the tools that find and hand over real
     pictures, frames and files (brain_files.py). `keep(state)`: parks the turn when a making call wants to come back, and
-    returns its id. `resume`: the state of a parked turn that now goes on."""
+    returns its id. `resume`: the state of a parked turn that now goes on. `job`: the answer's fixer_self.Turn; when its
+    memory for reading its own code is full and there is work left, the state for a fresh part is returned (else None)."""
     msgs = list(messages)
     names = {t["function"]["name"] for t in tools}
     needed = {t["function"]["name"]: t["function"]["parameters"]["required"] for t in tools}
@@ -404,25 +418,77 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     read_web, spent, rounds = False, 0, ROUNDS
     asked_which = False
     seen_outside = False                                 # it has read a file or looked at a picture: not my words
+    # Links that may be opened after the web has been read in this answer: any that stand word for word in the
+    # conversation so far, in a search result, or in a page already read (added below as results come in). So research
+    # can follow links from page to page. What is refused is a link the model put together itself in this answer,
+    # which is how something could be carried out inside a link. (Earlier answers still count, so "open the fourth one
+    # too" works; once the thread memory keeps where each link came from, only links that came from outside should.)
     known = json.dumps([m["content"] for m in msgs if m["role"] != "system"], ensure_ascii=False) if msgs else ""
     closed_making = False                                # the last look: judged in words, nothing more is made
+    part = bool(resume and resume.get("part"))           # a fresh part of the same answer (nothing came back from outside)
+    carried = bool(resume) and (not part or bool(resume.get("carried")))     # the phone brought a picture back
+    coding, stuck, pushes, low = False, False, 0, None   # work on its own code: in the last round; no headway; pushes
     if resume:                                           # the same answer going on: what it had read and spent still counts
         spent, read_web, seen_outside, known, asked_which = (resume[k] for k in (
             "spent", "read_web", "seen_outside", "known", "asked_which"))
         closed_making = bool(resume.get("closed"))
     made: list[str] = []                                 # the making calls that started, and whether one wants to come back
     wanted, parked = False, ""
+
+    def wrap_up() -> dict | None:
+        """The part's memory is full: what was found is noted, then the work goes on with a fresh one."""
+        emit({"t": "status", "v": job.progress({})})
+        msgs.append({"role": "user", "content": job.wrap()})
+        text, calls, *_ = turn(msgs, tools, False, True)
+        if cancel.is_set():
+            return None
+        noted = False
+        for c in calls:
+            try:
+                args = json.loads(c["arguments"] or "{}")
+            except ValueError:
+                continue
+            if c["name"] == "my_code" and isinstance(args, dict) and args.get("action") in ("note", "drop"):
+                own(args)
+                noted = noted or args["action"] == "note"
+        if not noted and text.strip():                   # words instead of calls are kept as a note
+            own({"action": "note", "text": text})
+        return {"part": True, "carried": carried, "closed": closed_making, "tools": tools, "photo": photo, "spent": 0,
+                "read_web": read_web, "seen_outside": seen_outside, "known": known, "asked_which": asked_which}
+
     for rnd in range(CODE_ROUNDS):
-        last = rnd >= rounds - 1 or room - spent < 1500
+        left = job.left() if job else 0                  # lines of a job not read yet
+        on_code = bool(job) and (left > 0 or coding)
+        end = min(room, PART_CHARS) - min(PART_END, room // 4) if on_code else room - 1500
+        full = spent > end
+        if job and ((left and (full or stuck or rnd >= rounds - 1 or not job.in_time())) or (full and coding)):
+            if not stuck and job.go_on():
+                return wrap_up()
+            last = True
+        else:
+            last = full or rnd >= rounds - 1
         if last:                                         # still offered but closed: with the list gone it wrote calls as text
-            msgs.append({"role": "user", "content": "(Added automatically: no more look-ups in this answer. Answer me now "
+            msgs.append({"role": "user", "content": job.closing() if job and (job.now or job.job_on) else
+                         "(Added automatically: no more look-ups in this answer. Answer me now "
                          "in words from what you have, and say plainly what you couldn't confirm.)"})
-        text, calls, *more = turn(msgs, tools, last)
+        quiet = left > 0 and not last                    # the job isn't done: what it says now is not the answer
+        text, calls, *more = turn(msgs, tools, last, True) if quiet else turn(msgs, tools, last)
         thought = more[0] if more else ""
         if cancel.is_set():
             return
-        if text.strip():
+        if text.strip() and not quiet:
             said.append(text.strip())
+        if quiet and not calls:
+            pushes = 1 if low is None or left < low else pushes + 1
+            low = left
+            msgs.append({"role": "assistant", "content": text})
+            spent += len(text)
+            if pushes >= 3:                              # three answers and not a line more read: close, saying what's left
+                stuck = True
+            else:
+                msgs.append({"role": "user", "content": job.push()})
+                spent += len(msgs[-1]["content"])
+            continue
         if not calls or last:
             break
         results: dict[str, str] = {}
@@ -500,7 +566,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 results[c["id"]] = "Shown."
             elif name in MAKING and closed_making:
                 results[c["id"]] = NO_MORE
-            elif name in MAKING and resume and made:     # going on, it gets one try each time, however many it asks for
+            elif name in MAKING and carried and made:    # going on, it gets one try each time, however many it asks for
                 results[c["id"]] = NOT_RUN
             elif name in PLAN:
                 back = args.pop("come_back", None) is True   # never part of the phone's action
@@ -508,7 +574,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                     made.append(c["id"])
                     wanted = wanted or back
                 new = actions_for(name, args)
-                if resume:                               # its own follow-up never replaces work that is under way
+                if carried:                              # its own follow-up never replaces work that is under way
                     new = [{**a, "line_up": True} if "line_up" in a else a for a in new]
                 if name == "edit_photo" and several > 1 and not new[0].get("photos"):
                     new[0]["photos"] = [1]               # only photo 1: the phone must not add others by itself
@@ -523,6 +589,10 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 emit({"t": "status", "v": "Changing a copy of my code"})
                 results[c["id"]] = own({**args, "action": "change"})
                 seen = {k: v for k, v in seen.items() if not k.startswith("my_code")}      # what it read may differ now
+            elif name == "my_code" and args.get("action") in ("job", "note", "drop"):   # one after another, always run
+                rounds = CODE_ROUNDS if args["action"] == "job" else max(rounds, 20)
+                results[c["id"]] = own(args)
+                spent += len(c["arguments"] or "")
             else:
                 if name == "my_code":
                     rounds = max(rounds, 20)
@@ -557,7 +627,9 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         if drafts:
             break                                        # shown: it is my turn to answer
         if work:
-            emit({"t": "status", "v": _status(work)})
+            emit({"t": "status", "v": _status(work, job)})
+            # worked out before they run, so my_code records only what really reaches the model
+            share = max(1500, min(RESULT_CHARS, (room - spent - sum(map(len, results.values()))) // len(work)))
 
             def one(w):
                 _, name, args = w
@@ -565,7 +637,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                     if name == "web_search":
                         return search(str(args.get("query") or "").strip())
                     if name == "my_code":
-                        return own(args)
+                        return own({**args, "_room": share})
                     if desk and name in brain_files.NAMES:
                         return desk.call(name, args)
                     if name == "read_page":
@@ -584,7 +656,6 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             ex.shutdown(wait=False, cancel_futures=True)  # Stop never waits for a slow page
             if cancel.is_set():
                 return
-            share = max(1500, min(RESULT_CHARS, (room - spent - sum(map(len, results.values()))) // len(work)))
             for w, f in zip(work, futures):
                 got = f.result() or "Nothing found."
                 if isinstance(got, tuple):
@@ -597,6 +668,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 tools = with_photo(tools)
                 names |= {t["function"]["name"] for t in PHOTO}
                 needed |= {t["function"]["name"]: t["function"]["parameters"]["required"] for t in PHOTO}
+        coding = any(c["name"] in ("my_code", "change_code") for c in calls)
         for c in calls:
             msgs.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": results[c["id"]]})
             spent += len(results[c["id"]])
@@ -610,15 +682,15 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             msgs.append({"role": "user", "content": [shown, {"type": "text", "text": "(Added automatically: the picture.)"}]})
         if cancel.is_set():
             return
-        if text.strip():
+        if text.strip() and not quiet:
             emit({"t": "text", "v": "\n\n"})              # what comes next is a new paragraph
     if actions:
         emit({"t": "plan", "v": {"say": "\n\n".join(said), "actions": actions, **({"back": parked} if parked else {})}})
-    elif not said and not resume:                        # going on after a result, having nothing to add is fine
+    elif not said and not carried:                       # going on after a result, having nothing to add is fine
         emit({"t": "text", "v": "I went round in circles on that one. Ask me again, maybe a bit differently?"})
 
 
-def _status(work: list) -> str:
+def _status(work: list, job=None) -> str:
     _, name, args = work[0]
     if name in brain_files.NAMES:
         return {"find_pictures": "Looking for pictures…", "hunt_pictures": "Hunting for pictures…", "get_from_video": "Opening the video…",
@@ -626,7 +698,7 @@ def _status(work: list) -> str:
     if name == "web_search":
         return f"Searching: {str(args.get('query') or '')[:60]}"
     if name == "my_code":
-        return "Looking at my own code"
+        return job.progress(args) if job else "Looking at my own code"
     if name == "read_page":
         host = re.sub(r"^https?://(www\.)?", "", str(args.get("url") or "")).split("/")[0]
         return f"Reading {host[:40]}"

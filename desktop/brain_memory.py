@@ -142,9 +142,12 @@ class Notes:
         return False
 
     def stops(self, name: str, args: dict, seen_outside: bool, web: frozenset = frozenset()) -> bool:
-        if not self.notes or not (name == "change_code" or name in OUTWARD or name in web):
+        # 12-25: the working notes and the job of code work (my_code note / job) are kept on the computer's disk, as a
+        # changed file is: none of them may ever hold one of my private notes, which live on the phone alone.
+        kept = name == "change_code" or (name == "my_code" and str(args.get("action")) in ("note", "job"))
+        if not self.notes or not (kept or name in OUTWARD or name in web):
             return False
-        return (name == "change_code" or self.outside or seen_outside) and self.leaks(args)
+        return (kept or self.outside or seen_outside) and self.leaks(args)
 
     # ---- changing them
     def _my_words(self, text: str) -> bool:

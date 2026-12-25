@@ -17,12 +17,19 @@ by this file before any model runs, so a page can ask for an install but never g
 outside text is run or installed before it. Packages and services always wait for his yes. A question in between does
 not cancel a request; his "no" does, and so does half an hour.
 
+BIG CODE, SMALL MEMORY (12-25). my_code outlines a file and reads one function by name. For each chat the computer
+keeps what was read (never the text) and the model's working notes, sealed in self/reading.json, and tells it each
+answer. A "job" names what must be read in full: the computer counts the lines, and while some are unread the answer
+goes on in fresh parts (brain_agent.run, fixer_desktop._agent_run), each starting from that record and the notes.
+
 This file is one of the few a self-update cannot change (fixer_update.PROTECTED).
 """
 from __future__ import annotations
 
+import ast
 import base64
 import datetime
+import hashlib
 import os
 import socket
 import threading
@@ -32,6 +39,7 @@ import json
 import re
 import subprocess
 import sys
+import textwrap
 import time
 import zipfile
 
@@ -49,6 +57,276 @@ YES_WORDS = {"approve", "approved", "i approve", "yes", "yes approve", "yep", "o
 SKILL_YES = {"get it", "yes get it", "add it", "yes add it"}
 NO_WORDS = {"no", "nope", "cancel", "cancel it", "don't", "dont", "drop it", "leave it", "no thanks", "stop"}
 NO_WINDOW = 0x08000000
+
+# ---- reading its own code with a small memory (12-25)
+READ_CHARS = 14000            # of one my_code result
+NOTE_CHARS = 1200             # of one note
+NOTES_CHARS = 16000           # of one chat's notes together; the oldest go first
+NOTES_MOST = 60
+BOOK_CHATS, BOOK_FILES, BOOK_RANGES, BOOK_DAYS = 20, 40, 60, 14     # the record: chats, files a chat, pieces a file, days
+JOB_ITEMS, JOB_PLACES = 20, 400
+READING = "(Added automatically: your work on your own code in this chat."     # heads the note; _with_reading finds it by this
+LOST = (" None of the code you read is in front of you now, only your earlier answers. Read again what you need before "
+        "you say anything about it, and don't call code read that you haven't read in this answer.")
+NEXT_PART = (" This is part {part} of the same answer: your memory was full, so the code you read is no longer in front of "
+             "you. The list below and your notes are. Go on with what I asked from where you stopped. Don't start over.")
+UNFINISHED = ("The job is not finished. Not read yet: {left}. The job was: {job}. If I want it finished, call my_code with job "
+              "and that same path or text, and it goes on from there.")
+CHANGED = "Already changed in this answer, so don't make the same change again: {files}."
+INSTALL_SET = "The install is already set for when this answer ends."
+COVERED = ("If what I asked for is covered, answer me now: once, from your notes, naming the files and lines you covered and "
+           "what you did not read.")
+YOUR_NOTES = "Your notes (drop one when it is done or wrong):"
+WRAP = ("(Added automatically: your memory for this part is full. Keep now, with note, everything you found that is not in "
+        "your notes yet: file, line, what you saw, and what is left to do. Several notes in one go. Only note and drop work "
+        "now. The work goes on in a fresh part right after.)")
+PUSH = ("(Added automatically: the job is not done, so that was not shown to me. Not read yet: {left}. Go on reading, and "
+        "keep what you find with note.)")
+CLOSING = "(Added automatically: no more reading in this answer. Read in this answer: {read}."
+CLOSING_END = (" Answer me now, once, from your notes and what is in front of you. Name the files and lines you covered")
+GOES_ON = " The work goes on by itself in fresh parts until every line is read, so don't answer before that."
+
+
+def _rows(text: str) -> list[str]:
+    """The lines, counted one way everywhere (splitlines() also splits at form feeds, and then numbers differ)."""
+    out = text.replace("\r\n", "\n").split("\n")
+    if out and out[-1] == "":
+        out.pop()
+    return out
+
+
+def _print(text: str) -> str:
+    return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _add(ranges: list, a: int, b: int) -> list:
+    """[[first, last], ...] with a..b added, merged. Too many pieces: the shortest go (it may say less was read, never more)."""
+    out: list = []
+    for x, y in sorted([*(list(r) for r in ranges), [a, b]]):
+        if x > y:
+            continue
+        if out and x <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], y)
+        else:
+            out.append([x, y])
+    while len(out) > BOOK_RANGES:
+        out.remove(min(out, key=lambda r: r[1] - r[0]))
+    return out
+
+
+def _gaps(ranges: list, n: int) -> list:
+    out, at = [], 1
+    for x, y in ranges:
+        if x > at:
+            out.append([at, min(x - 1, n)])
+        at = max(at, y + 1)
+    if at <= n:
+        out.append([at, n])
+    return [g for g in out if g[0] <= g[1]]
+
+
+def _count(ranges: list) -> int:
+    return sum(y - x + 1 for x, y in ranges)
+
+
+def _said(ranges: list, most: int = 6) -> str:
+    got = [f"{x:,}" if x == y else f"{x:,} to {y:,}" for x, y in ranges[:most]]
+    return ", ".join(got) + (f" and {len(ranges) - most} more pieces" if len(ranges) > most else "")
+
+
+def _lines_said(ranges: list, n: int) -> str:
+    if ranges == [[1, n]]:
+        return f"all {n:,} lines"
+    if not ranges:
+        return f"no lines of {n:,}"
+    return f"lines {_said(ranges)} of {n:,}"
+
+
+_PY = re.compile(r"^(\s*)(?:async\s+)?(def|class)\s+(\w+)")
+_SWIFT = re.compile(r"^(\s*)(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|private|fileprivate|internal|open|static|final|override|"
+                    r"mutating|nonisolated|convenience|required|indirect|class)(?:\(\w+\))?\s+)*"
+                    r"(func|class|struct|enum|actor|extension|protocol|init|deinit|subscript)\b ?([\w.]*)")
+_MD = re.compile(r"^(#{1,4}) (.+)")
+_SCRIPT = re.compile(r"^(\s*)(?:async\s+)?function\s+([\w-]+)")
+
+
+def _outline(path: str, text: str) -> list[tuple[int, int, int, str, str, str]]:
+    """(first line, last line, depth, dotted name, head line, first docstring line) of every function, class or heading."""
+    rows = _rows(text)
+    kind = "." + path.rsplit(".", 1)[-1].lower()
+
+    def head(i: int) -> str:
+        return rows[i - 1].strip()[:100]
+
+    if kind == ".py":
+        try:
+            tree = ast.parse("\n".join(rows))
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            tree = None
+        if tree is not None:
+            out: list = []
+            todo = [(tree, 0, "")]
+            while todo:
+                node, depth, around = todo.pop()
+                for kid in ast.iter_child_nodes(node):
+                    if isinstance(kid, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        first = min([kid.lineno, *(d.lineno for d in kid.decorator_list)])
+                        doc = (ast.get_docstring(kid) or "").strip().split("\n")[0][:90]
+                        name = around + kid.name
+                        out.append((first, kid.end_lineno or kid.lineno, depth, name, head(kid.lineno), doc))
+                        todo.append((kid, depth + 1, name + "."))
+                    elif isinstance(kid, (ast.stmt, ast.excepthandler)) or type(kid).__name__ == "match_case":
+                        todo.append((kid, depth, around))    # a def under "if" or "try" is still found
+            return sorted(out)
+    found: list = []                                         # (first, last, name, level, doc)
+    for i, line in enumerate(rows, 1):
+        if kind == ".py" and (m := _PY.match(line)):
+            indent, end = len(m.group(1)), i
+            for j in range(i + 1, len(rows) + 1):
+                row = rows[j - 1]
+                if row.strip():
+                    if len(row) - len(row.lstrip()) <= indent:
+                        break
+                    end = j
+            found.append((i, end, m.group(3), 0, ""))
+        elif kind == ".md" and (m := _MD.match(line)):
+            level = len(m.group(1))
+            end = next((j - 1 for j in range(i + 1, len(rows) + 1)
+                        if (n := _MD.match(rows[j - 1])) and len(n.group(1)) <= level), len(rows))
+            found.append((i, end, m.group(2).strip()[:60], level, ""))
+        elif (kind == ".swift" and (m := _SWIFT.match(line))) or (kind in (".sh", ".ps1", ".html") and (m := _SCRIPT.match(line))):
+            indent = m.group(1)
+            name = (m.group(3) or m.group(2)) if kind == ".swift" else m.group(2)
+            end = i
+            if not (line.count("{") > 0 and line.count("{") == line.count("}")):
+                end = next((j for j in range(i + 1, len(rows) + 1) if rows[j - 1].startswith(indent + "}")), i)
+            doc, j = "", i - 1
+            while kind == ".swift" and j > 0 and rows[j - 1].strip().startswith("///"):
+                doc, j = rows[j - 1].strip().lstrip("/").strip()[:90], j - 1
+            found.append((i, end, name, 0, doc))
+    out, around_ = [], []                                    # depth and dotted names from what sits inside what
+    for first, last, name, level, doc in found:
+        while around_ and around_[-1][0] < first:
+            around_.pop()
+        dotted = ".".join([*(n for _, n in around_), name]) if kind != ".md" else name
+        out.append((first, last, level - 1 if kind == ".md" else len(around_), dotted, head(first), doc))
+        around_.append((last, name))
+    return out
+
+
+# ---- the record, the notes and the job, one sealed file
+
+def _book_file():
+    return fu.SELF / "reading.json"
+
+
+def _book(slot) -> dict:
+    try:
+        got = sec.load_json_object(_book_file()).get(str(slot or "chat"))
+        return got if isinstance(got, dict) else {}
+    except Exception:                                        # noqa: BLE001  (a damaged record costs the record, no more)
+        return {}
+
+
+def _keep_book(slot, book: dict) -> None:
+    def put(data):
+        now = time.time()
+        book["at"] = now
+        data[str(slot or "chat")] = book
+        old = [k for k, v in data.items() if not isinstance(v, dict) or now - float(v.get("at") or 0) > BOOK_DAYS * 86400]
+        for k in old:
+            del data[k]
+        for k in sorted(data, key=lambda k: data[k]["at"])[:-BOOK_CHATS]:
+            del data[k]
+    try:
+        try:
+            sec.update_json(_book_file(), put, indent=None)
+        except sec.ConfigUnreadable:                         # nothing in it that can't be read again
+            _book_file().unlink(missing_ok=True)
+            sec.update_json(_book_file(), put, indent=None)
+    except Exception as e:                                   # noqa: BLE001
+        fu._log("the reading record was not saved: " + type(e).__name__)
+
+
+def forget_reading() -> bool:
+    """Clear everything: the record and notes of every chat. True when they are gone."""
+    p = _book_file()
+    try:
+        p.unlink(missing_ok=True)
+        for tmp in p.parent.glob(p.name + "*.seal.tmp"):
+            tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return not p.exists()
+
+
+def _file_lines(seen: Turn, files: dict, most: int = 12) -> list[str]:
+    """"- path: lines ... of n, changed since", newest first, from a record {path: {h, n, r, at}}."""
+    out = []
+    newest = sorted(files.items(), key=lambda kv: -float(kv[1].get("at") or 0))
+    for path, e in newest[:most]:
+        try:
+            changed = _print(seen._peek(path)) != e.get("h")
+        except (OSError, KeyError):
+            changed = True
+        out.append(f"- {path}: {_lines_said(e['r'], e['n'])}" + (", changed since" if changed else ""))
+    if len(newest) > most:
+        out.append(f"- and {len(newest) - most} more files")
+    return out
+
+
+def _note_lines(book: dict) -> list[str]:
+    notes = book.get("notes") or []
+    if not notes:
+        return []
+    gone = int(book.get("dropped") or 0)
+    return [YOUR_NOTES, *(f"{x['n']}. {x['text']}" for x in notes),
+            *([f"{gone} older notes were dropped to make room."] if gone else [])]
+
+
+def _carried(text: str) -> str:
+    """The model's words that come back in later answers: never an address a page gave, never the computer's own words."""
+    text = re.sub(r"(https?://|www\.)\S+", "(link left out)", text, flags=re.I)
+    return re.sub(r"\(Added automatically", "(", text, flags=re.I)
+
+
+def _job_words(job: dict) -> str:
+    """The job as it was set, so a later answer can name it again."""
+    out = []
+    for i in job.get("items") or []:
+        if not i["text"]:
+            out.append(f"all of {i['path']}")
+        else:
+            out.append(f'every place that says "{_carried(i["text"])}"' + (f" in {i['path']}" if i["path"] else ""))
+    return "; ".join(out)
+
+
+def reading_note(slot) -> str:
+    """What the model is told at the start of an answer in a chat where it has read its own code ("" = nothing)."""
+    slot = str(slot or "chat")
+    try:
+        book = _book(slot)
+        files, job = book.get("files") or {}, book.get("job")
+        unfinished = bool(job) and not job.get("done")
+        if slot == "fixer_probe" or not (files or book.get("notes") or unfinished):
+            return ""
+        if any(x.get("outside") for x in [*(book.get("notes") or []), *((job or {}).get("items") or [])]):
+            mark_outside(slot)                               # its own words about outside text are outside text
+        seen = Turn(slot, "", lambda f: None)
+        out = [READING + LOST]
+        if files:
+            out += ["Read in earlier answers:", *_file_lines(seen, files)]
+        if unfinished:
+            seen._book, seen.job_on = book, True
+            if seen._left():
+                out.append(UNFINISHED.format(left=seen._left_words(), job=_job_words(job)))
+        out += _note_lines(book)
+        return "\n".join(out) + ")"
+    except Exception as e:                                   # noqa: BLE001  (never costs the answer)
+        fu._log("the reading record could not be told: " + type(e).__name__)
+        return ""
+
+
 # ------------------------------------------------------------------ the owner's switch, and which chats are clean
 
 def may_install() -> bool:
@@ -92,6 +370,13 @@ class Turn:
         self.install: str | None = None                  # a checked candidate to install when the answer ends
         self.undo = False
         self._seen = None
+        self._lock = threading.RLock()                   # up to four reads run at once
+        self._book = None                                # this chat's record, notes and job, read when first needed
+        self.now: dict[str, dict] = {}                   # read in this answer: path -> {"h", "n", "r"}
+        self.job_on = False                              # a job was set or taken up in this answer
+        self.part, self.parts_most, self.until = 1, 1, 0.0      # fresh parts of this answer (_agent_run sets the limits)
+        self.moved = False                               # this part read a line new to this answer, or changed something
+        self._hinted: set[str] = set()                   # files whose "set a job" reminder was given
         if outside:
             mark_outside(self.slot)
 
@@ -127,13 +412,20 @@ class Turn:
         return self._seen
 
     def text(self, path: str) -> str:
+        """A file whose words are put in front of the model."""
+        if path not in self.draft:
+            kind, ref = self.view()[path]
+            if kind == "mine" and fu.work_read(ref) is not None and fu.work_meta().get("outside"):
+                mark_outside(self.slot)                  # a copy written after outside text is itself outside text
+        return self._peek(path)
+
+    def _peek(self, path: str) -> str:
+        """The same words, only to count or compare them: nothing is shown, so the chat is not marked."""
         if path in self.draft:
             return self.draft[path]
         kind, ref = self.view()[path]
         if kind == "mine":
             got = fu.work_read(ref)
-            if got is not None and fu.work_meta().get("outside"):
-                mark_outside(self.slot)                  # a copy written after outside text is itself outside text
             return got if got is not None else (fu.ROOT / ref).read_text(encoding="utf-8", errors="replace")
         return ref.read_text(encoding="utf-8", errors="replace")
 
@@ -142,43 +434,516 @@ class Turn:
     def tool(self, args: dict) -> str:
         if args.get("tool") == "update_myself":
             return self.update(args)
-        if args.get("action") == "change":
+        act = args.get("action")
+        if act == "change":
             return self.change(args)
+        if act in ("job", "note", "drop", "outline"):
+            return getattr(self, act)(args)
         return self.read(args)
 
+    # ---- finding and reading
+
+    def _files(self) -> list[str]:
+        return sorted({*self.view(), *self.draft})
+
+    @staticmethod
+    def _limit(args: dict) -> int:
+        """Characters the body of one result may take. "_room" is set by brain_agent.run, never by the model."""
+        room = args.get("_room")
+        return max(300, min(READ_CHARS, int(room) - 450)) if isinstance(room, int) else READ_CHARS
+
+    def _one(self, files: list, want: str) -> tuple[str | None, str]:
+        hits = [f for f in files if f == want] or [f for f in files if want and f.lower().endswith(want.lower())]
+        if len(hits) == 1:
+            return hits[0], ""
+        return None, f"No single file matches {want!r}. " + ("Candidates: " + ", ".join(hits[:10]) if hits else "Use list or search.")
+
+    def _named(self, files: list, want: str, name: str) -> tuple[str | None, str]:
+        """The file meant by path, or, without one, the one file that has a function or class of this name."""
+        if want or not name:
+            return self._one(files, want)
+        pat = re.compile(r"\b(def|class|func|struct|enum|actor|extension|protocol|function)\s+"
+                         + re.escape(name.rsplit(".", 1)[-1]) + r"\b")
+        hits = [f for f in files if pat.search(self._peek(f))]
+        if len(hits) == 1:
+            return hits[0], ""
+        if hits:
+            return None, f"{name} is in: {', '.join(hits[:10])}. Say which file."
+        return None, f"There is no {name} in my code. Use search to find it."
+
     def read(self, args: dict) -> str:
-        files = sorted({*self.view(), *self.draft})
+        files = self._files()
         if not files:
             return "My source code isn't on this computer."
         act, want = str(args.get("action") or "list"), str(args.get("path") or "").strip().lstrip("/")
+        limit = self._limit(args)
         if act == "read":
-            hits = [f for f in files if f == want] or [f for f in files if want and f.lower().endswith(want.lower())]
-            if len(hits) != 1:
-                return f"No single file matches {want!r}. " + ("Candidates: " + ", ".join(hits[:10]) if hits else "Use list or search.")
-            lines = self.text(hits[0]).splitlines()
-            start = max(1, int(args.get("line") or 1))
-            out, size = [f"{hits[0]} ({len(lines)} lines)"], 0
-            for i, line in enumerate(lines[start - 1:], start):
-                size += len(line) + 7
-                if size > 14000:
-                    out.append(f"(more: read again from line {i})")
-                    break
-                out.append(f"{i}: {line}")
-            return "\n".join(out)
+            return self._read(files, want, args, limit)
         files = [f for f in files if want.lower() in f.lower()]
         if act == "search":
-            words = str(args.get("text") or "").strip().lower()
-            if len(words) < 2:
-                return "Say what to search for in text."
-            out = []
-            for f in files:
-                for i, line in enumerate(self.text(f).splitlines(), 1):
-                    if words in line.lower():
-                        out.append(f"{f}:{i}: {line.strip()[:200]}")
-            if not out:
-                return "No matches. Try one word, or another word for it."
-            return "\n".join(out[:60] + ([f"({len(out)} matches; the first 60 are shown)"] if len(out) > 60 else []))
-        return "\n".join(f"{f} ({len(self.text(f)) // 1024 + 1} KB)" for f in files[:250])
+            return self._search(files, str(args.get("text") or "").strip().lower(), limit)
+        out, size = [], 0
+        for f in files[:250]:
+            line = f"{f} ({len(_rows(self.text(f))):,} lines)"
+            size += len(line) + 1
+            if size > limit:
+                out.append("(more files: give part of a path)")
+                break
+            out.append(line)
+        return "\n".join(out)
+
+    def _read(self, files: list, want: str, args: dict, limit: int) -> str:
+        name = str(args.get("name") or "").strip()
+        path, why = self._named(files, want, name)
+        if not path:
+            return why
+        text = self.text(path)
+        rows = _rows(text)
+        n = len(rows)
+        start, to, head = 1, n, f"{path} ({n:,} lines)"
+        if name:
+            entries = _outline(path, text)
+            hits = [e for e in entries if e[3] == name] or [e for e in entries if e[3].rsplit(".", 1)[-1] == name]
+            if not hits:
+                return f"There is no {name} in {path}. Use outline to see what is there."
+            if len(hits) > 1:
+                return (f"There are {len(hits)} called {name} in {path}: "
+                        + ", ".join(f"{e[3]} ({e[0]}-{e[1]})" for e in hits[:12]) + ". Give the full name, or a line.")
+            start, to = hits[0][0], min(hits[0][1], n)
+            head += f": {hits[0][3]}, lines {start} to {to}"
+        try:
+            if args.get("line"):
+                start = max(1, int(args["line"]))
+            if args.get("to"):
+                to = min(n, int(args["to"]))
+        except (TypeError, ValueError):
+            return "line and to are line numbers."
+        out, size, last = [head], 0, start - 1
+        for i in range(start, to + 1):
+            line = rows[i - 1]
+            size += len(line) + 7
+            if size > limit:
+                if i == start:                           # longer than a whole result by itself: cut, and move on
+                    out += [f"{i}: {line[:max(100, limit - 100)]}", "(the rest of this long line is left out)"]
+                    last = i
+                break
+            out.append(f"{i}: {line}")
+            last = i
+        with self._lock:
+            before = self._left()
+            if last >= start:
+                self._mark(path, text, start, last)
+                self._save()
+            done = bool(before) and not self._left()
+        cut = last < to
+        if done:
+            out.append("(That was the last of the job. Keep with note what you have not kept yet, then write your answer: "
+                       "once, from your notes, naming what you covered.)")
+        elif cut and limit < READ_CHARS:
+            out.append(f"(Stopped here: the reading room of this part is nearly used up. {path} is read up to line {last:,} "
+                       f"of {n:,}; {last + 1:,} to {n:,} are not read here.)")
+        elif cut and not self.job_on and path not in self._hinted:
+            self._hinted.add(path)
+            unread = _count(_gaps(self.now.get(path, {}).get("r") or [], n))
+            out.append(f"(more: read again from line {last + 1}. {unread:,} lines of this file are not read. If I asked for "
+                       "all of it, call my_code with job and this path now.)")
+        elif cut:
+            out.append(f"(more: read again from line {last + 1})")
+        return "\n".join(out)
+
+    def _search(self, files: list, words: str, limit: int) -> str:
+        if len(words) < 2:
+            return "Say what to search for in text."
+        found = []                                       # (file, line number, its lines)
+        for f in files:
+            rows = _rows(self.text(f))
+            found += [(f, i, rows) for i, line in enumerate(rows, 1) if words in line.lower()]
+        if not found:
+            return "No matches. Try one word, or another word for it."
+        total, out = len(found), []                      # (text, is a match)
+        if total <= 30:
+            hits = {(f, i) for f, i, _ in found}
+            last_f, last_i = None, 0
+            for f, i, rows in found:
+                for j in range(max(1, i - 1), min(len(rows), i + 1) + 1):
+                    if f == last_f and j <= last_i:
+                        continue
+                    if out and (f != last_f or j > last_i + 1):
+                        out.append(("--", False))
+                    hit = (f, j) in hits
+                    out.append((f"{f}:{j}: {rows[j - 1].strip()[:200]}" if hit else f"    {j}: {rows[j - 1].strip()[:200]}", hit))
+                    last_f, last_i = f, j
+        else:
+            out = [(f"{f}:{i}: {rows[i - 1].strip()[:200]}", True) for f, i, rows in found[:60]]
+        size, shown, kept = 0, 0, []
+        for line, hit in out:
+            size += len(line) + 1
+            if size > limit:
+                return "\n".join([*kept, f"({total} matches; the first {shown} are shown. Give a path to look in one file.)"])
+            kept.append(line)
+            shown += hit
+        if total > 60:
+            kept.append(f"({total} matches; the first 60 are shown. Give a path to look in one file.)")
+        return "\n".join(kept)
+
+    def outline(self, args: dict) -> str:
+        files = self._files()
+        want, name = str(args.get("path") or "").strip().lstrip("/"), str(args.get("name") or "").strip()
+        path, why = self._named(files, want, name)
+        if not path:
+            return why
+        text = self.text(path)
+        n, limit = len(_rows(text)), self._limit(args)
+        entries = _outline(path, text)
+        if not entries:
+            return f"{path} has {n:,} lines and no functions or headings to outline. Search it, or read it."
+        head = (f"{path} ({n:,} lines; {len(entries)} functions and classes, "
+                f"{sum(1 for e in entries if e[5])} with a docstring)")
+        if name:
+            tops = [e[3] for e in entries if e[3] == name] or [e[3] for e in entries if e[3].rsplit(".", 1)[-1] == name]
+            entries = [e for e in entries if any(e[3] == t or e[3].startswith(t + ".") for t in tops)]
+            if not entries:
+                return f"There is no {name} in {path}. Use outline to see what is there."
+        words = str(args.get("text") or "").strip().lower()
+        if words:
+            entries = [e for e in entries if words in e[4].lower() or words in e[5].lower()]
+        try:
+            entries = [e for e in entries if e[0] >= int(args.get("line") or 1)]
+        except (TypeError, ValueError):
+            return "line is a line number."
+        if not entries:
+            return head + "\nNone of them match. Try another word, or search."
+        full = [f"{'  ' * e[2]}{e[0]}-{e[1]} {e[4]}" + (f" | {e[5]}" if e[5] else "") for e in entries]
+        if len(head) + sum(len(x) + 1 for x in full) <= limit:
+            return "\n".join([head, *full])
+        top = min(e[2] for e in entries)
+        out = [head, "(top level only: this file is big. Give name to see inside one, or text to find some.)"]
+        size = sum(len(x) + 1 for x in out)
+        for e in (e for e in entries if e[2] == top):
+            line = f"{e[0]}-{e[1]} {'class ' if e[4].startswith('class ') else ''}{e[3]}"
+            size += len(line) + 1
+            if size > limit:
+                out.append(f"(more: outline again from line {e[0]})")
+                break
+            out.append(line)
+        return "\n".join(out)
+
+    # ---- the record
+
+    def _my(self) -> dict:
+        if self._book is None:
+            self._book = _book(self.slot)
+        return self._book
+
+    def _save(self) -> None:
+        with self._lock:
+            files = self._my().get("files") or {}
+            for path in sorted(files, key=lambda p: files[p].get("at") or 0)[:-BOOK_FILES]:
+                del files[path]
+            _keep_book(self.slot, self._book)
+
+    def _mark(self, path: str, text: str, a: int, b: int) -> None:
+        """Lines a..b of this version of the file were put in front of the model."""
+        h, n, now = _print(text), len(_rows(text)), time.time()
+        had = self.now.get(path)
+        if not had or had["h"] != h or _add(had["r"], a, b) != had["r"]:
+            self.moved = True
+        job = self._my().get("job")
+        stores = [self.now, self._my().setdefault("files", {})]
+        if job and not job.get("done") and path in job.get("files", {}):
+            stores.append(job["files"])
+        for store in stores:
+            e = store.get(path)
+            if not e or e.get("h") != h:                 # another version of the file: its ranges start over
+                e = store[path] = {"h": h, "n": n, "r": []}
+            e["r"], e["at"] = _add(e["r"], a, b), now
+
+    def _edited(self, path: str, old: str | None, find: str, new: str) -> None:
+        """Its own change does not throw away what it had read: later lines move, the new ones count as read."""
+        with self._lock:
+            self.moved = True
+            if old is None:
+                self._mark(path, new, 1, len(_rows(new)))
+                return self._save()
+            text = old.replace(find, new)
+            was, h, n = _print(old), _print(text), len(_rows(text))
+            a = old[:old.index(find)].count("\n") + 1
+            ended = find.endswith("\n")
+            aligned = ended == new.endswith("\n") or (not new and ended)
+            removed = find.count("\n") + (0 if ended else 1)
+            added = new.count("\n") + (0 if ended else 1)
+            job = self._my().get("job") or {}
+            done: list = []
+            for store in (self.now, self._my().get("files") or {}, job.get("files") or {}):
+                e = store.get(path)
+                if not e or e.get("h") != was or any(e is x for x in done):
+                    continue
+                done.append(e)
+                r: list = []
+                for x, y in e["r"]:
+                    if x < a:
+                        r = _add(r, x, min(y, a - 1))
+                    if aligned and y >= a + removed:
+                        r = _add(r, max(x, a + removed) + added - removed, min(n, y + added - removed))
+                if aligned and added:
+                    r = _add(r, a, min(n, a + added - 1))
+                e.update(h=h, n=n, r=r)
+            if done:
+                self._save()
+
+    # ---- the job: what must be read in full
+
+    def _places(self, path: str, words: str) -> list[int]:
+        return [i for i, line in enumerate(_rows(self._peek(path)), 1) if words.lower() in line.lower()]
+
+    def _unread(self) -> tuple[dict, dict]:
+        """What the job still wants, from the files as they are now: ({path: line ranges}, {path: places})."""
+        job = self._my().get("job") or {}
+        read = job.get("files") or {}
+        whole: dict[str, list] = {}
+        places: dict[str, set] = {}
+
+        def got(path: str, text: str) -> list:
+            e = read.get(path)
+            return e["r"] if e and e.get("h") == _print(text) else []
+
+        for item in job.get("items") or []:
+            if not item["text"]:
+                try:
+                    text = self._peek(item["path"])
+                except (OSError, KeyError):
+                    continue
+                if gaps := _gaps(got(item["path"], text), len(_rows(text))):
+                    whole[item["path"]] = gaps
+        all_of = {i["path"] for i in job.get("items") or [] if not i["text"]}
+        for item in job.get("items") or []:
+            for path in item.get("files") or []:
+                if path in all_of:
+                    continue
+                try:
+                    have = got(path, self._peek(path))
+                    for i in self._places(path, item["text"]):
+                        if not any(x <= i <= y for x, y in have):
+                            places.setdefault(path, set()).add(i)
+                except (OSError, KeyError):
+                    continue
+        return whole, {p: sorted(v) for p, v in places.items()}
+
+    def _left(self) -> int:
+        if not self.job_on:
+            return 0
+        whole, places = self._unread()
+        return sum(map(_count, whole.values())) + sum(map(len, places.values()))
+
+    def left(self) -> int:
+        """Lines and places of the job not read yet (0 without a job in this answer)."""
+        with self._lock:
+            if not self.job_on:
+                return 0
+            left = self._left()
+            job = self._my().get("job") or {}
+            if job and bool(job.get("done")) != (not left):
+                job["done"] = not left
+                self._save()
+            return left
+
+    def _left_words(self) -> str:
+        whole, places = self._unread()
+        out = [f"lines {_said(v)} of {p}" for p, v in whole.items()]
+        out += [f"{len(v)} places in {p} (lines {', '.join(map(str, v[:8]))}{', …' if len(v) > 8 else ''})"
+                for p, v in places.items()]
+        return "; ".join(out[:6]) + (f"; and {len(out) - 6} more files" if len(out) > 6 else "")
+
+    def job(self, args: dict) -> str:
+        files = self._files()
+        path, words = str(args.get("path") or "").strip().lstrip("/"), str(args.get("text") or "").strip()
+        stays = "The job stays as it is; what I asked for is not smaller than that."
+        if not path and not words:
+            return stays if self.job_on else "Say which file in path, or the text to find in text."
+        if words and len(words) < 2:
+            return "Say what to search for in text."
+        if path:
+            path, why = self._one(files, path)
+            if not path:
+                return why
+        words = words[:200]                                  # it is told back in full, so a later answer can repeat it
+        item = {"path": path, "text": words, "outside": not self.clean}
+        found: dict[str, int] = {}
+        if words:
+            for f in [path] if path else files:
+                if hits := self._places(f, words):
+                    found[f] = len(hits)
+            total = sum(found.values())
+            if not total:
+                return "No matches, so no job is set."
+            if total > JOB_PLACES:
+                return f"That is {total:,} places, too many for one job. Give a longer text, or a path."
+            item["files"] = list(found)
+        with self._lock:
+            book = self._my()
+            job = book.get("job")
+            same = lambda i: i["path"] == path and i["text"].lower() == words.lower()  # noqa: E731  (the search ignores case)
+            again = not self.job_on and bool(job) and not job.get("done") and any(map(same, job["items"]))
+            if not self.job_on and not again:
+                job = book["job"] = {"items": [], "files": {}, "done": False}
+            if not any(map(same, job["items"])):
+                if len(job["items"]) >= JOB_ITEMS:
+                    return stays
+                job["items"].append(item)
+            self.job_on, job["done"] = True, False
+            # what this answer already read counts; what earlier answers read does not
+            for f in item.get("files") or [path]:
+                e, have = self.now.get(f), job["files"].get(f)
+                if e and e["h"] == _print(self._peek(f)):
+                    if not have or have.get("h") != e["h"]:
+                        have = job["files"][f] = {"h": e["h"], "n": e["n"], "r": []}
+                    for x, y in e["r"]:
+                        have["r"] = _add(have["r"], x, y)
+                else:
+                    job["files"].setdefault(f, {"h": "", "n": 0, "r": []})
+            left = self._left()
+            job["done"] = not left
+            self._save()
+        start = "Job taken up again" if again else "Job set"
+        keep = " Keep what you find with note as you go."
+        go = GOES_ON if self.parts_most > 1 else ""
+        if words:
+            where = ", ".join(f"{f} {k}" for f, k in list(found.items())[:6]) + (", …" if len(found) > 6 else "")
+            total = sum(found.values())
+            head = (f'{start}: every place that says "{words[:60]}", {total} places in {len(found)} files: {where}. '
+                    "Read each place with enough around it to judge it.")
+            return head + (f" {left} of them are not read yet.{go}{keep}" if left else " All of them are read.")
+        n = len(_rows(self._peek(path)))
+        whole = self._unread()[0].get(path)
+        if not whole:
+            return f"{start}: all of {path}, {n:,} lines, all of them read."
+        return (f"{start}: all of {path}, {n:,} lines, {n - _count(whole):,} of them read. Go on from line {whole[0][0]}."
+                + go + keep)
+
+    # ---- the notes
+
+    def note(self, args: dict) -> str:
+        text = str(args.get("text") or "").strip()
+        # a note comes back in later answers: it never hands them an address a page gave, or passes for the computer's words
+        pieces = textwrap.wrap(_carried(text), NOTE_CHARS)[:5]
+        if not pieces:
+            return "Say what to keep in text."
+        with self._lock:
+            book = self._my()
+            notes = book.setdefault("notes", [])
+            first = int(book.get("next") or 1)
+            outside = not self.clean
+            notes += [{"n": first + k, "text": x, "outside": outside} for k, x in enumerate(pieces)]
+            book["next"] = first + len(pieces)
+            gone = 0
+            while notes and (len(notes) > NOTES_MOST or sum(len(x["text"]) for x in notes) > NOTES_CHARS):
+                notes.pop(0)
+                gone += 1
+            book["dropped"] = int(book.get("dropped") or 0) + gone
+            size = sum(len(x["text"]) for x in notes)
+            self._save()
+        kept = f"note {first}" if len(pieces) == 1 else f"notes {first} to {first + len(pieces) - 1}"
+        out = f"Kept as {kept}. {len(notes)} notes, {size:,} of {NOTES_CHARS:,} characters."
+        if size >= NOTES_CHARS * 0.8 or len(notes) >= NOTES_MOST * 0.8:
+            out += " Nearly full: put notes that belong together into one and drop the old ones, or the oldest go first."
+        if gone:
+            out += f" The {gone} oldest were dropped to make room."
+        return out
+
+    def drop(self, args: dict) -> str:
+        try:
+            number = int(args.get("number"))
+        except (TypeError, ValueError):
+            return "Say which note in number."
+        with self._lock:
+            notes = self._my().get("notes") or []
+            left = [x for x in notes if x["n"] != number]
+            if len(left) == len(notes):
+                return f"There is no note {number}."
+            self._book["notes"] = left
+            self._save()
+        return f"Dropped note {number}."
+
+    # ---- the parts of one long answer (brain_agent.run and fixer_desktop._agent_run)
+
+    def limits(self, parts: int, minutes: float) -> None:
+        self.parts_most, self.until = max(1, parts), time.monotonic() + max(0.0, minutes) * 60
+
+    def in_time(self) -> bool:
+        return not self.until or time.monotonic() < self.until
+
+    def go_on(self) -> bool:
+        """May a fresh part follow? A part that read nothing new and changed nothing is the last one."""
+        return self.part < self.parts_most and self.in_time() and self.moved
+
+    def next_part(self) -> str:
+        with self._lock:
+            self.part, self.moved = self.part + 1, False
+            out = [READING + NEXT_PART.format(part=self.part)]
+            earlier = {p: e for p, e in (self._my().get("files") or {}).items() if p not in self.now}
+            if self.now:
+                out += ["Read in this answer:", *_file_lines(self, self.now)]
+            if earlier:
+                out += ["Read in earlier answers:", *_file_lines(self, earlier)]
+            if self._left():
+                whole, places = self._unread()
+                path, at = next(((p, v[0][0]) for p, v in whole.items()),
+                                next(((p, v[0]) for p, v in places.items()), ("", 1)))
+                out.append(f"Not read yet: {self._left_words()}. Go on with read of {path} from line {at:,}.")
+            else:
+                out.append(COVERED)
+            # without this a fresh part could make the same edit twice
+            if changed := [*(f"desktop/{r.rsplit('/', 1)[-1]}" for r in sorted(self.touched)), *sorted(self.draft)]:
+                out.append(CHANGED.format(files=", ".join(changed)))
+            if self.install:
+                out.append(INSTALL_SET)
+            out += _note_lines(self._my())
+            return "\n".join(out) + ")"
+
+    def wrap(self) -> str:
+        return WRAP
+
+    def push(self) -> str:
+        return PUSH.format(left=self._left_words())
+
+    def closing(self) -> str:
+        with self._lock:
+            read = "; ".join(f"{p}: {_lines_said(e['r'], e['n'])}" for p, e in list(self.now.items())[:12])
+            left = self._left_words() if self._left() else ""
+            if not left:
+                left = "; ".join(f"lines {_said(g)} of {p}" for p, e in list(self.now.items())[:6]
+                                 if (g := _gaps(e["r"], e["n"])))
+        return (CLOSING.format(read=read or "nothing") + (f" Not read: {left}." if left else "") + CLOSING_END
+                + (", say plainly where you stopped, and that I can say go on for the rest.)" if left
+                   else " and say plainly where you stopped.)"))
+
+    def progress(self, args: dict) -> str:
+        """The status line while it reads."""
+        with self._lock:
+            job = self._my().get("job") if self.job_on else None
+            if job:
+                whole = [i["path"] for i in job["items"] if not i["text"]]
+                want = str(args.get("path") or "").strip().lstrip("/")
+                if want:
+                    path = next((p for p in whole if p == want or p.endswith(want)), None)
+                else:
+                    path = next((p for p in self._unread()[0]), None)
+                if path:
+                    n = len(_rows(self._peek(path)))
+                    unread = _count(self._unread()[0].get(path) or [])
+                    return f"Reading {path.rsplit('/', 1)[-1]}: {n - unread:,} of {n:,} lines"
+                if not whole:
+                    total = 0
+                    for i in job["items"]:
+                        total += sum(len(self._places(f, i["text"])) for f in i.get("files") or [])
+                    return f"Reading {total - sum(map(len, self._unread()[1].values()))} of {total} places"
+        return "Looking at my own code"
+
+    def sizes(self) -> str:
+        """For the log: numbers only."""
+        with self._lock:
+            return (f"part={self.part} files={len(self.now)} lines={sum(_count(e['r']) for e in self.now.values())} "
+                    f"notes={len(self._my().get('notes') or [])} left={self._left()}")
 
     def change(self, args: dict) -> str:
         want = str(args.get("path") or "").strip().lstrip("/")
@@ -190,6 +955,7 @@ class Turn:
         elif not known and re.fullmatch(r"desktop/[a-z][a-z0-9_]{0,40}[.]py", want):
             name = want.split("/", 1)[1]
             rel = (fu.SUITES + "/" + name) if name.endswith("_test.py") or name.startswith("test_") else name
+        was = None
         if not find:
             if known:
                 return "That file exists: give the exact text to replace in find."
@@ -200,7 +966,7 @@ class Turn:
         else:
             if not known:
                 return "No such file. Use the path exactly as my_code gives it."
-            old = self.text(want).replace("\r\n", "\n")
+            old = was = self.text(want).replace("\r\n", "\n")
             n = old.count(find)
             if n != 1:
                 return f"Not changed: that text occurs {n} times. Read the file again and copy it exactly" + (", with more around it." if n else ".")
@@ -222,12 +988,14 @@ class Turn:
         no = fu.usable(rel) if rel else "it is not code that runs on this computer (the phone app needs a build, notes are notes)"
         if no:                                           # a copy to hand over; nothing I can install
             self.draft[want] = text
+            self._edited(want, was, find, new)
             return f"Changed in a copy that I can only hand over, not install: {no}.{broken}"
         raw = (fu.ROOT / rel).read_bytes() if (fu.ROOT / rel).is_file() else b""
         fu.work_write(rel, text.replace("\n", "\r\n") if b"\r\n" in raw else text, outside=not self.clean, ask=self.ask,
                       by=self.slot)
         self.touched.add(rel)
         self._seen = None
+        self._edited(want, was, find, new)
         return "Changed in the copy." + broken
 
     def why_ask(self) -> list[str]:

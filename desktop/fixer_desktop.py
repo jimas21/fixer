@@ -1,8 +1,10 @@
 """Fixer Desktop: the PC half of Fixer (chat with a bigger vision model, image make/edit on the GPU).
 
-Chat runs on llama.cpp (llama-server, bundled in ROOT/llama, bound to 127.0.0.1 only) with a GGUF build of the
-chosen model; it starts on the first chat and stays loaded. Non-GGUF chat models fall back to transformers.
-Images and video run on diffusers (video encoded to H.264 MP4 in memory with PyAV).
+Chat runs on the Basalt engine (basalt.exe serve, under ROOT/basalt/engine, bound to 127.0.0.1 only) with a model
+pack (*.basalt in ROOT/basalt/model, chosen by the active mode); it starts on the first chat and stays loaded.
+Pictures, video and songs are made by ComfyUI, a process of its own started on demand.
+Names here with "llama" or "gguf" in them (LlamaBrain, _llama_request, gguf_choice, MOE_BRAIN...) are from the engine
+before Basalt, llama.cpp, which nothing starts since 12-23: read them as "the chat engine" and "the model that answers".
 
 Rules for this file (the owner's, 2026-11-16):
   * Nothing about a request is ever written to disk: no uploads folder, no outputs folder, no content logs,
@@ -183,6 +185,8 @@ CLOCK_SKEW = 120          # seconds a request's timestamp may be off
 # Qwen3.6. Same shape (35B, 3B active, sees photos); measured on the 5080 with 8 expert layers on the card: 138-236
 # chars/s vs 125-212, pictures and edits unaffected, better formatting, reasoning and writing. Its 20B n-gram table
 # stays on disk (llama.cpp's --lazy-mode auto). MTP with experts in RAM was slower, so it is off.
+# 12-23: all of this is from before Basalt. None of these files is downloaded or loaded any more; the ids stay because
+# older app builds still send them (the active mode's pack then answers, _chat_model) and the checks name them.
 MOE_BRAIN = "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF"
 QWEN36_BRAIN = "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF"   # the brain before 12-19
 DENSE_BRAIN = "llmfan46/Qwen3.6-27B-uncensored-heretic-v2-GGUF"    # retired: only the alias below (and the checks) use it
@@ -205,7 +209,7 @@ def _is_moe(repo: str | None) -> bool:
 
 PAUSED_TEXT = ("The chat is paused while your computer makes a video: it needs the memory for it. "
                "It's back as soon as the video is done.")
-# Older phone builds send the original (safetensors) repo ids; run their GGUF builds on llama.cpp instead.
+# Older phone builds send these repo ids. Whatever id arrives, the active mode's Basalt pack answers (_chat_model).
 BRAIN_ALIASES = {
     DENSE_BRAIN: MOE_BRAIN,                  # 11-17: removed from the lineup (files deleted)
     QWEN36_BRAIN: MOE_BRAIN,                 # 12-19: Qwen4 replaced it
@@ -213,7 +217,7 @@ BRAIN_ALIASES = {
     "huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated": MOE_BRAIN,
     "Qwen/Qwen3-VL-8B-Instruct": "Qwen/Qwen3-VL-8B-Instruct-GGUF",
 }
-LLAMA_SERVER = ROOT / "llama" / "llama-server.exe"      # llama.cpp b12443, CUDA 13.5 build (README)
+LLAMA_SERVER = ROOT / "llama" / "llama-server.exe"      # the engine before Basalt: nothing starts it (only _llama_args, kept for its checks, names it)
 GGUF_QUANTS = ("Q5_K_M", "Q4_K_M", "Q6_K", "Q8_0", "Q4_K_S", "Q3_K_L")       # preference order, within the budget below
 BRAIN_VRAM_GB = float(os.environ.get("FIXER_BRAIN_VRAM_GB", "15.5"))   # weights + vision projector
 BRAIN_CTX = int(os.environ.get("FIXER_BRAIN_CTX", "16384"))
@@ -470,7 +474,7 @@ def ensure_files(repo: str, files: list[tuple[str, int]], status, kind: str = "m
     return snapshot_download(repo, allow_patterns=names)
 
 
-# ---------------------------------------------------------------- chat on llama.cpp
+# ---------------------------------------------------------------- which chat model answers (names from the llama.cpp days)
 
 _GGUF_PICK: dict[str, tuple | None] = {}
 
@@ -485,8 +489,9 @@ def _cached_files(repo: str) -> list[tuple[str, int]]:
 
 
 def gguf_choice(repo: str):
-    """For a GGUF repo: (files to download, weights file, vision projector or None). None for other repos.
-    12-23: every chat runs on the one Basalt pack, whatever model a phone names; nothing is downloaded for it."""
+    """What answers for this model id. 12-23: every chat runs on a Basalt pack, whatever model a phone names, and nothing
+    is downloaded for it: ([], pack name, pack name). What follows the first lines is the path from before Basalt (a
+    GGUF repo's files to download), reached only when there is no Basalt engine or pack at all."""
     found = _basalt_files(repo)
     if found:
         return [], found[1].name, found[1].name
@@ -538,7 +543,7 @@ def gguf_choice(repo: str):
 
 class _KillWithMe:
     """A Windows job object: child processes in it die when this server exits, however it exits, so a
-    llama-server can never be left holding graphics memory."""
+    chat engine can never be left holding graphics memory."""
 
     def __init__(self):
         self.h = None
@@ -1761,7 +1766,7 @@ class LlamaBrain:
 
 
 def _llama_env(key: str | None) -> dict | None:
-    """11-18: the environment for llama-server only. With a key: a copy of ours plus LLAMA_API_KEY (this build reads
+    """11-18: the environment for llama-server, the engine before Basalt (Basalt reads its key from a file: _basalt_args). With a key: a copy of ours plus LLAMA_API_KEY (this build reads
     the key from it, so it is never on the command line where any program on this PC could read it), and no
     LLAMA_ARG_API_KEY_FILE that could replace it. Without one (llama_key 0): None, i.e. inherited, as before."""
     if not key:
@@ -1776,7 +1781,7 @@ _BRAIN_KEY = object()                                  # "the running brain's ke
 
 def _llama_request(port: int, method: str, path: str, body: bytes | None = None, headers: dict | None = None,
                    timeout: float = 600, key=_BRAIN_KEY, hold: list | None = None):
-    """11-18: the ONE way Fixer talks to llama-server: every request carries "Authorization: Bearer <key>" (the
+    """11-18: the ONE way Fixer talks to the chat engine: every request carries "Authorization: Bearer <key>" (the
     running brain's key unless one is given; key=None sends none, only for the start-up proof). Returns
     (connection, response); the caller reads the response and closes the connection. `hold`: the connected socket is
     appended to it once the request is sent (the connection drops its own reference when the answer says "close"), so
@@ -1813,7 +1818,7 @@ def _llama_status(port: int, method: str, path: str, timeout: float = 5, key=_BR
         conn.close()
 
 
-LLAMA_PROOF_PATH = "/props"            # protected by the key in llama-server (only /health and /models stay open)
+LLAMA_PROOF_PATH = "/props"            # protected by the key in the chat engine (only /health and /models stay open)
 
 
 def _llama_key_proof(port: int, key: str):
@@ -1826,11 +1831,11 @@ def _llama_key_proof(port: int, key: str):
     return f"keyless answered {keyless}, keyed {keyed}"
 
 
-CHAT_SLOT, PROMPT_SLOT = 0, 1            # 11-19: llama-server slots (see _llama_args)
+CHAT_SLOT, PROMPT_SLOT = 0, 1            # 11-19: the chat engine's two slots (see _brain_slots, _basalt_args)
 
 
 def _brain_slots() -> int:
-    """11-19: how many llama-server slots the chat model starts with (local.json "brain_slots", 1..2, default 2)."""
+    """11-19: how many slots the chat engine starts with (local.json "brain_slots", 1..2, default 2)."""
     return 2 if _tune("brain_slots", 2) >= 2 else 1
 
 
@@ -1858,7 +1863,8 @@ def _brain_opt(repo: str, key: str, knob: str | None = None, unset=None):
 
 def _llama_args(repo: str, path: Path, weights: str, proj: str | None, gpu: bool, port: int,
                 keyed: bool = False) -> list[str]:
-    """The llama-server command line (split out so it can be checked without starting anything). Never the key:
+    """The command line of llama-server, the engine before Basalt: nothing starts it any more; kept for the checks that
+    read it (today's is _basalt_args). (Split out so it can be checked without starting anything.) Never the key:
     that goes in the child's environment (_llama_env)."""
     # 11-19: two slots, each with the full context: slot 0 is chat, slot 1 the prompt writer (enhance_prompt). With
     # one shared slot a picture's prompt made the chat wait and wiped its cached conversation (the next reply re-read
@@ -2151,7 +2157,7 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
     def _watch():
         # 11-22: while the model reads a long prompt or a photo no line arrives, and the read below cannot see a
         # cancel until one does. Closing the socket itself ends that read at once (and a request still waiting for
-        # its answer) and tells llama-server to stop; the cancel is then the normal end of the turn. The low-level
+        # its answer) and tells the chat engine to stop; the cancel is then the normal end of the turn. The low-level
         # close is deliberate: socket.close() waits for the response's file object, which the reader is inside of.
         import _socket
         import socket
@@ -2184,7 +2190,7 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
             if cancel.is_set():
                 break                                   # closing the connection stops the generation
             line = raw.strip()
-            if line.startswith(b"error:"):              # 11-22: llama-server's own way to report a failure mid-stream
+            if line.startswith(b"error:"):              # 11-22: the engine's own way to report a failure mid-stream
                 raise _gave_up(line[6:].decode("utf-8", "replace").strip())
             if not line.startswith(b"data:"):
                 continue
@@ -2282,7 +2288,7 @@ class Engine:
 
     @property
     def kind(self) -> bool:
-        """Something that the idle timer should unload (the llama.cpp chat model stays)."""
+        """Something that the idle timer should unload (the chat engine's model stays)."""
         return bool(self.brain_repo or self.image_repo or self.video_repo or self.tools or _worker_alive())
 
     @property
@@ -3749,6 +3755,10 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     jobs = p.get("_queue") or []
     note = _queue_note(jobs, p.get("slot"), _figures, LLAMA.paused_for is not None)
     note = "\n\n".join(x for x in (note, fixer_self.outcome_note(p.get("slot"))) if x)   # what became of an update to its own code
+    # 12-25: what it read of its own code in this chat, and its notes: last, at the very end of my newest message (and
+    # before `foreign` below, so a chat its notes mark as outside counts as outside in this same answer)
+    reading = fixer_self.reading_note(p.get("slot"))
+    note = "\n\n".join(x for x in (note, reading) if x)
     today = datetime.date.today()
     # 12-23: a phone that can show pictures, clips and files in the chat says "files" in its caps
     hands = "files" in (p.get("caps") or [])
@@ -3936,7 +3946,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
 
     # What tool results may take: the context less the reply, the thinking, the tools and guide, and the conversation.
     used = sum(len(m.get("text") or "") + (4000 * (1 + len((m.get("images") or [])[:9])) if m.get("image") else 0) for m in history)
-    room = min(120_000, max(8000, (_chat_ctx() - int(p.get("max_tokens", 1500)) - 8000 - 4000) * 3 - used - len(listed)))
+    room = min(120_000, max(8000, (_chat_ctx() - int(p.get("max_tokens", 1500)) - 8000 - 4000) * 3 - used - len(listed) - len(reading)))
     skills.room = min(brain_skills.SHARE, room // 2)                  # what is opened leaves room for the looking up
     p["max_tokens"] = max(int(p.get("max_tokens", 1500)), 8000)       # a ceiling, not a goal: code can be long
     # 12-23: its own code (fixer_self.py). A conversation that carries pictures, files or found things is not one whose
@@ -3952,8 +3962,25 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                              for m in sent), approved=p.get("_approved") is True)
     ctx = {"p": p, "msgs": msgs, "tools": tools, "slot": slot, "now": now, "open_photo": open_photo, "desk": desk,
            "several": 1 + len((last.get("images") or [])[:9]) if last.get("image") and open_photo is None else 0,
-           "notes": notes, "skills": skills, "cap_on": cap_on, "room": room, "me": me, "repo": repo, "legs": 1, "noted": set()}
+           "notes": notes, "skills": skills, "cap_on": cap_on, "room": room, "me": me, "repo": repo, "legs": 1, "noted": set(),
+           "base": list(msgs), "reading": len(reading)}
     _agent_run(ctx, emit, cancel, port)
+
+
+def _with_reading(base: list, note: str, had: bool) -> list:
+    """The messages a fresh part starts from: as the answer began, with my newest message ending in `note` instead of the
+    reading note it had (`had`: there was one). Everything before stays byte for byte, so the engine reads only the new end again."""
+    out = list(base)
+    last = out[-1]
+    put = lambda text: (text.rsplit("\n\n" + fixer_self.READING, 1)[0] if had else text) + "\n\n" + note  # noqa: E731
+    content = last["content"]
+    if isinstance(content, str):
+        content = put(content)
+    else:                                                # with pictures: its last text part
+        at = max(i for i, x in enumerate(content) if x.get("type") == "text")
+        content = [{**x, "text": put(x["text"])} if i == at else x for i, x in enumerate(content)]
+    out[-1] = {**last, "content": content}
+    return out
 
 
 def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -> None:
@@ -3971,13 +3998,16 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                              "phone": str(p.get("_phone") or "")}))
             return parked[-1]
 
-    def turn(messages, offered, closed):
+    def turn(messages, offered, closed, quiet=False):
         mind: list[str] = []                             # this round's thinking, to go back with its tool calls
+        # quiet (a job with lines unread): its words are not the answer, so they don't reach the phone
+        out = (lambda f: None if f.get("t") == "text" else emit(f)) if quiet else emit
         text, calls = _chat_llama_once({**p, "_raw": messages, "_tools": offered, "_closed": closed, "_slot": CHAT_SLOT,
-                                        "_thought": mind}, emit, cancel, port)
+                                        "_thought": mind}, out, cancel, port)
         thought.extend(mind)
         rounds[0] += 1
-        replies.append(text)
+        if not quiet:
+            replies.append(text)
         on_offer = {t["function"]["name"] for t in offered}
         used_tools.extend(c["name"] if c["name"] in on_offer else "unknown" for c in calls)
         return text, calls, "".join(mind)
@@ -3997,13 +4027,22 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
     def search(query):
         return "\n\n".join(f"{i}. {r['title']}\n{r['url']}\n{r['content']}" for i, r in enumerate(_web_results(query, 8), 1))
 
-    brain_agent.run(msgs, tools, turn, search, lambda u: _read_page(u, cancel),
-                    lambda what: lookup_facts(_lookup_topics(what), p), told, cancel, room,
-                    open_photo, me.tool, several, desk,
-                    caps=lambda name, args: capabilities.handle(name, args, BROWSER),
-                    cap_names=frozenset(capabilities.tool_names(cap_on)),
-                    cap_web=frozenset(capabilities.web_names(cap_on)), used=me.used, notes=notes, skills=skills,
-                    keep=keep, resume=resume)
+    # 12-25: big code, small memory: the answer goes on in fresh parts until the work is done or a cap is reached
+    me.limits(int(_tune("code_parts", 16)), _tune("code_minutes", 45))
+    while True:
+        more = brain_agent.run(msgs, tools, turn, search, lambda u: _read_page(u, cancel),
+                               lambda what: lookup_facts(_lookup_topics(what), p), told, cancel, room,
+                               open_photo, me.tool, several, desk,
+                               caps=lambda name, args: capabilities.handle(name, args, BROWSER),
+                               cap_names=frozenset(capabilities.tool_names(cap_on)),
+                               cap_web=frozenset(capabilities.web_names(cap_on)), used=me.used, notes=notes, skills=skills,
+                               keep=keep, resume=resume, job=me)
+        if not more or cancel.is_set():
+            break
+        note = me.next_part()
+        log.info("own code: %s", me.sizes())             # numbers only
+        msgs, tools, open_photo, resume = _with_reading(ctx["base"], note, ctx["reading"] > 0), more["tools"], more["photo"], more
+        room = max(16_000, ctx["room"] + ctx["reading"] - len(note))
     if parked and cancel.is_set():                       # stopped: it doesn't come back
         entry = CARRY.get(slot)
         if entry and entry["turn"] == parked[-1]:
@@ -4225,7 +4264,7 @@ TRANSFORMERS_CHAT = threading.Lock()
 
 
 def _chat_transformers(repo: str, p: dict, emit, cancel, status):
-    """Fallback for chat models without a GGUF build."""
+    """The fallback from before Basalt, for a chat model that had no GGUF build: reached only with no Basalt pack."""
     import torch
     from transformers import StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
 
@@ -9824,6 +9863,7 @@ def job_forget(p: dict, emit, cancel):
         CARRY.clear()                                  # answers waiting to go on, with their conversation
     MADE.clear()                                       # what pictures were described as
     THOUGHTS.clear()                                   # and the chat model's thinking behind earlier answers
+    unread_kept = not fixer_self.forget_reading()      # 12-25: what chats read of its own code, and their notes
     TIMINGS.clear()                                    # the speed numbers hold no words, but "nothing is held" means nothing
     for f in (SCAN_MEMORY, SCAN_MEMORY.with_suffix(".tmp")):   # 12-21: what video scans learned from corrections
         try:
@@ -9836,8 +9876,10 @@ def job_forget(p: dict, emit, cancel):
               "the picture and video engine, with any photo, prompt or result it held",
               "its private temporary folder",
               "the line of pictures and videos, and any finished results it was holding"]
+    reading = "what the chat read of its own code, and its notes about it"
+    erased.append(reading)
     # Then check, rather than assume: nothing running that could hold a conversation, the private folder gone.
-    left = []
+    left = [reading] if unread_kept else []
     if LLAMA.running():
         left.append("the chat model is still running")
     if _worker_alive():
@@ -11837,6 +11879,12 @@ def instruction_sections() -> list[dict]:
           "\n\n".join([brain_agent.COME_BACK, "A model that can't see pictures is told instead: " + brain_agent.COME_BACK_BLIND
                        + brain_agent.COME_BACK_SLOW, brain_agent.CARRY_GO_ON, brain_agent.CARRY_CHANGES,
                        brain_agent.CARRY_OWN_WORDS, brain_agent.CARRY_LAST])),
+        S("Chat", "Working on its own code", "Added while it reads or changes itself.", "\n\n".join(x.strip() for x in (
+            fixer_self.READING + fixer_self.LOST, fixer_self.NEXT_PART.format(part="2"),
+            fixer_self.UNFINISHED.format(left="(what is left)", job="(the job)"), fixer_self.CHANGED.format(files="(files)"),
+            fixer_self.INSTALL_SET, fixer_self.COVERED, fixer_self.YOUR_NOTES, fixer_self.WRAP,
+            fixer_self.PUSH.format(left="(what is left)"),
+            fixer_self.CLOSING.format(read="(files and lines)") + fixer_self.CLOSING_END + " and say plainly where you stopped.)"))),
         S("Chat", "Finding and handing over", "Sent with every message.", brain_files.HOW),
         S("Chat", "Your memory", "Sent when memory is on, followed by your notes. Notes live only on your iPhone.",
           brain_memory.HOW + brain_memory.AUTO + brain_memory.NEVER + "\n\nWith \"Save by itself\" off, instead:" + brain_memory.ASKED_ONLY),
@@ -11846,7 +11894,7 @@ def instruction_sections() -> list[dict]:
         S("Chat", "Added by itself", "Not instructions, but the model sees them.",
           "Today's date. What the computer is working on right now. Files and pictures this chat already holds. A note when an "
           "earlier photo is still open, or when several photos came with a message. Each starts with \"Added automatically\" or "
-          "\"Live status\"."),
+          "\"Live status\". What it read of its own code in this chat, and its notes about it."),
         S("Chat", f"Its tools ({len(every)})", "What it may use, and what it is told about each. Some appear only when they apply.",
           _tool_words(list(every.values()))),
         S("Pictures", "Judging pictures it finds", "Used by the deep search on every picture.",
@@ -12468,7 +12516,7 @@ def _drop_expired_pairings():
 
 async def idle_unloader(app):
     """Unloads the image and video models (and any transformers fallback chat model) once nothing has used
-    them for IDLE_UNLOAD seconds, and stops the llama.cpp chat model after the same idle time (it holds the last
+    them for IDLE_UNLOAD seconds, and stops the chat engine's model after the same idle time (it holds the last
     conversation in memory; restarting it costs a few seconds on the next chat).
     In use = any request in the last IDLE_UNLOAD (chat, job, the app-open warm-up, the Queue screen), or anything
     in the line or held for collection. The PC can't see the phone: a backgrounded phone is idle after 20 min."""
@@ -12667,7 +12715,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 payload.pop("_eta_s", None)
                 payload["_queue"] = [j for j in QUEUE.snapshot() if j["kind"] != "chat"]
                 payload["_eta_s"] = QUEUE.eta_running()
-            # Chat runs in llama-server (its own process, already resident), so it never waits behind an image
+            # Chat runs in the chat engine (its own process, already resident), so it never waits behind an image
             # job. The rare transformers fallback takes its own lock inside job_chat.
             LAST_CHAT = time.monotonic()
             CHATS_ACTIVE += 1

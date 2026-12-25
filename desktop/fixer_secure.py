@@ -163,7 +163,12 @@ def _guard(event: str, args) -> None:
             return
     elif event in ("os.rename", "os.link", "os.symlink"):   # (os.replace raises os.rename) from, to
         path = args[1]
-    elif event == "os.mkdir":
+        if event == "os.rename" and not _may_write(args[0]):     # moved away is deleted where it was
+            raise PermissionError(13, "Fixer only changes files inside its own folder", os.fsdecode(args[0]))
+    elif event in ("os.mkdir", "os.remove", "os.rmdir", "os.truncate", "os.chmod", "os.chown", "os.utime", "shutil.rmtree"):
+        # 12-25: deleting, emptying and re-marking count as writing. Before, only making and opening were stopped, so
+        # code here could delete or empty a file anywhere on the computer. (os.unlink raises os.remove; a file that is
+        # already open, given as a number, passed the check when it was opened.)
         path = args[0]
     else:
         return

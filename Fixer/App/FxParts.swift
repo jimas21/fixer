@@ -1015,8 +1015,10 @@ private struct FxSwipeToDelete: ViewModifier {
     let title: String
     let enabled: Bool
     let onDelete: () -> Void
+    var swiping: Binding<Bool>? = nil        // for a row that must know: true from the first sideways move to just after the finger lifts
     @State private var offset: CGFloat = 0
     @State private var width: CGFloat = 320
+    @State private var moving = false
     private let reveal: CGFloat = 88
 
     func body(content: Content) -> some View {
@@ -1033,17 +1035,22 @@ private struct FxSwipeToDelete: ViewModifier {
                 .accessibilityLabel("Delete \(title)")
             }
             content
+                // 12-25: a swipe is not a tap. The row's own button fired when the finger lifted, so swiping a chat
+                // away in History also opened it, which closed History.
+                .disabled(moving)
                 .offset(x: offset)
                 .background(GeometryReader { g in Color.clear.onAppear { width = g.size.width } })
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 18)
                         .onChanged { v in
                             guard enabled, abs(v.translation.width) > abs(v.translation.height) * 1.4 else { return }
+                            if !moving { moving = true; swiping?.wrappedValue = true }
                             let base: CGFloat = offset <= -reveal + 1 && v.translation.width > 0 ? -reveal : 0
                             offset = min(0, base + v.translation.width)
                         }
                         .onEnded { _ in
                             guard enabled else { return }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { moving = false; swiping?.wrappedValue = false }
                             if offset < -width * 0.6 {
                                 remove()
                             } else {
@@ -1072,7 +1079,8 @@ extension View {
     }
 
     /// Swipe left to delete, for rows that are not in a List.
-    func swipeToDelete(_ title: String, enabled: Bool = true, _ onDelete: @escaping () -> Void) -> some View {
-        modifier(FxSwipeToDelete(title: title, enabled: enabled, onDelete: onDelete))
+    func swipeToDelete(_ title: String, enabled: Bool = true, swiping: Binding<Bool>? = nil,
+                       _ onDelete: @escaping () -> Void) -> some View {
+        modifier(FxSwipeToDelete(title: title, enabled: enabled, onDelete: onDelete, swiping: swiping))
     }
 }

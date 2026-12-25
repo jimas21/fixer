@@ -9,6 +9,7 @@ struct HistoryScreen: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var library = LibraryStore.shared
     @State private var items: [Conversation] = []
+    @State private var swipingRow = false       // a row is being swiped: its tap must not open it
     @State private var lockedCount = 0          // conversations that stay sealed until the owner unlocks
     @State private var lockedNote: String?
     @State private var query = ""
@@ -133,6 +134,7 @@ struct HistoryScreen: View {
 
     private func row(_ c: Conversation) -> some View {
         Button {
+            guard !swipingRow else { return }        // the end of a swipe is not a tap on the row
             Task { await openConversation(c) }
         } label: {
             FxPlainRow(c.title, detail: detail(c), picked: c.id == chat.conversation.id) {
@@ -144,7 +146,7 @@ struct HistoryScreen: View {
         .buttonStyle(FxPressStyle())
         .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: Radius.bubble, style: .continuous))
         .contextMenu { menu(c) }
-        .swipeToDelete(c.title) { delete(c) }
+        .swipeToDelete(c.title, swiping: $swipingRow) { delete(c) }
     }
 
     @ViewBuilder private func menu(_ c: Conversation) -> some View {

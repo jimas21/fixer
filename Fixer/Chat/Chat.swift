@@ -1,3 +1,4 @@
+import Combine
 import ImageIO
 import Photos
 import SwiftUI
@@ -446,6 +447,34 @@ final class Chat: ObservableObject {
         JobInbox.shared.follow = { [weak self] conv, kind, id, label in
             if kind == "hunt" { self?.followHunt(id, label: label, in: conv) } else { self?.finishReply(id, in: conv) }
         }
+        // 12-25: iOS closes Fixer when it has been away for a while, and it then opened on an empty new chat: the
+        // thread he was in was gone from the screen. The chat that was open comes back, once its files can be read
+        // (after Face ID). New Chat and deleting it are the ways out of a thread, not time.
+        reopenWatch = LibraryStore.shared.$state.sink { [weak self] state in
+            switch state {
+            case .unlocked, .unavailable: Task { @MainActor in self?.reopenLast() }
+            case .locked, .unlocking: break
+            }
+        }
+    }
+
+    private var reopenWatch: AnyCancellable?
+    private static let lastOpenKey = "chat.lastOpen"
+
+    /// Which thread to come back to: the open one when it has something in it, none after New Chat.
+    private func rememberOpen() {
+        if conversation.messages.isEmpty { UserDefaults.standard.removeObject(forKey: Self.lastOpenKey) }
+        else { UserDefaults.standard.set(conversation.id.uuidString, forKey: Self.lastOpenKey) }
+    }
+
+    /// Once per launch, and only into an untouched new chat.
+    private func reopenLast() {
+        guard reopenWatch != nil else { return }
+        reopenWatch = nil
+        guard conversation.messages.isEmpty, busy == nil,
+              let raw = UserDefaults.standard.string(forKey: Self.lastOpenKey), let id = UUID(uuidString: raw),
+              let c = History.load(id), !c.messages.isEmpty else { return }
+        open(c)
     }
 
     var cgImage: CGImage? { photo.flatMap(ImageKit.cgImage) }
@@ -474,6 +503,7 @@ final class Chat: ObservableObject {
         undoStack = []
         clearMask()
         Brain.shared.resetChat()
+        rememberOpen()
     }
 
     /// Deletes a saved conversation. If it is the open one, the in-memory copy goes too (without saving), so the
@@ -495,6 +525,7 @@ final class Chat: ObservableObject {
             pendingPlan = nil
             photoUnseen = false
             Brain.shared.resetChat()
+            rememberOpen()
         }
         History.delete(id)
     }
@@ -518,6 +549,7 @@ final class Chat: ObservableObject {
         photoUnseen = photo != nil
         photoLibraryID = c.messages.last(where: { $0.image != nil })?.libraryID
         Brain.shared.resetChat()
+        rememberOpen()
     }
 
     /// Clear everything, step 1: stops any running job and drops the conversation, photo, mask and undo history held
@@ -528,6 +560,7 @@ final class Chat: ObservableObject {
         held = []
         stop()
         conversation = Conversation()
+        rememberOpen()
         photo = nil
         otherPhotos = []
         photoLibraryID = nil
@@ -555,6 +588,7 @@ final class Chat: ObservableObject {
             conversation.title = String(first.text.prefix(48))
         }
         History.save(conversation)
+        rememberOpen()
     }
 
     @discardableResult

@@ -11,6 +11,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 HOME = Path(tempfile.mkdtemp(prefix="fixer-models-test-"))
@@ -239,7 +240,12 @@ seen: list = []
 def slow(repo, *a):
     L.starting = True
     stops.clear()
-    L.lend()
+    lender = threading.Thread(target=L.lend)             # a picture: it waits for this load before lending
+    lender.start()
+    time.sleep(0.3)
+    loading, L.wanted = L.wanted, None                   # ...which ends here, as _start does it
+    lender.join(10)
+    L.wanted = loading
     op(action="set", model=QWEN, values={"start": {"context": 40960}})
     seen.extend([fd._answering(), L.stepped_aside, len(stops)])
     L.starting = False

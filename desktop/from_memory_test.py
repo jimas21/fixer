@@ -513,9 +513,11 @@ took = time.monotonic()
 fd._words_first(job2, lambda f: None)
 check(time.monotonic() - took < 1, "Stop is respected")
 fd.LAST_BRAIN = SMALL
+os.environ["FIXER_GLIMMER_SHARE_GB"] = "13.6"            # it stays beside a picture: nothing to wait for
 took = time.monotonic()
 fd._words_first(Job(on_card=False, enhance=True), lambda f: None)
 check(time.monotonic() - took < 1, "a model that isn't from memory: as before")
+os.environ["FIXER_GLIMMER_SHARE_GB"] = "0"
 
 # ---- improve my words, two pictures in the line while a third is drawing: nobody's words are lost
 reset()

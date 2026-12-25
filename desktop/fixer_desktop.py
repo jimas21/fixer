@@ -1098,11 +1098,13 @@ def _new_slots(said, now: list[dict], packs: dict[str, Path]) -> list[dict]:
 
 def job_chat_slots(p: dict, emit, cancel):
     """The named slots, for the phone to show and change: {"action": "get"} or {"action": "set", "slots": [...],
-    "active": name}; "slots" replaces the whole list. It only saves: the next chat loads another model if it needs one."""
+    "active": name}; "slots" replaces the whole list. It saves; the next chat loads another model if it needs one, or
+    the picked one loads at once with "load_on_pick"."""
     action = p.get("action") or "get"
     if action not in ("get", "set"):
         raise UserFacing("Your computer doesn't know that request.")
     packs = _chat_packs()
+    before = _chat_model() if action == "set" else None
     if action == "set":
         said, active = p.get("slots"), p.get("active")
         if said is None and active is None:
@@ -1118,6 +1120,32 @@ def job_chat_slots(p: dict, emit, cancel):
                 raise UserFacing("Say which of the slots is the active one.")
             _save_owner({**everything, "chat_slots": {"slots": slots, "active": name}})
     emit({"t": "info", "chat_slots": {**_slots(), "models": list(packs), "max": MAX_SLOTS}})
+    pick = _chat_model() if action == "set" else None
+    if pick and (said is None or pick != before) and _tune("load_on_pick", 0) >= 1:      # renaming a mode loads nothing
+        threading.Thread(target=_load_picked, args=(pick,), daemon=True, name="mode-pick").start()
+
+
+def _load_picked(repo: str) -> None:
+    """Loads the picked mode's model now. Replies and picture work under way end first, and a later pick wins."""
+    global LAST_BRAIN
+    LAST_BRAIN = repo                                 # after a video, this is the one that comes back
+    if LLAMA.stepped_aside:
+        LLAMA.stepped_aside = repo
+
+    def busy() -> bool:
+        job = QUEUE.running()
+        return bool(CHATS_ACTIVE or QUEUE.waiting() or (job is not None and not job.hidden))
+
+    end = time.monotonic() + 1800
+    while busy():
+        if time.monotonic() > end or _chat_model() != repo:
+            return
+        time.sleep(0.5)
+    if _chat_model() != repo:
+        return
+    if LLAMA.wanted not in (None, repo):
+        LLAMA.stop()                                  # the one picked before, still loading: nobody waits for it
+    job_brain_warm({"brain": repo}, lambda f: None, threading.Event())
 
 
 _SKILL_PROBLEMS: set[tuple] = set()                  # said in the log once each
@@ -1281,6 +1309,11 @@ def _shares_card(repo: str | None = None) -> bool:
         return _dense(repo) and _pack(repo).stat().st_size <= _tune("glimmer_share_gb", 13.6) * 1e9
     except OSError:
         return False
+
+
+def _leaves_card(repo: str | None = None) -> bool:
+    """This chat model goes off the card for a picture: it can't lend part of it and is too big to stay beside one."""
+    return _dense(repo) and not _shares_card(repo)
 
 
 def _from_memory(repo: str | None = None, pack: Path | None = None) -> bool:
@@ -1691,6 +1724,7 @@ class LlamaBrain:
         self.keyed: bool | None = None       # 11-18: this start proved the key is required
         self.slots = 1                       # 11-19: requests it answers at once in the running start
         self.lent = 0                        # 12-23: MiB of the card kept free for other work right now (0 = none)
+        self.rest = 0                        # MiB of the card it leaves free by itself: what it was started with
         self.tight = False                   # 12-23: this start is the second try, asking for less of the card
         self.short = False                   # 12-23: started while a picture had the card: it can't grow past that
         self.lend_lock = threading.Lock()    # one resize at a time
@@ -1720,6 +1754,8 @@ class LlamaBrain:
         was stopped (free memory, leave, a video) gives up instead of starting it again."""
         repo = _chat_model(repo) or repo                 # self.repo is then always a real model's id
         asked_at = self.gen
+        if not (self.running() and self.repo == repo):
+            _warm_ups_aside()
         with self.start_lock:
             with self.lock:
                 if epoch is not None and self.epoch != epoch:
@@ -1844,7 +1880,7 @@ class LlamaBrain:
                 key = secrets.token_urlsafe(32)
                 # It sizes its share of the card from what is free now and can't grow past it later: picture models
                 # step aside first, unless a picture is being made this moment.
-                drawing = "QUEUE" in globals() and (_card_taken() if memory else QUEUE.busy())
+                drawing = "QUEUE" in globals() and _card_taken()     # a job still waiting is not on the card yet
                 if not drawing and "COMFY" in globals():
                     COMFY.unload_card()
                     if linux:
@@ -1861,7 +1897,10 @@ class LlamaBrain:
                     BASALT_PRIVATE.mkdir(parents=True, exist_ok=True)
                     key_file.parent.mkdir(parents=True, exist_ok=True)
                     key_file.write_text(key, encoding="ascii")
-                args = _basalt_args(exe, pack, port, key_file, int(_tune("basalt_lend_mib", 8192)) if drawing else None, self.tight)
+                start = _model_settings(pack=pack)["start"]
+                hold = bool(start.get("elastic")) and _tune("basalt_hold", 0) >= 1   # the pictures' share already given
+                reserve = int(_tune("basalt_lend_mib", 8192)) if drawing or hold else None
+                args = _basalt_args(exe, pack, port, key_file, reserve, self.tight)
                 try:
                     before = _gpu_info()[1] if gpu else 0.0
                 except Exception:                            # noqa: BLE001
@@ -1935,6 +1974,7 @@ class LlamaBrain:
                 self.port, self.repo, self.vision, self.on_gpu = port, repo, sees, True
                 self.moe = True
                 self.lent, self.short = 0, drawing
+                self.rest = int((reserve if start.get("elastic") else None) or start.get("spare_mib") or 0)
                 self.linux, self.drafter = linux, drafted
                 self.stepped_aside = None                    # a model since switched away from must not come back over this
                 try:
@@ -1989,7 +2029,7 @@ class LlamaBrain:
         _wipe_basalt_private()
         self.proc = None
         self.linux = self.drafter = False
-        self.lent, self.short = 0, False
+        self.lent, self.short, self.rest = 0, False, 0
         self.port = self.repo = None
         self.key = self.keyed = None
         self.vision = False
@@ -2018,10 +2058,23 @@ class LlamaBrain:
             log.warning("chat model resize failed: %s", e.__class__.__name__)
             return False
 
+    def after_load(self) -> None:
+        """A picture waits for a chat model that is loading: one disk, and it takes its share of the card once it is
+        in. Not for one that leaves the card for pictures."""
+        if not self.wanted or _leaves_card(self.wanted):
+            return
+        job = QUEUE.running() if "QUEUE" in globals() else None
+        stop = getattr(job, "cancel", None)
+        end = time.monotonic() + 120
+        while self.wanted and time.monotonic() < end and not (stop and stop.is_set()):
+            time.sleep(0.25)
+
     def lend(self, mib: int | None = None) -> None:
         """Before picture work: hands most of the card over (about 0.2 s). The chat goes on, slower."""
         video = mib is not None                              # only a video names its own share
         mib = int(mib or _tune("basalt_lend_mib", 8192))
+        if not video:
+            self.after_load()
         with self.lend_lock:
             if not video and _shares_card():
                 return                                       # 12-23: chat and pictures both stay live
@@ -2030,7 +2083,7 @@ class LlamaBrain:
                 loading = self.wanted if self.wanted and _from_memory(self.wanted) else None
                 if self.running() or (self.starting and loading):
                     end = time.monotonic() + 90              # an answer being written is finished first
-                    while CHATS_ACTIVE and time.monotonic() < end:
+                    while (CHATS_ACTIVE or ANSWERING) and time.monotonic() < end:
                         time.sleep(0.5)
                     self.stepped_aside = self.repo or loading
                     self._leave_card()
@@ -2039,8 +2092,12 @@ class LlamaBrain:
                 return
             if video:
                 MEMORY.empty("video")
-            if self.running() and self.port and not self.short and self.lent != mib and self._resize(mib):
-                self.lent = mib
+            want = max(mib, self.rest)
+            if self.running() and self.port and not self.short and (self.lent or self.rest) != want:
+                began = time.monotonic()
+                if self._resize(want):
+                    self.lent = want if want != self.rest else 0
+                    log.info("the chat model left %d MiB of the card free in %.1f s", want, time.monotonic() - began)
 
     def _leave_card(self) -> None:
         """stop(), and for the engine in Ubuntu the wait until the card really is free: it lets go a moment after it
@@ -2101,8 +2158,10 @@ class LlamaBrain:
             if self.lent:
                 COMFY.unload_card()
                 time.sleep(1.0)                              # ComfyUI frees the card on its own loop, after it answers
+                began = time.monotonic()
                 if self._resize(None):
                     self.lent = 0
+                    log.info("the chat model has its share of the card back in %.1f s", time.monotonic() - began)
             elif self.short and CHATS_ACTIVE == 0:
                 again = self.repo                            # started in a corner of the card: start over with all of it
         if again:
@@ -2115,6 +2174,7 @@ class LlamaBrain:
 
     def pause(self, why: str, status) -> None:
         """11-17: a job that needs the RAM the experts hold (a video): stop the brain and refuse chats until resume()."""
+        self._let_answers_finish(status, 90)             # a reply being written is not cut off
         with self.lock:
             # back-to-back videos: the first pause already stopped it; keep "bring it back afterwards"
             self.resume_wanted = self.resume_wanted or self.running() or self.starting   # a start under way counts
@@ -6684,14 +6744,18 @@ def _start_words(job, loop) -> None:
 
 
 def _words_first(job, emit) -> None:
-    """12-25: a model run from memory leaves the card for a picture. When that job's words are still being written (improve
-    my words, a change, a painted edit), let it finish them first; it used to be ended under them."""
+    """12-25: a model that goes off the card for a picture (run from memory, or too big to stay beside one) finishes that
+    job's words first (improve my words, a change, a painted edit); it used to be ended under them."""
     if job.words_later:
         job.words_later = False
         if not job.cancel.is_set():
             threading.Thread(target=_enhance_job, args=(job,), daemon=True, name="words-first").start()
-    elif job.enhance_done.is_set() or not _from_memory(LLAMA.repo or LAST_BRAIN):
+    elif job.enhance_done.is_set():
         return
+    else:
+        repo = LLAMA.repo or LAST_BRAIN
+        if not (_from_memory(repo) or _leaves_card(repo)):
+            return
     emit({"t": "status", "v": "Working out your change…" if _refine_values(job.op, job.payload) is not None
           or _paint_values(job.op, job.payload) is not None else "Reading your description…"})
     limit = time.monotonic() + _tune("enhance_wait_s", 240)
@@ -6863,6 +6927,7 @@ class Comfy:
         """Moves ComfyUI's models off the graphics card (the chat model or the diffusers helper needs it)."""
         if self.running():
             self.last_recipe = None
+            self.warmed.clear()                        # nothing read ahead is left: a warm-up may run again
             try:
                 self._post("/free", {"unload_models": True, "free_memory": True})
             except Exception:
@@ -6879,9 +6944,12 @@ class Comfy:
             self.last_picture = rid                    # what to bring back after a video (_after_job)
 
     def unload_card(self):
-        """11-19: moves ComfyUI's models off the graphics card but keeps them in RAM (no free_memory: that also
-        resets the node cache, so the next picture would read the disk again)."""
+        """11-19: moves ComfyUI's models off the graphics card and keeps its node cache (free_memory would reset it).
+        ComfyUI 0.49.0 lets the model's RAM copy go too, so the next picture reads the weights again, mostly from
+        Windows' file cache. So nothing counts as loaded afterwards."""
         if self.running():
+            self.last_recipe = None
+            self.warmed.clear()
             try:
                 self._post("/free", {"unload_models": True, "free_memory": False})
             except Exception:
@@ -10163,26 +10231,39 @@ def job_comfy_warm(p: dict, emit, cancel):
     """The phone opened Fixer: get the chosen ComfyUI recipe's models into memory now, so the first picture doesn't
     wait for the disk. The chat model is left alone.
     11-19: this used to end with COMFY.free(), whose free_memory also emptied ComfyUI's RAM cache, so the warm-up
-    threw away what it had just loaded. Now, beside the MoE brain (which ComfyUI starts around with --reserve-vram)
-    the models simply stay put, as they do after a real picture; beside a dense brain they leave the card only."""
+    threw away what it had just loaded. Now, beside a chat model that stays for pictures, the models simply stay put,
+    as they do after a real picture; beside one that leaves the card they are unloaded from it."""
     model = RETIRED_PICTURE_IDS.get(p.get("model") or "", p.get("model") or "")
     recipe = COMFY_RECIPES.get(model)
+    if p.get("model_choice") in CREATE_RECIPES:        # the picture model picked in Options
+        recipe = p["model_choice"]
     if p.get("safe") is True and recipe in _adult_models():
         recipe = None                                  # 11-19: 18+ off -> never preload an 18+ model
-    if recipe and _chat_recipe(model) and recipe not in COMFY.warmed:
+    if recipe and _recipe_ready(CREATE_RECIPES[recipe]) and recipe not in COMFY.warmed and not cancel.is_set():
         COMFY.ensure_current()
         try:
             asyncio.run(_comfy_run(_warmup_workflow(recipe), lambda obj: None, cancel))
             done = not cancel.is_set()
         except Exception:
             done = False                               # a failed warm-up costs nothing: the picture loads as before
-        if _is_moe(LAST_BRAIN):
+        if not _leaves_card(LAST_BRAIN):
             COMFY.last_recipe = recipe if done else COMFY.last_recipe
         else:
             COMFY.unload_card()
         if done:
             COMFY.warmed.add(recipe)
     emit({"t": "info", "warm": True})
+
+
+def _warm_ups_aside(limit: float = 20) -> None:
+    """A picture model being read ahead of time makes way for a chat model that has to load: there is one disk."""
+    job = QUEUE.running() if "QUEUE" in globals() else None
+    if job is None or not getattr(job, "hidden", False) or job.loop is None:
+        return
+    job.loop.call_soon_threadsafe(QUEUE.cancel, job, "replaced")
+    end = time.monotonic() + limit                       # a file read can't be stopped midway
+    while QUEUE.running() is job and time.monotonic() < end:
+        time.sleep(0.1)
 
 
 def _wait_for_the_card(repo: str, status, cancel) -> None:
@@ -10193,6 +10274,9 @@ def _wait_for_the_card(repo: str, status, cancel) -> None:
         return
     if memory and VIDEO_BUSY.is_set():
         return                                           # minutes: ensure says why at once
+    _warm_ups_aside()
+    if not _card_busy(repo):
+        return                                           # it was only a warm-up: nothing to say
     status("Finishing a picture first…")
     end = time.monotonic() + _tune("glimmer_wait_s", 90)
     while _card_busy(repo) and not VIDEO_BUSY.is_set() and not cancel.is_set() and time.monotonic() < end:
@@ -10229,7 +10313,15 @@ def job_brain_warm(p: dict, emit, cancel):
             LLAMA.ensure(repo, choice, lambda s: None)
         except Exception:
             pass                                       # a failed warm-up costs nothing: the chat loads as before
-    emit({"t": "info", "warm": True, "brain_state": brain_state()})
+    said = brain_state()
+    emit({"t": "info", "warm": True, "brain_state": said})
+    if said == "ready" and _tune("warm_pictures", 0) >= 1:       # only once the chat model is in: one disk
+        try:
+            last = COMFY.last_picture
+            _warm_pictures(last if last and last not in _adult_models()
+                           else _recipe_id(_picture_recipe({"safe": True}) or {}))
+        except Exception as e:                         # noqa: BLE001
+            log.info("picture warm-up skipped: %s", e.__class__.__name__)
 
 
 def job_warm_skip(p: dict, emit, cancel):
@@ -11703,7 +11795,8 @@ def job_video_scan(p: dict, emit, cancel):
     repo = _tune_text("scan_detector_repo", SCAN_DETECTOR)
 
     def make_detector():
-        COMFY.free()                                   # the picture engine's models leave the card first
+        COMFY.unload_card()                            # the picture engine's models leave the card first
+        _room_for_chat()                               # drops the cached models only when RAM is really short
         path = ensure_model(repo, ["*.json", "*.safetensors", "*.txt"], lambda s: emit({"t": "status", "v": s}),
                             "object finder")
         try:
@@ -11963,6 +12056,7 @@ class JobQueue:
         self.side: list[Job] = []            # 12-23: chat replies and picture hunts, never in the line (see start_side)
         self.gone: dict[str, tuple[str, float]] = {}   # id -> (plain reason, when): ids only, no content, 2 h, <= 200
         self.wake: asyncio.Event | None = None
+        self.loop = None                     # the runner's event loop, once it is up (_warm_pictures)
 
     # -- views
     def running(self) -> Job | None:
@@ -12382,7 +12476,11 @@ def _in_worker(op: str):
         if op == "video":
             VIDEO_BUSY.set()                           # a chat meanwhile answers from RAM, not the full card
             _room_for_video(lambda s: emit_({"t": "status", "v": s}))
-        COMFY.free()                                   # ComfyUI's models leave the card first
+        if op in ("cutout", "upscale"):                # under 0.5 GB: the card only
+            COMFY.unload_card()
+            _room_for_chat()                           # drops the cached models only when RAM is really short
+        else:
+            COMFY.free()                               # ComfyUI's models leave the card first
         try:
             WORKER.run(op, payload_, emit_, cancel_)
         finally:
@@ -12505,19 +12603,45 @@ def _record_timing(job, rec: dict, err) -> None:
 
 
 def _after_job(kind: str, next_kind: str | None) -> None:
-    """11-17: after a video, give its ~38 GB back unless another video is next, then bring a paused brain back.
-    11-19: and when nothing else is waiting, read the last picture model back in, in the background, so the next
-    picture isn't a cold start (picture ~14 GB + brain ~20 GB fit the 64 GB the video just gave back)."""
+    """11-17: after a video, give its ~38 GB back unless another video is next, then bring the chat model back.
+    One disk: the chat model is read first, then (when nothing is waiting) the last picture model."""
     if kind == "video" and next_kind != "video":
         COMFY.free()                     # /free with free_memory also resets ComfyUI's node cache: the RAM goes
-        rid = COMFY.last_picture
-        if (next_kind is None and rid in CREATE_RECIPES and rid not in _adult_models() and _is_moe(LAST_BRAIN)
-                and _tune("picture_ram_gb", 0) <= 0 and _recipe_ready(CREATE_RECIPES[rid])):
-            threading.Thread(target=_rewarm_picture, args=(rid,), daemon=True, name="picture-rewarm").start()
+        if next_kind is None:
+            threading.Thread(target=_after_video, args=(time.monotonic(),), daemon=True, name="after-video").start()
+        else:                                             # the line waits for it: this runs inside the runner
+            _ram_back()
+            LLAMA.resume()                                # (nothing when it isn't paused)
+            if LLAMA.stepped_aside and not _leaves_card(LLAMA.stepped_aside):
+                LLAMA.take_back(lambda: not QUEUE.busy())
+        return
     if LLAMA.paused_for and next_kind != "video":
         threading.Thread(target=LLAMA.resume, daemon=True, name="brain-resume").start()
     if next_kind is None:
         threading.Thread(target=_card_back, args=(time.monotonic(),), daemon=True, name="card-back").start()
+
+
+def _ram_back() -> None:
+    """ComfyUI gives a video's memory back a moment after it answers; the chat model sizes itself from what is free."""
+    end = time.monotonic() + 15
+    while COMFY.running() and 0 < _ram()[0] < BASALT_RAM_GB + 2 and time.monotonic() < end:
+        time.sleep(0.25)
+
+
+def _after_video(ended: float) -> None:
+    """After a video with nothing behind it: the chat model comes back first, then the last picture model is read."""
+    global CARD_WANTED
+    CARD_WANTED = ended
+    idle = lambda: CARD_WANTED == ended and not QUEUE.busy() and not QUEUE.waiting()  # noqa: E731
+    _ram_back()
+    if LLAMA.paused_for:
+        LLAMA.resume()
+    try:
+        LLAMA.take_back(idle)
+    except UserFacing:
+        log.warning("the chat model did not come back after a video")
+    if idle():
+        _warm_pictures(COMFY.last_picture)
 
 
 CARD_WANTED = 0.0                     # when picture work last ended: only the newest wait gives the card back
@@ -12531,28 +12655,39 @@ def _card_back(ended: float) -> None:
     if back and _from_memory(back) and time.monotonic() >= LLAMA.linux_off:
         time.sleep(max(1.0, _tune("memory_back_s", 1)))      # 12-25: seconds to come back, so no reason to hold off
     else:
-        time.sleep(max(1.0, _tune("basalt_back_s", 120)))
+        end = time.monotonic() + max(1.0, _tune("basalt_back_s", 120))
+        while CARD_WANTED == ended and time.monotonic() < end:   # a newer picture ends this wait
+            time.sleep(min(1.0, max(0.05, end - time.monotonic())))
     if CARD_WANTED == ended:
         LLAMA.take_back(lambda: CARD_WANTED == ended and not QUEUE.busy() and not QUEUE.waiting())
 
 
-def _rewarm_picture(rid: str) -> None:
-    """11-19: after a video: a 1-step warm-up of the last picture recipe (never an 18+ one: _after_job checks). Gives
-    way to anything that lined up meanwhile; a failure costs nothing (the next picture loads as before)."""
-    try:
-        if QUEUE.busy() or QUEUE.waiting() or LEFT_AT is not None:
-            return                                     # a job is coming, or the owner has left: don't spend the load
-        COMFY.ensure_current()
-        cancel = threading.Event()
-        asyncio.run(_comfy_run(_warmup_workflow(rid), lambda obj: None, cancel))
-        COMFY.last_recipe = rid
-    except Exception as e:                             # noqa: BLE001
-        log.info("picture re-warm skipped: %s", e.__class__.__name__)
+WARM_RAM_GB = 20                                      # a picture model is 13-17 GB; below this nothing is read ahead
+
+
+def _warm_pictures(rid: str | None) -> None:
+    """Reads a picture model in ahead of the first picture, as a hidden job in the line that gives way to anything else.
+    Never an 18+ one, and only beside a chat model that stays for pictures."""
+    phone_id = next((k for k, x in COMFY_RECIPES.items() if x == rid), None)
+    if (phone_id is None or rid in _adult_models() or not COMFY.available() or not _recipe_ready(CREATE_RECIPES[rid])
+            or (COMFY.running() and (rid == COMFY.last_recipe or rid in COMFY.warmed)) or _leaves_card(LAST_BRAIN)
+            or _tune("picture_ram_gb", 0) > 0 or 0 < _ram()[0] < WARM_RAM_GB or LEFT_AT is not None
+            or QUEUE.loop is None):
+        return
+    job = Job("warm", {"for": "make", "model": phone_id, "safe": True}, "")
+    job.kind = "ahead"                                # nobody is about to draw: it borrows no card (queue_runner)
+    QUEUE.loop.call_soon_threadsafe(_line_up_ahead, job)
+
+
+def _line_up_ahead(job) -> None:
+    if not QUEUE.busy() and not QUEUE.waiting():
+        QUEUE.submit(job, QUEUE.loop)
 
 
 async def queue_runner(app):
     """11-17: one job on the card at a time, in line order, whether or not its phone is still connected."""
     QUEUE.wake = asyncio.Event()
+    QUEUE.loop = asyncio.get_running_loop()
 
     async def loop_():
         global LAST_USE
@@ -12582,7 +12717,12 @@ async def queue_runner(app):
                         try:
                             if getattr(_job, "enhance", False):
                                 _words_first(_job, emit_)
-                            LLAMA.lend(int(_tune("basalt_lend_video_mib", 9216)) if _job.kind == "video" else None)
+                            if _job.kind == "ahead":
+                                # 12-25: read in beside the chat model, which keeps the card. Borrowing it meant giving
+                                # it back, and that dropped what had just been read (unload_card).
+                                LLAMA.after_load()
+                            else:
+                                LLAMA.lend(int(_tune("basalt_lend_video_mib", 9216)) if _job.kind == "video" else None)
                             _job.on_card = True
                             if _job.op == "cutout":
                                 _timing(model=CUT_GENERAL)
@@ -12834,16 +12974,17 @@ def _leave_free_due(now: float, left_at: float | None, grace: float, busy: bool,
     return now - left_at >= grace
 
 
-def _leave_free():
+def _leave_free(keep_chat: bool = False):
     """The owner LEFT: Fixer has been off screen on his phone (backgrounded, switched away or locked) for his "free my
     computer after" time (default 5 min), nobody came back, and nothing runs or waits. 11-19: this now clears the
-    graphics card and the chat model's RAM, but keeps the picture engine running with its models in RAM, so the next
-    picture is seconds, not a cold engine start. ComfyUI itself stops (RAM returned) only after IDLE_UNLOAD (20 min)
+    graphics card and the chat model's RAM, but keeps the picture engine running, so the next picture pays no cold
+    engine start (its models are read again: unload_card). ComfyUI itself stops (RAM returned) only after IDLE_UNLOAD (20 min)
     with no use at all (idle_unloader). The chat model reloads in seconds on return; the iPhone answers meanwhile.
-    A paused chat model stays off."""
+    A paused chat model stays off. `keep_chat`: the chat model stays for now ("leave_chat_minutes")."""
     ENGINE.unload()                                    # also ends the helper process
-    LLAMA.stop_for_good()
-    COMFY.unload_card()                                # off the card, kept in RAM; the engine keeps running
+    if not keep_chat:
+        LLAMA.stop_for_good()
+    COMFY.unload_card()                                # off the card; the engine keeps running
 
 
 FREE_AFTER_MIN: float | None = None   # 11-18: the owner's "free my computer after" choice from the phone; None = unset
@@ -12909,20 +13050,30 @@ def _idle_limit_s(choice: float | None, idle_unload: float) -> float:
     return max(idle_unload, choice * 60)
 
 
+LEFT_KEPT: float | None = None   # the leave for which everything but the chat model has gone
+
+
 async def _leave_check(now: float | None = None) -> bool:
-    """One pass of the leave rule (from the idle loop, every 30 s). True = it freed everything."""
-    global LEFT_AT
+    """One pass of the leave rule (from the idle loop, every 30 s). True = it freed something. With
+    "leave_chat_minutes" longer than the grace, the chat model goes in a second step."""
+    global LEFT_AT, LEFT_KEPT
     if LLAMA.starting:                                 # 11-18: a chat model start holds its lock for minutes; next pass
         return False
     grace = _leave_grace_s(FREE_AFTER_MIN, _tune("leave_free_minutes", 5))   # read live; 0 turns it off
     now = time.monotonic() if now is None else now
-    if not _leave_free_due(now, LEFT_AT, grace, QUEUE.busy(), len(QUEUE.waiting()), CHATS_ACTIVE, GPU.locked()):
+    keep = _tune("leave_chat_minutes", 0) * 60
+    first = keep > grace and LEFT_KEPT != LEFT_AT
+    wait = grace if first or keep <= grace or grace <= 0 else keep
+    if not _leave_free_due(now, LEFT_AT, wait, QUEUE.busy(), len(QUEUE.waiting()), CHATS_ACTIVE, GPU.locked()):
         return False
     async with GPU:
         if LEFT_AT is None or QUEUE.busy() or QUEUE.waiting():     # someone came back while we waited for the lock
             return False
-        LEFT_AT = None                                 # once per leave
-        await asyncio.get_running_loop().run_in_executor(None, _leave_free)
+        if first:
+            LEFT_KEPT = LEFT_AT                        # LEFT_AT stays: the chat model's own time still runs
+        else:
+            LEFT_AT = None                             # once per leave
+        await asyncio.get_running_loop().run_in_executor(None, *((_leave_free, True) if first else (_leave_free,)))
     return True
 
 

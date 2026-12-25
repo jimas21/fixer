@@ -296,12 +296,17 @@ def case_pictures_in_history():
             it("(a picture)\nDrawn from: a fox in snow")]
     fd.MADE.append({"slot": "chat", "asked": "a fox please", "tool": "make_image", "prompt": "a fox in snow", "exact": False})
     msgs = seen_past(slow)
-    check(not calls_in(msgs) and msgs[-1]["content"].startswith("(Added automatically: a picture I asked for earlier")
+    started = [m for m in msgs if m["role"] == "tool" and m["content"].startswith("Started.")]
+    check(calls_in(msgs) == ["a fox in snow"] and len(started) == 1 and msgs.index(started[0]) < next(
+              k for k, m in enumerate(msgs) if m.get("content") == "what's the capital of Peru?")
+          and msgs[-1]["content"].startswith("(Added automatically: a picture I asked for earlier")
           and "a fox in snow" in msgs[-1]["content"] and msgs[-1]["content"].endswith("next"),
-          "a late picture is a note on the next message, not the call of another answer")
+          "a picture still being made is the call that started it (not an unanswered request), and when it comes late "
+          "it is a note on the next message, not the call of another answer")
     msgs = seen_past([me("a clip"), it("On it."), me("and tides?"), it("Sure, about waves."), it("(a video)")])
-    check(not calls_in(msgs) and "a video I asked" in msgs[-1]["content"] and fd.NOT_RECORDED in msgs[-1]["content"],
-          "a video with no record is never said to be made from my words")
+    check(not calls_in(msgs) and "a video I asked" in msgs[-1]["content"] and fd.NOT_RECORDED in msgs[-1]["content"]
+          and [m["content"] for m in msgs if m["role"] == "assistant"][0] == fd.STARTED,
+          "a video with no record is never said to be made from my words, and its start is said without inventing a call")
     check(calls_in(seen_past([me("waves rolling in at night"), it("(a video)")])) == [fd.NOT_RECORDED], "nor as its call")
 
     # nothing recorded (a restart, or an edit from before one): the words said with a picture are the answer that made it

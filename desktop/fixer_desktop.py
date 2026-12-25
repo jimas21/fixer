@@ -3155,6 +3155,7 @@ class _HandEnv:
 ON_IT = "On it."                                         # the phone's words for a plan that said nothing
 WAITING = re.compile(r"\s*\*\*Still waiting for your yes:\*\*.*?Reply \*\*approve\*\*, or \*\*no\*\* to drop it\.", re.S)   # fixer_self
 NOT_RECORDED = "(its description was not recorded)"
+STARTED = "(Added automatically: I started making what was asked. It is not finished yet.)"
 SAID_LATER = "(My answer here was nearly the same as a later one, so it is left out.)"
 MEDIA_LINE = re.compile(r"\((a picture|a video|a found picture|a found clip|a file|video frames)\)")
 
@@ -3290,6 +3291,18 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         if role == "user" and (before_it == "on_it" or (before_it == "reply" and any(
                 e["slot"] == slot and e["asked"] == asked for e in list(MADE)))):
             owed = True
+        if role == "user" and before_it == "on_it":
+            # 12-24: "On it." with the picture not there yet. Left out, my request stood there unanswered, and my next
+            # message got the same picture started a second time (Mistral reads two messages of mine in a row as one).
+            # It is shown as what happened: the call that started it.
+            e = next((e for e in reversed(list(MADE)) if e["slot"] == slot and e["asked"] == asked), None)
+            if e:
+                msgs += [{"role": "assistant", "content": "", "tool_calls": [{"id": f"started_{i}", "type": "function", "function": {
+                              "name": e["tool"], "arguments": json.dumps({"prompt": e["prompt"]}, ensure_ascii=False)}}]},
+                         {"role": "tool", "tool_call_id": f"started_{i}", "name": e["tool"],
+                          "content": "Started. It is being made now and will be shown in the chat when it is ready."}]
+            else:                                        # nothing recorded (a restart since): said, without inventing a call
+                msgs.append({"role": "assistant", "content": STARTED})
         before_it = "user" if role == "user" else "reply" if before_it == "user" and not MEDIA_LINE.match(text) else "other"
         given = re.match(r"\((a found picture|a found clip|a file|video frames)\)\s*", text) if role == "assistant" else None
         if given:

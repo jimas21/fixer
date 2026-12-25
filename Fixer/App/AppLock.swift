@@ -110,6 +110,7 @@ final class AppLock: ObservableObject {
         hiddenChat = openChat()
         sessionHidden = !CreateStore.shared.results.isEmpty
         SealedFiles.forgetKept(under: History.root)
+        History.dropCaches()                        // History's rows and the decoded pictures go with the keys
         LibraryStore.shared.lock()
     }
 }

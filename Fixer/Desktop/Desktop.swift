@@ -153,12 +153,12 @@ final class Desktop: ObservableObject {
 
     /// One call: yields the decrypted reply frames until "done" (errors throw).
     nonisolated func call(_ op: String, _ payload: [String: Any], link: PCLink) -> AsyncThrowingStream<[String: Any], Error> {
-        let body = try? JSONSerialization.data(withJSONObject: payload)
+        let parcel = Parcel(values: payload)                     // made into JSON in the task: it can be 20 MB
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     guard let key = link.symmetricKey else { throw PCError.notPaired }
-                    guard let body else { throw PCError.bad }
+                    guard let body = try? JSONSerialization.data(withJSONObject: parcel.values) else { throw PCError.bad }
                     var lastError: Error = PCError.unreachable("no address")
                     let seen = Seen()
                     for base in await Self.routes(link) {
@@ -304,12 +304,13 @@ final class Desktop: ObservableObject {
     }
 
     private nonisolated static func read(_ n: Int, from it: inout URLSession.AsyncBytes.Iterator) async throws -> Data? {
-        var d = Data(capacity: n)
+        var d: [UInt8] = []                                 // cheaper per byte than Data
+        d.reserveCapacity(n)
         while d.count < n {
             guard let b = try await it.next() else { return nil }
             d.append(b)
         }
-        return d
+        return Data(d)
     }
 
     // MARK: jobs
@@ -327,16 +328,24 @@ final class Desktop: ObservableObject {
               started: @escaping (String, String) -> Void = { _, _ in },
               memory: @escaping ([String: Any]) -> Void = { _ in },
               file: @escaping (Handed) -> Void = { _ in },
-              skill: @escaping ([String: Any]) -> Void = { _ in }) throws -> AsyncThrowingStream<String, Error> {
+              skill: @escaping ([String: Any]) -> Void = { _ in }) async throws -> AsyncThrowingStream<String, Error> {
         guard let link else { throw PCError.notPaired }
         let rules = Rules.shared
         var messages: [[String: Any]] = history.map { ["role": $0.role, "text": $0.text] }
         var turn: [String: Any] = ["role": "user", "text": text]
-        if let image, let jpeg = Self.jpeg(image, longest: others.isEmpty || !attached ? 1280 : 1024) { turn["image"] = jpeg }
-        if attached, !others.isEmpty {
-            turn["images"] = others.prefix(9).compactMap { Self.jpeg($0, longest: others.count > 2 ? 768 : 1024) }
+        let side: CGFloat = others.isEmpty || !attached ? 1280 : 1024
+        let extra: [CGImage] = attached ? Array(others.prefix(9)) : []
+        let extraSide: CGFloat = others.count > 2 ? 768 : 1024
+        let datas: [Data] = files.map { $0.data }
+        let packed = await Self.away { () -> (image: String?, more: [String], files: [String]) in
+            (image.flatMap { Desktop.jpeg($0, longest: side) },
+             extra.compactMap { Desktop.jpeg($0, longest: extraSide) },
+             datas.map { $0.base64EncodedString() })
         }
-        if !files.isEmpty { turn["files"] = files.map { ["name": $0.name, "v": $0.data.base64EncodedString()] } }
+        try Task.checkCancellation()                // Stop was pressed meanwhile: nothing is sent
+        if let jpeg = packed.image { turn["image"] = jpeg }
+        if attached, !others.isEmpty { turn["images"] = packed.more }
+        if !files.isEmpty { turn["files"] = zip(files, packed.files).map { ["name": $0.0.name, "v": $0.1] } }
         messages.append(turn)
         if carry != nil { messages = [] }       // 12-24: not a message of mine: the computer goes on with the turn it kept
         var payload: [String: Any] = ["messages": messages, "temperature": rules.temperature, "max_tokens": rules.maxTokens,
@@ -490,7 +499,7 @@ final class Desktop: ObservableObject {
         } else if let mask {
             // 12-24: a painted spot: the whole photo, the paint and the picture's description. Never merged or rewritten
             // on the way: the computer works out the spot's own instruction.
-            guard let painted = Self.png(mask) else { throw PCError.bad }
+            guard let painted = await Self.away({ Desktop.png(mask) }) else { throw PCError.bad }
             payload["mask"] = painted
             payload["base_prompt"] = change?.words ?? ""
         } else if let vary {
@@ -502,14 +511,19 @@ final class Desktop: ObservableObject {
             payload["from_photo"] = change.fromPhoto
         }
         if let start {
-            guard var png = Self.png(start) else { throw PCError.bad }
             // A big noisy photo as PNG can pass the computer's upload limit: send it as a high-quality JPEG instead.
-            if png.utf8.count > 20_000_000,
-               let smaller = Self.jpeg(start, longest: CGFloat(max(start.width, start.height)), quality: 0.95) { png = smaller }
-            payload["image"] = png
-            let more = others.prefix(2).compactMap { Self.jpeg($0, longest: 1536, quality: 0.92) }
+            let packed = await Self.away { () -> String? in
+                guard let png = Desktop.png(start) else { return nil }
+                guard png.utf8.count > 20_000_000 else { return png }
+                return Desktop.jpeg(start, longest: CGFloat(max(start.width, start.height)), quality: 0.95) ?? png
+            }
+            guard let packed else { throw PCError.bad }
+            payload["image"] = packed
+            let extra: [CGImage] = Array(others.prefix(2))
+            let more: [String] = await Self.away { extra.compactMap { Desktop.jpeg($0, longest: 1536, quality: 0.92) } }
             if !more.isEmpty { payload["images"] = more }
         }
+        try Task.checkCancellation()
         for try await f in jobStream("image", payload, slot: slot, link: link, queued: queued) {
             switch f["t"] as? String {
             case "progress": progress(f["v"] as? Double ?? 0)
@@ -518,8 +532,7 @@ final class Desktop: ObservableObject {
             case "preview":
                 if let b = f["v"] as? String, let d = Data(base64Encoded: b) { preview(d) }
             case "image":
-                guard let b64 = f["v"] as? String, let data = Data(base64Encoded: b64),
-                      let cg = UIImage(data: data)?.cgImage else { throw PCError.bad }
+                guard let b64 = f["v"] as? String, let cg = await Self.away({ Desktop.picture(b64) }) else { throw PCError.bad }
                 lastImageSeed = (f["seed"] as? NSNumber)?.intValue
                 lastImageRecipe = f["recipe"] as? String
                 produced(PCImageInfo(seed: lastImageSeed, recipe: lastImageRecipe, enhanced: enhancedHere,
@@ -566,7 +579,8 @@ final class Desktop: ObservableObject {
             }
         }
         if let start {
-            guard let jpeg = Self.jpeg(start, longest: 1280) else { throw PCError.bad }
+            guard let jpeg = await Self.away({ Desktop.jpeg(start, longest: 1280) }) else { throw PCError.bad }
+            try Task.checkCancellation()
             payload["image"] = jpeg
         }
         for try await f in jobStream("video", payload, slot: slot, link: link, queued: queued) {
@@ -632,7 +646,8 @@ final class Desktop: ObservableObject {
                     queued: @escaping @Sendable (String) -> Void = { _ in },
                     status: @escaping @Sendable (String) -> Void) async throws -> CGImage {
         guard let link else { throw PCError.notPaired }
-        guard let jpeg = Self.jpeg(photo, longest: 2560) else { throw PCError.bad }
+        guard let jpeg = await Self.away({ Desktop.jpeg(photo, longest: 2560) }) else { throw PCError.bad }
+        try Task.checkCancellation()
         let payload: [String: Any] = ["image": jpeg, "labels": labels,
                                       "boxes": boxes.map { [Double($0.minX), Double($0.minY), Double($0.maxX), Double($0.maxY)] }]
         for try await f in jobStream("cutout", payload, slot: slot, link: link, queued: queued) {
@@ -656,15 +671,15 @@ final class Desktop: ObservableObject {
                  status: @escaping @Sendable (String) -> Void,
                  progress: @escaping @Sendable (Double) -> Void) async throws -> CGImage {
         guard let link else { throw PCError.notPaired }
-        guard let jpeg = Self.jpeg(photo, longest: CGFloat(max(photo.width, photo.height)), quality: 0.95)
-        else { throw PCError.bad }
+        let side = CGFloat(max(photo.width, photo.height))
+        guard let jpeg = await Self.away({ Desktop.jpeg(photo, longest: side, quality: 0.95) }) else { throw PCError.bad }
+        try Task.checkCancellation()
         for try await f in jobStream("upscale", ["image": jpeg], slot: slot, link: link, queued: queued) {
             switch f["t"] as? String {
             case "progress": progress(f["v"] as? Double ?? 0)
             case "status": status(f["v"] as? String ?? "")
             case "image":
-                guard let b64 = f["v"] as? String, let data = Data(base64Encoded: b64),
-                      let cg = UIImage(data: data)?.cgImage else { throw PCError.bad }
+                guard let b64 = f["v"] as? String, let cg = await Self.away({ Desktop.picture(b64) }) else { throw PCError.bad }
                 return cg
             default: break
             }
@@ -1696,6 +1711,18 @@ final class Desktop: ObservableObject {
     }
 
     nonisolated static func png(_ cg: CGImage) -> String? { UIImage(cgImage: cg).pngData()?.base64EncodedString() }
+
+    /// Encoding and decoding pictures takes up to a second: never on the main thread.
+    nonisolated static func away<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await Task.detached(priority: .userInitiated) { work() }.value
+    }
+
+    nonisolated static func picture(_ b64: String) -> CGImage? {
+        Data(base64Encoded: b64).flatMap { UIImage(data: $0)?.cgImage }
+    }
+
+    /// A request's values on their way to the background, where they become JSON. Never changed after they are packed.
+    private struct Parcel: @unchecked Sendable { let values: [String: Any] }
 }
 
 /// Web search via SearXNG: through the PC when it's on, otherwise straight to the NAS.

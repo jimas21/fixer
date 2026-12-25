@@ -62,6 +62,7 @@ struct Message: Identifiable, Codable, Equatable {
     var workSeconds: Double? = nil      // from sending to the end of the answer, plus its picture's time
     var stopped: Bool? = nil            // Stop was pressed
     var onPhone: Bool? = nil            // this iPhone's own model wrote the answer
+    var aspect: Double? = nil           // width over height of `image`, so its place is right before it is read
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -84,6 +85,50 @@ struct WaitingMessage: Identifiable, Equatable {
     var files: [FileToSend]
 }
 
+/// What History shows of a chat, without its messages. `words` is for Search. Kept in memory only.
+struct ChatSummary: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let title: String
+    let updated: Date
+    let pinned: Bool
+    let archived: Bool
+    let unread: Bool
+    let detail: String?
+    let asked: Date?            // a skill question still without an answer
+    let words: String
+
+    init(_ c: Conversation) {
+        id = c.id
+        title = c.title
+        updated = c.updated
+        pinned = c.pinned == true
+        archived = c.archived == true
+        unread = c.unread == true
+        words = c.messages.map(\.text).joined(separator: "\n")
+        let question = c.messages.last(where: { $0.skill != nil })
+        asked = question?.skill?.answered == nil ? question?.date : nil
+        if let m = c.messages.last(where: { !$0.text.isEmpty || $0.image != nil || $0.video != nil || $0.file != nil }) {
+            let line = ReplyText.plain(String(m.text.prefix(200))).replacingOccurrences(of: "\n", with: " ")
+            detail = !line.isEmpty ? line : m.video != nil ? "Video" : m.image != nil ? "Picture" : "File"
+        } else {
+            detail = nil
+        }
+    }
+}
+
+/// A chat as plain words for the share sheet, read only when it is really shared.
+struct ChatWords: Transferable {
+    let id: UUID
+    var text: String {
+        (History.peek(id)?.messages ?? []).filter { !$0.text.isEmpty && $0.error != true }
+            .map { ($0.role == .me ? "Me: " : "Fixer: ") + ($0.role == .me ? $0.text : ReplyText.plain($0.text)) }
+            .joined(separator: "\n\n")
+    }
+    static var transferRepresentation: some TransferRepresentation {
+        ProxyRepresentation(exporting: { (item: ChatWords) -> String in item.text })
+    }
+}
+
 /// Conversations saved on the phone: Application Support/Conversations/<id>/conversation.json + images.
 /// Everything in there is sealed (SealedFiles): readable with no prompt for what this run wrote or opened, and for
 /// the rest only after the Library's Face ID unlock.
@@ -102,11 +147,37 @@ enum History {
     /// put an older copy back over a newer save.
     private static let fileLock = NSLock()
     private static var activeID: UUID?          // the open conversation (guarded by fileLock)
+    /// Decoded pictures, limited by their size in memory.
     private static let imageCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 16
+        c.totalCostLimit = 96 * 1024 * 1024
         return c
     }()
+    /// Width over height of the pictures seen this run.
+    private static let shapes = NSCache<NSString, NSNumber>()
+
+    /// Guards `round` and `rowsKept`.
+    private static let stateLock = NSLock()
+    private static var round = 0                // bumped by dropCaches: what was read before it is not remembered after
+
+    /// Pictures whose sealed file is still being written: read from here until then. The lock is held while a file is
+    /// written, so deleting a chat can never be followed by a late write.
+    private static let arrivingLock = NSLock()
+    private static var arriving: [String: UIImage] = [:]
+
+    private static func arrivingPicture(_ url: URL) -> UIImage? { arrivingLock.withLock { arriving[url.path] } }
+
+    private static func dropArriving(under dir: URL) {
+        let folder = dir.path + "/"
+        arrivingLock.withLock { arriving = arriving.filter { !$0.key.hasPrefix(folder) } }
+    }
+
+    private static func remember(_ ui: UIImage, _ key: NSString, since began: Int) {
+        let cost = Int(ui.size.width * ui.scale * ui.size.height * ui.scale) * 4
+        stateLock.withLock {
+            if began == round { imageCache.setObject(ui, forKey: key, cost: cost) }
+        }
+    }
 
     private static func conversationFile(_ id: UUID) -> URL { folder(id).appendingPathComponent(conversationName) }
 
@@ -119,24 +190,63 @@ enum History {
     }
 
     /// Drops decoded pictures held in memory (the app is leaving the screen, or files were deleted).
-    static func dropCaches() { imageCache.removeAllObjects() }
-
-    static func list() -> [Conversation] {
-        contents(of: root).compactMap { dir in
-            guard let data = SealedFiles.read(dir.appendingPathComponent(conversationName)),
-                  let c = try? JSONDecoder().decode(Conversation.self, from: data) else { return nil }
-            return merged(c, in: dir)
-        }.sorted { $0.updated > $1.updated }
+    static func dropCaches() {
+        stateLock.withLock {
+            round += 1
+            imageCache.removeAllObjects()
+            rowsKept = [:]
+        }
     }
 
-    /// How many saved conversations are sealed and can't be opened until the owner unlocks.
-    static var lockedCount: Int {
-        contents(of: root).filter { SealedFiles.isLocked($0.appendingPathComponent(conversationName)) }.count
+    private struct RowKept { let changed: Date; let size: Int; let row: ChatSummary }
+    private static var rowsKept: [UUID: RowKept] = [:]          // guarded by stateLock
+
+    /// One chat as it is on disk; nothing is folded in or written.
+    static func peek(_ id: UUID) -> Conversation? {
+        guard let data = SealedFiles.read(conversationFile(id)) else { return nil }
+        return try? JSONDecoder().decode(Conversation.self, from: data)
+    }
+
+    /// Every chat's row, newest first, how many are locked, and which have results waiting to be folded in. Only files that
+    /// changed are read again. Reads and decrypts: call it off the main thread. It writes nothing, so it can't undo a save.
+    static func summaries() -> (rows: [ChatSummary], locked: Int, waiting: [UUID]) {
+        let began = stateLock.withLock { round }
+        var rows: [ChatSummary] = []
+        var waiting: [UUID] = []
+        var locked = 0
+        for dir in contents(of: root) {
+            guard let id = UUID(uuidString: dir.lastPathComponent) else { continue }
+            let url = conversationFile(id)
+            guard let v = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                  let changed = v.contentModificationDate, let size = v.fileSize else { continue }
+            if SealedFiles.isLocked(url) {                  // always asked: a row read before the lock must not be shown after it
+                locked += 1
+                stateLock.withLock { rowsKept[id] = nil }
+                continue
+            }
+            if contents(of: dir).contains(where: isPending) { waiting.append(id) }
+            if let hit = stateLock.withLock({ rowsKept[id] }), hit.changed == changed, hit.size == size {
+                rows.append(hit.row)
+                continue
+            }
+            guard let c = peek(id) else { continue }
+            let row = ChatSummary(c)
+            rows.append(row)
+            stateLock.withLock { if began == round { rowsKept[id] = RowKept(changed: changed, size: size, row: row) } }
+        }
+        return (rows.sorted { $0.updated > $1.updated }, locked, waiting)
     }
 
     @discardableResult
-    static func save(_ c: Conversation) -> Bool {
-        guard !c.messages.isEmpty, let data = try? JSONEncoder().encode(c) else { return false }
+    static func save(_ chat: Conversation) -> Bool {
+        guard !chat.messages.isEmpty else { return false }
+        var c = chat
+        for i in c.messages.indices where c.messages[i].aspect == nil {
+            guard let name = c.messages[i].image,
+                  let known = shapes.object(forKey: folder(c.id).appendingPathComponent(name).path as NSString) else { continue }
+            c.messages[i].aspect = known.doubleValue
+        }
+        guard let data = try? JSONEncoder().encode(c) else { return false }
         return fileLock.withLock { SealedFiles.write(data, to: conversationFile(c.id)) }
     }
 
@@ -233,11 +343,12 @@ enum History {
 
     static func delete(_ id: UUID) {
         let dir = folder(id)
+        dropArriving(under: dir)
         for url in contents(of: dir) { SealedFiles.forget(url) }
         try? FileManager.default.removeItem(at: dir)
         dropCaches()
     }
-    static func deleteAll() { try? FileManager.default.removeItem(at: root); dropCaches() }
+    static func deleteAll() { dropArriving(under: root); try? FileManager.default.removeItem(at: root); dropCaches() }
 
     static let pictureTypes: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "webp", "gif"]
     static let videoTypes: Set<String> = ["mp4", "mov", "m4v"]
@@ -267,6 +378,7 @@ enum History {
     @discardableResult
     static func deleteFiles(_ types: Set<String>) -> Int {
         let fm = FileManager.default
+        if types == pictureTypes { dropArriving(under: root) }
         guard let walk = fm.enumerator(at: root, includingPropertiesForKeys: nil) else { return 0 }
         var n = 0
         for case let url as URL in walk where types.contains(url.pathExtension.lowercased()) {
@@ -303,11 +415,50 @@ enum History {
         ((try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []).isEmpty
     }
 
+    /// Its name at once; the picture is encoded, sealed and written off the main thread, and read from memory until
+    /// that write has worked. iOS is asked for the time to finish it if Fixer is left meanwhile.
+    @MainActor
     static func store(_ image: UIImage, in id: UUID) -> String? {
         let alpha = image.cgImage.map { ![.none, .noneSkipLast, .noneSkipFirst].contains($0.alphaInfo) } ?? false
         let name = UUID().uuidString + (alpha ? ".png" : ".jpg")
-        guard let data = alpha ? image.pngData() : image.jpegData(compressionQuality: 0.92) else { return nil }
-        return SealedFiles.write(data, to: folder(id).appendingPathComponent(name)) ? name : nil
+        let url = folder(id).appendingPathComponent(name)
+        if image.size.height > 0 {
+            shapes.setObject(NSNumber(value: Double(image.size.width / image.size.height)), forKey: url.path as NSString)
+        }
+        arrivingLock.withLock { arriving[url.path] = image }
+        let app = UIApplication.shared
+        let box = Desktop.BackgroundTaskBox()
+        box.id = app.beginBackgroundTask(withName: "fixer.store") { Task { @MainActor in box.end() } }
+        Task.detached(priority: .userInitiated) {
+            var data: Data?
+            var wait: UInt64 = 1
+            // A failed encode or write (a full phone) is tried again, ever less often, until it works or is deleted.
+            while !finishStoring(image, alpha: alpha, at: url, data: &data) {
+                if wait >= 8 { await box.end() }
+                try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
+                wait = min(wait * 2, 60)
+            }
+            await box.end()
+        }
+        return name
+    }
+
+    /// True when nothing is left to do: the file is written, or its chat or pictures were deleted meanwhile.
+    private static func finishStoring(_ image: UIImage, alpha: Bool, at url: URL, data: inout Data?) -> Bool {
+        if arrivingPicture(url) == nil { return true }
+        if data == nil { data = alpha ? image.pngData() : image.jpegData(compressionQuality: 0.92) }
+        guard let sealed = data else { return false }
+        return arrivingLock.withLock {
+            guard arriving[url.path] != nil else { return true }
+            guard SealedFiles.write(sealed, to: url) else { return false }
+            arriving[url.path] = nil
+            return true
+        }
+    }
+
+    /// True while a picture's file is still to be written: what is read for it then is the picture as it was handed in.
+    static func isArriving(_ name: String, in id: UUID) -> Bool {
+        arrivingPicture(folder(id).appendingPathComponent(name)) != nil
     }
 
     /// 12-20: any other file (a video scan's report zip), sealed like the rest; shared through `playableVideo`'s copy.
@@ -333,27 +484,108 @@ enum History {
         SealedFiles.tempCopy(of: folder(id).appendingPathComponent(name))
     }
 
-    /// A picture at the size the chat shows it. Found pictures can be huge, and dozens at full size would fill the memory.
-    static func preview(_ name: String, in id: UUID) -> UIImage? {
-        let url = folder(id).appendingPathComponent(name)
-        let key = (url.path + "#small") as NSString
-        if let hit = imageCache.object(forKey: key) { return hit }
-        guard let data = SealedFiles.read(url), let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let small = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                  kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
-                  kCGImageSourceThumbnailMaxPixelSize: 900] as [CFString: Any] as CFDictionary) else { return nil }
-        let ui = UIImage(cgImage: small)
-        imageCache.setObject(ui, forKey: key)
-        return ui
+    /// The small copy if it is in memory now. Never reads a file.
+    static func cachedPreview(_ name: String, in id: UUID, side: Int = 1280) -> UIImage? {
+        imageCache.object(forKey: "\(folder(id).appendingPathComponent(name).path)#\(side)" as NSString)
     }
 
+    /// A picture at the size the chat shows it, ready to draw. Reads, decrypts and decodes: call it off the main thread.
+    static func preview(_ name: String, in id: UUID, side: Int = 1280) -> UIImage? {
+        let url = folder(id).appendingPathComponent(name)
+        let key = "\(url.path)#\(side)" as NSString
+        if let hit = imageCache.object(forKey: key) { return hit }
+        let began = stateLock.withLock { round }
+        var small: UIImage?
+        if let whole = arrivingPicture(url) {
+            let k = min(1, CGFloat(side) / max(whole.size.width, whole.size.height, 1))
+            small = whole.preparingThumbnail(of: CGSize(width: max(1, whole.size.width * k),
+                                                        height: max(1, whole.size.height * k)))
+        } else if let data = SealedFiles.read(url), let source = CGImageSourceCreateWithData(data as CFData, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true, kCGImageSourceThumbnailMaxPixelSize: side]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                small = UIImage(cgImage: cg)
+            }
+        }
+        guard let small else { return nil }
+        remember(small, key, since: began)
+        return small
+    }
+
+    /// Width over height, from the file's own head: no decoding. Asked for once per picture; `save` keeps it.
+    static func aspect(_ name: String, in id: UUID) -> Double? {
+        let url = folder(id).appendingPathComponent(name)
+        let key = url.path as NSString
+        if let known = shapes.object(forKey: key) { return known.doubleValue }
+        var ratio: Double?
+        if let ui = arrivingPicture(url) {
+            if ui.size.height > 0 { ratio = Double(ui.size.width / ui.size.height) }
+        } else if let data = SealedFiles.read(url), let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let w = (p[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+                  let h = (p[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue, w > 0, h > 0 {
+            let turned = ((p[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1) >= 5
+            ratio = turned ? h / w : w / h
+        }
+        if let ratio { shapes.setObject(NSNumber(value: ratio), forKey: key) }
+        return ratio
+    }
+
+    /// The picture itself, full size: for the viewer, copying, sharing and editing.
     static func image(_ name: String, in id: UUID) -> UIImage? {
         let url = folder(id).appendingPathComponent(name)
         let key = url.path as NSString
         if let hit = imageCache.object(forKey: key) { return hit }
+        if let new = arrivingPicture(url) { return new }
+        let began = stateLock.withLock { round }
         guard let data = SealedFiles.read(url), let ui = UIImage(data: data) else { return nil }
-        imageCache.setObject(ui, forKey: key)
+        remember(ui, key, since: began)
         return ui
+    }
+
+    static func whole(_ name: String, in id: UUID) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) { image(name, in: id) }.value
+    }
+}
+
+/// Words that arrive in many small pieces, drawn at most about twelve times a second. The last piece is never left waiting.
+@MainActor
+private final class PacedText {
+    private(set) var text = ""
+    private var drawn = Date.distantPast
+    private var undrawn = false
+    private var later: Task<Void, Never>?
+    private let draw: (String) -> Void
+
+    init(_ draw: @escaping (String) -> Void) { self.draw = draw }
+
+    func add(_ more: String) {
+        text += more
+        undrawn = true
+        guard later == nil else { return }
+        let wait = min(0.08, 0.08 - Date().timeIntervalSince(drawn))
+        if wait <= 0 { show(); return }
+        later = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.later = nil
+            self.show()
+        }
+    }
+
+    /// The stream is over: what has not been drawn is drawn now, and nothing comes after it.
+    func finish() {
+        later?.cancel()
+        later = nil
+        show()
+    }
+
+    private func show() {
+        guard undrawn else { return }
+        undrawn = false
+        drawn = Date()
+        draw(text)
     }
 }
 
@@ -361,13 +593,26 @@ enum History {
 @MainActor
 final class Chat: ObservableObject {
     @Published private(set) var conversation = Conversation()
-    @Published private(set) var photo: UIImage?
+    @Published private(set) var photo: UIImage? { didSet { photoFile = nil; photoExact = false } }
+    /// The sealed file of `photo` in this chat, set right after `photo`; nil when it has none.
+    private var photoFile: String?
+    /// True when reading `photoFile` again gives the very pixels of `photo`. A picture saved as a JPEG from memory
+    /// does not: only one that was itself read from its file does. Set right after `photoFile`.
+    private var photoExact = false
     /// 12-23: photos 2 and up of the message that brought the working photo: an edit can take something from them.
     @Published private(set) var otherPhotos: [UIImage] = []
-    @Published private(set) var undoStack: [UIImage] = []
+    /// One step back, with the picture kept whole. The newest step holds it decoded. An older one reads it from its
+    /// sealed file when that file is exact, and otherwise holds it packed without loss, in memory only.
+    struct UndoStep {
+        let id = UUID()
+        let file: String?
+        let exact: Bool
+        var image: UIImage?
+        var packed: Data? = nil
+    }
+    @Published private(set) var undoStack: [UndoStep] = []
     @Published var strokes: [Stroke] = [] { didSet { refreshMask() } }
     @Published var pickedMask: CGImage? { didSet { refreshMask() } }
-    @Published private(set) var maskOverlay: UIImage?
     @Published var busy: String? {
         didSet {
             // 12-25: while an answer is on its way the screen stays on. A chat model that has to load takes a minute or
@@ -544,8 +789,23 @@ final class Chat: ObservableObject {
         otherPhotos = []
         undoStack = []
         clearMask()
-        photo = c.messages.last(where: { $0.image != nil && $0.scan != true })
-            .flatMap { m in m.image.flatMap { History.image($0, in: c.id) } }.map { ImageKit.upright($0) }
+        let last = c.messages.last(where: { $0.image != nil && $0.scan != true })
+        let unwritten = last?.image.map { History.isArriving($0, in: c.id) } ?? false
+        let raw: UIImage? = last?.image.flatMap { History.image($0, in: c.id) }
+        let huge = raw.map { max($0.size.width, $0.size.height) > 4096 } ?? false
+        photo = huge ? raw : raw.map { ImageKit.upright($0) }
+        photoFile = photo == nil ? nil : last?.image
+        photoExact = photo != nil && !huge && !unwritten
+        if huge, let raw {
+            // an upscaled last picture must not freeze the opening: it is made smaller off the main thread
+            let file = last?.image
+            Task { [weak self] in
+                let ready = await Task.detached(priority: .userInitiated) { ImageKit.upright(raw) }.value
+                guard let self, self.photo === raw else { return }
+                self.photo = ready
+                self.photoFile = file
+            }
+        }
         photoUnseen = photo != nil
         photoLibraryID = c.messages.last(where: { $0.image != nil })?.libraryID
         Brain.shared.resetChat()
@@ -888,13 +1148,13 @@ final class Chat: ObservableObject {
             doneCount += 1
             return
         }
-        if let photo { undoStack.append(photo) }
-        if undoStack.count > 12 { undoStack.removeFirst() }
+        keepForUndo()
         let ui = UIImage(cgImage: cg)
         photo = ui
         clearMask()
         photoUnseen = true
         var m = Message(role: .fixer, text: caption, image: History.store(ui, in: conversation.id))
+        photoFile = m.image
         m.enhanced = made?.enhanced
         m.fromPhoto = made?.fromPhoto
         if let made {
@@ -938,20 +1198,61 @@ final class Chat: ObservableObject {
         save()
     }
 
+    /// Keeps the current picture as a step back. Call it before `photo` changes.
+    private func keepForUndo() {
+        guard let photo else { return }
+        if let i = undoStack.indices.last, let held = undoStack[i].image {
+            if undoStack[i].exact, undoStack[i].file != nil { undoStack[i].image = nil }
+            else { pack(held, for: undoStack[i].id) }
+        }
+        undoStack.append(UndoStep(file: photoFile, exact: photoExact, image: photo))
+        if undoStack.count > 12 { undoStack.removeFirst() }
+    }
+
+    /// Packs an older step's picture without loss, off the main thread. It stays decoded until that has worked.
+    private func pack(_ picture: UIImage, for step: UUID) {
+        guard picture.imageOrientation == .up else { return }
+        Task { [weak self] in
+            let packed = await Task.detached(priority: .utility) { picture.pngData() }.value
+            guard let self, let packed, let i = self.undoStack.firstIndex(where: { $0.id == step }) else { return }
+            self.undoStack[i].packed = packed
+            self.undoStack[i].image = nil
+        }
+    }
+
     func undo() {
-        guard let last = undoStack.popLast() else { say("Nothing to undo."); return }
+        var back: UIImage?
+        var file: String?
+        var exact = false
+        while back == nil, let step = undoStack.popLast() {
+            if let held = step.image ?? step.packed.flatMap({ UIImage(data: $0) }) {
+                back = held
+            } else if step.exact, let name = step.file, let saved = History.image(name, in: conversation.id) {
+                back = ImageKit.upright(saved, maxSide: .greatestFiniteMagnitude)
+            }
+            file = step.file
+            exact = step.exact
+        }
+        guard let last = back else { say("Nothing to undo."); return }
         photo = last
+        let kept = file ?? History.store(last, in: conversation.id)
+        photoFile = kept
+        photoExact = file != nil && exact
         photoLibraryID = nil
         clearMask()
         photoUnseen = true
-        append(Message(role: .fixer, text: "Went back to the previous version.", image: History.store(last, in: conversation.id)))
+        append(Message(role: .fixer, text: "Went back to the previous version.", image: kept))
         save()
     }
 
     func usePhoto(_ m: Message) {
-        guard let name = m.image, let ui = History.image(name, in: conversation.id) else { return }
-        if let photo { undoStack.append(photo) }
+        guard let name = m.image else { return }
+        let unwritten = History.isArriving(name, in: conversation.id)
+        guard let ui = History.image(name, in: conversation.id) else { return }
+        keepForUndo()
         photo = ImageKit.upright(ui)               // a found file may be stored on its side: paint is made upright
+        photoFile = name
+        photoExact = !unwritten && max(ui.size.width, ui.size.height) <= 4096        // a larger one was made smaller
         otherPhotos = []
         photoLibraryID = m.libraryID
         clearMask()
@@ -983,11 +1284,10 @@ final class Chat: ObservableObject {
     }
 
     private func refreshMask() {
-        guard let photo else { mask = nil; maskOverlay = nil; return }
+        guard let photo else { mask = nil; return }
         let painted = BrushMask.render(strokes, size: CGSize(width: photo.size.width * photo.scale,
                                                               height: photo.size.height * photo.scale))
         mask = ImageKit.union(painted, pickedMask)
-        maskOverlay = mask.flatMap(ImageKit.overlay)
     }
 
     // MARK: computer work (11-17)
@@ -1003,9 +1303,11 @@ final class Chat: ObservableObject {
         var made = Job(conversation: conv, slot: slot, title: Agent.title(plan))
         made.answer = answer
         if let first = plan.actions.first(where: { !$0.isQueueControl }) {
+            // the card needs no full photo
+            let small: UIImage? = photoFile.flatMap { History.cachedPreview($0, in: conv) } ?? photo
             switch first {
-            case .redraw, .remove, .cutout, .upscale: made.base = photo
-            case .video(_, let fromPhoto): if fromPhoto { made.base = photo }
+            case .redraw, .remove, .cutout, .upscale: made.base = small
+            case .video(_, let fromPhoto): if fromPhoto { made.base = small }
             case .make, .search, .queueCancel, .queueMove, .stopAll, .freeMemory: break
             }
         }
@@ -1415,11 +1717,12 @@ final class Chat: ObservableObject {
         var msg = Message(role: .me, text: text)
         if let attachment {
             let up = ImageKit.upright(attachment)
-            if let photo { undoStack.append(photo) }
+            keepForUndo()
             photo = up
             clearMask()
             photoUnseen = true
             msg.image = History.store(up, in: conversation.id)
+            photoFile = msg.image
             // A photo the owner adds is kept in the Library too, so it can be found and used again.
             msg.libraryID = LibraryStore.shared.add(picture: up, meta: Made(source: .added, action: "added")
                 .meta(kind: .picture, conversation: conversation.id))
@@ -2021,12 +2324,19 @@ final class Chat: ObservableObject {
                             pc: Bool, into replyID: UUID, carry: [String: Any]? = nil) async throws -> String {
         let stream: AsyncThrowingStream<String, Error>
         let carrying = carry != nil
+        let started = Date()
+        let thinking = PacedText { [weak self] t in
+            self?.setThought(replyID, t, seconds: Date().timeIntervalSince(started))
+        }
+        let answer = PacedText { [weak self] t in
+            guard let self else { return }
+            self.update(replyID, text: Self.visible(t, agent: self.agentTurn))
+        }
+        defer { thinking.finish(); answer.finish() }
         if pc {
-            let started = Date()
             let conv = conversation.id
-            var thought = ""
             let running = JobIDBox()
-            stream = try Desktop.shared.chat(history: history, text: prompt, image: image,
+            stream = try await Desktop.shared.chat(history: history, text: prompt, image: image,
                                              slot: "chat:\(conversation.id.uuidString)",
                                              plain: carry == nil ? plainPrompt : nil, scanning: scanLive != nil,
                                              attached: photoAdded,
@@ -2038,8 +2348,7 @@ final class Chat: ObservableObject {
                                                  self?.noteStatus(s, into: replyID)
                                              },
                                              thought: { [weak self] t in
-                                                 thought += t
-                                                 self?.setThought(replyID, thought, seconds: Date().timeIntervalSince(started))
+                                                 thinking.add(t)
                                                  // the "Loading model…" line would otherwise stay while it thinks
                                                  if let self, self.live?.step == nil, self.busy != self.thinkingLabel {
                                                      self.busy = self.thinkingLabel
@@ -2072,19 +2381,17 @@ final class Chat: ObservableObject {
         } else {
             stream = try await Brain.shared.stream(prompt, image: image, photo: cgImage, recap: recap)
         }
-        var full = ""
         for try await chunk in stream {
             // the agent's "Searching…" line stays until its next words arrive
             if busy != thinkingLabel, !agentTurn || !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 busy = thinkingLabel
             }
-            full += chunk
             if live?.step != nil, live?.message == replyID, !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 closeStep()                            // the answer's words have started
             }
-            update(replyID, text: Self.visible(full, agent: agentTurn))
+            answer.add(chunk)
         }
-        return full
+        return answer.text
     }
 
     /// Runs a plan directly (quick buttons, or after "ask before changing" is confirmed).
@@ -2137,7 +2444,7 @@ final class Chat: ObservableObject {
         m.link = h.link.isEmpty ? nil : h.link
         if h.kind == "open" {                               // one of its finds becomes the photo to work on; it is shown already
             if conv == conversation.id, let ui = UIImage(data: h.data) {
-                if let photo { undoStack.append(photo) }
+                keepForUndo()
                 photo = ImageKit.upright(ui, maxSide: 2048)
                 otherPhotos = []
                 photoLibraryID = nil
@@ -2161,8 +2468,10 @@ final class Chat: ObservableObject {
             if h.place == "next", photo != nil {
                 if otherPhotos.count < 9 { otherPhotos.append(ready) }
             } else {
-                if let photo { undoStack.append(photo) }
+                keepForUndo()
                 photo = ready
+                photoFile = file
+                photoExact = max(ui.size.width, ui.size.height) <= 2048
                 otherPhotos = []
                 photoLibraryID = nil
                 clearMask()

@@ -45,6 +45,16 @@ enum BrushMask {
         return ImageKit.grayImage(bytes: ImageKit.grayBytes(cg, width: w, height: h), width: w, height: h)
     }
 
+    /// The red tint that shows what is painted, at about the screen's size. The mask that is used is always made full size.
+    static func tint(_ strokes: [Stroke], size: CGSize) -> UIImage? {
+        let k = min(1, 1280 / max(size.width, size.height, 1))
+        let small = strokes.map { s in
+            Stroke(points: s.points.map { CGPoint(x: $0.x * k, y: $0.y * k) }, width: s.width * k, erase: s.erase)
+        }
+        let box = CGSize(width: max(1, (size.width * k).rounded()), height: max(1, (size.height * k).rounded()))
+        return render(small, size: box).flatMap { ImageKit.overlay($0) }
+    }
+
     /// A stroke that comes back to where it began is a ring round something: what is inside counts as painted too.
     static func closes(_ s: Stroke) -> Bool {
         guard !s.erase, s.points.count > 8, let a = s.points.first, let b = s.points.last,

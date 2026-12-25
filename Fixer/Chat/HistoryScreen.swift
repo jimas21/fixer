@@ -8,7 +8,10 @@ struct HistoryScreen: View {
     @EnvironmentObject private var router: AppRouter
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var library = LibraryStore.shared
-    @State private var items: [Conversation] = []
+    @State private var items: [ChatSummary] = []
+    @State private var loaded = false           // the first read is in: "No Chats" may be said
+    @State private var reading: Task<Void, Never>?
+    @State private var opening = false
     @State private var swipingRow = false       // a row is being swiped: its tap must not open it
     @State private var lockedCount = 0          // conversations that stay sealed until the owner unlocks
     @State private var lockedNote: String?
@@ -17,7 +20,7 @@ struct HistoryScreen: View {
     @State private var menuOpen = false
     @State private var tidy: TidyAsk?
     @State private var toast: FxToast?
-    @State private var renaming: Conversation?
+    @State private var renaming: ChatSummary?
     @State private var newName = ""
     @State private var erased = false           // Erase Everything has run from here: nothing is listed again
 
@@ -88,29 +91,29 @@ struct HistoryScreen: View {
 
     // MARK: rows
 
-    private var shown: [Conversation] {
+    private var shown: [ChatSummary] {
         let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return items.filter { c in
-            guard (c.archived == true) == archived else { return false }
+            guard c.archived == archived else { return false }
             switch filter {
             case .all: break
-            case .unread: guard c.unread == true else { return false }
+            case .unread: guard c.unread else { return false }
             case .working: guard isWorking(c) else { return false }
-            case .pinned: guard c.pinned == true else { return false }
+            case .pinned: guard c.pinned else { return false }
             }
             guard !words.isEmpty else { return true }
             return c.title.localizedCaseInsensitiveContains(words)
-                || c.messages.contains { $0.text.localizedCaseInsensitiveContains(words) }
+                || c.words.localizedCaseInsensitiveContains(words)
         }
     }
 
     private var list: some View {
         let all = shown
-        let pinned = archived ? [] : all.filter { $0.pinned == true }
-        let rest = archived ? all : all.filter { $0.pinned != true }
-        let archivedCount = items.filter { $0.archived == true }.count
+        let pinned = archived ? [] : all.filter { $0.pinned }
+        let rest = archived ? all : all.filter { !$0.pinned }
+        let archivedCount = items.filter { $0.archived }.count
         return LazyVStack(alignment: .leading, spacing: 0) {
-            if all.isEmpty, archived || lockedCount == 0 {
+            if all.isEmpty, loaded, archived || lockedCount == 0 {
                 Text(query.isEmpty && filter == .all ? "No Chats" : "No Results")
                     .font(FxFont.sub).foregroundStyle(Fx.text3)
                     .frame(maxWidth: .infinity)
@@ -132,7 +135,7 @@ struct HistoryScreen: View {
         FxLabel(title, inset: 0).padding(.top, Space.group).padding(.bottom, Space.tight)
     }
 
-    private func row(_ c: Conversation) -> some View {
+    private func row(_ c: ChatSummary) -> some View {
         Button {
             guard !swipingRow else { return }        // the end of a swipe is not a tap on the row
             Task { await openConversation(c) }
@@ -149,14 +152,16 @@ struct HistoryScreen: View {
         .swipeToDelete(c.title, swiping: $swipingRow) { delete(c) }
     }
 
-    @ViewBuilder private func menu(_ c: Conversation) -> some View {
+    @ViewBuilder private func menu(_ c: ChatSummary) -> some View {
         if !archived {
-            Button { edit(c) { $0.pinned = c.pinned == true ? nil : true } } label: {
-                Label(c.pinned == true ? "Unpin" : "Pin", systemImage: "pin")
+            Button { edit(c) { $0.pinned = c.pinned ? nil : true } } label: {
+                Label(c.pinned ? "Unpin" : "Pin", systemImage: "pin")
             }
         }
         Button { newName = c.title; renaming = c } label: { Label("Rename", systemImage: "pencil") }
-        ShareLink(item: transcript(c)) { Label("Share", systemImage: "square.and.arrow.up") }
+        ShareLink(item: ChatWords(id: c.id), preview: SharePreview(c.title)) {
+            Label("Share", systemImage: "square.and.arrow.up")
+        }
         Button { edit(c) { $0.archived = archived ? nil : true } } label: {
             Label(archived ? "Unarchive" : "Archive", systemImage: "archivebox")
         }
@@ -179,19 +184,19 @@ struct HistoryScreen: View {
 
     // MARK: what a row says
 
-    private func isWorking(_ c: Conversation) -> Bool {
+    private func isWorking(_ c: ChatSummary) -> Bool {
         (chat.conversation.id == c.id && chat.busy != nil)
             || chat.jobs.contains { $0.conversation == c.id }
             || chat.scanLive?.conversation == c.id
     }
 
-    private func needsReply(_ c: Conversation) -> Bool {
+    private func needsReply(_ c: ChatSummary) -> Bool {
         if chat.pendingPlan != nil, chat.pendingPlanChat == c.id { return true }
-        guard let asked = c.messages.last(where: { $0.skill != nil }), asked.skill?.answered == nil else { return false }
-        return Date().timeIntervalSince(asked.date) < SkillAsk.lasts
+        guard let asked = c.asked else { return false }
+        return Date().timeIntervalSince(asked) < SkillAsk.lasts
     }
 
-    @ViewBuilder private func status(_ c: Conversation) -> some View {
+    @ViewBuilder private func status(_ c: ChatSummary) -> some View {
         if isWorking(c) {
             Text("Working").font(FxFont.small).foregroundStyle(Fx.text)
         } else if needsReply(c) {
@@ -199,7 +204,7 @@ struct HistoryScreen: View {
         } else {
             HStack(spacing: 6) {
                 Text(age(c.updated)).font(FxFont.tiny).foregroundStyle(Fx.text4)
-                if c.unread == true { FxDot(Fx.accent).accessibilityLabel("Unread") }
+                if c.unread { FxDot(Fx.accent).accessibilityLabel("Unread") }
             }
         }
     }
@@ -213,19 +218,9 @@ struct HistoryScreen: View {
         return date.formatted(.dateTime.month(.abbreviated).day())
     }
 
-    private func detail(_ c: Conversation) -> String? {
+    private func detail(_ c: ChatSummary) -> String? {
         if let job = chat.jobs.last(where: { $0.conversation == c.id }) { return job.title }
-        guard let m = c.messages.last(where: { !$0.text.isEmpty || $0.image != nil || $0.video != nil || $0.file != nil })
-        else { return nil }
-        let words = ReplyText.plain(String(m.text.prefix(200))).replacingOccurrences(of: "\n", with: " ")
-        if !words.isEmpty { return words }
-        return m.video != nil ? "Video" : m.image != nil ? "Picture" : "File"
-    }
-
-    private func transcript(_ c: Conversation) -> String {
-        c.messages.filter { !$0.text.isEmpty && $0.error != true }
-            .map { ($0.role == .me ? "Me: " : "Fixer: ") + ($0.role == .me ? $0.text : ReplyText.plain($0.text)) }
-            .joined(separator: "\n\n")
+        return c.detail
     }
 
     // MARK: actions
@@ -236,6 +231,7 @@ struct HistoryScreen: View {
 
     /// The files go after this is called, so a reload during the erase would list them again.
     private func emptyList() {
+        reading?.cancel()
         erased = true
         items = []
         lockedCount = 0
@@ -244,13 +240,25 @@ struct HistoryScreen: View {
         filter = .all
     }
 
+    /// The rows are read off the main thread; a newer reload takes the place of an older one.
     private func reload() {
         guard !erased else { return }
-        items = History.list()
-        lockedCount = History.lockedCount
+        reading?.cancel()
+        reading = Task {
+            var got = await Task.detached(priority: .userInitiated) { History.summaries() }.value
+            guard !Task.isCancelled else { return }
+            if !got.waiting.isEmpty {
+                for id in got.waiting { _ = History.load(id) }      // folds them in and saves, where every other save happens
+                got = await Task.detached(priority: .userInitiated) { History.summaries() }.value
+            }
+            guard !Task.isCancelled, !erased else { return }
+            items = got.rows
+            lockedCount = got.locked
+            loaded = true
+        }
     }
 
-    private func edit(_ c: Conversation, _ change: (inout Conversation) -> Void) {
+    private func edit(_ c: ChatSummary, _ change: (inout Conversation) -> Void) {
         chat.change(c.id, change)
         reload()
     }
@@ -263,16 +271,20 @@ struct HistoryScreen: View {
         renaming = nil
     }
 
-    private func delete(_ c: Conversation) {
+    private func delete(_ c: ChatSummary) {
+        reading?.cancel()                       // a list read before this would bring the row back
         chat.deleteConversation(c.id)
         items.removeAll { $0.id == c.id }
+        reload()
     }
 
     /// Sealed conversations need the owner: asked once when the page opens (Cancel leaves the Unlock row).
     private func askIfLocked() async {
         // automatic: a Face ID prompt the owner cancelled isn't raised again each time History opens (the row's
         // Unlock button still asks).
-        if History.lockedCount > 0, library.state != .unlocked { await library.unlock(automatic: true); reload() }
+        guard library.state != .unlocked else { return }
+        let locked = await Task.detached(priority: .userInitiated) { History.summaries().locked }.value
+        if locked > 0, library.state != .unlocked { await library.unlock(automatic: true); reload() }
     }
 
     private func unlockAndReload() async {
@@ -282,17 +294,26 @@ struct HistoryScreen: View {
 
     /// Opens a saved conversation. Its pictures and videos may be sealed too (the conversation can be readable
     /// because it was written this run); the owner is asked before it opens so nothing shows up blank.
-    private func openConversation(_ c: Conversation) async {
+    private func openConversation(_ c: ChatSummary) async {
+        guard !opening else { return }
+        opening = true
+        defer { opening = false }
         lockedNote = nil
-        if History.hasLockedFiles(c.id), library.state != .unlocked { await library.unlock() }
-        if History.hasLockedFiles(c.id) {
+        let id = c.id
+        var locked = await Task.detached(priority: .userInitiated) { History.hasLockedFiles(id) }.value
+        if locked, library.state != .unlocked {
+            await library.unlock()
+            locked = await Task.detached(priority: .userInitiated) { History.hasLockedFiles(id) }.value
+        }
+        if locked {
             lockedNote = "Unlock with Face ID or your passcode to open this conversation."
             reload()
             return
         }
         // the open one stays as it is (opening it again would stop its reply)
-        if c.id != chat.conversation.id {
-            chat.open(History.load(c.id) ?? c)      // the saved copy, with any results that arrived while it was locked
+        if id != chat.conversation.id {
+            guard let saved = History.load(id) else { reload(); return }    // with any results that arrived while it was locked
+            chat.open(saved)
         }
         leave()
     }

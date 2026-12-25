@@ -318,6 +318,7 @@ struct PhotoNumber: View {
 
 /// A photo in the bar's strip (48 pt), with a small x to put it away.
 private struct ComposerThumb: View {
+    @State private var small: UIImage?          // a 48 pt thumb must not draw a 12 MP photo
     let image: UIImage
     let ringed: Bool
     let label: String
@@ -328,20 +329,26 @@ private struct ComposerThumb: View {
 
     var body: some View {
         Button(action: open) {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(width: Size.thumb, height: Size.thumb)
-                .clipShape(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: Radius.inner, style: .continuous)
-                        .strokeBorder(Fx.accent, lineWidth: ringed ? 2 : 0)
-                }
-                .contentShape(Rectangle())
+            ZStack {
+                Fx.tile
+                if let small { Image(uiImage: small).resizable().scaledToFill() }
+            }
+            .frame(width: Size.thumb, height: Size.thumb)
+            .clipShape(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: Radius.inner, style: .continuous)
+                    .strokeBorder(Fx.accent, lineWidth: ringed ? 2 : 0)
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(FxPressStyle())
         .accessibilityLabel(label)
         .overlay(alignment: .topTrailing) { cross }
+        .task(id: ObjectIdentifier(image)) {
+            let k = min(1, 320 / max(image.size.width, image.size.height, 1))
+            small = await image.byPreparingThumbnail(ofSize: CGSize(width: max(1, image.size.width * k),
+                                                                    height: max(1, image.size.height * k)))
+        }
     }
 
     /// The 20 pt badge sits on the corner; its 44 pt tap area reaches outwards, off the photo.

@@ -76,7 +76,7 @@ final class MediaLoader: ObservableObject {
             }.value
             if let loaded { images[item.id] = loaded } else { failed.insert(item.id) }
         case .chat(let conv, let file):
-            if let ui = History.image(file, in: conv) { images[item.id] = await Self.ready(ui) } else { failed.insert(item.id) }
+            if let ui = await History.whole(file, in: conv) { images[item.id] = await Self.ready(ui) } else { failed.insert(item.id) }
         case .chatVideo(let url):
             videos[item.id] = url
         case .chatClip(let conv, let file):
@@ -196,12 +196,8 @@ struct MediaViewer: View {
         .onChange(of: lock.sessionHidden) { _, hidden in if hidden { dismiss() } }
         .onChange(of: library.state) { old, now in if old == .unlocked, now != .unlocked { dismiss() } }
         .onChange(of: strokes) { _, s in
-            guard let image,
-                  let m = BrushMask.render(s, size: CGSize(width: image.size.width * image.scale,
-                                                           height: image.size.height * image.scale)) else {
-                paintOverlay = nil; return
-            }
-            paintOverlay = ImageKit.overlay(m)
+            paintOverlay = image.flatMap { BrushMask.tint(s, size: CGSize(width: $0.size.width * $0.scale,
+                                                                         height: $0.size.height * $0.scale)) }
         }
         .onChange(of: current) { _, _ in
             strokes = []; painting = false; words = ""; localNote = nil

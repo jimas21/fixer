@@ -1,6 +1,7 @@
 import QuickLook
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// "Enhanced prompt": the words the computer's chat model wrote from the owner's, folded away under a picture.
 struct EnhancedPromptNote: View {
@@ -143,6 +144,101 @@ private struct ChatVideo: View {
     }
 }
 
+/// A picture in the chat, at the size it is shown. Its place has the right shape at once; the picture is read and decoded
+/// off the main thread. Copy and Share take the full picture.
+private struct ChatPicture: View {
+    let name: String
+    let conversation: UUID
+    let aspect: Double?
+    let tallest: CGFloat
+    let open: () -> Void
+    @State private var small: UIImage?
+    @State private var missing = false
+
+    private var shown: UIImage? { small ?? History.cachedPreview(name, in: conversation) }
+
+    var body: some View {
+        if !missing, let ratio = aspect ?? History.aspect(name, in: conversation) {
+            Button(action: open) {
+                face
+                    .aspectRatio(CGFloat(ratio), contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
+                    .frame(maxWidth: tallest * CGFloat(ratio))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open picture")
+            .contextMenu {
+                Button { copyWhole(name, conversation) } label: { Label("Copy Picture", systemImage: "doc.on.doc") }
+                if let shown {
+                    ShareLink(item: ChatPictureFile(name: name, conversation: conversation),
+                              preview: SharePreview("Photo", image: Image(uiImage: shown)))
+                }
+            }
+            .task(id: name) { await load() }
+            .onDisappear { small = nil }            // the cache keeps what fits; a long chat must not hold them all
+        }
+    }
+
+    @ViewBuilder private var face: some View {
+        if let shown { Image(uiImage: shown).resizable() } else { Fx.tile }
+    }
+
+    private func load() async {
+        let (file, conv) = (name, conversation)
+        let ui = await Task.detached(priority: .userInitiated) { History.preview(file, in: conv) }.value
+        guard !Task.isCancelled else { return }
+        small = ui
+        missing = ui == nil
+    }
+}
+
+/// Photos 2 and up of a message.
+private struct ChatTile: View {
+    let name: String
+    let conversation: UUID
+    let number: Int
+    @State private var small: UIImage?
+
+    var body: some View {
+        ZStack {
+            Fx.tile
+            if let ui = small ?? History.cachedPreview(name, in: conversation, side: 480) {
+                Image(uiImage: ui).resizable().scaledToFill()
+            }
+        }
+        .frame(width: 80, height: 80)
+        .clipShape(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
+        .overlay(alignment: .bottomLeading) { PhotoNumber(number) }
+        .contextMenu {
+            Button { copyWhole(name, conversation) } label: { Label("Copy Picture", systemImage: "doc.on.doc") }
+        }
+        .accessibilityLabel("Photo \(number)")
+        .task(id: name) {
+            let (file, conv) = (name, conversation)
+            small = await Task.detached(priority: .userInitiated) { History.preview(file, in: conv, side: 480) }.value
+        }
+        .onDisappear { small = nil }
+    }
+}
+
+@MainActor private func copyWhole(_ name: String, _ conversation: UUID) {
+    Task { if let picture = await History.whole(name, in: conversation) { Clip.copy(picture) } }
+}
+
+/// The full picture for the share sheet, read only when it is really shared.
+struct ChatPictureFile: Transferable {
+    let name: String
+    let conversation: UUID
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .png) { (item: ChatPictureFile) -> Data in
+            guard let ui = History.image(item.name, in: item.conversation),
+                  let data = ImageKit.upright(ui, maxSide: .greatestFiniteMagnitude).pngData()
+            else { throw CocoaError(.fileReadNoPermission) }
+            return data
+        }
+    }
+}
+
 /// What the quiet line under an answer acts on: the whole answer, when it came in several messages.
 struct QuietInfo: Equatable {
     var words: String           // as written, with its formatting marks
@@ -173,7 +269,7 @@ private struct QuietLine: View {
                 }
                 if let name = info.picture {
                     Button {
-                        if let picture = History.image(name, in: conversation) { Clip.copy(picture) }
+                        copyWhole(name, conversation)
                     } label: {
                         Label("Copy Picture", systemImage: "photo.on.rectangle")
                     }
@@ -322,9 +418,10 @@ struct MessageView: View {
     // MARK: pictures, videos, files, notes
 
     @ViewBuilder private var media: some View {
-        if let name = message.image, let ui = message.found == true ? History.preview(name, in: conversation)
-                                                                     : History.image(name, in: conversation) {
-            picture(name, ui)
+        if let name = message.image {
+            ChatPicture(name: name, conversation: conversation, aspect: message.aspect,
+                        tallest: message.role == .me ? 300 : 420, open: onOpenPhoto)
+                .id(name)
             others
         }
         if let name = message.video {
@@ -332,40 +429,11 @@ struct MessageView: View {
         }
     }
 
-    private func picture(_ name: String, _ ui: UIImage) -> some View {
-        let ratio = ui.size.height > 0 ? ui.size.width / ui.size.height : 1
-        let tallest: CGFloat = message.role == .me ? 300 : 420
-        return Button(action: onOpenPhoto) {
-            Image(uiImage: ui)
-                .resizable()
-                .aspectRatio(ratio, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
-                .frame(maxWidth: tallest * ratio)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Open picture")
-        .contextMenu {
-            Button { Clip.copy(History.image(name, in: conversation) ?? ui) } label: {
-                Label("Copy Picture", systemImage: "doc.on.doc")
-            }
-            ShareLink(item: Image(uiImage: ui), preview: SharePreview("Photo", image: Image(uiImage: ui)))
-        }
-    }
-
     @ViewBuilder private var others: some View {
         if let others = message.others, !others.isEmpty {
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(80), spacing: 6), count: 3), spacing: 6) {   // the rest, numbered
                 ForEach(Array(others.enumerated()), id: \.element) { i, name in
-                    if let more = History.image(name, in: conversation) {
-                        Image(uiImage: more).resizable().scaledToFill()
-                            .frame(width: 80, height: 80)
-                            .clipShape(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
-                            .overlay(alignment: .bottomLeading) { PhotoNumber(i + 2) }
-                            .contextMenu {
-                                Button { Clip.copy(more) } label: { Label("Copy Picture", systemImage: "doc.on.doc") }
-                            }
-                            .accessibilityLabel("Photo \(i + 2)")
-                    }
+                    ChatTile(name: name, conversation: conversation, number: i + 2)
                 }
             }
             .frame(width: 252)
@@ -490,7 +558,7 @@ struct ReplyText: View {
 
     /// 12-23: remembered per line. While a reply is written every line above the last is unchanged, and formatting them all
     /// again for each new word is what made long replies drag.
-    static func inline(_ s: String) -> AttributedString {
+    nonisolated static func inline(_ s: String) -> AttributedString {
         let key = s as NSString
         if let hit = formatted.object(forKey: key) { return hit.text }
         let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
@@ -499,18 +567,32 @@ struct ReplyText: View {
         return made
     }
 
-    private final class Formatted {
+    private final class Formatted: @unchecked Sendable {
         let text: AttributedString
         init(_ text: AttributedString) { self.text = text }
     }
-    private static let formatted: NSCache<NSString, Formatted> = {
+    nonisolated(unsafe) private static let formatted: NSCache<NSString, Formatted> = {
         let c = NSCache<NSString, Formatted>()
         c.countLimit = 1500
         return c
     }()
 
+    nonisolated(unsafe) private static let plainWords: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 200
+        return c
+    }()
+
     /// The reply as plain words, for copying: what is on screen, without the formatting marks.
-    static func plain(_ text: String) -> String {
+    nonisolated static func plain(_ text: String) -> String {
+        let key = text as NSString
+        if let hit = plainWords.object(forKey: key) { return hit as String }
+        let made = bareWords(text)
+        plainWords.setObject(made as NSString, forKey: key)
+        return made
+    }
+
+    private nonisolated static func bareWords(_ text: String) -> String {
         func bare(_ s: String) -> String { String(inline(s).characters) }
         func pad(_ depth: Int) -> String { String(repeating: "  ", count: depth) }
         var out = "", lastWasItem = false
@@ -531,7 +613,7 @@ struct ReplyText: View {
         return out
     }
 
-    static func blocks(_ text: String) -> [Block] {
+    nonisolated static func blocks(_ text: String) -> [Block] {
         var out: [Block] = []
         var para: [String] = []
         var code: [String]? = nil

@@ -4,6 +4,32 @@ import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Everything a row shows. Equal facts look the same.
+private struct RowFacts: Equatable, @unchecked Sendable {
+    let message: Message
+    let conversation: UUID
+    let worked: Bool
+    let quiet: QuietInfo?
+    let live: LiveWork?
+    let job: Chat.Job?
+    let busy: String?
+    let progress: Double?
+    let hasQueue: Bool
+    let skillOpen: Bool
+    let canAnswer: Bool
+}
+
+/// A row that is drawn again only when its facts change. MessageView takes closures, which never compare equal, so every
+/// bubble was drawn again for each new word and each key typed.
+private struct SteadyRow: View, Equatable {
+    let facts: RowFacts
+    let draw: (RowFacts) -> MessageView
+
+    nonisolated static func == (a: SteadyRow, b: SteadyRow) -> Bool { a.facts == b.facts }
+
+    var body: some View { draw(facts) }
+}
+
 /// The whole app: one full-height conversation, like any AI chat. Photos and results appear inside it. The photo
 /// being worked on shows as a small thumbnail above the message box; tap any picture to open it full screen
 /// (paint an area, remove, cut out, upscale, undo, save, share).
@@ -352,6 +378,7 @@ struct ChatScreen: View {
     private struct Marks {
         var worked: Set<UUID> = []
         var quiet: [UUID: QuietInfo] = [:]
+        var skill: UUID?                // the newest skill question in the chat
     }
 
     private var answerMarks: Marks {
@@ -369,6 +396,7 @@ struct ChatScreen: View {
             if m.role == .fixer, m.error != true { group.append(m) } else { close() }
         }
         close()
+        marks.skill = chat.messages.last(where: { $0.skill != nil })?.id
         return marks
     }
 
@@ -386,22 +414,29 @@ struct ChatScreen: View {
     }
 
     @ViewBuilder private func row(_ m: Message, _ marks: Marks) -> some View {
-        MessageView(message: m, conversation: chat.conversation.id,
-                    worked: marks.worked.contains(m.id),
-                    quiet: marks.quiet[m.id],
-                    live: chat.live?.message == m.id ? chat.live : nil,
-                    job: chat.jobs.first { $0.answer == m.id },
-                    busy: chat.busy,
-                    progress: downloadProgress,
-                    showQueue: openQueue,
-                    onOpenPhoto: { viewer = ChatViewerStart(id: m.id) },
-                    onOpenVideo: { viewer = ChatViewerStart(id: m.id) },
-                    onRetry: { chat.retry(m.id) },
-                    onOpenQueue: { showQueue = true },
-                    skillOpen: m.id == chat.messages.last(where: { $0.skill != nil })?.id,
-                    canAnswer: chat.canSend && desktop.isOn,
-                    onSkill: { chat.answerSkill(m.id, yes: $0) })
-            .id(m.id)
+        let now: LiveWork? = chat.live?.message == m.id ? chat.live : nil
+        let job: Chat.Job? = chat.jobs.first { $0.answer == m.id }
+        let working = now != nil || job != nil
+        let facts = RowFacts(message: m, conversation: chat.conversation.id, worked: marks.worked.contains(m.id),
+                             quiet: marks.quiet[m.id], live: now, job: job,
+                             busy: now != nil ? chat.busy : nil,
+                             progress: now != nil ? downloadProgress : nil,
+                             hasQueue: working && desktop.isOn,
+                             skillOpen: m.id == marks.skill && Date().timeIntervalSince(m.date) < SkillAsk.lasts,
+                             canAnswer: m.skill != nil && chat.canSend && desktop.isOn)
+        SteadyRow(facts: facts) { f in
+            MessageView(message: f.message, conversation: f.conversation, worked: f.worked, quiet: f.quiet, live: f.live,
+                        job: f.job, busy: f.busy, progress: f.progress,
+                        showQueue: f.hasQueue ? openQueue : nil,
+                        onOpenPhoto: { viewer = ChatViewerStart(id: f.message.id) },
+                        onOpenVideo: { viewer = ChatViewerStart(id: f.message.id) },
+                        onRetry: { chat.retry(f.message.id) },
+                        onOpenQueue: { showQueue = true },
+                        skillOpen: f.skillOpen, canAnswer: f.canAnswer,
+                        onSkill: { chat.answerSkill(f.message.id, yes: $0) })
+        }
+        .equatable()
+        .id(m.id)
         // 12-20: a video scan's live card sits under the message that started it. The scan runs beside
         // the chat, so newer messages (mine, the replies, its pictures) go below the card.
         if let live = chat.scanLive, live.conversation == chat.conversation.id, live.anchor == m.id, anchoredHere(live) {
@@ -461,8 +496,14 @@ struct ChatScreen: View {
     // MARK: input
 
     /// Adds photos to the message being written, in order, up to the most one message can hold.
+    /// They are turned upright here, off the main thread, so Send has nothing left to redraw.
     private func add(_ photos: [UIImage]) {
-        attachments = Array((attachments + photos).prefix(QuietComposer.maxPhotos))
+        let generation = cleared
+        Task {
+            let ready = await Task.detached(priority: .userInitiated) { photos.map { ImageKit.upright($0) } }.value
+            guard generation == cleared else { return }
+            attachments = Array((attachments + ready).prefix(QuietComposer.maxPhotos))
+        }
     }
 
     /// Files picked in the Files app: pictures join the photos, everything else goes along as it is.
@@ -486,10 +527,15 @@ struct ChatScreen: View {
                 return (out, left)
             }.value
             guard generation == cleared else { return }          // "clear everything" ran meanwhile
+            var pictures: [UIImage] = []
             for f in got.files {
-                if attachments.count < QuietComposer.maxPhotos, let picture = UIImage(data: f.data) { add([picture]) }
-                else if files.count < 10 { files.append(f) }
+                if attachments.count + pictures.count < QuietComposer.maxPhotos, let picture = UIImage(data: f.data) {
+                    pictures.append(picture)
+                } else if files.count < 10 {
+                    files.append(f)
+                }
             }
+            if !pictures.isEmpty { add(pictures) }
             if !got.left.isEmpty {
                 fileNote = "Not added: \(got.left.joined(separator: ", ")). One message can carry 25 MB of files."
             }

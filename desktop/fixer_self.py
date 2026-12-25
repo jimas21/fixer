@@ -544,7 +544,7 @@ def outcome_note(slot=None) -> str:
         return (f"(Added automatically: the change to your own code that you installed at {when} did NOT stay. Why: "
                 f"{o.get('why')}. The version before is running again and nothing else was lost"
                 + ("; it had to be the last version the owner deployed" if o.get("last_resort") else "") + ". The end of "
-                f"the server's log:\n{str(o.get('log') or '')[-1500:]}\nTell me plainly what happened; fix the copy only if I ask.)")
+                f"the server's log:\n{fu._fx()._sec().open_str(str(o.get('log') or ''))[-1500:]}\nTell me plainly what happened; fix the copy only if I ask.)")
     if o.get("result") == "not_installed":
         return (f"(Added automatically: the change to your own code was not installed at {when}: {o.get('why')}. "
                 "Nothing was touched. Tell me in a sentence.)")

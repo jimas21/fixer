@@ -184,7 +184,7 @@ class Sandbox:
         self.port = free_port()
         self.mutex = rf"Local\FixerUpdateTest{os.getpid()}_{self.n}"
         self.root.mkdir(parents=True)
-        for f in ("fixer_update.py", "fixerctl.py"):
+        for f in ("fixer_update.py", "fixerctl.py", "fixer_secure.py"):
             shutil.copyfile(HERE / f, self.root / f)
         for rel, text in {"tray.py": TRAY, "fixer_desktop.py": server(1, mode), "brain_agent.py": BRAIN,
                           "keys.json": '{"key": "dummy"}\n', **{"checks/" + k: v for k, v in (suites or {}).items()}}.items():
@@ -617,9 +617,57 @@ def drill_18() -> None:
     sb.whole(sb.first)
 
 
+def drill_19() -> None:
+    """12-24: going back to a version from before settings were sealed and folders hidden: it finds both as it knows them."""
+    import fixer_secure as sec
+    sb = Sandbox("older", OPEN_S=0.2)
+    new = (sb.root / "fixer_secure.py").read_bytes()
+    (sb.root / "fixer_secure.py").write_bytes(b"# a version that knows nothing of it\n")
+    old = sb.py("out = fu.adopt_owner()")
+    (sb.root / "fixer_secure.py").write_bytes(new)
+    latest = sb.py("out = fu.adopt_owner()")
+    (sb.root / "models" / "hub").mkdir(parents=True)
+    (sb.root / "models" / "hub" / "m").write_text("weights", encoding="utf-8")
+    (sb.root / ".fixer-private").mkdir()
+    (sb.root / ".fixer-private" / "library.json").write_text('{"a": 1}', encoding="utf-8")
+    (sb.root / "recipes.json").write_text('{"r": 1}', encoding="utf-8")
+    check(sec.recovery_knows(sb.root), "the frozen recovery code can open what is closed")
+    check(sec.tuck(sb.root) == [] and sec.seal_settings(sb.root) == [], "closed")
+    sb.py(f"fu.put({latest!r})")
+    check(sec.is_sealed(sb.root / "recipes.json") and not (sb.root / "models" / "hub").exists(), "a version that knows it leaves it closed")
+    sb.py(f"fu._keep_sealed({old!r})")
+    check((sb.root / "self" / "gens" / old / "sealed" / ".fixer-private" / "library.json").read_text() == '{"a": 1}',
+          "a sealed file inside a hidden folder is kept for the trial")
+    with open(sec.at(sb.root, "models") / "hub" / "m", "rb"):   # something still holds a file for a moment
+        t = threading.Timer(1.0, lambda: None)
+        t.start()
+        done = threading.Thread(target=lambda: sb.py(f"fu.put({old!r})"))
+        done.start()
+        time.sleep(1.5)
+    done.join()
+    check((sb.root / "recipes.json").read_text(encoding="utf-8") == '{"r": 1}', "the older version finds plain settings")
+    check((sb.root / "models" / "hub" / "m").read_text() == "weights" and (sb.root / ".fixer-private" / "library.json").is_file(),
+          "and the folders where it looks for them")
+    check(not (sb.root / "hidden.json").exists() and "laid open" in (sb.root / "self" / "update.log").read_text(encoding="utf-8"), "and the log says so")
+    sb.py(f"fu.put({latest!r})")
+    check(sec.tuck(sb.root) == [] and sec.seal_settings(sb.root) == [] and (sec.at(sb.root, "models") / "hub" / "m").read_text() == "weights",
+          "forward again: closed again, nothing lost")
+    # freezing: the recovery code from before is not kept as the fallback
+    k = sb.root / "self" / "kernels" / sb.json("self/kernel.json")["now"] / "fixer_secure.py"
+    k.write_bytes(b"# a version that knows nothing of it\n")
+    check(not sec.recovery_knows(sb.root), "old recovery code: nothing would be closed")
+    (sb.root / "fixerctl.py").write_bytes((sb.root / "fixerctl.py").read_bytes() + b"\n# changed\n")
+    sb.kernel_dir = sb.root
+    sb.py("fu.refresh_kernel()")
+    kj = sb.json("self/kernel.json")
+    check(kj.get("before") is None and sec.recovery_knows(sb.root), f"after a new one is frozen the old is no fallback: {kj}")
+    for rel in sec.HIDDEN:
+        sec.show_names(sb.root / rel)
+
+
 # longest first, so they overlap
 DRILLS = [drill_7_14, drill_9, drill_8_killed, drill_6, drill_4, drill_3, drill_5_sick, drill_5_nohealth, drill_15,
-          drill_2_16, drill_8_asked, drill_8_by_hand, drill_11_12_13, drill_10, drill_17, drill_1, drill_18]
+          drill_2_16, drill_8_asked, drill_8_by_hand, drill_11_12_13, drill_10, drill_17, drill_1, drill_18, drill_19]
 
 
 def run_drill(drill) -> None:
@@ -657,7 +705,7 @@ def main() -> int:
         print("0 checks, 0 failed (Windows only)")
         return 0
     t0 = time.monotonic()
-    live = (fx.state(LIVE_PORT) or {}).get("pid")
+    live = sorted(fx.port_pids(LIVE_PORT))
     only = set(sys.argv[1:])
     drills = [d for d in DRILLS if not only or only & set(d.__name__.split("_")[1:])]
     try:
@@ -665,7 +713,7 @@ def main() -> int:
             list(ex.map(run_drill, drills))
     finally:
         clean_up()
-    now = (fx.state(LIVE_PORT) or {}).get("pid")
+    now = sorted(fx.port_pids(LIVE_PORT))
     check(now == live, f"the live server is as it was (pid {live}, now {now})")
     print(f"{checks} checks, {failed} failed ({time.monotonic() - t0:.0f} s)")
     return 1 if failed else 0

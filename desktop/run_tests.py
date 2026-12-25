@@ -35,7 +35,7 @@ def run(suite: Path) -> tuple[str, bool, float, str]:
     except subprocess.TimeoutExpired as e:
         ok, out = False, f"{e.stdout or ''}\nstill running after {LIMIT_S} s: stopped"
     finally:
-        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(home, ignore_errors=True)          # (a suite that hid a folder shows it again itself)
     return suite.name, ok, time.time() - t, out
 
 

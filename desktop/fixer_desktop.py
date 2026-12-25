@@ -52,9 +52,11 @@ import asyncio
 import base64
 import collections
 import concurrent.futures
+import contextlib
 import fnmatch
 import gc
 import hashlib
+import hmac
 import inspect
 import io
 import json
@@ -72,7 +74,10 @@ import time
 from pathlib import Path
 
 ROOT = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
-MODELS = ROOT / "models"
+import fixer_secure as sec  # noqa: E402  (sealing at rest, the hidden folders; standard library only)
+
+SHOWN = sec.tuck(ROOT) if __name__ == "__main__" and "--selfcheck" not in sys.argv else []   # 12-24: before anything opens a model
+MODELS = sec.at(ROOT, "models")
 KEYS = ROOT / "keys.json"
 CAP_GB = float(os.environ.get("FIXER_MODEL_CAP_GB", "250"))   # the model folder's size limit (12-20: 200 -> 250: it already held 229 GB; room for the video scan's object finder)
 PORT = int(os.environ.get("FIXER_PORT", "8765"))
@@ -81,7 +86,7 @@ def _local_config() -> dict:
     """local.json beside the server: this home's addresses (search server, away address). Kept out of the public
     repo; see local.example.json."""
     try:
-        return json.loads((Path(__file__).resolve().parent / "local.json").read_text(encoding="utf-8"))
+        return sec.load_settings(Path(__file__).resolve().parent / "local.json")
     except Exception:
         return {}
 
@@ -111,8 +116,6 @@ SEARCH_URL = os.environ.get("FIXER_SEARCH_URL") or LOCAL.get("search_url", "")  
 IDLE_UNLOAD = float(os.environ.get("FIXER_IDLE_MINUTES", "20")) * 60   # give the GPU and RAM back after this
 
 # Must be set before huggingface_hub / transformers / diffusers are imported.
-import fixer_secure as sec  # noqa: E402  (DPAPI at-rest sealing for keys.json, macros.json, library.json, tokens)
-
 WINDOWS_TEMP = sec.windows_temp(ROOT)                    # only for the uninstaller, which can't sit in what it deletes
 try:
     sec.temp_inside(ROOT)                                # 12-24: temp files (the browser's profile too) stay in the encrypted install
@@ -583,7 +586,8 @@ _JOB = _KillWithMe()
 # answering meanwhile (82-138 tokens a second). Its own "sleep" needs a driver feature Windows does not have.
 # Files: ROOT/basalt/engine/<release>/bin/basalt.exe (with its .venv beside bin) and ROOT/basalt/model/*.basalt.
 BASALT_DIR = ROOT / "basalt"
-BASALT_PRIVATE = ROOT / "basalt-private"         # its log, temp photos and key file: wiped at every start and stop
+BASALT_PRIVATE = sec.run_folder(ROOT, "chat")    # its log and temp photos: wiped at every start and stop
+BASALT_KEY = sec.run_folder(ROOT, "chat key") / "key"
 BASALT_RAM_GB = 21.0                             # measured: experts held in RAM
 BASALT_CTX = 65536
 
@@ -730,7 +734,7 @@ def _read_owner() -> dict:
     """The owner's settings file. A missing one is empty; one that can't be read raises, because saving over it would
     lose every change and every slot."""
     try:
-        said = json.loads(MODEL_SETTINGS.read_text(encoding="utf-8-sig"))
+        said = sec.load_settings(MODEL_SETTINGS)
     except FileNotFoundError:
         return {}
     if not isinstance(said, dict):
@@ -757,7 +761,7 @@ def _save_owner(everything: dict) -> None:
     """Under SETTINGS_LOCK."""
     MODEL_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
     new = MODEL_SETTINGS.with_name(MODEL_SETTINGS.name + ".new")
-    new.write_text(json.dumps(everything, indent=1), encoding="utf-8")
+    sec.save_settings(new, json.dumps(everything, indent=1), ROOT)
     for attempt in range(10):                            # Windows refuses while another thread is reading it
         try:
             os.replace(new, MODEL_SETTINGS)
@@ -1136,6 +1140,7 @@ def _basalt_loaded(port: int) -> bool:
 def _wipe_basalt_private() -> None:
     import shutil
     shutil.rmtree(BASALT_PRIVATE, ignore_errors=True)
+    shutil.rmtree(BASALT_KEY.parent, ignore_errors=True)
 
 
 ENGINE_OWNER = "FIXER_ENGINE_OWNER"                # in every engine's environment (its workers inherit it): who started it
@@ -1346,7 +1351,8 @@ class LlamaBrain:
                             time.sleep(0.5)
                 _wipe_basalt_private()
                 BASALT_PRIVATE.mkdir(parents=True, exist_ok=True)
-                key_file = BASALT_PRIVATE / "key"
+                key_file = BASALT_KEY                        # not beside the chat's photos: this path is on the command line
+                key_file.parent.mkdir(parents=True, exist_ok=True)
                 key_file.write_text(key, encoding="ascii")
                 args = _basalt_args(exe, pack, port, key_file, int(_tune("basalt_lend_mib", 8192)) if drawing else None, self.tight)
                 try:
@@ -2582,7 +2588,7 @@ _ABOUT_BLOCK = re.compile(r"About you \((?:facts|only when asked).*?(?:\n\n|\Z)"
 
 def _phone_cfg() -> dict:
     try:
-        return json.loads(PHONE_CONFIG.read_text(encoding="utf-8"))
+        return sec.load_settings(PHONE_CONFIG)
     except Exception:                                    # noqa: BLE001
         return {}
 
@@ -3092,7 +3098,7 @@ def job_chat(p: dict, emit, cancel):
 
 
 SHELF = brain_files.Shelf()                            # 12-23: pictures, frames and files a chat can refer back to; memory only
-HAND_TMP = ROOT / "hand-tmp"                           # a video while frames are taken from it; each one deleted at once
+HAND_TMP = sec.run_folder(ROOT) / "hand"                           # a video while frames are taken from it; each one deleted at once
 
 
 class _HandEnv:
@@ -3412,15 +3418,32 @@ def _read_page(url: str, cancel=None) -> str:
 # are unchanged. Optional -- when Playwright isn't installed the browser tools are simply not offered. The service
 # refuses any link that is or resolves to an address inside this network, so it can never be steered at the NAS or
 # localhost (browser_service.host_public, the same policy as _song_host_public).
-BROWSER_PORT = int(os.environ.get("FIXER_BROWSER_PORT", "3000"))
+BROWSER_PORT = int(os.environ.get("FIXER_BROWSER_PORT", "0"))   # 0 = a free one, new at every start
 BROWSER_SCRIPT = Path(__file__).with_name("browser_service.py")
 BROWSER_HOME = ROOT / "browsers"
 BROWSER_ON = os.environ.get("FIXER_BROWSER", "1") == "1"
 
 
+def _hand_over(proc, line: str) -> None:
+    """12-24: gives a program we just started its key as one line on stdin (then closed): never on its command line or in
+    its environment, which any program of this account can list."""
+    try:
+        proc.stdin.write(line.encode("utf-8") + b"\n")
+        proc.stdin.close()
+    except OSError:
+        pass                                               # it ended already: the caller's wait loop sees that
+
+
+def _proves(answer, key: str, nonce: str) -> bool:
+    """Did whatever answers on the port know this start's key? Asked before the key itself is sent there."""
+    return isinstance(answer, str) and hmac.compare_digest(answer.encode("utf-8", "replace"),
+                                                           hmac.new(key.encode(), nonce.encode(), hashlib.sha256).hexdigest().encode())
+
+
 class Browser:
     def __init__(self):
         self.proc: subprocess.Popen | None = None
+        self.port, self.key = BROWSER_PORT, ""             # 12-24: both new at every start
         self.lock = threading.Lock()
         self._ok: bool | None = None
 
@@ -3436,9 +3459,10 @@ class Browser:
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
-    def _get(self, path: str, timeout: float = 3) -> dict:
+    def _get(self, path: str, timeout: float = 3, headers: dict | None = None) -> dict:
         import urllib.request
-        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{BROWSER_PORT}{path}"), timeout=timeout) as r:
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", headers=headers or {"X-Fixer-Key": self.key})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read() or b"{}")
 
     def ensure(self) -> None:
@@ -3447,18 +3471,25 @@ class Browser:
                 return
             if not self.available():
                 raise UserFacing("The browser on your computer isn't installed. Re-run the installer to add it.")
-            env = {**os.environ, "FIXER_BROWSER_PORT": str(BROWSER_PORT), "FIXER_BROWSER_HOST": "127.0.0.1",
+            self.port, self.key = BROWSER_PORT or _free_port(), secrets.token_hex(32)
+            env = {**os.environ, "FIXER_BROWSER_PORT": str(self.port), "FIXER_BROWSER_HOST": "127.0.0.1",
                    "PLAYWRIGHT_BROWSERS_PATH": str(BROWSER_HOME)}
-            self.proc = subprocess.Popen([sys.executable, str(BROWSER_SCRIPT)], stdin=subprocess.DEVNULL,
+            self.proc = subprocess.Popen([sys.executable, str(BROWSER_SCRIPT)], stdin=subprocess.PIPE,
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             _JOB.add(self.proc)                            # dies with this server, however it exits
+            _hand_over(self.proc, self.key)
+            nonce = secrets.token_hex(16)
             deadline = time.time() + 90                    # the first run may unpack Chromium
             while time.time() < deadline:
                 if self.proc.poll() is not None:
                     self.proc = None
                     raise UserFacing("The browser on your computer couldn't start.")
                 try:
+                    proof = self._get("/health", timeout=2, headers={"X-Fixer-Nonce": nonce}).get("proof")
+                    if not _proves(proof, self.key, nonce):
+                        log.warning("something else answers on the browser's port; not using it")
+                        break
                     h = self._get("/health", timeout=2)
                 except Exception:                          # noqa: BLE001
                     time.sleep(0.5)
@@ -3466,14 +3497,16 @@ class Browser:
                 if h.get("browser_error"):
                     raise UserFacing("The browser engine couldn't start: " + str(h["browser_error"])[:200])
                 return
+            self.proc.kill()                               # never leave one running that was not proven
+            self.proc = None
             raise UserFacing("The browser on your computer took too long to start.")
 
     def post(self, path: str, body: dict, timeout: float = 40) -> dict:
         """One JSON call to the service (starting it first). Raises UserFacing in plain words on any transport error."""
         self.ensure()
         import urllib.request
-        req = urllib.request.Request(f"http://127.0.0.1:{BROWSER_PORT}{path}", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", "X-Fixer-Key": self.key}, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read() or b"{}")
@@ -3507,7 +3540,7 @@ def _with_queue(p: dict) -> dict:
     the system prompt (static, so llama's prompt cache keeps it); the live state goes at the END of my latest
     message, so the cached conversation before it is reused (a changing system prompt would re-read all of it)."""
     try:
-        tools = json.loads(PHONE_CONFIG.read_text(encoding="utf-8")).get("queue_tools") or QUEUE_TOOLS_DEFAULT
+        tools = sec.load_settings(PHONE_CONFIG).get("queue_tools") or QUEUE_TOOLS_DEFAULT
     except Exception:                                    # noqa: BLE001
         tools = QUEUE_TOOLS_DEFAULT
     p = {**p, "instructions": ((p.get("instructions") or "") + "\n\n" + tools).strip()}
@@ -4121,22 +4154,24 @@ def job_search(p: dict, emit, cancel):
 # pictures with the recipes below; edits, video, cut-out and upscale stay on the diffusers path.
 
 COMFY_DIR = ROOT / "comfyui"
-COMFY_PRIVATE = ROOT / "comfy-private"
-COMFY_PORT = int(os.environ.get("FIXER_COMFY_PORT", "8188"))
+COMFY_PRIVATE = sec.run_folder(ROOT, "pictures")          # 12-24: a random name in a folder that can't be listed
+COMFY_FIXED_PORT = int(os.environ.get("FIXER_COMFY_PORT", "0"))   # 0 = a free one, new at every start (12-24)
+COMFY_PORT = COMFY_FIXED_PORT or 8188
 COMFY_ON = os.environ.get("FIXER_COMFY", "1") == "1"       # 0 = old diffusers path for everything
 # 11-18: ComfyUI is started through this (beside this file): it refuses any request whose Host is not 127.0.0.1,
-# localhost or [::1] with ComfyUI's port, so a web page using DNS rebinding cannot read or drive it. Knob comfy_guard.
+# localhost or [::1] with ComfyUI's port, so a web page using DNS rebinding cannot read or drive it. 12-24: and any request
+# without this start's key, so no other program on this PC can either. There is no way to start ComfyUI without it.
 COMFY_GUARD = Path(__file__).resolve().parent / "comfy_guard.py"
 COMFY_GUARD_PROBE_HOST = "fixer-guard-check.invalid"
 
 
-def _comfy_status(port: int, host: str | None, path: str = "/system_stats", timeout: float = 5) -> int:
+def _comfy_status(port: int, host: str | None, path: str = "/system_stats", timeout: float = 5, key: str = "") -> int:
     """One raw GET to ComfyUI with the Host header exactly as given (None = http.client's own, 127.0.0.1:port).
     Returns the HTTP status; 0 when there was no answer."""
     import http.client
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        conn.request("GET", path, headers={"Host": host} if host is not None else {})
+        conn.request("GET", path, headers={**({"Host": host} if host is not None else {}), **({"X-Fixer-Key": key} if key else {})})
         r = conn.getresponse()
         r.read()
         return r.status
@@ -4146,14 +4181,17 @@ def _comfy_status(port: int, host: str | None, path: str = "/system_stats", time
         conn.close()
 
 
-def _comfy_guard_proof(port: int):
-    """11-18: True when a forged Host is refused (403) and a normal request answered (200); otherwise a short reason
-    (no request content) for the log line."""
-    forged = _comfy_status(port, f"{COMFY_GUARD_PROBE_HOST}:{port}")
-    normal = _comfy_status(port, None)
-    if forged == 403 and normal == 200:
+def _comfy_guard_proof(port: int, key: str):
+    """11-18: True when a forged Host is refused (403), a request without the key too (12-24), and a normal one answered
+    (200); otherwise a short reason (no request content) for the log line."""
+    forged = _comfy_status(port, f"{COMFY_GUARD_PROBE_HOST}:{port}", key=key)
+    keyless = _comfy_status(port, None)
+    normal = _comfy_status(port, None, key=key)
+    if forged == 403 and keyless == 403 and normal == 200:
         return True
-    return f"forged Host answered {forged}, normal {normal}"
+    return f"forged Host answered {forged}, no key {keyless}, normal {normal}"
+
+
 COMFY_RECIPES = {                                               # phone model id -> Create recipe
     "Comfy-Org/Qwen-Image-2.1": "qwen21",              # 11-17: Qwen-Image 2.1 Turbo (makes and edits)
     "Comfy-Org/MOSS-Image": "moss",                    # 12-19: the three new picture models
@@ -5445,6 +5483,7 @@ class Comfy:
         self.paths = ""
         self.reserve = 0.0                   # --reserve-vram GB this start used (0 = none)
         self.guarded: bool | None = None     # 11-18: this start went through the proven host guard
+        self.key = ""                        # 12-24: this start's key; every request carries it
 
     def available(self) -> bool:
         return COMFY_ON and (COMFY_DIR / "main.py").is_file() and (COMFY_DIR / ".venv").is_dir()
@@ -5454,19 +5493,34 @@ class Comfy:
 
     def _get(self, path: str, timeout: float = 3):
         import urllib.request
-        with urllib.request.urlopen(f"http://127.0.0.1:{COMFY_PORT}{path}", timeout=timeout) as r:
+        req = urllib.request.Request(f"http://127.0.0.1:{COMFY_PORT}{path}", headers={"X-Fixer-Key": self.key})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read() or b"null")
+
+    def _knows_key(self, nonce: str) -> bool | None:
+        """Is what answers on the port the ComfyUI we started? None = nothing answers yet. The key is not sent for this."""
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", COMFY_PORT, timeout=3)
+        try:
+            conn.request("GET", f"/fixer-proof?n={nonce}")
+            r = conn.getresponse()
+            return _proves(r.read(200).decode("ascii", "replace"), self.key, nonce) if r.status == 200 else False
+        except (OSError, http.client.HTTPException):
+            return None
+        finally:
+            conn.close()
 
     def _post(self, path: str, body: dict, timeout: float = 30):
         import urllib.request
         req = urllib.request.Request(f"http://127.0.0.1:{COMFY_PORT}{path}", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+                                     headers={"Content-Type": "application/json", "X-Fixer-Key": self.key}, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = r.read()
             return json.loads(data) if data else None
 
     def ensure(self, status=lambda s: None):
         import shutil
+        global COMFY_PORT
         with self.lock:
             if self.running():
                 return
@@ -5476,16 +5530,16 @@ class Comfy:
             self.paths = _comfy_paths_yaml()
             (COMFY_PRIVATE / "paths.yaml").write_text(self.paths, encoding="utf-8")
             status("Starting the picture engine…")
-            guarded = _tune("comfy_guard", 1) >= 1     # 11-18: 0 = the old start (python -s main.py), unguarded
-            if guarded and not COMFY_GUARD.is_file():
+            if not COMFY_GUARD.is_file():
                 log.warning("ComfyUI host guard missing; not starting ComfyUI")
                 raise UserFacing("The picture engine on your computer couldn't start.")
-            script = str(COMFY_GUARD) if guarded else "main.py"
-            args = [str(COMFY_DIR / ".venv" / "Scripts" / "python.exe"), "-s", script,
+            COMFY_PORT, self.key = COMFY_FIXED_PORT or _free_port(), secrets.token_hex(32)
+            # 12-24: the private folders go over stdin with the key: the command line is open to every program here
+            folders = ["--temp-directory", str(COMFY_PRIVATE / "temp"), "--input-directory", str(COMFY_PRIVATE / "input"),
+                       "--output-directory", str(COMFY_PRIVATE / "output"), "--user-directory", str(COMFY_PRIVATE / "user"),
+                       "--extra-model-paths-config", str(COMFY_PRIVATE / "paths.yaml")]
+            args = [str(COMFY_DIR / ".venv" / "Scripts" / "python.exe"), "-s", str(COMFY_GUARD),
                     "--listen", "127.0.0.1", "--port", str(COMFY_PORT), "--disable-auto-launch",
-                    "--temp-directory", str(COMFY_PRIVATE / "temp"), "--input-directory", str(COMFY_PRIVATE / "input"),
-                    "--output-directory", str(COMFY_PRIVATE / "output"), "--user-directory", str(COMFY_PRIVATE / "user"),
-                    "--extra-model-paths-config", str(COMFY_PRIVATE / "paths.yaml"),
                     "--disable-metadata", "--preview-method", "auto",   # live previews over the websocket
                     "--offline"]                       # 11-17 audit: no partner nodes, nothing reaches the internet
             reserve = _tune("comfy_reserve_gb", 1.5)
@@ -5508,28 +5562,29 @@ class Comfy:
             args += ["--cache-ram", f"{_tune('comfy_cache_active_gb', 3.0):g}",
                      f"{_tune('comfy_cache_inactive_gb', 6.0):g}"]
             t_spawn = time.monotonic()
-            self.proc = subprocess.Popen(args, cwd=str(COMFY_DIR), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            self.proc = subprocess.Popen(args, cwd=str(COMFY_DIR), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.DEVNULL, creationflags=flags)
             _JOB.add(self.proc)                        # dies with this server, however it exits
+            _hand_over(self.proc, json.dumps({"key": self.key, "args": folders}))
+            nonce = secrets.token_hex(16)
             deadline = time.time() + 180
             while time.time() < deadline:
                 if self.proc.poll() is not None:
                     self.proc = None
                     raise UserFacing("The picture engine on your computer couldn't start.")
-                try:
-                    self._get("/system_stats")
-                except Exception:
+                knows = self._knows_key(nonce)
+                if knows is None:                      # not up yet
                     time.sleep(0.5)
                     continue
-                if guarded:
-                    # 11-18: prove the guard works before anything is sent: a forged Host must be refused (403) and a
-                    # normal request answered (200). If not, stop ComfyUI and refuse to use it (fail closed).
-                    proof = _comfy_guard_proof(COMFY_PORT)
-                    if proof is not True:
-                        log.warning("ComfyUI host guard check failed (%s); ComfyUI stopped", proof)
-                        self._kill_locked()
-                        raise UserFacing("The picture engine on your computer couldn't start.")
-                self.guarded = guarded
+                # 11-18: prove the guard works before anything is sent: a forged Host and a request without the key must be
+                # refused (403) and a normal one answered (200). If not, stop ComfyUI and refuse to use it (fail closed).
+                proof = _comfy_guard_proof(COMFY_PORT, self.key) if knows else "another program answers on its port"
+                if proof is not True:
+                    log.warning("ComfyUI guard check failed (%s); ComfyUI stopped", proof)
+                    self._kill_locked()
+                    raise UserFacing("The picture engine on your computer couldn't start.")
+                (COMFY_PRIVATE / "paths.yaml").unlink(missing_ok=True)   # read at its start; it names the model folders
+                self.guarded = True
                 _timing(engine_start_s=round(time.monotonic() - t_spawn, 1))
                 return
             log.warning("ComfyUI did not answer within 180 s; stopped so a later job starts it fresh and proven")
@@ -5571,8 +5626,7 @@ class Comfy:
                 pass
 
     def guard_state(self) -> bool | None:
-        """11-18: for /local/state: True = started through the proven host guard, False = started without it
-        (comfy_guard 0), None = not running."""
+        """11-18: for /local/state: True = started through the proven guard, None = not running."""
         return self.guarded if self.running() else None
 
     def _kill_locked(self):
@@ -6037,7 +6091,7 @@ def _krea2_workflow(prompt: str, w: int, h: int, seed: int, steps: int = 8, samp
 # ---- Create screen: recipes the phone shows as a form (controls built from ComfyUI's own option lists)
 
 SHAPES = {"square": (1024, 1024), "portrait": (832, 1216), "landscape": (1216, 832), "wallpaper": (704, 1472)}
-COMFY_LORAS = ROOT / ".fixer-private"      # LoRA files, kept in a hidden store OUTSIDE the models/HF cache so nothing
+COMFY_LORAS = sec.at(ROOT, ".fixer-private")      # LoRA files, kept in a hidden store OUTSIDE the models/HF cache so nothing
                                            # else on this PC browses or indexes them; still size-capped (accounted below)
 COMFY_VAE = MODELS / "comfy-vae"           # ae.safetensors, copied out of the old Z-Image repo (inside the capped folder)
 
@@ -6270,7 +6324,7 @@ def _words_explicit(text: str) -> bool:
     """The explicit-words check itself, with no regard to the job's safe flag (add-on names, 11-19)."""
     import re
     try:
-        cfg = json.loads(PHONE_CONFIG.read_text(encoding="utf-8"))
+        cfg = sec.load_settings(PHONE_CONFIG)
     except Exception:
         cfg = {}
     try:
@@ -6295,7 +6349,7 @@ ADULT_MODELS_DEFAULT: tuple = ()                      # 12-19: none left; the ne
 
 def _adult_models() -> set:
     try:
-        cfg = json.loads(PHONE_CONFIG.read_text(encoding="utf-8")).get("adult_models")
+        cfg = sec.load_settings(PHONE_CONFIG).get("adult_models")
     except Exception:
         cfg = None
     return set(cfg) if isinstance(cfg, list) and cfg else set(ADULT_MODELS_DEFAULT)
@@ -6303,7 +6357,7 @@ def _adult_models() -> set:
 
 def _auto_models() -> dict:
     try:
-        cfg = json.loads(PHONE_CONFIG.read_text(encoding="utf-8")).get("auto_models") or {}
+        cfg = sec.load_settings(PHONE_CONFIG).get("auto_models") or {}
     except Exception:
         cfg = {}
     # 12-19: a configured list that names no model this computer has (Chroma and Juggernaut were removed while the
@@ -6350,7 +6404,7 @@ def _explicit_video(prompt: str, mode: str | None = None) -> float:
     video, "off" never, "auto" (and builds without the switch) only when the request's words are explicit."""
     import re
     try:
-        cfg = json.loads(PHONE_CONFIG.read_text(encoding="utf-8"))
+        cfg = sec.load_settings(PHONE_CONFIG)
     except Exception:
         cfg = {}
     snap = _snapshot(WAN_EXPLICIT_REPO)
@@ -7036,7 +7090,15 @@ def _checked_ydl_cls():
     import urllib.parse
     import yt_dlp
 
+    class _Silent:                                     # 12-24: "quiet" still prints errors, with the video's address and id,
+        def debug(self, msg):                          # to stderr, which is server.log. A failure is raised all the same.
+            pass
+        info = warning = error = debug
+
     class _CheckedDL(yt_dlp.YoutubeDL):
+        def __init__(self, params=None, *a, **kw):
+            super().__init__({"logger": _Silent(), **(params or {})}, *a, **kw)
+
         def urlopen(self, req):                        # every request yt-dlp itself makes: its host must be public
             _song_host_public(urllib.parse.urlsplit(getattr(req, "url", None) or str(req)).hostname)
             res = super().urlopen(req)
@@ -7076,6 +7138,7 @@ def _song_reference_url(url: str, p: dict, followed: str | None = None) -> tuple
         return "too long" if d and d > SONG_URL_MAX_S else None
     opts = {"format": "bestaudio[ext=m4a]/bestaudio/best", "outtmpl": str(folder / (stem + ".%(ext)s")),
             "quiet": True, "no_warnings": True, "noplaylist": True, "max_filesize": SONG_REF_MAX,
+            "hls_prefer_native": True,                  # 12-24: never ffmpeg with the address on its command line
             "match_filter": short, "noprogress": True, "cachedir": False, "socket_timeout": 20, "retries": 2,
             "proxy": ""}                               # "" = direct (yt-dlp's no-proxy setting; not tried here)
     # 11-22: no external downloader is asked for here. The real check is _SongNetGuard below (connect level, see
@@ -7765,7 +7828,7 @@ PHONE_CONFIG = ROOT / "phone_config.json"         # texts / word lists the phone
 
 def _phone_config_for_send() -> dict:
     try:
-        cfg = json.loads(PHONE_CONFIG.read_text(encoding="utf-8"))
+        cfg = sec.load_settings(PHONE_CONFIG)
     except Exception:
         cfg = {}
     if SEARCH_URL:
@@ -7795,7 +7858,7 @@ def _toggle_phrase(it: dict, style: str) -> dict:
 
 def _toggle_library() -> list[dict]:
     try:
-        return json.loads(PROMPT_TOGGLES.read_text(encoding="utf-8")).get("groups", [])
+        return sec.load_settings(PROMPT_TOGGLES).get("groups", [])
     except Exception:
         return []
 
@@ -7810,7 +7873,7 @@ def _toggle_is_adult(it: dict) -> bool:
     if isinstance(it.get("explicit"), bool):
         return it["explicit"]
     try:
-        extra = json.loads(PHONE_CONFIG.read_text(encoding="utf-8")).get("adult_toggles") or []
+        extra = sec.load_settings(PHONE_CONFIG).get("adult_toggles") or []
     except Exception:
         extra = []
     if it.get("id") in ADULT_TOGGLES_DEFAULT or it.get("id") in extra:
@@ -7984,7 +8047,7 @@ PICK_PRIORITY = ("subject", "camera", "act", "setting", "pose", "anatomy_f", "an
 def _quickselect_groups() -> list:
     src = RECIPE_FILE if RECIPE_FILE.is_file() else RECIPE_EXAMPLE
     try:
-        data = json.loads(src.read_text(encoding="utf-8-sig"))
+        data = sec.load_settings(src)
         return (data.get("quickselect") or {}).get("groups") or []
     except Exception:                                    # noqa: BLE001
         return []
@@ -8028,7 +8091,7 @@ def _make_catalog() -> dict:
     """recipes.json in the shape the phone's Make screen reads (recipes for models that aren't here are left out)."""
     src = RECIPE_FILE if RECIPE_FILE.is_file() else RECIPE_EXAMPLE
     try:
-        data = json.loads(src.read_text(encoding="utf-8-sig"))
+        data = sec.load_settings(src)
     except (OSError, ValueError):
         data = {}
     recipes = []
@@ -8479,6 +8542,27 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
     emit({"t": "progress", "v": 1.0})
 
 
+@contextlib.asynccontextmanager
+async def _comfy_forgets(s):
+    """12-24: however a job ends (done, stopped, failed, timed out), ComfyUI's list of past jobs, which holds the words of
+    the picture, is emptied and nothing stays in its output folder."""
+    try:
+        yield
+    finally:
+        async def tidy():
+            try:
+                async with s.post(f"http://127.0.0.1:{COMFY_PORT}/history", json={"clear": True}):
+                    pass
+            except Exception:                              # noqa: BLE001
+                pass
+            for f in [p for p in (COMFY_PRIVATE / "output").rglob("*") if p.is_file()]:
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+        await asyncio.shield(tidy())
+
+
 async def _comfy_run(workflow: dict, emit, cancel, previews: bool = False, frames: bool = False,
                      label: str = "Creating image…", audio: bool = False):
     """Queues one workflow, relays progress (and live previews when asked), returns the PNG bytes sent over the
@@ -8491,7 +8575,7 @@ async def _comfy_run(workflow: dict, emit, cancel, previews: bool = False, frame
     last_preview = 0.0
     watch = _TimingWatch(workflow)                     # 11-17: seconds loading vs drawing, from ComfyUI's own events
     is21 = (workflow.get("4") or {}).get("class_type") == "QwenImage21Cache"
-    async with aiohttp.ClientSession() as s:
+    async with aiohttp.ClientSession(headers={"X-Fixer-Key": COMFY.key}) as s, _comfy_forgets(s):
         async with s.ws_connect(f"ws://127.0.0.1:{COMFY_PORT}/ws?clientId={cid}", max_msg_size=0) as ws:
             async with s.post(f"http://127.0.0.1:{COMFY_PORT}/prompt",
                               json={"prompt": workflow, "client_id": cid}) as r:
@@ -8544,10 +8628,6 @@ async def _comfy_run(workflow: dict, emit, cancel, previews: bool = False, frame
         sound = b""
         if audio and not cancel.is_set():
             sound = await _comfy_audio_out(s, pid)
-        try:
-            await s.post(f"http://127.0.0.1:{COMFY_PORT}/history", json={"clear": True})   # keep nothing
-        except Exception:
-            pass
     if cancel.is_set():
         return [] if frames else b""
     watch.apply()
@@ -10109,7 +10189,7 @@ def _no_job(p: dict, emit, cancel):
 import weakref  # noqa: E402
 SCAN_FINISH: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()   # a job's cancel Event -> its finish Event
 SCAN_CHANGES: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()  # a job's cancel Event -> its changes queue
-SCAN_TMP = ROOT / "scan-tmp"                           # inside the EFS-encrypted install; emptied after every scan
+SCAN_TMP = sec.run_folder(ROOT) / "scan"                           # inside the EFS-encrypted install; emptied after every scan
 SCAN_MEMORY = ROOT / "scan_memory.json"                # 12-21: what scans learned a thing gets mistaken for (words only)
 _SCAN_MEMORY_LOCK = threading.Lock()
 
@@ -10123,7 +10203,7 @@ class ScanMemory:
     @staticmethod
     def _read() -> dict:
         try:
-            d = json.loads(SCAN_MEMORY.read_text(encoding="utf-8"))
+            d = sec.load_settings(SCAN_MEMORY)
             return d if isinstance(d, dict) else {}
         except Exception:                              # noqa: BLE001 - no file yet, or unreadable: nothing learned
             return {}
@@ -10150,7 +10230,7 @@ class ScanMemory:
                 d = dict(list(d.items())[-300:])
             try:
                 tmp = SCAN_MEMORY.with_suffix(".tmp")
-                tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+                sec.save_settings(tmp, json.dumps(d, ensure_ascii=False), ROOT)
                 tmp.replace(SCAN_MEMORY)
             except OSError:
                 pass
@@ -10315,7 +10395,7 @@ def _comfy_stop_now():
     for path, body in (("/queue", b'{"clear": true}'), ("/interrupt", b"{}")):
         try:
             req = urllib.request.Request(f"http://127.0.0.1:{COMFY_PORT}{path}", data=body, method="POST",
-                                         headers={"Content-Type": "application/json"})
+                                         headers={"Content-Type": "application/json", "X-Fixer-Key": COMFY.key})
             urllib.request.urlopen(req, timeout=5).read()
         except Exception:
             pass
@@ -11702,6 +11782,26 @@ def _from_this_pc(request: web.Request) -> bool:
     return request.remote in ("127.0.0.1", "::1") and not forwarded
 
 
+def _local_ok(request: web.Request) -> bool:
+    """12-24: this PC's own pages (state, timings, unload, quit, health) also need the key only Fixer's own programs can open
+    (sec.local_key). Until the frozen recovery code sends it too, they answer as before: it must still prove an update."""
+    global _LOCAL_KEYED
+    if not _from_this_pc(request):
+        return False
+    if not _LOCAL_KEYED:
+        _LOCAL_KEYED = sec.recovery_knows(ROOT)
+        if not _LOCAL_KEYED:
+            return True
+    given = request.headers.getall("X-Fixer-Key", [])
+    try:
+        return len(given) == 1 and hmac.compare_digest(given[0].encode("utf-8", "replace"), sec.local_key(ROOT).encode())
+    except Exception:                                  # noqa: BLE001  (the key can't be read: closed)
+        return False
+
+
+_LOCAL_KEYED = False
+
+
 def _url_host_local(request: web.Request) -> bool:
     """11-18: request.url's host (taken from an absolute-form request line when there is one, else from Host) must be
     a loopback name too: 127.0.0.1, localhost or ::1 (yarl drops the brackets), one trailing dot allowed."""
@@ -11724,7 +11824,7 @@ def _own_port(request: web.Request) -> int:
 
 async def local_state(request: web.Request) -> web.Response:
     """For the tray icon on this PC only: what's loaded and whether a job is running. No request content."""
-    if not _from_this_pc(request):
+    if not _local_ok(request):
         return web.Response(status=404)
     return web.json_response({"loaded": ENGINE.repo, "busy": QUEUE.busy(), "waiting": len(QUEUE.waiting()),
                               "idle_s": int(time.monotonic() - LAST_USE),
@@ -11759,7 +11859,7 @@ def _timings_report(now: float | None = None) -> dict:
 
 async def local_timings(request: web.Request) -> web.Response:
     """11-18: "why was that picture slow", from this PC only: GET /local/timings (see _timings_report)."""
-    if not _from_this_pc(request):
+    if not _local_ok(request):
         return web.Response(status=404)
     return web.json_response(_timings_report())
 
@@ -11819,7 +11919,7 @@ async def _quit_now():
 async def local_quit(request: web.Request) -> web.Response:
     """11-18: the tray's Turn off / Quit (this PC only, with the header X-Fixer-Local: 1, which a web page cannot send
     without the browser asking first): {"quitting": true}, then the server ends itself (_quit_now)."""
-    if not _from_this_pc(request) or request.headers.get("X-Fixer-Local") != "1":
+    if not _local_ok(request) or request.headers.get("X-Fixer-Local") != "1":
         return web.Response(status=404)
     if not _QUITTING.is_set():
         _QUITTING.set()
@@ -11837,14 +11937,14 @@ async def local_health(request: web.Request) -> web.Response:
     """12-23: for the updater after it swapped the code (this PC only, with the header X-Fixer-Local: 1): the chat
     still has its own-code tools and they work ({"ok", "why"}). The real proof, a sealed chat the way the phone sends
     it, is made from outside by fixer_probe.py."""
-    if not _from_this_pc(request) or request.headers.get("X-Fixer-Local") != "1":
+    if not _local_ok(request) or request.headers.get("X-Fixer-Local") != "1":
         return web.Response(status=404)
     return web.json_response(await asyncio.get_running_loop().run_in_executor(None, fixer_self.health))
 
 
 async def local_unload(request: web.Request) -> web.Response:
     """Tray "Free GPU memory now" (this PC only)."""
-    if not _from_this_pc(request):
+    if not _local_ok(request):
         return web.Response(status=404)
     if not GPU.locked():
         async with GPU:
@@ -11885,27 +11985,36 @@ def _seal_configs_at_rest() -> None:
                 log.warning("sealed %s at rest", path.name)
         except Exception as e:                         # noqa: BLE001
             log.warning("could not seal %s (left as-is): %s", path.name, e.__class__.__name__)
+    if sec.recovery_knows(ROOT):                       # 12-24: and the settings, once going back can open them again
+        for name in sec.seal_settings(ROOT):
+            log.warning("could not seal %s (left as-is)", name)
 
 
 def main():
     global FREE_AFTER_MIN, FREE_AFTER_SAVED
     if "--selfcheck" in sys.argv:                      # 12-23: a gate of the updater: everything imports, the tools are well formed
         sys.exit(fixer_self.selfcheck())
+    if sys.platform == "win32":                        # 12-24: a crash leaves no copy of our memory in AppData; children inherit it
+        import ctypes
+        ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
     _JOB.own()                                         # 11-18: first, before any child: every child dies with us
-    sec.temp_inside(ROOT, empty=True)                  # 12-24: before anything can write: temp files inside, and
+    hidden = sec.open_run(ROOT)                        # 12-24: photos, videos, the browser's files: wiped, and not listable
+    sec.temp_inside(ROOT, empty=True)                  # what versions before this one left in ROOT/tmp
+    sec.temp_inside(ROOT, folder=sec.run_folder(ROOT) / "tmp")   # before anything can write: temp files inside, and
     sec.confine(ROOT)                                  # nothing this server's code writes lands outside its folder
+    if not hidden or SHOWN:
+        log.warning("some folders could not be hidden (run: %s, lasting ones: %d); tried again at the next start", hidden, len(SHOWN))
     lower_priority()
     FREE_AFTER_MIN = FREE_AFTER_SAVED = _load_free_after()   # 11-18: the owner's last "free my computer after" choice
     import shutil
-    shutil.rmtree(COMFY_PRIVATE, ignore_errors=True)   # a crash or kill could have left a job's photo behind
-    shutil.rmtree(HAND_TMP, ignore_errors=True)
-    shutil.rmtree(SCAN_TMP, ignore_errors=True)        # 12-20: or a video scan's download
+    for old in ("comfy-private", "hand-tmp", "scan-tmp", "basalt-private"):   # where versions before 12-24 kept a job's files
+        shutil.rmtree(ROOT / old, ignore_errors=True)
     _seal_configs_at_rest()                            # 11-22: seal keys.json / macros.json / library.json at rest
     global LAST_BRAIN                                  # here, not at import: the first run writes the slots
     LAST_BRAIN = _chat_model() or MOE_BRAIN
     if not KEYS.exists():
         print(f"No phones paired yet. Run:  python pair.py \"My iPhone\"   (keys go in {KEYS})", file=sys.stderr)
-    print(f"Fixer Desktop on {HOST}:{PORT}  models: {MODELS} (cap {CAP_GB:.0f} GB)", file=sys.stderr)
+    print(f"Fixer Desktop on {HOST}:{PORT}", file=sys.stderr)
     code = 1
     try:
         web.run_app(app(), host=HOST, port=PORT, access_log=None, print=None)

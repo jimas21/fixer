@@ -88,14 +88,13 @@ check(lo(r"C:\Users\x\AppData\Local\Programs\Python\Python312\python.exe",
       "ComfyUI's base-python child (command line names comfy-private) is a leftover")
 # 11-18: ComfyUI started through the host guard (comfy_guard.py beside the server, every other flag unchanged)
 GUARD_FLAGS = (r" -s C:\FixerDesktop\comfy_guard.py --listen 127.0.0.1 --port 8188 --disable-auto-launch"
-               r" --temp-directory C:\FixerDesktop\comfy-private\temp --input-directory C:\FixerDesktop\comfy-private\input"
-               r" --extra-model-paths-config C:\FixerDesktop\comfy-private\paths.yaml --offline")
+               r" --offline")                                 # 12-24: the private folders are no longer on it
 check(lo(r"C:\FixerDesktop\comfyui\.venv\Scripts\python.exe",
          r'"C:\FixerDesktop\comfyui\.venv\Scripts\python.exe"' + GUARD_FLAGS),
       "the guarded ComfyUI launcher (ROOT\\comfyui\\.venv python running comfy_guard.py) is a leftover")
 check(lo(r"C:\Users\x\AppData\Local\Programs\Python\Python312\python.exe",
          r'"C:\Users\x\AppData\Local\Programs\Python\Python312\python.exe"' + GUARD_FLAGS),
-      "the guarded ComfyUI's base-python child (names ROOT\\comfy_guard.py and ROOT\\comfy-private) is a leftover")
+      "the guarded ComfyUI's base-python child (names ROOT\\comfy_guard.py) is a leftover")
 check(not lo(r"C:\Users\x\AppData\Local\Programs\Python\Python312\python.exe",
              r'"C:\Users\x\Python312\python.exe" -s C:\FixerDesktop2\comfy_guard.py --temp-directory C:\FixerDesktop2\comfy-private\temp'),
       "another install's guarded ComfyUI is not ours")
@@ -797,6 +796,37 @@ if sys.platform == "win32":
         for x in left:
             kill_pid(x)
         check(not left, f"no process this test started outlived its check ({left})")
+# 12-24: what the server writes reaches server.log sealed, through the real start; and the tray shows the server its key
+import http.server  # noqa: E402
+
+import fixer_secure as sec  # noqa: E402
+
+with mock.patch.object(tray, "SERVER_LOG", Path(TMP) / "sealed.log"), mock.patch.object(tray, "ROOT", Path(TMP)):
+    (Path(TMP) / "sealed.log").write_text("an old plain marmalade line\n", encoding="utf-8")
+    p = tray.start_in_job([sys.executable, "-c", "import sys; sys.stderr.write('marmalade from the server\\n' * 3)"], TMP, fx.Job())
+    p.wait(20)
+    end = time.monotonic() + 10
+    while time.monotonic() < end and sec.read_log(Path(TMP) / "sealed.log").count("from the server") < 3:
+        time.sleep(0.1)
+    text = sec.read_log(Path(TMP) / "sealed.log")
+    check(text.startswith("an old plain") and "server start" in text and text.count("from the server") == 3, "the log holds all of it, in order")
+    check(b"marmalade" not in (Path(TMP) / "sealed.log").read_bytes(), "and none of it can be searched")
+    keys = []
+
+    class Page(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            keys.append(self.headers.get("X-Fixer-Key"))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"pid": 1}')
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Page)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    with mock.patch.object(tray, "PORT", srv.server_address[1]):
+        check(tray.Tray.reachable(mock.MagicMock()) == {"pid": 1} and keys == [sec.local_key(TMP)], "the tray shows the server its key")
+    srv.shutdown()
 check(tray.icon_image("stopping") is not None, "icon_image accepts the 'stopping' state")
 
 print(f"{CHECKS} checks, {len(FAILS)} failed")

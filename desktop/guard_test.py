@@ -120,22 +120,28 @@ def raw(port: int, request: bytes, timeout: float = 5) -> tuple[int, bytes]:
         return 0, body
 
 
-def get(port: int, path: str, host: str | None) -> tuple[int, bytes]:
+COMFY_KEY = "k" * 64
+KEY_LINE = b"X-Fixer-Key: " + COMFY_KEY.encode() + b"\r\n"
+
+
+def get(port: int, path: str, host: str | None, key_line: bytes = KEY_LINE) -> tuple[int, bytes]:
     host_line = b"" if host is None else b"Host: " + host.encode() + b"\r\n"
-    return raw(port, b"GET " + path.encode() + b" HTTP/1.1\r\n" + host_line + b"Connection: close\r\n\r\n")
+    return raw(port, b"GET " + path.encode() + b" HTTP/1.1\r\n" + host_line + key_line + b"Connection: close\r\n\r\n")
 
 
-def ws_handshake(port: int, host: str) -> int:
+def ws_handshake(port: int, host: str, key_line: bytes = KEY_LINE) -> int:
     key = base64.b64encode(os.urandom(16))
-    req = (b"GET /ws HTTP/1.1\r\nHost: " + host.encode() + b"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    req = (b"GET /ws HTTP/1.1\r\nHost: " + host.encode() + b"\r\n" + key_line + b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
            b"Sec-WebSocket-Key: " + key + b"\r\nSec-WebSocket-Version: 13\r\nOrigin: http://" + host.encode() + b"\r\n\r\n")
     return raw(port, req)[0]
 
 
-def start_guarded(folder: Path, flags: list[str]) -> subprocess.Popen:
-    p = subprocess.Popen([sys.executable, "-s", str(GUARD), *flags], cwd=str(folder), stdin=subprocess.DEVNULL,
+def start_guarded(folder: Path, flags: list[str], line: str | None = None) -> subprocess.Popen:
+    p = subprocess.Popen([sys.executable, "-s", str(GUARD), *flags], cwd=str(folder), stdin=subprocess.PIPE,
                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     STARTED.append(p)
+    p.stdin.write((json.dumps({"key": COMFY_KEY, "args": []}) if line is None else line).encode() + b"\n")
+    p.stdin.close()
     return p
 
 
@@ -154,9 +160,9 @@ def case_comfy_guard():
     folder.mkdir()
     (folder / "main.py").write_text(STAND_IN, encoding="utf-8")
     port = free_port()
-    flags = ["--listen", "127.0.0.1", "--port", str(port), "--disable-auto-launch", "--temp-directory",
-             str(folder / "t"), str(HERE)]                    # the last one: the guard's folder, for the path check
-    p = start_guarded(folder, flags)
+    flags = ["--listen", "127.0.0.1", "--port", str(port), "--disable-auto-launch"]
+    private = ["--temp-directory", str(folder / "t"), str(HERE)]   # the last one: the guard's folder, for the path check
+    p = start_guarded(folder, flags, json.dumps({"key": COMFY_KEY, "args": private}))
     up = False
     end = time.monotonic() + 30
     while time.monotonic() < end and p.poll() is None:
@@ -176,7 +182,7 @@ def case_comfy_guard():
             st, body = get(port, "/ok", good)
             check(st == 200 and body == b"ok", f"Host {good}: 200 ({st})")
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        c.request("GET", "/sub/x")
+        c.request("GET", "/sub/x", headers={"X-Fixer-Key": COMFY_KEY})
         r = c.getresponse()
         check(r.status == 200 and r.read() == b"sub", "http.client's own Host (127.0.0.1:port) reaches the sub-app")
         c.close()
@@ -204,7 +210,30 @@ def case_comfy_guard():
         check(rep["name"] == "__main__", f"the stand-in runs as __main__ ({rep['name']})")
         check(rep["argv"][0].endswith("main.py") and Path(rep["argv"][0]).resolve() == (folder / "main.py").resolve(),
               f"sys.argv[0] is the stand-in's main.py ({rep['argv'][0]})")
-        check(rep["argv"][1:] == flags, "the flags reach main.py unchanged")
+        check(rep["argv"][1:] == flags + private, "the flags reach main.py unchanged, the private folders after them")
+        check(COMFY_KEY not in json.dumps(rep), "main.py is not told the key")
+        # 12-24: the key
+        import fixer_desktop as fd
+        me = f"127.0.0.1:{port}"
+        for what, line in (("no key", b""), ("a wrong key", b"X-Fixer-Key: " + b"x" * 64 + b"\r\n"), ("two keys", KEY_LINE * 2),
+                           ("an empty key", b"X-Fixer-Key: \r\n")):
+            for path in ("/ok", "/sub/x", "/nope", "/queue", "/history"):
+                st, body = get(port, path, me, line)
+                check(st == 403 and body == b"", f"{what} on {path}: bare 403 ({st})")
+            check(ws_handshake(port, me, line) == 403, f"WebSocket handshake with {what}: 403")
+        st, body = get(port, "/fixer-proof?n=abc", me, b"")
+        check(st == 200 and fd._proves(body.decode(), COMFY_KEY, "abc") and COMFY_KEY.encode() not in body,
+              "the proof page shows it knows the key, without the key")
+        check(not fd._proves(body.decode(), COMFY_KEY, "abd") and not fd._proves("", COMFY_KEY, "abc"), "a proof is good for one question")
+        check(get(port, "/fixer-proof?n=abc", f"evil.example:{port}", b"")[0] == 403, "the proof page checks the Host too")
+        saved = (fd.COMFY.key, fd.COMFY_PORT)
+        fd.COMFY.key, fd.COMFY_PORT = COMFY_KEY, port
+        check(fd.COMFY._knows_key("n1") is True, "the server recognises the ComfyUI it started")
+        fd.COMFY.key = "z" * 64
+        check(fd.COMFY._knows_key("n1") is False, "and refuses another one on the port")
+        fd.COMFY_PORT = free_port()
+        check(fd.COMFY._knows_key("n1") is None, "nothing there yet: not an answer")
+        fd.COMFY.key, fd.COMFY_PORT = saved
         check(Path(rep["file"]).resolve() == (folder / "main.py").resolve(), f"__file__ is main.py ({rep['file']})")
         check(Path(rep["path0"]).resolve() == folder.resolve(), f"sys.path[0] is the stand-in's folder ({rep['path0']})")
         check(not rep["guard_dir_on_path"], "the guard's own folder is not on sys.path (its files cannot shadow ComfyUI's)")
@@ -224,6 +253,15 @@ def case_comfy_guard():
         kill(p2)
         check(code not in (0, None) and not (folder2 / "report.json").exists(),
               f"{flags2}: exits non-zero ({code}) and never runs main.py")
+
+    for line in ("", "not json", '{"args": []}', json.dumps({"key": "short", "args": []}), json.dumps({"key": 5})):
+        p2 = start_guarded(folder2, ["--listen", "127.0.0.1", "--port", str(free_port())], line)
+        try:
+            code = p2.wait(30)
+        except subprocess.TimeoutExpired:
+            code = None
+        kill(p2)
+        check(code == 68 and not (folder2 / "report.json").exists(), f"no usable key on stdin ({line[:20]!r}): not started ({code})")
 
     # no main.py in the working folder: also non-zero, nothing served
     folder3 = Path(TMP) / "comfy_no_main"
@@ -410,7 +448,7 @@ def case_llama_key():
         # /local/state: llama_keyed true while running, comfy_guarded null; never the key
         async def state():
             from aiohttp.test_utils import TestClient, TestServer
-            client = TestClient(TestServer(fd.app(), host="127.0.0.1"))
+            client = TestClient(TestServer(fd.app(), host="127.0.0.1"), headers=fd.sec.local_headers(fd.ROOT))
             await client.start_server()
             try:
                 r = await client.get("/local/state")
@@ -468,7 +506,7 @@ def case_url_host_rule():
 
     async def run():
         from aiohttp.test_utils import TestClient, TestServer
-        client = TestClient(TestServer(fd.app(), host="127.0.0.1"))
+        client = TestClient(TestServer(fd.app(), host="127.0.0.1"), headers=fd.sec.local_headers(fd.ROOT))
         await client.start_server()
         try:
             port = client.port
@@ -476,7 +514,8 @@ def case_url_host_rule():
             for label, line in (("absolute other host", f"GET http://evil.example:{port}/local/state HTTP/1.1"),
                                 ("absolute loopback", f"GET http://127.0.0.1:{port}/local/state HTTP/1.1"),
                                 ("plain", "GET /local/state HTTP/1.1")):
-                req = f"{line}\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode()
+                req = (f"{line}\r\nHost: 127.0.0.1:{port}\r\nX-Fixer-Key: {fd.sec.local_key(fd.ROOT)}\r\n"
+                       "Connection: close\r\n\r\n").encode()
                 out[label] = await asyncio.get_running_loop().run_in_executor(None, raw, port, req)
             return out
         finally:

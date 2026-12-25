@@ -459,7 +459,7 @@ async def case_http():
     fd.JOBS["status"] = lambda p, emit, cancel: emit({"t": "text", "v": "ok"})
     order: list[str] = []
     saved = (fd.QUEUE.stop_all, fd._comfy_stop_now, fd.LLAMA.stop_for_good, fd.WORKER.stop, fd.COMFY.stop, fd._EXIT)
-    client = TestClient(TestServer(fd.app(), host="127.0.0.1"))
+    client = TestClient(TestServer(fd.app(), host="127.0.0.1"), headers=fd.sec.local_headers(fd.ROOT))
     await client.start_server()
     try:
         # leave: an info frame then done, loads nothing, starts the grace; any other request cancels it
@@ -742,7 +742,8 @@ def case_real_boot_and_quit():
     end = time.monotonic() + 60
     while time.monotonic() < end and proc.poll() is None:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/local/state", timeout=2) as r:
+            rq = urllib.request.Request(f"http://127.0.0.1:{port}/local/state", headers=fd.sec.local_headers(home))
+            with urllib.request.urlopen(rq, timeout=2) as r:
                 st = json.loads(r.read())
                 break
         except Exception:
@@ -753,14 +754,16 @@ def case_real_boot_and_quit():
     pid = int(st.get("pid") or 0)
     STARTED.append(pid)
     check(pid > 0 and st.get("comfy") is False and st.get("llama") is False, f"real /local/state {st}")
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/local/timings", timeout=5) as r:
+    mine = fd.sec.local_headers(home)
+    check(len(mine.get("X-Fixer-Key", "")) == 64, "the server and this test read the same sealed key")
+    with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/local/timings", headers=mine), timeout=5) as r:
         tm = json.loads(r.read())
     check(tm.get("jobs") == [] and "left_s" in tm and "idle_s" in tm, f"real /local/timings {tm}")
     check(st.get("free_after_min") == 0, f"the saved 'never' choice is back after a restart ({st.get('free_after_min')!r})")
 
     # 11-18: DNS rebinding: the same loopback connection with a forged Host is refused by every /local page
-    def status(path: str, host: str, post: bool = False) -> int:
-        h = {"Host": host, **({"X-Fixer-Local": "1"} if post else {})}
+    def status(path: str, host: str, post: bool = False, key: dict | None = None) -> int:
+        h = {"Host": host, **(mine if key is None else key), **({"X-Fixer-Local": "1"} if post else {})}
         rq = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=b"" if post else None, headers=h,
                                     method="POST" if post else "GET")
         try:
@@ -773,8 +776,14 @@ def case_real_boot_and_quit():
         check(status("/local/timings", forged) == 404, f"real /local/timings refused with Host {forged}")
         check(status("/local/quit", forged, post=True) == 404, f"real /local/quit refused with Host {forged}")
     check(status("/local/state", f"localhost:{port}") == 200, "real /local/state answers with Host localhost")
+    for key in ({}, {"X-Fixer-Key": "0" * 64}, {"X-Fixer-Key": ""}):                 # 12-24: any other program on this PC
+        for path, post in (("/local/state", False), ("/local/timings", False), ("/local/quit", True), ("/local/unload", True),
+                           ("/local/health", True)):
+            check(status(path, f"127.0.0.1:{port}", post, key) == 404, f"real {path} refused without the right key ({list(key)})")
     check(port_open(port) and proc.poll() is None, "a refused forged quit left the server running")
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/local/quit", data=b"", method="POST")
+    shown = subprocess.run(["cmd", "/d", "/c", "dir", "/s", "/b", "/a", str(home / "run")], capture_output=True).stdout
+    check((home / "run").is_dir() and not shown.strip(), "the running server's job folder shows nothing")
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/local/quit", data=b"", method="POST", headers=mine)
     try:
         urllib.request.urlopen(req, timeout=5).read()
         refused = False
@@ -782,6 +791,7 @@ def case_real_boot_and_quit():
         refused = e.code == 404
     check(refused, "real quit without X-Fixer-Local is refused (404)")
     import fixerctl
+    fixerctl.ROOT = home
     t0 = time.monotonic()
     answer = fixerctl.ask_quit(port)                   # sends X-Fixer-Local: 1
     check(answer == "ok", f"fixerctl.ask_quit stops the real server ({answer})")
@@ -789,6 +799,7 @@ def case_real_boot_and_quit():
     took = time.monotonic() - t0
     check(gone, "the server process is gone after quit")
     check(not port_open(port), "the port is closed after quit")
+    fd.sec.show_names(home / "run")                    # so the throwaway home can be deleted
     print(f"real boot: quit took {took:.1f} s, pid {pid}, port {port}")
 
 

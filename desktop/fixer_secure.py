@@ -25,12 +25,14 @@ heavy server module.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import ctypes
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -126,12 +128,15 @@ def windows_temp(root: str | os.PathLike) -> Path:
     return Path(t)
 
 
-def temp_inside(root: str | os.PathLike, empty: bool = False) -> Path:
-    """Temporary files of this process and of every program it starts (the browser's profile too) go to `root`/tmp.
-    empty=True clears what an earlier run left there."""
+def temp_inside(root: str | os.PathLike, empty: bool = False, folder: str | os.PathLike | None = None) -> Path:
+    """Temporary files of this process and of every program it starts (the browser's profile too) go to `root`/tmp, or to
+    `folder` inside it. empty=True clears what an earlier run left there."""
     global _OUTER
     _OUTER = windows_temp(root)
-    d = Path(root) / "tmp"
+    now = os.environ.get("TEMP") or ""
+    if folder is None and not empty and _within(_norm(now or root), _norm(Path(root) / "run")):
+        folder = now                       # started by a server that keeps its files in the hidden folder: there too
+    d = Path(folder) if folder else Path(root) / "tmp"
     if empty:
         shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True, exist_ok=True)
@@ -187,6 +192,356 @@ def confined() -> bool:
     except OSError:
         pass
     return False
+
+
+# ---- nothing readable by an ordinary command (12-24, the owner: "I don't want just plain text or visible anything, just
+# accessible from the directory on my computer or searchable through a command")
+# EFS opens every file for the owner's own account, so a plain `type`, `findstr` or folder search read Fixer's files like any
+# others. What can be sealed is sealed (settings, styles, the log). What must be an ordinary file under its own name (a photo
+# ComfyUI opens, a model) sits in a folder with a random name, inside one that refuses to be listed: whoever knows the name
+# works in it as usual, everything else sees nothing. This stops commands, searches and browsing. It does not stop a program
+# written to get in under the owner's own account: that one can lift the lock or ask Windows to unseal, as Fixer does.
+STYLE = 2                                  # a version whose fixer_secure has this line reads sealed settings and hidden folders
+SETTINGS = ("recipes.json", "recipes.example.json", "prompt_toggles.json", "phone_config.json", "local.json",
+            "model_settings.json", "scan_memory.json")
+HIDDEN = ("models", ".fixer-private")      # folders that last (the picture models, the add-ons); see tuck()
+LOG_MARK = b"FXL1:"
+_RUN_NAMES: dict[str, str] = {}
+
+
+def _icacls(*args) -> bool:
+    exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe")
+    try:
+        return subprocess.run([exe, *map(str, args)], capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def hide_names(folder: str | os.PathLike) -> bool:
+    """Windows refuses to list this folder from now on (this folder only, not what is in it). True = tried and refused."""
+    if os.name != "nt" or not _icacls(folder, "/deny", "*S-1-1-0:(RD)"):
+        return False
+    try:
+        os.listdir(folder)
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def show_names(folder: str | os.PathLike) -> None:
+    if os.name == "nt" and os.path.isdir(folder):
+        _icacls(folder, "/remove:d", "*S-1-1-0")
+
+
+def run_folder(root: str | os.PathLike, what: str = "files") -> Path:
+    """Where this process keeps the files of a job while it runs: `root`/run/<a random name>, another at every start and
+    for every `what`. Only the name; open_run() makes the place."""
+    return Path(root) / "run" / _RUN_NAMES.setdefault(what, os.urandom(8).hex())
+
+
+def open_run(root: str | os.PathLike) -> bool:
+    """At the server's start: what an earlier run left is wiped, and `root`/run refuses to be listed. False = it could not
+    be hidden (Fixer still works; the files are only in the encrypted install, as before)."""
+    outer = Path(root) / "run"
+    show_names(outer)
+    shutil.rmtree(outer, ignore_errors=True)
+    outer.mkdir(parents=True, exist_ok=True)
+    return hide_names(outer)
+
+
+def recovery_knows(root: str | os.PathLike) -> bool:
+    """May this install seal and hide things? Only when every frozen copy of the recovery code (self/kernel.json) can undo
+    it, so going back to an older version never leaves that version with files it cannot read."""
+    here = Path(root) / "self"
+    try:
+        k = json.loads((here / "kernel.json").read_text(encoding="utf-8"))
+        frozen = [k.get("now"), k.get("before")]
+    except FileNotFoundError:
+        return True                                        # no recovery code at all (a fresh or test install)
+    except Exception:                                      # noqa: BLE001
+        return False
+    return all(knows_style(here / "kernels" / str(d)) for d in frozen if d)
+
+
+def knows_style(folder: str | os.PathLike) -> bool:
+    """Is the fixer_secure.py in this folder one that reads sealed settings and hidden folders?"""
+    try:
+        return re.search(r"^STYLE = [2-9]", (Path(folder) / "fixer_secure.py").read_text(encoding="utf-8"), re.M) is not None
+    except OSError:
+        return False
+
+
+# -- settings
+_PLAIN: dict[str, tuple] = {}
+
+
+def load_settings(path: str | os.PathLike):
+    """json.loads of a settings file, sealed or plain; raises as json.loads(path.read_text()) would. The opened text is kept
+    while the file stays the same, so a knob read many times a second costs nothing."""
+    st = os.stat(path)
+    seen, key = (st.st_mtime_ns, st.st_size), _norm(path)
+    kept = _PLAIN.get(key)
+    if kept is None or kept[0] != seen:
+        text = read_text(path)
+        if text is None:
+            raise FileNotFoundError(str(path))
+        kept = _PLAIN[key] = (seen, text)
+    return json.loads(kept[1])
+
+
+def save_settings(path: str | os.PathLike, text: str, root: str | os.PathLike) -> None:
+    """Writes a settings file: sealed, unless going back could not open it again (recovery_knows)."""
+    if _AVAILABLE and recovery_knows(root):
+        write_text(path, text)
+    else:
+        Path(path).write_text(text, encoding="utf-8")
+
+
+def seal_settings(root: str | os.PathLike) -> list[str]:
+    """Seals the settings and every dated copy of them, in place, each only after it was read back. Returns what could not be
+    (left exactly as it was)."""
+    root, left = Path(root), []
+    for p in [root / n for n in SETTINGS] + sorted(p for n in SETTINGS for p in root.glob(n + ".bak*")):
+        try:
+            migrate(p)
+        except Exception:                                  # noqa: BLE001
+            left.append(p.name)
+    return left
+
+
+def open_settings(root: str | os.PathLike) -> None:
+    """For an older version that only reads plain files: the settings in use are laid open again. One that can't be stays
+    as it is and does not keep the others closed; then it raises, naming them."""
+    left = []
+    for n in SETTINGS:
+        p = Path(root) / n
+        try:
+            if is_sealed(p):
+                text = read_text(p)
+                tmp = p.with_name(p.name + ".open.tmp")
+                tmp.write_text(text, encoding="utf-8", newline="")
+                if tmp.read_bytes().decode("utf-8") != text:
+                    raise RuntimeError("did not read back")
+                os.replace(tmp, p)
+        except Exception:                                  # noqa: BLE001
+            left.append(n)
+    if left:
+        raise RuntimeError("could not be opened: " + ", ".join(left))
+
+
+# -- folders that last
+def _index(root) -> dict:
+    try:
+        d = json.loads(read_text(Path(root) / "hidden.json") or "{}")
+        return d if isinstance(d, dict) else {}
+    except Exception:                                      # noqa: BLE001
+        return {}
+
+
+def at(root: str | os.PathLike, rel: str) -> Path:
+    """The real place of `rel` in the install: inside the hidden folder when its first part is one."""
+    first, _, rest = rel.replace("\\", "/").partition("/")
+    name = _index(root).get(first) if first in HIDDEN else None
+    base = Path(root) / first
+    if name and (base / name).is_dir():
+        base = base / name
+    return base / rest if rest else base
+
+
+def _inner_name(folder: Path, known: str | None = None) -> str | None:
+    """The hidden folder's inner name read from the disk (its names must be showing), so a lost index loses nothing. Should
+    there ever be two, their contents are brought together."""
+    found = sorted(d.name for d in folder.iterdir() if d.is_dir() and re.fullmatch(r"fx-[0-9a-f]{16}", d.name))
+    if not found:
+        return None
+    keep = known if known in found else found[0]
+    for other in found:
+        if other != keep:
+            _move_all(folder / other, folder / keep)
+            (folder / other).rmdir()
+    return keep
+
+
+def tuck(root: str | os.PathLike) -> list[str]:
+    """Moves what is in each HIDDEN folder one level down, into a randomly named one, and hides the names. Only renames on the
+    same disk: nothing is copied or rewritten. A folder with something open in it is laid back as it was and tried again at
+    the next start. Returns the folders that are not hidden."""
+    if not recovery_knows(root) or not any((Path(root) / rel).is_dir() for rel in HIDDEN):
+        return [rel for rel in HIDDEN if (Path(root) / rel).is_dir()]
+    try:
+        with file_lock(Path(root) / "hidden.json", timeout=60):   # two starts at once: one after the other
+            return _tuck_locked(root)
+    except LockTimeout:
+        return list(HIDDEN)
+
+
+def _tuck_locked(root) -> list[str]:
+    left = []
+    for rel in HIDDEN:
+        outer = Path(root) / rel
+        if not outer.is_dir():
+            continue
+        try:
+            show_names(outer)
+            idx = _index(root)
+            name = _inner_name(outer, idx.get(rel)) or "fx-" + os.urandom(8).hex()
+            inner = outer / name
+            inner.mkdir(exist_ok=True)
+            if idx.get(rel) != name:                       # the index first: cut off after this, the next start goes on here
+                write_text(Path(root) / "hidden.json", json.dumps({**idx, rel: name}))
+            _move_all(outer, inner, skip=name)
+            if not hide_names(outer):
+                left.append(rel)
+        except Exception:                                  # noqa: BLE001
+            left.append(rel)
+            try:
+                _untuck_one(root, rel)
+            except Exception:                              # noqa: BLE001
+                pass                                       # part in, part out: untuck or the next start finishes it
+    return left
+
+
+def _move_all(src: Path, dst: Path, skip: str = "") -> None:
+    """Every entry of src into dst by renaming. One that is there already is merged when both are folders; a file is never
+    written over (the arriving one gets another name). All or nothing for plain moves: a failure puts the moved ones back."""
+    done = []
+    try:
+        for e in list(src.iterdir()):
+            if e.name == skip:
+                continue
+            to = dst / e.name
+            if to.exists() and e.is_dir() and to.is_dir():
+                _move_all(e, to)
+                e.rmdir()
+                continue
+            while to.exists():
+                to = to.with_name(f"{to.name}.outside-{os.urandom(3).hex()}")
+            os.rename(e, to)
+            done.append((e, to))
+    except Exception:
+        for a, b in reversed(done):
+            os.rename(b, a)
+        raise
+
+
+def _untuck_one(root, rel: str) -> None:
+    outer = Path(root) / rel
+    if not outer.is_dir():
+        return
+    show_names(outer)
+    name = _inner_name(outer)
+    if name:
+        _move_all(outer / name, outer)
+        (outer / name).rmdir()
+
+
+def open_up(root: str | os.PathLike) -> None:
+    """Everything back to how versions before STYLE 2 expect it: folders in their old places, plain settings. Each on its own,
+    the folders first: a damaged settings file must never keep the models away. Raises at the end when something could not be
+    (still in use, damaged); nothing is lost, and it can be called again."""
+    left = []
+    with file_lock(Path(root) / "hidden.json", timeout=60):
+        for rel in HIDDEN:
+            try:
+                _untuck_one(root, rel)
+            except Exception:                              # noqa: BLE001
+                left.append(rel)
+        if not left:
+            (Path(root) / "hidden.json").unlink(missing_ok=True)
+    try:
+        open_settings(root)
+    except RuntimeError as e:
+        left.append(str(e))
+    if left:
+        raise RuntimeError("not laid open: " + "; ".join(left))
+
+
+# -- the key for this PC's own pages, and the log
+def local_key(root: str | os.PathLike) -> str:
+    """What the tray and the tools show the server on its this-PC-only pages: a sealed file, made on first use."""
+    p = Path(root) / "local_key"
+    key = read_text(p) if p.is_file() else None
+    if not key:
+        with file_lock(p):
+            key = read_text(p)
+            if not key:
+                key = os.urandom(32).hex()
+                write_text(p, key)
+    return key
+
+
+def local_headers(root: str | os.PathLike) -> dict:
+    if not os.path.isdir(root):
+        return {}
+    try:
+        return {"X-Fixer-Key": local_key(root)}
+    except Exception:                                      # noqa: BLE001
+        return {}
+
+
+def append_log(path: str | os.PathLike, data: bytes) -> None:
+    if data:
+        with open(path, "ab") as f:
+            f.write(LOG_MARK + base64.b64encode(_protect(data)) + b"\n")
+
+
+def read_log(path: str | os.PathLike, last: int = 400_000) -> str:
+    """The end of the log as text: its sealed lines opened, plain ones (from an older version) as they are."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - last))
+            raw = f.read()
+    except OSError:
+        return ""
+    lines = raw.split(b"\n")
+    out = []
+    for ln in lines[1:] if size > last else lines:         # the first one may be cut
+        if ln.startswith(LOG_MARK):
+            try:
+                ln = _unprotect(base64.b64decode(ln[len(LOG_MARK):]))
+            except Exception:                              # noqa: BLE001
+                ln = b"(a line that can't be opened)\n"
+            out.append(ln.decode("utf-8", "replace"))
+        elif ln:
+            out.append(ln.decode("utf-8", "replace") + "\n")
+    return "".join(out).replace("\r\n", "\n")
+
+
+def seal_str(text: str) -> str:
+    return (LOG_MARK + base64.b64encode(_protect(text.encode("utf-8")))).decode("ascii")
+
+
+def open_str(text: str) -> str:
+    """What seal_str made; any other text as it is; "" when it can't be opened."""
+    if not text.startswith(LOG_MARK.decode()):
+        return text
+    try:
+        return _unprotect(base64.b64decode(text[len(LOG_MARK):])).decode("utf-8", "replace")
+    except Exception:                                      # noqa: BLE001
+        return ""
+
+
+def seal_log(path: str | os.PathLike) -> None:
+    """Rewrites a log that still has plain lines (from an older version) as sealed ones."""
+    p = Path(path)
+    if not p.is_file():
+        return
+    raw = p.read_bytes()
+    if all(not ln.strip() or ln.startswith(LOG_MARK) for ln in raw.split(b"\n")):
+        return
+    text = read_log(p, len(raw) + 1)
+    tmp = p.with_name(p.name + ".seal.tmp")
+    tmp.unlink(missing_ok=True)
+    append_log(tmp, text.encode("utf-8"))
+    if read_log(tmp, 1 << 40) != text:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError("the log did not read back")
+    os.replace(tmp, p)
 
 
 def is_sealed(path: str | os.PathLike) -> bool:

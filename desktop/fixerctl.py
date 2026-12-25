@@ -69,7 +69,7 @@ def _under(path: str, root: str) -> bool:
 def is_leftover(pid, exe, cmdline, ppid, root, protect=()) -> bool:
     """Does this process belong to the Fixer Desktop install at `root` and have nothing to do with the tray
     tooling? Includes: llama-server and ComfyUI's python under root, the venv python running fixer_desktop.py, and
-    the base-python child of any launcher whose command line names root's fixer_desktop.py, comfyui or comfy-private.
+    the base-python child of any launcher whose command line names root's fixer_desktop.py, comfy_guard.py or comfyui.
     Excludes: pids in `protect` (this process and its launcher parent), anything running tray.py / pair.py /
     fixerctl.py, shells, and anything not under root. `ppid` is part of the signature so callers pass the whole row;
     protection of a launcher parent is done by putting its pid in `protect`."""
@@ -83,7 +83,7 @@ def is_leftover(pid, exe, cmdline, ppid, root, protect=()) -> bool:
         return False
     if OWN_SCRIPTS.search(c):
         return False
-    named = re.compile(re.escape(r) + r"\\(fixer_desktop\.py|comfyui|comfy-private)(?=$|[\\\"'\s])")
+    named = re.compile(re.escape(r) + r"\\(fixer_desktop\.py|comfy_guard\.py|comfyui|comfy-private)(?=$|[\\\"'\s])")
     if e and _under(e, r):
         if name in ("python.exe", "pythonw.exe") and _under(e, r + "\\venv\\scripts"):
             if "multiprocessing.spawn" in c and "spawn_main" in c:        # the server's spawned helper names no path
@@ -275,9 +275,23 @@ def port_open(port: int = PORT) -> bool:
         return False
 
 
+def _sec():
+    """fixer_secure, from beside this file (in the frozen recovery code too)."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import fixer_secure
+    return fixer_secure
+
+
+def local_headers() -> dict:
+    """12-24: what the server's this-PC-only pages ask for. {} when the key can't be read: it then shows as not answering."""
+    return _sec().local_headers(ROOT)
+
+
 def state(port: int = PORT) -> dict | None:
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/local/state", timeout=2) as r:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/local/state", headers=local_headers())
+        with urllib.request.urlopen(req, timeout=2) as r:
             return json.loads(r.read())
     except Exception:
         return None
@@ -287,7 +301,7 @@ def ask_quit(port: int = PORT) -> str:
     """Asks the server to shut itself down. 'ok' (it said so), 'old' (no /local/quit: an older server) or 'down'."""
     try:
         req = urllib.request.Request(f"http://127.0.0.1:{port}/local/quit", data=b"", method="POST",
-                                     headers={"X-Fixer-Local": "1"})     # 11-18: the server refuses it without
+                                     headers={"X-Fixer-Local": "1", **local_headers()})   # 11-18: refused without
         with urllib.request.urlopen(req, timeout=5) as r:
             r.read()
         return "ok"
@@ -901,6 +915,13 @@ def _deploy_files(args) -> int:
             except Exception as ex:
                 ok = False
                 print(f"could not restore {n}: {ex}")
+        if not _sec().knows_style(ROOT):                 # that version reads plain settings and folders in their old places
+            try:
+                cmd_stop([])
+                _sec().open_up(ROOT)
+            except Exception as ex:
+                ok = False
+                print(f"could not lay the settings and folders open again: {ex}")
         return ok
 
     try:
@@ -934,14 +955,120 @@ def _deploy_files(args) -> int:
         print("some previous files could not be put back; check the .bak files in the install folder")
         return 1
     rc = cmd_restart(args)
-    print("the previous files are back; see server.log in the install folder for why the new ones failed"
+    print("the previous files are back; `fixerctl.py log` says why the new ones failed"
           if not rc else "the previous files are back but the restart failed too")
     return 1
 
 
+def cmd_log(args) -> int:
+    """The end of server.log, opened: `log [lines]`. Mind where the output goes: a coding session keeps what it prints."""
+    n = int(args[0]) if args and args[0].isdigit() else 60
+    print("\n".join(_sec().read_log(ROOT / "server.log").splitlines()[-n:]))
+    return 0
+
+
+def cmd_settings(args) -> int:
+    """The sealed settings files. `settings` lists them; `settings NAME --export FILE` writes a readable copy for editing;
+    `settings NAME --import FILE` takes it back (sealed) and deletes nothing. Putting a plain file in place by hand works
+    too: it is read at once and sealed at the next start."""
+    sec = _sec()
+    if not args:
+        for n in sec.SETTINGS:
+            p = ROOT / n
+            print(f"{n:24} {'-' if not p.is_file() else 'sealed' if sec.is_sealed(p) else 'readable'}")
+        return 0
+    if len(args) != 3 or args[0] not in sec.SETTINGS or args[1] not in ("--export", "--import"):
+        print(cmd_settings.__doc__)
+        return 2
+    p, other = ROOT / args[0], Path(args[2])
+    if args[1] == "--export":
+        text = sec.read_text(p)
+        if text is None:
+            print(f"there is no {args[0]}")
+            return 1
+        other.write_text(text, encoding="utf-8")
+        print(f"written to {other}: anyone can read that copy, so delete it when you are done")
+        return 0
+    try:
+        text = other.read_text(encoding="utf-8-sig")
+        if not isinstance(json.loads(text), dict):
+            raise ValueError("not a settings file")
+    except (OSError, ValueError) as ex:
+        print(f"{other} was not taken: {ex}")
+        return 1
+    sec.save_settings(p, text, ROOT)
+    print(f"{args[0]} replaced" + (" and sealed" if sec.is_sealed(p) else ""))
+    return 0
+
+
+def cmd_open_up(args) -> int:
+    """For repairs, or before an older checkout is deployed: settings readable again, folders in their old places. Fixer must
+    be stopped; its next start seals and hides everything again."""
+    if state(PORT) is not None or port_open(PORT) or find_leftovers():
+        print("stop Fixer first (fixerctl.py stop)")
+        return 2
+    _sec().open_up(ROOT)
+    print("open; the next start of Fixer closes it again")
+    return 0
+
+
+def _visible(folder: Path) -> int | None:
+    """How many names an ordinary listing shows under `folder`, as `dir /s` would. None = it is not there."""
+    if not folder.is_dir():
+        return None
+    r = subprocess.run(["cmd", "/d", "/c", "dir", "/s", "/b", "/a", str(folder)], capture_output=True, creationflags=NO_WINDOW, timeout=120)
+    return len([x for x in r.stdout.splitlines() if x.strip()])
+
+
+def _answers_keyless(port: int, path: str) -> bool:
+    """Does the page hand anything to a program that shows no key? Only yes or no: nothing of it is printed."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=4) as r:
+            return bool(r.read(1))
+    except Exception:
+        return False
+
+
+def cmd_private(args) -> int:
+    """Checks, from the outside, that an ordinary command finds nothing: hidden folders, sealed files, local ports. Prints
+    verdicts only, never names or contents. Exit 0 = all closed."""
+    sec, bad = _sec(), 0
+
+    def say(ok: bool, what: str):
+        nonlocal bad
+        bad += not ok
+        print(("ok    " if ok else "OPEN  ") + what)
+    for rel in ("run", *sec.HIDDEN):
+        n = _visible(ROOT / rel)
+        if n is not None:
+            say(n == 0, f"folder {rel}: " + ("nothing to see" if n == 0 else f"{n} names visible"))
+    n = _visible(ROOT / "tmp")
+    say(not n, f"folder tmp: {n or 0} names visible")
+    names = [ROOT / n for n in (*sec.SETTINGS, "keys.json", "macros.json", "civitai_token", "hf_token", "local_key", "hidden.json")]
+    names += [p for n in sec.SETTINGS for p in ROOT.glob(n + ".bak*")]
+    plain = [p.name for p in names if p.is_file() and not sec.is_sealed(p)]
+    say(not plain, "settings, styles, keys and their old copies: " + ("sealed" if not plain else "readable: " + ", ".join(plain)))
+    log = ROOT / "server.log"
+    lines = [x for x in log.read_bytes().split(b"\n") if x.strip()] if log.is_file() else []
+    say(all(x.startswith(sec.LOG_MARK) for x in lines), "server.log")
+    try:
+        import psutil
+        mine = {d["pid"] for d in find_leftovers()}
+        ports = sorted({c.laddr.port for c in psutil.net_connections("tcp") if c.status == "LISTEN" and c.pid in mine})
+    except Exception as ex:
+        ports = []
+        say(False, f"the open ports could not be listed ({type(ex).__name__})")
+    for p in ports:
+        tell = [x for x in ("/local/state", "/queue", "/history", "/v1/models", "/api/logs", "/render") if _answers_keyless(p, x)]
+        say(not tell, f"port {p}: " + ("needs a key" if not tell else "answers without a key on " + ", ".join(tell)))
+    print("Not covered: Fixer's program code, the names of the chat models in the basalt folder, and anything outside "
+          f"{ROOT} (the source folder, Claude's session logs).")
+    return 1 if bad else 0
+
+
 COMMANDS = {"status": cmd_status, "stop": cmd_stop, "start": cmd_start, "restart": cmd_restart, "deploy": cmd_deploy,
             "own": cmd_own, "history": cmd_history, "undo": cmd_undo, "adopt": cmd_adopt, "self": cmd_self,
-            "handover": cmd_handover}
+            "handover": cmd_handover, "log": cmd_log, "settings": cmd_settings, "open-up": cmd_open_up, "private": cmd_private}
 
 
 def main(argv=None) -> int:

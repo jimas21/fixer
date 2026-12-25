@@ -7,14 +7,15 @@ screenshot, or the text of chosen elements. It is STOCK Chromium driven by Playw
 refusing automated clients: a 403/429/challenge comes straight back as that status. Its job is to run the page's own
 JavaScript, not to defeat anyone's bot protection.
 
-It listens on 127.0.0.1:3000 ONLY and answers only to a loopback client. Every URL it is asked to open is checked the
+It listens on 127.0.0.1 ONLY and answers only a loopback client that sends the key of this start (X-Fixer-Key), which the
+server hands over as one line on stdin; a web page (Origin) is refused. GET /health with X-Fixer-Nonce needs no key: it proves
+that this service has it, before the server sends anything. Every URL it is asked to open is checked the
 same way the rest of the server checks a link (host_public below mirrors fixer_desktop._song_host_public): a host that
 is, or resolves to, a private / loopback / link-local / reserved / CGNAT address is refused, so the browser can never
 be steered into this network (the NAS at 10.0.0.130, 127.0.0.1, a LAN name). A route guard repeats the check on every
 request the page makes -- redirects and sub-resources included -- so an embedded `<img src=http://10.0.0.130/...>` or a
 redirect to localhost is aborted too. Only http/https are allowed; file:// and the rest are blocked.
 
-Run it:   python browser_service.py                 (serves on 127.0.0.1:3000)
 Check it: python browser_service.py --selftest      (renders a few public pages and prints the result)
 
 Nothing is kept: each request gets a fresh browser context, closed when the request ends.
@@ -22,6 +23,8 @@ Nothing is kept: each request gets a fresh browser context, closed when the requ
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -42,6 +45,7 @@ NAV_TIMEOUT_MAX_MS = 45_000
 HTML_CAP = 3_000_000             # characters of rendered HTML returned
 TEXT_CAP = 200_000               # characters of rendered text returned
 SHOT_CAP = 8_000_000             # bytes of a screenshot before base64
+KEY = ""                         # this start's key; without one the service does not run
 PRIVATE_SUFFIXES = (".localhost", ".local", ".lan", ".internal")
 
 
@@ -163,7 +167,7 @@ class _Browser:
             return
         try:
             with sync_playwright() as pw:
-                launch: dict = {"headless": True, "args": ["--no-sandbox", "--disable-gpu", "--mute-audio"]}
+                launch: dict = {"headless": True, "args": ["--disable-gpu", "--mute-audio"], "chromium_sandbox": True}
                 if EXECUTABLE:
                     launch["executable_path"] = EXECUTABLE
                 if CHANNEL:
@@ -203,6 +207,7 @@ BROWSER = _Browser()
 
 def _new_context(browser):
     ctx = browser.new_context(
+        accept_downloads=False,
         viewport={"width": 1366, "height": 900}, locale="en-US", ignore_https_errors=False,
         user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/131.0.0.0 Safari/537.36"))
@@ -304,8 +309,9 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:                                # noqa: BLE001
             pass
 
-    def _loopback_only(self) -> bool:
+    def _allowed(self) -> bool:
         client = (self.client_address[0] or "").split("%")[0]
+        self.close_connection = True                     # until it is let in: a refused request's body is never read as the next one
         try:
             if not ipaddress.ip_address(client).is_loopback:
                 self._send(403, {"ok": False, "error": "this service answers only the local machine"})
@@ -314,13 +320,26 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(403, {"ok": False, "error": "this service answers only the local machine"})
             return False
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
-        if host and host not in ("127.0.0.1", "::1", "localhost"):
-            self._send(403, {"ok": False, "error": "bad Host header"})
+        if host not in ("127.0.0.1", "::1", "localhost") or self.headers.get("Origin") is not None:
+            self._send(403, {"ok": False, "error": "refused"})
             return False
         return True
 
+    def _keyed(self) -> bool:
+        given = self.headers.get_all("X-Fixer-Key") or []
+        if KEY and len(given) == 1 and hmac.compare_digest(given[0].encode("utf-8", "replace"), KEY.encode()):
+            return True
+        self._send(403, {"ok": False, "error": "refused"})
+        return False
+
     def do_GET(self):
-        if not self._loopback_only():
+        if not self._allowed():
+            return
+        nonce = self.headers.get("X-Fixer-Nonce")
+        if KEY and nonce and self.path == "/health":
+            self._send(200, {"proof": hmac.new(KEY.encode(), nonce[:200].encode("utf-8", "replace"), hashlib.sha256).hexdigest()})
+            return
+        if not self._keyed():
             return
         if self.path.startswith("/health"):
             self._send(200, {"ok": True, "browser_error": BROWSER.error, "port": PORT})
@@ -328,7 +347,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(404, {"ok": False, "error": "unknown path"})
 
     def do_POST(self):
-        if not self._loopback_only():
+        if not self._allowed() or not self._keyed():
             return
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -357,14 +376,25 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": False, "error": f"{type(e).__name__}: {str(e)[:300]}"})
 
 
-def serve() -> None:
+class _Server(ThreadingHTTPServer):
+    allow_reuse_address = False                          # on Windows "reuse" would let another program share the port
+    daemon_threads = True
+
+
+def serve() -> int:
+    global KEY
+    KEY = sys.stdin.readline(4096).strip()
+    if len(KEY) < 32:
+        KEY = ""
+        print("no key on stdin; not starting", file=sys.stderr)
+        return 2
     BROWSER.start()
-    srv = ThreadingHTTPServer((HOST, PORT), _Handler)
-    print(f"browser service on http://{HOST}:{PORT}  (browser_error={BROWSER.error})", flush=True)
+    srv = _Server((HOST, PORT), _Handler)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    return 0
 
 
 def selftest() -> int:
@@ -404,4 +434,4 @@ def selftest() -> int:
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         raise SystemExit(selftest())
-    serve()
+    raise SystemExit(serve())

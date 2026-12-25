@@ -131,12 +131,12 @@ with Warned() as warned:
           and fd._chat_model() == QWEN, f"unreadable: the slots in memory: {got}")
     refused(lambda: op(action="set", model=QWEN, values={"effort": "low"}), "a setting over a broken file")
     refused(lambda: slots(action="set", active="NSFW"), "a slot over a broken file")
-check(fd.MODEL_SETTINGS.read_text(encoding="utf-8") == "{half a file" and len(warned) == 1, f"and it is as it was: {warned}")
+check(fd.sec.read_text(fd.MODEL_SETTINGS) == "{half a file" and len(warned) == 1, f"and it is as it was: {warned}")
 fd.MODEL_SETTINGS.unlink()
 
 # the first run: three slots on the one model there is, saved, so that a model added later changes nothing
 check(fd._chat_model() == QWEN, "the one model answers")
-saved = json.loads(fd.MODEL_SETTINGS.read_text(encoding="utf-8"))["chat_slots"]
+saved = json.loads(fd.sec.read_text(fd.MODEL_SETTINGS))["chat_slots"]
 check(saved == {"slots": [{"name": n, "model": QWEN} for n in ("SFW", "Uncensored", "NSFW")], "active": "SFW"}, f"saved: {saved}")
 aardvark = put("Aardvark-1B.basalt")
 AARD = "basalt/Aardvark-1B"
@@ -217,7 +217,7 @@ for bad, what in (({"slots": []}, "no slot"), ({"slots": eight + [{"name": "S9"}
     refused(lambda: slots(action="set", **bad), what)
     check(fd.MODEL_SETTINGS.read_bytes() == before, f"and nothing saved: {what}")
 refused(lambda: slots(action="reset"), "an unknown action")
-check(not stops and json.loads(before)[UNBOUND] == {"effort": "low"}, "model settings survive, nothing is stopped")
+check(not stops and json.loads(fd.sec.read_text(fd.MODEL_SETTINGS))[UNBOUND] == {"effort": "low"}, "model settings survive, nothing is stopped")
 op(action="reset", model=UNBOUND)
 slots(action="set", slots=[{"name": "SFW", "model": QWEN}, {"name": "Uncensored", "model": OPEN},
                            {"name": "NSFW", "model": UNBOUND}], active="SFW")
@@ -336,12 +336,12 @@ check(got["current"]["effort"] == "xhigh" and got["current"]["thinking"]["temper
       and got["developer"]["thinking"]["temperature"] == 0.5 and "thinking.temperature" in got["changed"]
       and got["keys"]["context"] == {"min": 16384, "max": 131072} and got["stock"] is False and "twin" not in got,
       f"the owner beats the sidecar: {got}")
-before = fd.MODEL_SETTINGS.read_text(encoding="utf-8")
+before = fd.sec.read_text(fd.MODEL_SETTINGS)
 for bad in ({"thinking": {"temperature": 3}}, {"thinking": {"top_k": 1.5}}, {"thinking": {"mirostat": 1}}, {"effort": "max"},
             {"start": {"kv": "fp8"}}, {"nonsense": 1}, {"thinking": {"temperature": 0.2}, "start": {"context": 1}},
             {"thinking": {"temperature": True}}):
     refused(lambda: op(action="set", model=ODD, values=bad), f"{bad}")
-    check(fd.MODEL_SETTINGS.read_text(encoding="utf-8") == before, f"and nothing saved: {bad}")
+    check(fd.sec.read_text(fd.MODEL_SETTINGS) == before, f"and nothing saved: {bad}")
 refused(lambda: op(action="set", model=UNBOUND, values={"not_thinking": {"temperature": 0.5}}), "Glimmer has no not-thinking")
 got = op(action="set", model=ODD, values={"effort": None, "thinking": {"temperature": None}})[0]
 check(got["current"]["effort"] == "low" and got["current"]["thinking"]["temperature"] == 0.5, "null = the developer's again")
@@ -511,7 +511,7 @@ op(action="set", model=ODD, values={"effort": "high"})
 fd.job_remove_model({"model": ODD}, got.append, None)
 check(stops == [5] and not q.exists() and not side.exists() and ODD not in fd._chat_packs() and got[-1]["removed"] == ODD,
       "the loaded one is stopped, then gone with its settings file")
-check(json.loads(fd.MODEL_SETTINGS.read_text(encoding="utf-8"))[ODD] == {"effort": "high"}, "the owner's changes stay")
+check(json.loads(fd.sec.read_text(fd.MODEL_SETTINGS))[ODD] == {"effort": "high"}, "the owner's changes stay")
 for i in list(fd._chat_packs()):
     fd.job_remove_model({"model": i}, got.append, None)
 check(not fd._chat_packs() and stops == [5] and [s["model"] for s in slots()["slots"]] == [QWEN, OPEN, UNBOUND],

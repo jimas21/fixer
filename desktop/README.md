@@ -147,7 +147,7 @@ every switch (see the comment in `Comfy.ensure`).
 
 The tray icon (`tray.py`, started from the Startup folder) is the on/off switch. Only one tray can run. The tray owns
 the server: **Turn off** and **Quit** ask the server to stop itself (`POST /local/quit`: every job stopped, the chat
-model, the helper and ComfyUI ended, `comfy-private` wiped), force it only if it will not, then sweep anything of this
+model, the helper and ComfyUI ended, the job folder wiped), force it only if it will not, then sweep anything of this
 install still running. If the tray or the server dies in any way, their children die with them (job objects).
 
 Control the install with `fixerctl.py`, never with hand kills (hand kills are how duplicate trays got made):
@@ -196,6 +196,26 @@ venv\Scripts\python client_test.py status        check it from this computer
 venv\Scripts\python trace_test.py                prove nothing about a request is left on disk
 ```
 
+## Nothing readable by an ordinary command (12-24)
+
+The install is encrypted by Windows, but that opens every file for your own account, so any command could read or search it. Now:
+
+- **Settings, styles, their dated copies and `server.log` are sealed.** Read the log with `fixerctl.py log [lines]`. To edit a
+  settings file: `fixerctl.py settings recipes.json --export FILE`, change it, `--import FILE`, delete the copy. A plain file put
+  in place by hand works at once and is sealed at the next start.
+- **Models, add-ons and the files of a running job** sit in a randomly named folder inside one that refuses to be listed
+  (`models`, `.fixer-private`, `run`). Job files get another name at every start and the last run's are wiped.
+- **Every local port wants a key**: ComfyUI and the browser service (a new key and port at every start, handed over on stdin,
+  never on a command line), and the server's this-PC-only pages (`local_key`, sealed).
+- `fixerctl.py private` checks all of this from the outside and prints verdicts only. `fixerctl.py open-up` (Fixer stopped) lays
+  everything open for repairs or an older checkout; the next start closes it again. By hand:
+  `icacls C:\FixerDesktop\models /remove:d *S-1-1-0`.
+- Settings and folders are only closed once the frozen recovery code can open them again: `deploy --kernel`, then `restart`.
+- **Never deploy a checkout from before 12-24 without `open-up` first**: it would not find the models.
+
+It stops commands, searches and browsing. It does not stop a program written to get in under your own account. Not covered: the
+program code, and the names of the chat models in `basalt` (those files are dropped in and taken out by hand).
+
 ## ComfyUI engine (trial, 2026-11-16)
 
 New pictures with "Z-Image Turbo NSFW" run through a headless ComfyUI that Fixer Desktop starts and kills with
@@ -211,6 +231,6 @@ uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 ```
 
 No ComfyUI-Manager, no custom nodes beyond the bundled SaveImageWebsocket. Its temp/input/output/user folders live
-in `C:\FixerDesktop\comfy-private`, wiped at every start and by "clear everything"; pictures come back over its
+in a hidden, randomly named folder under `C:\FixerDesktop\run`, wiped at every start and by "clear everything"; pictures come back over its
 websocket and are never saved. Model files are read from Fixer's capped folder (`Comfy-Org/Z-Image-Turbo` text
 encoder fp8 + VAE, `tewea/z_image_turbo_bf16_nsfw` v2). `FIXER_COMFY=0` turns it off (everything on diffusers).

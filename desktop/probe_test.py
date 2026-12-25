@@ -227,6 +227,8 @@ if __name__ == "__main__":
         traceback.print_exc()
         check(False, f"stopped: {e.__class__.__name__}")
     finally:
+        import fixer_secure
+        fixer_secure.show_names(HOME / "run")           # the server hides its job folder: shown, so it can go
         shutil.rmtree(TMP, ignore_errors=True)
     check(not TMP.exists(), "the throwaway folder is gone")
     print(f"{checks} checks, {failed} failed ({time.monotonic() - started:.0f} s)")

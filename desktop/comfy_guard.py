@@ -1,4 +1,11 @@
-"""Starts ComfyUI with a Host check in front of every page it serves (11-18).
+"""Starts ComfyUI with a key check and a Host check in front of every page it serves (11-18, key 12-24).
+
+The key (12-24): any program on this PC could read the queue, the history (the words of a picture), the photo being edited
+and the live previews, or run jobs, because ComfyUI has no password. Now every request needs the header X-Fixer-Key with a
+key made for this one start. It arrives as one line of JSON on stdin, {"key": "...", "args": [...]}, together with the flags
+that name private folders, so neither shows in the process list; stdin is closed to ComfyUI after that. One page answers
+without the key: GET /fixer-proof?n=<text> gives HMAC-SHA256(key, text), so Fixer can tell this ComfyUI from another program
+on the port before it sends the key.
 
 Why: ComfyUI's own browser guard only compares Host with Origin. A web page using DNS rebinding (its own hostname
 re-pointed at 127.0.0.1) passes that, because both are its hostname; it could then read live previews, the photo being
@@ -9,7 +16,7 @@ allowed). Everything else, a missing Host included, gets a bare 403 with no body
 Fixer starts it in place of main.py, with the same interpreter (ComfyUI's own .venv python, "-s"), the same flags and
 cwd = the ComfyUI folder:
 
-    <comfyui>\\.venv\\Scripts\\python.exe -s <root>\\comfy_guard.py --listen 127.0.0.1 --port 8188 ...
+    <comfyui>\\.venv\\Scripts\\python.exe -s <root>\\comfy_guard.py --listen 127.0.0.1 --port <port> ...
 
 It imports none of ComfyUI's modules itself (main.py has set-up that must run before they load). It only reads
 --port, wraps aiohttp's web.Application.__init__ so every Application made in this process gets the Host check as its
@@ -18,13 +25,33 @@ sees exactly what "python -s main.py ..." would give it: __name__ == "__main__",
 absolute main.py path, sys.path[0] = the ComfyUI folder, the flags unchanged. If it cannot do its job it exits with
 a non-zero code before ComfyUI starts: never a silent unguarded start.
 """
+import hashlib
+import hmac
+import json
 import os
 import runpy
 import sys
 
 LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
 URL_HOSTS = ("127.0.0.1", "localhost", "::1")      # the same names as yarl gives them back (no brackets)
-EXIT_NO_PORT, EXIT_NO_AIOHTTP, EXIT_NOT_PATCHED, EXIT_NO_MAIN = 64, 65, 66, 67
+EXIT_NO_PORT, EXIT_NO_AIOHTTP, EXIT_NOT_PATCHED, EXIT_NO_MAIN, EXIT_NO_KEY = 64, 65, 66, 67, 68
+PROOF_PATH = "/fixer-proof"
+
+
+def handed_over(stream):
+    """(key, extra flags) from the one line on stdin; (None, []) when there is no usable key."""
+    try:
+        d = json.loads(stream.readline(65536))
+        key, args = d["key"], d.get("args") or []
+        if isinstance(key, str) and len(key) >= 32 and key.isascii() and all(isinstance(a, str) for a in args):
+            return key, list(args)
+    except Exception:                                  # noqa: BLE001
+        pass
+    return None, []
+
+
+def proof(key, nonce):
+    return hmac.new(key.encode(), nonce.encode("utf-8", "replace"), hashlib.sha256).hexdigest()
 
 
 def port_from(argv):
@@ -69,13 +96,18 @@ def _url_ok(request, port):
         return False
 
 
-def install(web, port):
-    """Wraps web.Application.__init__ so every Application gets the Host check first. Returns the middleware."""
+def install(web, port, key):
+    """Wraps web.Application.__init__ so every Application gets the Host and key check first. Returns the middleware."""
 
     @web.middleware
     async def comfy_host_guard(request, handler):
         hosts = request.headers.getall("Host", [])
         if len(hosts) != 1 or not host_ok(hosts[0], port) or not _url_ok(request, port):
+            return web.Response(status=403)
+        if request.method == "GET" and request.path == PROOF_PATH:
+            return web.Response(text=proof(key, request.query.get("n", "")[:200]))
+        given = request.headers.getall("X-Fixer-Key", [])
+        if len(given) != 1 or not hmac.compare_digest(given[0].encode("utf-8", "replace"), key.encode()):
             return web.Response(status=403)
         return await handler(request)
 
@@ -107,13 +139,21 @@ def main():
     if port is None:
         sys.stderr.write("comfy_guard: no --port; not starting ComfyUI\n")
         return EXIT_NO_PORT
+    key, more = handed_over(sys.stdin)
+    if key is None:
+        sys.stderr.write("comfy_guard: no key on stdin; not starting ComfyUI\n")
+        return EXIT_NO_KEY
+    argv += more
+    nothing = os.open(os.devnull, os.O_RDONLY)         # nothing after this can read what came in there
+    os.dup2(nothing, 0)
+    os.close(nothing)
     try:
         from aiohttp import web
     except Exception:                                  # noqa: BLE001
         sys.stderr.write("comfy_guard: aiohttp is missing; not starting ComfyUI\n")
         return EXIT_NO_AIOHTTP
     try:
-        guard = install(web, port)
+        guard = install(web, port, key)
     except Exception:                                  # noqa: BLE001
         guard = None
     if guard is None or not _patched(web, guard):

@@ -90,7 +90,7 @@ PINNED = {"explicit_safe_test.py", "guard_test.py", "session_test.py", "lookup_t
 NOT_SUITES = {"client_test.py", "trace_test.py", "video_scan_e2e.py"}      # tools that need the live server
 # parts of otherwise changeable files that stay exactly as the owner left them (compared without running anything)
 STATIC = {"brain_agent.py": ("MY_WORD", "MANAGE", "_blocked"),
-          "fixer_desktop.py": ("handle", "_deny", "seal", "unseal", "Keys", "ReplayGuard", "confirm_pairing", "_from_this_pc",
+          "fixer_desktop.py": ("handle", "_deny", "seal", "unseal", "Keys", "ReplayGuard", "confirm_pairing", "_from_this_pc", "_local_ok",
                                "_local_host_ok", "_url_host_local", "local_quit", "_safe_payload", "_words_explicit",
                                "_song_host_public", "_SongNetGuard", "_install_song_net_guard", "_seal_configs_at_rest",
                                "_ip_not_public", "_checked_peer", "_PrivatePeer")}
@@ -412,6 +412,24 @@ def put(gen: str) -> None:
     left = differs(gen)
     if left:
         raise Trouble("these files did not take: " + ", ".join(left[:8]))
+    _lay_open(gen)
+
+
+def _lay_open(gen: str) -> None:
+    """12-24: a generation from before settings were sealed and folders hidden finds both the way it knows them. Here, in the
+    one place every way back goes through. Never raises: the older version still runs without them, and a later one mends it."""
+    sec = _fx()._sec()
+    if sec.knows_style(ROOT) or not (ROOT / "fixer_secure.py").is_file():
+        return
+    for tries in range(12):                              # a program that is just ending may still hold a file
+        try:
+            sec.open_up(ROOT)
+            _log(f"settings and folders laid open for {gen}, which is from before they were closed")
+            return
+        except Exception as e:                           # noqa: BLE001
+            why = type(e).__name__
+            time.sleep(_knob("OPEN_S", 5))
+    _log(f"settings and folders could not all be laid open for {gen} ({why})")
 
 
 def prune() -> None:
@@ -664,7 +682,8 @@ def refresh_kernel(suites_from: Path | None = None) -> tuple[str, list[str]]:
             shutil.rmtree(new, ignore_errors=True)
         raise Trouble("the new kernel does not start: " + r.stderr.decode("utf-8", "replace")[-400:])
     if name != old:
-        _save(SELF / "kernel.json", {"now": name, "before": old, "at": time.time()})
+        # the one before is only kept if it, too, can open what this version seals and hides (fixer_secure.recovery_knows)
+        _save(SELF / "kernel.json", {"now": name, "before": old if _fx()._sec().knows_style(was) else None, "at": time.time()})
     if not (SELF / "start.pyw").is_file() or (SELF / "start.pyw").read_text(encoding="utf-8") != START_STUB:
         _write(SELF / "start.pyw", START_STUB.encode("utf-8"))
     kept = _load(SELF / "kernel.json", {}) or {}
@@ -756,12 +775,11 @@ def _outcome(result: str, why: str = "", **more) -> dict:
 
 
 def _tail(p: Path, chars: int = 2500) -> str:
+    """The end of the server's log, sealed again for outcome.json (12-24); fixer_self.outcome_note opens it."""
+    sec = _fx()._sec()
     try:
-        with open(p, "rb") as f:
-            f.seek(0, 2)
-            f.seek(max(0, f.tell() - chars))
-            return f.read().decode("utf-8", "replace")
-    except OSError:
+        return sec.seal_str(sec.read_log(p)[-chars:])
+    except Exception:                                    # noqa: BLE001
         return ""
 
 
@@ -1172,7 +1190,7 @@ def _healthy(gen: str, deep: bool, was: dict) -> tuple[bool, str]:
         return True, ""
     try:
         req = urllib.request.Request(f"http://127.0.0.1:{PORT}/local/health", data=b"{}", method="POST",
-                                     headers={"X-Fixer-Local": "1", "Content-Type": "application/json"})
+                                     headers={"X-Fixer-Local": "1", "Content-Type": "application/json", **_fx().local_headers()})
         with urllib.request.urlopen(req, timeout=_knob("HEALTH_S", 120)) as r:
             got = json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
@@ -1213,15 +1231,17 @@ def _keep_sealed(gen: str) -> None:
     """The pairing and other sealed files, byte for byte and never opened, for the minutes an update is on trial: new
     code may rewrite them at start in a way only it can read."""
     for rel in SEALED:
-        if (ROOT / rel).is_file():
-            _write(GENS / gen / "sealed" / rel, (ROOT / rel).read_bytes())
+        there = _fx()._sec().at(ROOT, rel)
+        if there.is_file():
+            _write(GENS / gen / "sealed" / rel, there.read_bytes())
 
 
 def _put_sealed(gen: str | None) -> None:
     d = GENS / str(gen) / "sealed"
     for rel in SEALED if gen and d.is_dir() else ():
-        if (d / rel).is_file() and (not (ROOT / rel).is_file() or (ROOT / rel).read_bytes() != (d / rel).read_bytes()):
-            _write(ROOT / rel, (d / rel).read_bytes())
+        there = _fx()._sec().at(ROOT, rel)
+        if (d / rel).is_file() and (not there.is_file() or there.read_bytes() != (d / rel).read_bytes()):
+            _write(there, (d / rel).read_bytes())
             _log(f"put {rel} back as it was before the update")
 
 
@@ -1649,7 +1669,7 @@ def cmd_prove(args) -> int:
     gen = args[0] if args else current()
     try:
         req = urllib.request.Request(f"http://127.0.0.1:{PORT}/local/health", data=b"{}", method="POST",
-                                     headers={"X-Fixer-Local": "1", "Content-Type": "application/json"})
+                                     headers={"X-Fixer-Local": "1", "Content-Type": "application/json", **_fx().local_headers()})
         with urllib.request.urlopen(req, timeout=_knob("HEALTH_S", 120)) as r:
             got = json.loads(r.read() or b"{}")
         ok, why = (got.get("ok") is True, str(got.get("why") or "")) if isinstance(got, dict) else (False, "no answer")

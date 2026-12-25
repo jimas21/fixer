@@ -31,7 +31,7 @@ PORT = int(os.environ.get("FIXER_PORT", "8765"))
 
 
 _WARNED = False
-LIBRARY = ROOT / ".fixer-private" / "library.json"
+LIBRARY = sec.at(ROOT, ".fixer-private/library.json")
 RESET_HINT = ("To start over, run: python pair.py --reset keys. That renames keys.json (it is kept, not deleted) "
               "and every phone then needs a new pairing code.")
 
@@ -109,7 +109,7 @@ def new_pairing(name: str, url: str | None = None, remote: str | None = None) ->
     update(lambda data: data["phones"].__setitem__(pid, entry))
     q = {"u": url or f"http://{lan_ip()}:{PORT}", "id": pid, "k": key, "n": name}
     try:
-        local = json.loads((ROOT / "local.json").read_text(encoding="utf-8"))
+        local = sec.load_settings(ROOT / "local.json")
     except Exception:
         local = {}
     remote = remote or os.environ.get("FIXER_AWAY_URL") or local.get("away_url")

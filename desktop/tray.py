@@ -34,6 +34,7 @@ from pathlib import Path
 import pystray
 from PIL import Image, ImageDraw
 
+import fixer_secure as sec      # the sealed log, the key for the server's own pages
 import fixerctl as fx           # beside this file, in the install and in the repo's desktop folder
 
 ROOT = Path(__file__).resolve().parent
@@ -90,27 +91,49 @@ SERVER_LOG = ROOT / "server.log"
 
 
 def server_log():
-    """11-20: the server's stderr (its warnings and any crash traceback; never request data) goes to server.log,
+    """Before a start. 11-20: the server's stderr (its warnings and any crash traceback; never request data) goes to server.log,
     started fresh once it passes 1 MB. Before this it went nowhere, so a server that stopped serving left no cause."""
     try:
-        if SERVER_LOG.exists() and SERVER_LOG.stat().st_size > 1_000_000:
+        if SERVER_LOG.exists() and SERVER_LOG.stat().st_size > 1_500_000:      # sealed lines are a third longer
             SERVER_LOG.write_text("", encoding="utf-8")
-        f = open(SERVER_LOG, "a", encoding="utf-8")
-        f.write(time.strftime("--- %Y-%m-%d %H:%M:%S server start\n"))
-        f.flush()
-        return f
+        sec.seal_log(SERVER_LOG)
+    except Exception as e:                              # noqa: BLE001
+        log(f"server.log could not be sealed ({type(e).__name__})")
+    _log_batch(time.strftime("--- %Y-%m-%d %H:%M:%S server start\n").encode())
+
+
+def _log_batch(data: bytes):
+    try:
+        sec.append_log(SERVER_LOG, data)
     except Exception:                                   # noqa: BLE001
-        return subprocess.DEVNULL
+        pass                                            # dropped, never written readable
+
+
+def keep_log(pipe):
+    """12-24: what the server writes to stderr, sealed as it comes (an ordinary search finds nothing in server.log; read it
+    with `fixerctl.py log`). It always goes on reading, so the server never waits on a full pipe."""
+    def read():
+        while True:
+            try:
+                data = pipe.read1(65536)
+            except Exception:                           # noqa: BLE001
+                return
+            if not data:
+                return
+            _log_batch(data)
+    threading.Thread(target=read, daemon=True, name="server-log").start()
 
 
 def start_in_job(cmd: list[str], cwd, job) -> subprocess.Popen:
     """11-18: starts cmd suspended, puts it in `job`, then lets it run, so nothing it starts (the venv launcher's real
     Python, the server's children) can be born outside the job. If it cannot be resumed it is killed and started the
     old way (start, then add), and that is logged."""
-    io = dict(stdout=subprocess.DEVNULL, stderr=server_log(), stdin=subprocess.DEVNULL)
+    server_log()
+    io = dict(stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
     p = subprocess.Popen(cmd, cwd=str(cwd), creationflags=NO_WINDOW | CREATE_SUSPENDED, **io)
     added = job.add(p)
     if fx.resume_process(p):
+        keep_log(p.stderr)
         if not added:
             log("server not placed in the tray's job (carrying on without it)")
         return p
@@ -121,6 +144,7 @@ def start_in_job(cmd: list[str], cwd, job) -> subprocess.Popen:
     except Exception:                                   # noqa: BLE001
         pass
     p = subprocess.Popen(cmd, cwd=str(cwd), creationflags=NO_WINDOW, **io)
+    keep_log(p.stderr)
     if not job.add(p):
         log("server not placed in the tray's job (carrying on without it)")
     return p
@@ -251,14 +275,16 @@ class Tray:
 
     def free_gpu(self, *_):
         try:
-            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{PORT}/local/unload", method="POST"),
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{PORT}/local/unload", method="POST",
+                                                          headers=sec.local_headers(ROOT)),
                                    timeout=60).read()
         except Exception:
             pass
 
     def reachable(self) -> dict | None:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/local/state", timeout=2) as r:
+            req = urllib.request.Request(f"http://127.0.0.1:{PORT}/local/state", headers=sec.local_headers(ROOT))
+            with urllib.request.urlopen(req, timeout=2) as r:
                 return json.loads(r.read())
         except Exception:
             return None

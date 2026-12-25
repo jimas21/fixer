@@ -1066,6 +1066,8 @@ def case_cache_flags():
 
         def __init__(self):
             self.dead = False
+            self.stdin = io.BytesIO()
+            self.stdin.close = lambda: seen.__setitem__("line", json.loads(self.stdin.getvalue()))
 
         def poll(self):
             return 0 if self.dead else None
@@ -1088,7 +1090,9 @@ def case_cache_flags():
     fd.COMFY._get = lambda path, timeout=3: {}
     fd.COMFY_PRIVATE = Path(TMP) / "comfy-private"
     proofs: list = []
-    fd._comfy_guard_proof = lambda port: proofs.append(port) or True    # never a real request (8188 may be live)
+    knows = fd.COMFY._knows_key
+    fd.COMFY._knows_key = lambda nonce: True
+    fd._comfy_guard_proof = lambda port, key: proofs.append(port) or True    # never a real request (8188 may be live)
     fd._TL.rec = fd._new_timing_record("picture")
     try:
         fd.COMFY.proc = None
@@ -1104,7 +1108,7 @@ def case_cache_flags():
         fd.COMFY.proc = None
         check(fd.COMFY.guard_state() is None, "not running: comfy_guarded null")
         # a guard that does not refuse a forged Host: ComfyUI is stopped and the start fails closed
-        fd._comfy_guard_proof = lambda port: "forged Host answered 200, normal 200"
+        fd._comfy_guard_proof = lambda port, key: "forged Host answered 200, normal 200"
         seen.pop("killed", None)
         try:
             fd.COMFY.ensure()
@@ -1113,18 +1117,25 @@ def case_cache_flags():
             failed = "couldn't start" in str(e)
         check(failed and seen.get("killed") == 1 and fd.COMFY.proc is None and fd.COMFY.guard_state() is None,
               "an unproven guard: ComfyUI killed, the usual couldn't-start error")
-        # knob comfy_guard 0: the old start, reported as unguarded, and no proof asked for
-        local0 = fd._local_config
-        fd._local_config = lambda: {"comfy_guard": 0}
-        fd._comfy_guard_proof = lambda port: proofs.append("unexpected") or True
-        fd.COMFY.ensure()
-        a0 = seen["args"]
-        check(a0[1:3] == ["-s", "main.py"] and "unexpected" not in proofs and fd.COMFY.guard_state() is False,
-              "comfy_guard 0: python -s main.py, comfy_guarded false")
-        fd._local_config = local0
-        fd._comfy_guard_proof = lambda port: True
+        # 12-24: the key and the private folders go over stdin, never on the command line; no knob starts it without them
+        key1, line = fd.COMFY.key, seen["line"]
+        check(line["key"] == key1 and len(key1) == 64 and not any(key1 in x or str(fd.COMFY_PRIVATE) in x for x in a),
+              "neither the key nor a private folder is on the command line")
+        check([x for x in line["args"] if x.startswith("--")] == ["--temp-directory", "--input-directory", "--output-directory",
+              "--user-directory", "--extra-model-paths-config"], "the folders are handed over with the key")
+        fd.COMFY._knows_key = lambda nonce: False
+        fd._comfy_guard_proof = lambda port, key: proofs.append("unexpected") or True
+        try:
+            fd.COMFY.ensure()
+            failed = False
+        except fd.UserFacing:
+            failed = True
+        check(failed and "unexpected" not in proofs and fd.COMFY.proc is None, "another program on the port is never sent the key")
+        fd.COMFY._knows_key = lambda nonce: True
+        fd._comfy_guard_proof = lambda port, key: True
         fd.COMFY.proc = None
         fd.COMFY.ensure()
+        check(fd.COMFY.key != key1, "a new key at every start")
         i = a.index("--cache-ram")
         check(a[i + 1:i + 3] == ["3", "6"], "ComfyUI starts with --cache-ram 3 6 (models stay cached in RAM)")
         check("--high-ram" not in a and "--cache-classic" not in a and "--fast" not in a and "--disable-smart-memory" not in a,
@@ -1140,6 +1151,7 @@ def case_cache_flags():
         fd._local_config = local
     finally:
         fd.subprocess.Popen, fd._JOB, fd.COMFY._get, fd.COMFY_DIR, fd.COMFY_PRIVATE, fd._comfy_guard_proof = saved
+        fd.COMFY._knows_key = knows
         fd.COMFY.proc = None
         fd.COMFY.guarded = None
         fd._TL.rec = None

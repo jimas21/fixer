@@ -50,6 +50,12 @@ if ($env:FIXER_NO_STARTUP -ne "1") {
     }
 }
 
+# Its hidden folders refuse to be listed, and what can't be listed can't be emptied: show them first.
+foreach ($d in "run", "models", ".fixer-private") {
+    $p = Join-Path $HomeDir $d
+    if (Test-Path -LiteralPath $p) { & "$env:SystemRoot\System32\icacls.exe" $p /remove:d "*S-1-1-0" 2>&1 | Out-Null }
+}
+
 # 3. The install folder, everything in it. Files a dying process still holds are retried for a minute.
 for ($i = 1; $i -le 12 -and (Test-Path $HomeDir); $i++) {
     Remove-Item -LiteralPath $HomeDir -Recurse -Force -ErrorAction SilentlyContinue

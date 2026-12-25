@@ -1,0 +1,344 @@
+"""Nothing of Fixer's is readable by an ordinary command (12-24): the hidden folders, the sealed settings and log, the way back
+for versions that know neither, and the browser service's key. Plain script, exit 0 = passed; Windows only, throwaway folders."""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from unittest import mock
+
+import fixer_secure as sec
+
+HERE = Path(__file__).resolve().parent
+TMP = Path(tempfile.mkdtemp(prefix="fxprivate-"))
+checks = fails = 0
+WORD = "marmalade-needle"
+
+
+def check(ok, what):
+    global checks, fails
+    checks += 1
+    if not ok:
+        fails += 1
+        print("FAIL", what)
+
+
+def home(name: str) -> Path:
+    h = TMP / name
+    (h / "models" / "hub" / "models--a--b" / "blobs").mkdir(parents=True)
+    (h / "models" / "hub" / "models--a--b" / "blobs" / "x").write_text(WORD, encoding="utf-8")
+    (h / ".fixer-private").mkdir()
+    (h / ".fixer-private" / "one.safetensors").write_text(WORD + "1", encoding="utf-8")
+    return h
+
+
+def seen(folder: Path) -> str:
+    """Everything three ordinary ways of looking show."""
+    out = subprocess.run(["cmd", "/d", "/c", "dir", "/s", "/b", "/a", str(folder)], capture_output=True, text=True).stdout
+    out += subprocess.run(["findstr", "/s", "/m", WORD, str(folder) + r"\*"], capture_output=True, text=True).stdout
+    return out + subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                                 f"Get-ChildItem -Recurse -Force -LiteralPath '{folder}' -ErrorAction SilentlyContinue | % FullName"],
+                                capture_output=True, text=True).stdout
+
+
+def tree(folder: Path) -> dict:
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+# ---- folders that last
+h = home("a")
+before = {n: tree(h / n) for n in sec.HIDDEN}
+check(sec.tuck(h) == [], "both folders are hidden")
+check(not seen(h / "models").strip() and not seen(h / ".fixer-private").strip(), "no name and no content shows in either")
+check(sec.is_sealed(h / "hidden.json") and all(v not in (h / "hidden.json").read_bytes().decode("latin-1") for v in sec._index(h).values()),
+      "the inner names are sealed")
+m, p = sec.at(h, "models"), sec.at(h, ".fixer-private")
+check(tree(m) == before["models"] and tree(p) == before[".fixer-private"], "Fixer finds every file as it was")
+check(sec.at(h, ".fixer-private/library.json") == p / "library.json" and sec.at(h, "keys.json") == h / "keys.json"
+      and sec.at(h, "models-extra/x") == h / "models-extra" / "x", "at(): the file in a hidden folder; other paths as they are")
+(m / "new").mkdir()
+(m / "new" / "n.bin").write_bytes(b"n")
+check(sec.tuck(h) == [] and sec.at(h, "models") == m and (m / "new" / "n.bin").is_file(), "the next start finds it in place")
+(h / "models" / "hub").mkdir()                                  # an older program wrote to the old place
+(h / "models" / "hub" / "late").write_text("late", encoding="utf-8")
+(h / ".fixer-private" / "one.safetensors").write_text("other", encoding="utf-8")
+check(sec.tuck(h) == [], "what arrived in the old place is taken in")
+check((m / "hub" / "late").read_text() == "late" and (m / "hub" / "models--a--b" / "blobs" / "x").read_text() == WORD, "folders are merged")
+check((p / "one.safetensors").read_text() == WORD + "1" and [x.read_text() for x in p.glob("one.safetensors.outside-*")] == ["other"],
+      "a file is never written over")
+for what, spoil in (("lost", lambda f: f.unlink()), ("unreadable", lambda f: f.write_bytes(sec.MAGIC + b"junk"))):
+    spoil(h / "hidden.json")
+    check(sec.tuck(h) == [] and sec.at(h, "models") == m and sec.at(h, ".fixer-private") == p, f"the index is {what}: found again from the disk")
+sec.open_up(h)
+check(not (h / "hidden.json").exists() and (h / "models" / "hub" / "late").is_file() and not list((h / "models").glob("fx-*"))
+      and (h / ".fixer-private" / "one.safetensors").read_text() == WORD + "1", "open_up: everything back in its old place")
+sec.open_up(h)
+check(sec.at(h, "models") == h / "models", "twice does no harm")
+
+h = home("b")                                                    # something in the folder is in use
+before = tree(h / "models")
+with open(h / "models" / "hub" / "models--a--b" / "blobs" / "x", "rb"):
+    left = sec.tuck(h)
+    check("models" in left and ".fixer-private" not in left, f"a folder in use is not hidden, the other is {left}")
+    check(tree(h / "models") == before and sec.at(h, "models") == h / "models", "and is exactly as it was")
+check(sec.tuck(h) == [] and tree(sec.at(h, "models")) == before, "the next start hides it")
+sec.open_up(h)
+
+h = home("c")                                                    # cut off (power, kill) after the index, half the files moved
+(h / "models" / "second").mkdir()
+name = "fx-" + "0" * 16
+(h / "models" / name).mkdir()
+sec.write_text(h / "hidden.json", json.dumps({"models": name}))
+os.rename(h / "models" / "hub", h / "models" / name / "hub")
+check(sec.tuck(h) == [] and sorted(os.listdir(sec.at(h, "models"))) == ["hub", "second"], "a move cut off half way is finished")
+check(sec.at(h, "models").name == name, "in the same inner folder")
+sec.open_up(h)
+(h / "models" / name).mkdir()                                    # two inner folders
+(h / "models" / "fx-1111111111111111" / "hub").mkdir(parents=True)
+(h / "models" / "fx-1111111111111111" / "hub" / "w").write_text("w")
+check(sec.tuck(h) == [] and (sec.at(h, "models") / "hub" / "w").is_file()
+      and (sec.at(h, "models") / "hub" / "models--a--b" / "blobs" / "x").is_file(), "two inner folders are brought together")
+sec.open_up(h)
+
+h = home("damaged")                                              # one damaged settings file, one folder in use: each on its own
+for n in ("local.json", "recipes.json"):
+    (h / n).write_text('{"a": 1}', encoding="utf-8")
+sec.tuck(h)
+sec.seal_settings(h)
+(h / "local.json").write_bytes(sec.MAGIC + b"damaged")
+try:
+    sec.open_up(h)
+    check(False, "a damaged settings file is reported")
+except RuntimeError as e:
+    check("local.json" in str(e) and "recipes" not in str(e), "a damaged settings file is reported")
+check((h / "models" / "hub" / "models--a--b" / "blobs" / "x").is_file() and (h / ".fixer-private" / "one.safetensors").is_file(),
+      "and keeps neither the models nor the add-ons away")
+check((h / "recipes.json").read_text() == '{"a": 1}' and (h / "local.json").read_bytes() == sec.MAGIC + b"damaged", "nor the other settings; it is left as it is")
+(h / "local.json").unlink()
+sec.tuck(h)
+with open(sec.at(h, "models") / "hub" / "models--a--b" / "blobs" / "x", "rb"):
+    try:
+        sec.open_up(h)
+        check(False, "a folder in use is reported")
+    except RuntimeError as e:
+        check("models" in str(e) and (h / ".fixer-private" / "one.safetensors").is_file(), "a folder in use does not keep the other one hidden")
+    check((sec.at(h, "models") / "hub" / "models--a--b" / "blobs" / "x").is_file(), "and is still found where it is")
+sec.open_up(h)
+check((h / "models" / "hub" / "models--a--b" / "blobs" / "x").is_file(), "called again, it comes out")
+
+h = home("twice")                                                # two programs start at the same moment
+code = f"import sys; sys.path.insert(0, {str(HERE)!r}); import fixer_secure as s; sys.exit(len(s.tuck({str(h)!r})))"
+both = [subprocess.Popen([sys.executable, "-c", code]) for _ in range(4)]
+check([x.wait(60) for x in both] == [0] * 4, "four starts at once all find it hidden")
+check((sec.at(h, "models") / "hub" / "models--a--b" / "blobs" / "x").is_file(), "and nothing ended up a level too deep")
+sec.open_up(h)
+
+# ---- nothing is closed that the recovery code can't open
+h = home("d")
+(h / "recipes.json").write_text(json.dumps({"a": WORD}), encoding="utf-8")
+ks = h / "self" / "kernels"
+for d, text in (("new", "STYLE = 2\n"), ("old", "# before\n")):
+    (ks / d).mkdir(parents=True)
+    (ks / d / "fixer_secure.py").write_text(text, encoding="utf-8")
+for now, bef, want in (("old", None, False), ("new", "old", False), ("old", "new", False), ("new", None, True), ("new", "new", True), ("gone", None, False)):
+    (h / "self" / "kernel.json").write_text(json.dumps({"now": now, "before": bef}), encoding="utf-8")
+    check(sec.recovery_knows(h) is want, f"recovery code now={now} before={bef}: {want}")
+(h / "self" / "kernel.json").write_text(json.dumps({"now": "new", "before": "old"}), encoding="utf-8")
+check(sec.tuck(h) == list(sec.HIDDEN) and (h / "models" / "hub").is_dir() and not (h / "hidden.json").exists(), "an old one: nothing is hidden")
+sec.save_settings(h / "recipes.json", '{"b": 1}', h)
+check((h / "recipes.json").read_text() == '{"b": 1}', "and settings are saved plain")
+(h / "self" / "kernel.json").write_text("{broken", encoding="utf-8")
+check(sec.recovery_knows(h) is False, "an unreadable kernel.json: nothing is closed")
+
+# ---- settings
+h = home("e")
+text = json.dumps({"words": WORD, "u": "é"}, ensure_ascii=False)
+for n in ("recipes.json", "recipes.json.bak-20261118-age", "local.json", "phone_config.json.bak-1"):
+    (h / n).write_text(text, encoding="utf-8")
+(h / "prompt_toggles.json").write_text("{not json", encoding="utf-8")
+check(sec.seal_settings(h) == ["prompt_toggles.json"] and (h / "prompt_toggles.json").read_text() == "{not json", "one that is no JSON is left as it was")
+(h / "prompt_toggles.json").unlink()
+check(all(sec.is_sealed(h / n) for n in ("recipes.json", "recipes.json.bak-20261118-age", "local.json", "phone_config.json.bak-1")), "settings and their old copies are sealed")
+check(WORD not in subprocess.run(["findstr", "/m", WORD, str(h) + r"\*"], capture_output=True, text=True).stdout
+      and not subprocess.run(["findstr", "/m", WORD, str(h) + r"\*"], capture_output=True, text=True).stdout.strip(), "a search finds nothing")
+check(sec.load_settings(h / "recipes.json") == json.loads(text), "Fixer reads them")
+first = sec.load_settings(h / "recipes.json")
+first["words"] = "changed in memory"
+check(sec.load_settings(h / "recipes.json")["words"] == WORD, "a caller's change never reaches the next one")
+(h / "recipes.json").write_text('{"hand": 1}', encoding="utf-8")
+check(sec.load_settings(h / "recipes.json") == {"hand": 1}, "a plain file put in by hand is read at once")
+for bad, err in ((h / "nope.json", FileNotFoundError), (h / "junk.json", ValueError)):
+    (h / "junk.json").write_text("{", encoding="utf-8")
+    try:
+        sec.load_settings(bad)
+        check(False, f"{bad.name} raises")
+    except err:
+        check(True, bad.name)
+sec.seal_settings(h)
+sec.open_settings(h)
+check(json.loads((h / "local.json").read_text(encoding="utf-8")) == json.loads(text) and (h / "recipes.json").read_text() == '{"hand": 1}', "open_settings: plain again, word for word")
+
+# ---- the log
+log = h / "server.log"
+log.write_text(f"2026 old line {WORD}\nsecond\n", encoding="utf-8")
+old = log.read_text()
+sec.seal_log(log)
+sec.append_log(log, f"new {WORD}\ntwo lines\n".encode())
+check(WORD.encode() not in log.read_bytes() and sec.read_log(log) == old + f"new {WORD}\ntwo lines\n", "the log is sealed and reads back whole")
+with open(log, "a", encoding="utf-8") as f:
+    f.write("from an older version\n")
+check(sec.read_log(log).endswith("two lines\nfrom an older version\n"), "a plain line among sealed ones is still read")
+sec.seal_log(log)
+check(b"older version" not in log.read_bytes() and sec.read_log(log).count("older version") == 1, "and sealed at the next start")
+check("new" in sec.read_log(log, 200_000) and sec.read_log(h / "none.log") == "", "the end only; a missing one is empty")
+check(sec.open_str(sec.seal_str(WORD)) == WORD and WORD not in sec.seal_str(WORD) and sec.open_str("plain") == "plain"
+      and sec.open_str(sec.LOG_MARK.decode() + "AAAA") == "", "short texts too")
+
+# ---- the job folder and the temp folder
+a, b = sec.run_folder(h), sec.run_folder(h, "other")
+check(a == sec.run_folder(h) and a != b and a.parent == h / "run" == b.parent, "one random name per purpose and process")
+(h / "run" / "left").mkdir(parents=True)
+(h / "run" / "left" / "photo.png").write_text(WORD, encoding="utf-8")
+check(sec.open_run(h), "the job folder is hidden")
+sec.show_names(h / "run")
+check(os.listdir(h / "run") == [], "what an earlier run left is gone")
+sec.open_run(h)
+(a / "pictures").mkdir(parents=True)
+(a / "pictures" / "p.png").write_text(WORD, encoding="utf-8")
+check(not seen(h / "run").strip() and (a / "pictures" / "p.png").read_text() == WORD, "a job's photo is there for Fixer and for nobody's listing")
+check((a / "pictures").resolve() == a / "pictures" and len(list(a.rglob("*"))) == 2, "paths resolve and the inside lists as usual")
+shutil.rmtree(a)
+check(not a.exists(), "and is deleted as usual")
+sec.show_names(h / "run")
+
+# ---- one key for this PC's own pages, whoever asks first
+keys: list = []
+ts = [threading.Thread(target=lambda: keys.append(sec.local_key(h))) for _ in range(6)]
+[t.start() for t in ts]
+[t.join() for t in ts]
+check(len(set(keys)) == 1 and len(keys[0]) == 64 and sec.is_sealed(h / "local_key"), "the same sealed key for everyone")
+
+# ---- the browser service (its real process; no browser is started: Playwright is kept from loading)
+import fixer_desktop as fd  # noqa: E402
+
+fake = TMP / "nobrowser" / "playwright"
+fake.mkdir(parents=True)
+(fake / "__init__.py").write_text("raise ImportError('not in this test')", encoding="utf-8")
+
+
+def service(line: str):
+    port = fd._free_port()
+    pr = subprocess.Popen([sys.executable, str(HERE / "browser_service.py")], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, env={**os.environ, "FIXER_BROWSER_PORT": str(port), "PYTHONPATH": str(fake.parent)})
+    fd._hand_over(pr, line)
+    return pr, port
+
+
+def ask(port, method, path, headers=None, body=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        c.request(method, path, body=body, headers=headers or {})
+        r = c.getresponse()
+        return r.status, r.read()
+    except OSError:
+        return 0, b""
+    finally:
+        c.close()
+
+
+KEY = "b" * 64
+pr, port = service("short")
+check(pr.wait(30) == 2, "no usable key: the service does not run")
+pr, port = service(KEY)
+try:
+    end = time.monotonic() + 30
+    while time.monotonic() < end and not ask(port, "GET", "/health")[0]:
+        time.sleep(0.1)
+    for what, hd in (("no key", {}), ("a wrong key", {"X-Fixer-Key": "c" * 64}), ("a web page", {"X-Fixer-Key": KEY, "Origin": "http://x.example"}),
+                     ("another Host", {"X-Fixer-Key": KEY, "Host": "x.example"}), ("an empty Host", {"X-Fixer-Key": KEY, "Host": ""})):
+        for method, path in (("GET", "/health"), ("POST", "/render"), ("POST", "/screenshot"), ("POST", "/dom")):
+            st, body = ask(port, method, path, hd, b'{"url": "https://1.1.1.1/"}' if method == "POST" else None)
+            check(st == 403 and b"port" not in body, f"{what} on {path}: refused ({st})")
+    st, body = ask(port, "GET", "/health", {"X-Fixer-Nonce": "n"})
+    check(st == 200 and fd._proves(json.loads(body)["proof"], KEY, "n") and KEY.encode() not in body and set(json.loads(body)) == {"proof"},
+          "it proves it has the key without showing it")
+    st, body = ask(port, "GET", "/health", {"X-Fixer-Key": KEY})
+    check(st == 200 and json.loads(body)["ok"] is True, "with the key it answers")
+    st, body = ask(port, "POST", "/render", {"X-Fixer-Key": KEY}, b'{"url": "http://10.0.0.130/"}')
+    check(st == 200 and json.loads(body)["ok"] is False, "and still refuses a link into this network")
+    two = subprocess.Popen([sys.executable, str(HERE / "browser_service.py")], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, env={**os.environ, "FIXER_BROWSER_PORT": str(port), "PYTHONPATH": str(fake.parent)})
+    fd._hand_over(two, KEY)
+    try:
+        check(two.wait(20) != 0, "a second program can't share its port")
+    except subprocess.TimeoutExpired:
+        two.kill()
+        check(False, "a second program can't share its port")
+finally:
+    pr.kill()
+    pr.wait(10)
+
+# ---- the server's side of it: an impostor on the port gets no key and no address
+import http.server  # noqa: E402
+
+got: list = []
+
+
+class Impostor(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        got.append(dict(self.headers))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"ok": true, "proof": "' + b"0" * 64 + b'"}')
+    do_POST = do_GET
+
+    def log_message(self, *a):
+        pass
+
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), Impostor)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+br = fd.Browser()
+br._ok = True
+
+
+class Child:
+    stdin, killed = mock.MagicMock(), False
+
+    def poll(self):
+        return 0 if self.killed else None
+
+    def kill(self):
+        self.killed = True
+
+
+child = Child()
+with mock.patch.object(fd.subprocess, "Popen", lambda *a, **k: child), mock.patch.object(fd, "_JOB", mock.MagicMock()), \
+        mock.patch.object(fd, "_free_port", lambda: srv.server_address[1]), mock.patch.object(fd, "BROWSER_PORT", 0):
+    try:
+        br.post("/render", {"url": "https://secret.example/"})
+        check(False, "an impostor is refused")
+    except fd.UserFacing:
+        check(child.killed and br.proc is None, "an impostor on the port: not used")
+check(len(got) == 1 and not any(br.key in str(x) or "secret" in str(x) for x in got), "and it saw neither the key nor the address")
+srv.shutdown()
+
+# ---- the program text itself: no way around it is left in
+src = (HERE / "fixer_desktop.py").read_text(encoding="utf-8")
+check('"main.py"' not in src[src.index("class Comfy:"):src.index("COMFY = Comfy()")].replace('COMFY_DIR / "main.py"', ""), "ComfyUI is only ever started through its guard")
+check(not re.search(r"(PHONE_CONFIG|PROMPT_TOGGLES|RECIPE_FILE|MODEL_SETTINGS|SCAN_MEMORY)[.]read_text", src), "no settings file is read around the seal")
+
+for d in TMP.iterdir():
+    for n in ("run", *sec.HIDDEN):
+        sec.show_names(d / n)
+shutil.rmtree(TMP, ignore_errors=True)
+print(f"{checks} checks, {fails} failed")
+sys.exit(1 if fails else 0)

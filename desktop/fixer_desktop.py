@@ -54,6 +54,7 @@ import collections
 import concurrent.futures
 import fnmatch
 import gc
+import hashlib
 import inspect
 import io
 import json
@@ -142,6 +143,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: E402
 # Warnings only, to the console; never request content.
 logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("fixer")
+log.setLevel(logging.INFO)                           # 12-24: the "chat turn" line is information, and was never written
 
 PROTOCOL = "fixer1"
 CLOCK_SKEW = 120          # seconds a request's timestamp may be off
@@ -3194,6 +3196,17 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                          {"role": "tool", "tool_call_id": f"past_{i}", "name": "send_to_me",
                           "content": "Delivered, they are in the chat now:\n" + line}]
             continue
+        mind = THOUGHTS.get(_answer_key(slot, m.get("text") or "")) if role == "assistant" else None
+        if role == "assistant" and brain_agent.DRAFT in text:
+            # 12-24: a prompt it showed me is the call that showed it. Left as words, a few drafts in a row taught it that
+            # words are the whole job: "go ahead and make it" got "Here it is." and nothing was made.
+            said, _, shown = text.partition(brain_agent.DRAFT)
+            msgs += [{"role": "assistant", "content": said.strip(), **({"reasoning_content": mind} if mind else {}),
+                      "tool_calls": [{"id": f"past_{i}", "type": "function", "function": {
+                          "name": brain_agent.SHOW, "arguments": json.dumps({"prompt": shown.strip()}, ensure_ascii=False)}}]},
+                     {"role": "tool", "tool_call_id": f"past_{i}", "name": brain_agent.SHOW,
+                      "content": "Shown to me in the chat, word for word. Nothing was made."}]
+            continue
         if role == "user":
             asked = _asked(text)
             if late:
@@ -3212,7 +3225,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                          "to take something from the others, list each one in photos.)")
             msgs.append({"role": role, "content": [*parts, {"type": "text", "text": text}]})
         else:
-            msgs.append({"role": role, "content": text})
+            msgs.append({"role": role, "content": text, **({"reasoning_content": mind} if mind else {})})
     tools = brain_agent.toolbox(photo=bool(last.get("image")), unseen=open_photo is not None, scan=bool(p.get("scan")), jobs=bool(jobs),
                                 exact=p.get("exact_words") is True)
     if desk:
@@ -3272,6 +3285,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                     cap_names=frozenset(capabilities.tool_names(cap_on)),
                     cap_web=frozenset(capabilities.web_names(cap_on)), used=me.used, notes=notes)
     _log_turn({**p, "_thought": thought}, "".join(replies), used_tools, rounds[0])
+    _keep_thought(slot, "".join(replies), "".join(thought))
     me.finish(cancel.is_set())                           # hands over what was only prepared; starts an install or an undo
 
 
@@ -5180,6 +5194,21 @@ def _clean_wishlist(raw, safe: bool) -> list[dict]:
 # 12-24: what chat turns have asked to be made, in memory only: {"slot", "asked", "tool", "prompt", "exact"}, and
 # "enhanced" once the enhancer has rewritten it. The phone's history holds neither the call nor which message it answered.
 MADE: collections.deque = collections.deque(maxlen=200)
+# 12-24: the phone sends back only an answer's words, so every earlier answer reached the model as one it gave without
+# thinking, and after a few of those it stopped thinking (and then only talked). Kept here by the answer's own words, in
+# memory only: after a restart earlier answers are bare again.
+THOUGHTS: collections.OrderedDict = collections.OrderedDict()
+
+
+def _answer_key(slot: str, text: str) -> str:
+    return slot + ":" + hashlib.sha1("".join(WAITING.sub("", text or "").split()).encode()).hexdigest()
+
+
+def _keep_thought(slot: str, reply: str, thought: str) -> None:
+    if reply.strip() and thought.strip():
+        THOUGHTS[_answer_key(slot, reply)] = thought.strip()[-4000:]
+        while len(THOUGHTS) > 300:
+            THOUGHTS.popitem(last=False)
 
 
 def _enhance_inputs(op: str, payload: dict | None):

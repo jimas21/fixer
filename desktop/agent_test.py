@@ -344,7 +344,17 @@ def case_boilerplate_and_repeats():
     check(said == [fd.SAID_LATER, long + " Truly."], f"of two near-identical answers the newest stays: {said}")
     draft = "**Prompt**\n\n" + long
     msgs = seen_past([me("write it"), it(draft), me("show it again"), it(draft)])
-    check([m["content"] for m in msgs if m["role"] == "assistant"] == [draft, draft], "two drafts both stay")
+    shown = [json.loads(m["tool_calls"][0]["function"]["arguments"])["prompt"] for m in msgs
+             if m["role"] == "assistant" and (m.get("tool_calls") or [{}])[0].get("function", {}).get("name") == "show_prompt"]
+    check(shown == [long, long] and sum(m["role"] == "tool" for m in msgs) == 2 and not any(
+        "**Prompt**" in (m.get("content") or "") for m in msgs if m["role"] == "assistant"),
+        f"two drafts both stay, each as the call that showed it: {shown}")
+    # an earlier answer comes back with the thinking it was given with (kept in memory by its words), others bare
+    fd._keep_thought("chat", "Paris is the capital.\n\n**Still waiting for your yes:** x Reply **approve**, or **no** to drop it.", "they ask about France")
+    msgs = seen_past([me("capital of France?"), it("Paris  is the capital."), me("and Spain?"), it("Madrid is the capital of Spain, yes.")])
+    minds = [m.get("reasoning_content") for m in msgs if m["role"] == "assistant"]
+    check(minds == ["they ask about France", None], f"thinking goes back with the answer it belonged to: {minds}")
+    fd.THOUGHTS.clear()
 
 
 def case_turn_log():

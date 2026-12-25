@@ -405,7 +405,8 @@ class Conn:
 def sent(model, **p):
     L.repo = model
     bodies, frames, thought = [], [], []
-    fd._llama_request = lambda port, method, path, body=None, **kw: (bodies.append(json.loads(body)), (Conn(), Reply()))[1]
+    fd._llama_request = lambda port, method, path, body=None, **kw: (                  # only the chat itself is kept
+        bodies.append(json.loads(body)) if path == "/v1/chat/completions" else None, (Conn(), Reply()))[1]
     fd._chat_llama_once({"messages": [{"role": "user", "text": "hi"}], "_thought": thought, **p},
                         frames.append, threading.Event(), 1)
     check(thought == ["hmm"], "the thinking is counted, shown or not")

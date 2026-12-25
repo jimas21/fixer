@@ -305,6 +305,49 @@ def case_engine_gives_up():
         fd._chat_llama_try, fd.time.sleep = real, real_sleep
 
 
+def case_fits_the_model():
+    """The reply gets the room the conversation leaves, up to what was asked; only when a comfortable reply no longer
+    fits do the oldest exchanges go, whole, and never the instructions or the newest message."""
+    count = lambda b: (sum(len(str(m.get("content") or "")) + (len(json.dumps(m["tool_calls"])) if m.get("tool_calls") else 0) for m in b["messages"]), True)  # noqa: E731
+    sys_, u, a = (lambda n: {"role": "system", "content": "s" * n}), (lambda n: {"role": "user", "content": "u" * n}), \
+        (lambda n: {"role": "assistant", "content": "a" * n})
+    body = {"messages": [sys_(3000), u(100), a(200), u(50)], "max_tokens": 16000}
+    check(fd._fit_request(body, 32768, count, 6000) == 0 and body["max_tokens"] == 16000 and len(body["messages"]) == 4, "a short chat is left alone")
+    body = {"messages": [sys_(3000), u(8000), a(9000), u(50)], "max_tokens": 16000}
+    gone = fd._fit_request(body, 32768, count, 6000)
+    check(gone == 0 and body["max_tokens"] == 32768 - 20050 - 256 and len(body["messages"]) == 4,
+          f"a long chat on a 32K model: nothing is dropped, the reply gets what is left: {gone} {body['max_tokens']}")
+    call = {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "show_prompt", "arguments": "{}"}}]}
+    result = {"role": "tool", "tool_call_id": "c1", "content": "t" * 4000}
+    body = {"messages": [sys_(3000), u(9000), call, result, a(9000), u(5000), a(3000), u(60)], "max_tokens": 16000}
+    gone = fd._fit_request(body, 32768, count, 6000)
+    kept = [m["role"] for m in body["messages"]]
+    check(gone == 4 and kept == ["system", "user", "assistant", "user"] and body["messages"][1]["content"] == "u" * 5000
+          and body["max_tokens"] == 16000, f"too long for a comfortable reply: the oldest exchange goes whole, call and result together: {gone} {kept}")
+    body = {"messages": [sys_(3000), u(40000)], "max_tokens": 16000}
+    try:
+        fd._fit_request(body, 32768, count, 6000)
+        check(False, "one message bigger than the model is refused in plain words")
+    except fd.UserFacing as e:
+        check("too long" in str(e), "one message bigger than the model is refused in plain words")
+    body = {"messages": [sys_(3000), u(27000)], "max_tokens": 16000}
+    check(fd._fit_request(body, 32768, count, 6000) == 0 and body["max_tokens"] == 32768 - 30000 - 256, "a big newest message alone still gets the room there is")
+    check(fd._oldest_turn([sys_(1), a(5), u(1), a(1), u(1)]) == (1, 2), "an answer left at the top goes first")
+    real = fd._engine_json
+    asked = []
+    try:
+        fd._engine_json = lambda port, path, ask, timeout=20: (asked.append((path, ask)), {"prompt": "x"} if path == "/apply-template" else {"tokens": [1] * 700})[1]
+        photo = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}, {"type": "text", "text": "what is this"}]}
+        n = fd._prompt_tokens(1, {"messages": [sys_(10), photo], "tools": [{"type": "function"}], "max_tokens": 5})
+        check(n == (700 + fd.PICTURE_TOKENS, True) and asked[0][1]["messages"][1]["content"] == "what is this" and "tools" in asked[0][1]
+              and "max_tokens" not in asked[0][1], f"the engine counts with its own template and tokenizer, a photo apart: {n}")
+        fd._engine_json = lambda port, path, ask, timeout=20: (_ for _ in ()).throw(OSError("no"))
+        n = fd._prompt_tokens(1, {"messages": [sys_(3000)]})
+        check(n[1] is False and 900 < n[0] < 1100, f"when it can't be asked, a careful guess: {n}")
+    finally:
+        fd._engine_json = real
+
+
 def case_room_for_chat():
     """When RAM is shorter than the engine was told to keep, the picture engine's cached models go: before a request
     when Fixer can see it, and after the engine's own refusal otherwise. Never while a picture is being made."""
@@ -789,7 +832,7 @@ def case_forget():
 
 
 for case in (case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
-             case_several_photos, case_stop, case_show_prompt, case_own_words, case_engine_gives_up, case_room_for_chat, case_thinking_kept, case_pictures_in_history,
+             case_several_photos, case_stop, case_show_prompt, case_own_words, case_engine_gives_up, case_room_for_chat, case_fits_the_model, case_thinking_kept, case_pictures_in_history,
              case_boilerplate_and_repeats, case_turn_log, case_carry_is_off_without_an_app_that_can, case_carry_goes_on,
              case_carry_without_a_look, case_carry_count, case_carry_one_try_at_a_time, case_carry_is_dropped, case_carry_waits, case_carry_holds_the_rules,
              case_carry_history, case_forget):

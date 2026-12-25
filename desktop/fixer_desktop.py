@@ -1960,6 +1960,86 @@ def _chat_llama_once(p: dict, emit, cancel, port: int):
             time.sleep(1.0)
 
 
+def _engine_json(port: int, path: str, ask: dict, timeout: float = 20):
+    """One small question to the engine and its answer as JSON, None when it has none."""
+    conn, r = _llama_request(port, "POST", path, body=json.dumps(ask).encode(), headers={"Content-Type": "application/json"},
+                             timeout=timeout)
+    try:
+        return json.loads(r.read()) if r.status == 200 else None
+    finally:
+        conn.close()
+
+
+PICTURE_TOKENS = 1100                     # what one photo takes in the conversation, roughly, on the models tried here
+
+
+def _prompt_tokens(port: int, body: dict, cancel=None) -> tuple[int, bool]:
+    """(how many tokens the engine will read for this request, whether the engine counted them itself). Its own template
+    writes the conversation out and its own tokenizer counts that; when either can't be asked, or a Stop comes while
+    asking, a careful guess from the size (3 characters a token). Photos are counted apart."""
+    msgs, pictures = [], 0
+    for m in body.get("messages") or []:
+        c = m.get("content")
+        if isinstance(c, list):
+            pictures += sum(1 for part in c if isinstance(part, dict) and part.get("type") == "image_url")
+            m = {**m, "content": "".join(str(part.get("text") or "") for part in c
+                                         if isinstance(part, dict) and part.get("type") == "text")}
+        msgs.append(m)
+    ask = {"messages": msgs, **{k: body[k] for k in ("tools", "chat_template_kwargs", "reasoning_effort") if k in body}}
+    got: list[int] = []
+
+    def counted():
+        try:
+            text = (_engine_json(port, "/apply-template", ask, 10) or {}).get("prompt")
+            if isinstance(text, str) and text:
+                toks = (_engine_json(port, "/tokenize", {"content": text, "parse_special": True}, 10) or {}).get("tokens")
+                if isinstance(toks, list) and toks:
+                    got.append(len(toks))
+        except Exception:                                # noqa: BLE001 - the guess below stands in
+            pass
+
+    worker = threading.Thread(target=counted, daemon=True, name="chat-count")
+    worker.start()
+    while worker.is_alive() and not (cancel is not None and cancel.is_set()):
+        worker.join(0.1)                                 # a Stop is never kept waiting for the count
+    n = got[0] if got else len(json.dumps(ask, ensure_ascii=False)) // 3
+    return n + PICTURE_TOKENS * pictures, bool(got)
+
+
+def _oldest_turn(msgs: list[dict]) -> tuple[int, int] | None:
+    """Where the oldest exchange sits (from, to), or None when only the newest is left. An exchange runs from one message
+    of the owner's to the next, so a tool call never loses its result. Instructions at the top stay."""
+    first = next((i for i, m in enumerate(msgs) if m.get("role") != "system"), len(msgs))
+    users = [i for i in range(first, len(msgs)) if msgs[i].get("role") == "user"]
+    if len(users) < 2:
+        return None
+    return first, users[1] if users[0] == first else users[0]
+
+
+def _fit_request(body: dict, ctx: int, count, comfortable: int) -> int:
+    """12-25: makes the request fit the model. The engine refuses one whose conversation plus the room asked for the
+    reply is over its context, and the reply room was a flat 16,000 tokens: half of a 32K model, so on Mistral a chat
+    with some history behind it was refused ("too long") while the same chat fits Qwen4's 64K. Now the conversation is
+    counted first and the reply gets what is left, up to what was asked. Only when less than a comfortable reply is left
+    do the oldest exchanges go, one at a time. Returns how many messages went. Raises when even the newest alone
+    doesn't fit."""
+    wanted, gone = int(body["max_tokens"]), 0
+    while True:
+        used, _ = count(body)
+        room = ctx - used - 256                          # a margin for what the template adds while answering
+        if room >= min(wanted, comfortable):
+            break
+        cut = _oldest_turn(body["messages"])
+        if cut is None:
+            if room >= 512:
+                break
+            raise UserFacing("This message is too long for the model. Shorten it, or switch to a mode with a bigger model.")
+        gone += cut[1] - cut[0]
+        body["messages"] = body["messages"][:cut[0]] + body["messages"][cut[1]:]
+    body["max_tokens"] = max(256, min(wanted, room))
+    return gone
+
+
 def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
     """One streamed reply. Returns its words and the tool calls it asked for (12-23: "_raw" = messages already in the
     engine's own shape, "_tools" = the tools offered; both come from the chat agent, see brain_agent.py)."""
@@ -2004,6 +2084,11 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
         if p.get("_closed"):
             body["tool_choice"] = "none"
     body["model"] = "fixer"
+    asked_room, ctx = body["max_tokens"], int(cfg["start"]["context"])
+    gone = _fit_request(body, ctx, lambda b: _prompt_tokens(port, b, cancel), 3000 if off else 6000)
+    if gone or body["max_tokens"] < asked_room:
+        log.info("chat fitted to the model: context %d, reply room %d of %d asked, %d oldest messages left out",
+                 ctx, body["max_tokens"], asked_room, gone)
     session = "fixer-prompt" if p.get("_slot") == PROMPT_SLOT else "fixer-chat"   # each keeps its own cached conversation
     conn = None
     said = False
@@ -2039,6 +2124,7 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
                 msg = json.loads(r.read()).get("error", {}).get("message", "")
             except Exception:
                 msg = ""
+            log.warning("the chat engine refused a request (%s): %s", r.status, str(msg)[:300])   # its words, never ours
             if "context" in msg.lower():
                 raise UserFacing("This conversation is too long for the model. Start a new chat.")
             raise UserFacing("The model couldn't answer that. Try again.")

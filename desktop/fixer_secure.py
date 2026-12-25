@@ -286,7 +286,10 @@ def load_settings(path: str | os.PathLike):
     """json.loads of a settings file, sealed or plain; raises as json.loads(path.read_text()) would. The opened text is kept
     while the file stays the same, so a knob read many times a second costs nothing."""
     st = os.stat(path)
-    seen, key = (st.st_mtime_ns, st.st_size), _norm(path)
+    # 12-25: st_ino too. Every save is a new file renamed over the old one, and two saves can share a tick of the clock
+    # and a sealed size (sizes are rounded up): the second was on disk and the first was read back, then saved again
+    # by the next change, so a setting changed twice in a moment silently went back (163 of 1,500 pairs, measured).
+    seen, key = (st.st_ino, st.st_mtime_ns, st.st_size), _norm(path)
     kept = _PLAIN.get(key)
     if kept is None or kept[0] != seen:
         text = read_text(path)

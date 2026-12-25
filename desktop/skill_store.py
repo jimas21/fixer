@@ -984,7 +984,6 @@ class Store:
             d["checked"] = time.time()
             self._keep(d)
         rows, _ = self.revoked(max_age, status)
-        auto = self.options()["auto_update"]
         wanted = None if names is None else {str(n).casefold() for n in names}
         for name, r in self.records_by_name().items():
             if wanted is not None and name.casefold() not in wanted:
@@ -1006,14 +1005,23 @@ class Store:
                 except (Refused, KeyError):
                     pass
             with self.lock:
+                # 12-25: decided again here, under the lock, from what is kept NOW. This check looked at the skill a
+                # while ago (the network is slow); meanwhile it may have been marked withdrawn, updated by hand, skipped,
+                # or updates by themselves switched off. Written from the old look, a withdrawn skill came back on.
                 d = self.data()
-                if name not in d["installed"]:
+                now = d["installed"].get(name)
+                if not isinstance(now, dict):
                     continue
-                d["installed"][name].update(change)
+                if any(now.get(k) != r.get(k) for k in ("id", "commit", "digest")):
+                    change = {}                          # updated or replaced meanwhile: what was found is about the old one
+                change["withdrawn"] = self.withdrawn_reason(self._saved("revoked").get("rows", []), now.get("repo", ""),
+                                                            now.get("hash", ""))
+                now.update(change)
                 self._keep(d)
+                auto = d["options"].get("auto_update") is True
             pending = change.get("pending")
-            if (auto and pending and kept and kept["card"]["verdict"] == "clear" and kept["card"]["can_get"]
-                    and pending["digest"] != r.get("skipped") and digest_of(self.local_files(name)) == r.get("digest")):
+            if (auto and pending and not change["withdrawn"] and kept and kept["card"]["verdict"] == "clear" and kept["card"]["can_get"]
+                    and pending["digest"] != now.get("skipped") and digest_of(self.local_files(name)) == r.get("digest")):
                 with contextlib.suppress(Refused):
                     self._apply(name, kept, False)
 

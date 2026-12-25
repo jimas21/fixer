@@ -213,6 +213,12 @@ first["words"] = "changed in memory"
 check(sec.load_settings(h / "recipes.json")["words"] == WORD, "a caller's change never reaches the next one")
 (h / "recipes.json").write_text('{"hand": 1}', encoding="utf-8")
 check(sec.load_settings(h / "recipes.json") == {"hand": 1}, "a plain file put in by hand is read at once")
+for n in (1, 2):                                         # two saves in one tick of the clock, the same length
+    sec.save_settings(h / "recipes.json.new", '{"n": %d}' % n, h)
+    os.utime(h / "recipes.json.new", ns=(10 ** 18, 10 ** 18))
+    os.replace(h / "recipes.json.new", h / "recipes.json")
+    check(sec.load_settings(h / "recipes.json") == {"n": n}, f"save {n} is read back, whatever the clock says")
+(h / "recipes.json").write_text('{"hand": 1}', encoding="utf-8")       # as the checks below expect it
 for bad, err in ((h / "nope.json", FileNotFoundError), (h / "junk.json", ValueError)):
     (h / "junk.json").write_text("{", encoding="utf-8")
     try:

@@ -5267,7 +5267,8 @@ def paint_plan(v: dict, cancel) -> tuple[dict, str]:
     for _ in range(2):
         try:
             raw = _ask_writer(port, PAINT_SYSTEM, ask, cancel, views, max_tokens=700, temperature=0.2)
-        except Exception:                                # noqa: BLE001
+        except Exception as e:                           # noqa: BLE001
+            log.warning("painted spot: the chat model's look failed: %s %s", e.__class__.__name__, str(e)[:120])
             break
         if cancel.is_set():
             return plain, ""
@@ -5277,6 +5278,9 @@ def paint_plan(v: dict, cancel) -> tuple[dict, str]:
         except ValueError:
             d = None
         instr = str(d.get("instruction") or "").strip()[:2000] if isinstance(d, dict) else ""
+        if not instr:                                    # never the reply's words: only its size and shape
+            log.warning("painted spot: no instruction in the reply (%d characters, braces %s, read as %s, keys %s)",
+                        len(raw), 0 <= a < b, type(d).__name__, sorted(d)[:6] if isinstance(d, dict) else "-")
         if instr:
             return {"now": str(d.get("now") or "").strip()[:300], "instruction": instr,
                     "result": str(d.get("result") or "").strip()[:600], "merged": True}, ""

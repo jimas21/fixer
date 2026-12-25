@@ -205,8 +205,27 @@ def case_stop():
     check(time.time() - t < 3 and not any(f["t"] == "text" for f in frames), "Stop doesn't wait for a slow page")
 
 
+def case_turn_log():
+    import logging
+    lines: list = []
+    catch = logging.Handler()
+    catch.emit = lambda r: lines.append(r.getMessage())
+    fd.log.addHandler(catch)
+    level = fd.log.level
+    fd.log.setLevel(logging.INFO)
+    try:
+        talk([[("web_search", {"query": "zebrafish"}), ("made_up_quokka", {})], "Walrus walrus walrus."],
+             "tell me about pelicans", history=[{"role": "assistant", "text": "Walrus walrus walrus."}])
+    finally:
+        fd.log.removeHandler(catch)
+        fd.log.setLevel(level)
+    turns = [x for x in lines if x.startswith("chat turn:")]
+    check(len(turns) == 1 and "tools=web_search,unknown rounds=2 alike=1.00" in turns[0], f"one line per turn: {turns}")
+    check(not any(w in turns[0].lower() for w in ("walrus", "pelican", "zebrafish", "quokka")), "with none of the chat's words")
+
+
 for case in (case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
-             case_several_photos, case_stop):
+             case_several_photos, case_stop, case_turn_log):
     try:
         case()
     except Exception as e:                               # noqa: BLE001

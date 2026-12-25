@@ -616,7 +616,7 @@ def _drop_ins() -> dict[str, Path]:
 
 def _pack_name(pack: Path) -> str:
     """"Qwen4-35B-A3B-Unbound-v1.2-GPTQ-..." -> "Qwen4-35B-A3B-Unbound-v1.2"."""
-    return re.split(r"-(?:GPTQ|NVFP4|MXFP8|STQ|DFlash2|MTP)\b", pack.stem)[0]
+    return re.split(r"-(?:GPTQ|NVFP\d+|MXFP\d+|STQ|DFlash2|MTP)\b", pack.stem)[0]
 
 
 def _switched_to() -> str | None:
@@ -652,6 +652,299 @@ def _drop_in(repo: str | None = None) -> str | None:
     return loaded if loaded in drops else None
 
 
+# What each family of model starts with and is sent, from its developer's own pages. A file beside the pack
+# ("<pack file name>.settings.json", every key optional) sits on top of that, and the owner's changes on top of both, kept
+# apart so the developer's values are always there to go back to. No list of files: the pack says which family it is.
+MODEL_SETTINGS = ROOT / "model_settings.json"    # the owner's changes, keyed by model
+SETTINGS_LOCK = threading.Lock()
+FAMILIES = {
+    "qwen4": {"maker": "Qwen (Alibaba)", "efforts": ["off", "low", "high", "xhigh"], "effort": "high",
+              "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
+              "not_thinking": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5},
+              "start": {"kv": "nvfp4", "context": BASALT_CTX, "elastic": True}},
+    "museglimmer": {"maker": "Meta", "efforts": ["low", "medium", "high", "xhigh"], "effort": "xhigh",
+                    "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+                    # a dense 30B that sits on the card whole: int8 keeps this kind of pack truest, a 64K KV cache doesn't
+                    # fit, the 14.9 GB packs miss the card by ~750 MiB with the engine's own 1 GiB spare, and without the
+                    # drafter (~1.7 GB) a picture can be made beside the chat
+                    "start": {"kv": "int8", "context": 32768, "spec": 0, "spare_mib": 256, "whole_card": True},
+                    "knobs": {"context": "glimmer_ctx", "spec": "glimmer_spec", "spare_mib": "glimmer_spare_mib"}},
+    # the engine refuses nvfp4 for it, and it can't resize without elastic, so it steps aside for pictures
+    "mistral5": {"maker": "Mistral AI", "efforts": ["low", "high", "max"], "effort": "high",
+                 "thinking": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+                 "start": {"kv": "fp8", "context": 32768, "whole_card": True}},
+    "": {"maker": "others", "efforts": ["off", "on"], "effort": "on", "start": {"context": 32768, "whole_card": True}},
+}
+RANGES = {"temperature": (0, 2, float), "top_p": (0.01, 1, float), "top_k": (0, 200, int), "min_p": (0, 1, float),
+          "presence_penalty": (-2, 2, float), "frequency_penalty": (-2, 2, float), "repetition_penalty": (0.5, 2, float),
+          "penalty_last_n": (0, 4096, int), "context": (16384, 131072, int)}
+SAMPLING = tuple(k for k in RANGES if k != "context")
+_START_TYPES = {"kv": str, "context": int, "spec": int, "spare_mib": int, "elastic": bool, "whole_card": bool}
+_FAMILY: dict[tuple, str] = {}
+
+
+def _pack(repo: str | None = None) -> Path | None:
+    """The model file behind this chat model, or None when there is none."""
+    brain = _drop_in(repo)
+    if brain:
+        return _drop_ins().get(brain)
+    usual = _pack_in(BASALT_DIR)
+    return usual[1] if usual else None
+
+
+def _family_inside(pack: Path) -> str | None:
+    """What the pack says it is (its "meta" section), None when it says nothing."""
+    with pack.open("rb") as f:
+        magic, _, count, *_ = struct.unpack("<8sIIQBB6s32s", f.read(64))
+        if magic != b"BASALTMF":
+            return None
+        for _ in range(min(count, 4096)):
+            name, offset, size, *_ = struct.unpack("<64sQQ32sB15s", f.read(128))
+            if name.rstrip(b"\0") != b"meta":
+                continue
+            if size > 64 << 20:
+                return None
+            f.seek(offset)
+            meta = f.read(size).decode("utf-8", "replace")
+            arch = re.search(r'"general\.architecture"\s*:\s*"([^"]+)"', meta)
+            if not arch:
+                return None
+            if arch[1] in ("museglimmer", "mistral5"):
+                return arch[1]
+            talks = re.search(r'"tokenizer\.chat_protocol"\s*:\s*"([^"]+)"', meta)
+            return "qwen4" if arch[1] == "qwen4exp" and talks and talks[1] == "qwen4" else ""
+    return None
+
+
+def _family(pack: Path) -> str:
+    """Which family's settings fit this pack: what is written in it, else what its name says."""
+    name = pack.name.lower()
+    named = "qwen4" if "qwen4" in name else "museglimmer" if "glimmer" in name else "mistral5" if "mistral-5" in name else ""
+    try:
+        st = pack.stat()
+        key = (str(pack), st.st_size, st.st_mtime_ns)
+        if key not in _FAMILY:
+            inside = _family_inside(pack)
+            _FAMILY[key] = named if inside is None else inside
+        return _FAMILY[key]
+    except Exception:                                    # noqa: BLE001
+        return named
+
+
+def _sidecar(pack: Path) -> dict:
+    try:
+        said = json.loads((pack.parent / (pack.name + ".settings.json")).read_text(encoding="utf-8-sig"))
+        return said if isinstance(said, dict) else {}
+    except Exception:                                    # noqa: BLE001
+        return {}
+
+
+def _base_name(pack: Path) -> tuple[str, bool]:
+    """("Muse-Glimmer-1.5-30B", False): the model's name without what was done to it, and whether it is stock."""
+    name = _pack_name(pack)
+    done = re.search(r"-(?:Open)?(?:Uncensored|Unbound|Heretic|Abliterated)\b", name, re.I)
+    said = _sidecar(pack).get("stock")
+    return (name[:done.start()] if done else name), (said if isinstance(said, bool) else not done)
+
+
+def _developer(pack: Path | None) -> dict:
+    """This model as its developer set it: the family's values, the file beside the pack on top, then the live knobs."""
+    side = _sidecar(pack) if pack else {}
+    said = side.get("family")
+    family = said if isinstance(said, str) and said in FAMILIES else _family(pack) if pack else ""
+    base = FAMILIES[family]
+    cfg = {"family": family, "maker": base["maker"], "efforts": list(base["efforts"]), "effort": base["effort"],
+           "thinking": dict(base.get("thinking", {})), "not_thinking": dict(base.get("not_thinking", {})),
+           "start": dict(base["start"]), "stock": _base_name(pack)[1] if pack else True}
+    if isinstance(side.get("maker"), str):
+        cfg["maker"] = side["maker"]
+    efforts = side.get("efforts")
+    if isinstance(efforts, list) and efforts and all(isinstance(e, str) for e in efforts):
+        cfg["efforts"] = list(efforts)
+    if side.get("effort") in cfg["efforts"]:
+        cfg["effort"] = side["effort"]
+    elif cfg["effort"] not in cfg["efforts"]:
+        cfg["effort"] = cfg["efforts"][-1]
+    for block in ("thinking", "not_thinking"):
+        if isinstance(side.get(block), dict):
+            cfg[block].update({k: v for k, v in side[block].items() if k in SAMPLING and type(v) in (int, float)})
+    if isinstance(side.get("start"), dict):
+        cfg["start"].update({k: v for k, v in side["start"].items() if type(v) is _START_TYPES.get(k)})
+    for key, knob in base.get("knobs", {}).items():
+        cfg["start"][key] = int(_tune(knob, cfg["start"][key]))
+    if pack is None:
+        cfg["start"]["whole_card"] = False               # nothing to hold the card with
+    return cfg
+
+
+def _owner_file() -> dict:
+    try:
+        said = json.loads(MODEL_SETTINGS.read_text(encoding="utf-8"))
+        return said if isinstance(said, dict) else {}
+    except Exception:                                    # noqa: BLE001
+        return {}
+
+
+def _in_range(key: str, v):
+    """The value as it is kept, or None when it isn't one this setting can take."""
+    lo, hi, kind = RANGES[key]
+    if type(v) not in (int, float) or not lo <= v <= hi or (kind is int and v != int(v)):
+        return None
+    return kind(v)
+
+
+def _owner(pack: Path, developer: dict) -> dict:
+    """The owner's changes for this model; anything that no longer fits it is left out."""
+    said = _owner_file().get("basalt/" + _pack_name(pack))
+    if not isinstance(said, dict):
+        return {}
+    out: dict = {}
+    if said.get("effort") in developer["efforts"]:
+        out["effort"] = said["effort"]
+    for block in ("thinking", "not_thinking", "start"):
+        allowed = ("context",) if block == "start" else SAMPLING
+        if not isinstance(said.get(block), dict) or (block == "not_thinking" and "off" not in developer["efforts"]):
+            continue
+        kept = {k: _in_range(k, v) for k, v in said[block].items() if k in allowed}
+        if kept := {k: v for k, v in kept.items() if v is not None}:
+            out[block] = kept
+    return out
+
+
+def _model_settings(repo: str | None = None, pack: Path | None = None) -> dict:
+    """What a chat model is started with and sent: maker, efforts, effort, thinking, not_thinking, start, stock; "owner"
+    holds only what the owner changed."""
+    pack = pack or _pack(repo)
+    cfg = _developer(pack)
+    mine = _owner(pack, cfg) if pack else {}
+    cfg["effort"] = mine.get("effort", cfg["effort"])
+    for block in ("thinking", "not_thinking", "start"):
+        cfg[block].update(mine.get(block, {}))
+    cfg["owner"] = mine
+    return cfg
+
+
+def _effort(p: dict, cfg: dict) -> str:
+    """The level for this turn. A phone that only says think or not gets the model's own level, or its lowest."""
+    if p.get("effort") in cfg["efforts"]:
+        return p["effort"]
+    return cfg["effort"] if p.get("think") else cfg["efforts"][0]
+
+
+def _turn_asks(p: dict) -> dict:
+    """A photo turn (the phone puts the photo tools before "My message:"): the brain only routes the change, so thinking
+    adds nothing but wait. 11-17: 40 s of thought on "More realistic please", then no answer at all."""
+    last = next((m.get("text", "") for m in reversed(p.get("messages") or []) if m.get("role") != "assistant"), "")
+    return {**p, "think": False, "effort": None} if "\n\nMy message: " in (last or "") else p
+
+
+def _chat_packs() -> dict[str, Path]:
+    """Every chat model by the id the phone knows it by."""
+    usual = _pack_in(BASALT_DIR)
+    return {**({DEFAULT_BRAIN: usual[1]} if usual else {}), **_drop_ins()}
+
+
+def _twin(model_id: str, packs: dict[str, Path]) -> str | None:
+    """The same model the other way round: stock for an uncensored one, uncensored for a stock one."""
+    def of(pack):
+        base, stock = _base_name(pack)
+        return (_developer(pack)["family"], base.lower()), stock
+    same, stock = of(packs[model_id])
+    return next((i for i, pack in packs.items() if i != model_id and of(pack) == (same, not stock)), None)
+
+
+def _settings_entry(model_id: str, packs: dict[str, Path]) -> dict:
+    pack = packs[model_id]
+    developer, current = _developer(pack), _model_settings(pack=pack)
+
+    def view(cfg):
+        out = {"effort": cfg["effort"], "thinking": cfg["thinking"], "start": {"context": cfg["start"]["context"]}}
+        return {**out, "not_thinking": cfg["not_thinking"]} if "off" in cfg["efforts"] else out
+
+    changed = [name for block, v in current["owner"].items()
+               for name in ([block] if block == "effort" else [f"{block}.{k}" for k in v])]
+    return {"id": model_id, "name": _pack_name(pack).replace("-", " "), "stock": current["stock"],
+            "twin": _twin(model_id, packs), "efforts": current["efforts"], "developer": view(developer),
+            "current": view(current), "changed": changed,
+            "keys": {k: {"min": lo, "max": hi} for k, (lo, hi, _) in RANGES.items()}}
+
+
+def _change_settings(pack: Path, values: dict | None) -> None:
+    """Keeps the owner's changes for one model: all of `values` or none of it; None as a value = the developer's again,
+    no `values` at all (reset) = everything the developer's."""
+    developer, key = _developer(pack), "basalt/" + _pack_name(pack)
+    with SETTINGS_LOCK:
+        everything = _owner_file()
+        kept = everything.get(key)
+        mine = dict(kept) if values is not None and isinstance(kept, dict) else {}
+        for name, value in (values or {}).items():
+            if name == "effort":
+                if value is None:
+                    mine.pop(name, None)
+                elif value in developer["efforts"]:
+                    mine[name] = value
+                else:
+                    raise UserFacing(f"This model's effort levels are {', '.join(developer['efforts'])}.")
+                continue
+            if name not in ("thinking", "not_thinking", "start"):
+                raise UserFacing(f"There is no setting called {name}.")
+            if name == "not_thinking" and "off" not in developer["efforts"]:
+                raise UserFacing("This model always thinks, so it has no settings for not thinking.")
+            if value is None:
+                mine.pop(name, None)
+                continue
+            if not isinstance(value, dict):
+                raise UserFacing(f"{name} has to be a list of settings.")
+            block = dict(mine[name]) if isinstance(mine.get(name), dict) else {}
+            for k, v in value.items():
+                if k not in (("context",) if name == "start" else SAMPLING):
+                    raise UserFacing(f"There is no setting called {name}.{k}.")
+                if v is None:
+                    block.pop(k, None)
+                elif (good := _in_range(k, v)) is None:
+                    lo, hi, kind = RANGES[k]
+                    raise UserFacing(f"{k} has to be {'a whole number ' if kind is int else ''}between {lo} and {hi}.")
+                else:
+                    block[k] = good
+            if block:
+                mine[name] = block
+            else:
+                mine.pop(name, None)
+        if mine:
+            everything[key] = mine
+        else:
+            everything.pop(key, None)
+        MODEL_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+        new = MODEL_SETTINGS.with_name(MODEL_SETTINGS.name + ".new")
+        new.write_text(json.dumps(everything, indent=1), encoding="utf-8")
+        os.replace(new, MODEL_SETTINGS)
+
+
+def job_model_settings(p: dict, emit, cancel):
+    """Each chat model's settings, for the phone to show and change: {"action": "get"|"set"|"reset", "model", "values"}."""
+    packs = _chat_packs()
+    action, want = p.get("action") or "get", p.get("model")
+    if want and want not in packs:
+        want = BRAIN_ALIASES.get(want, want)
+    if action not in ("get", "set", "reset"):
+        raise UserFacing("Your computer doesn't know that request.")
+    if (want or action != "get") and want not in packs:
+        raise UserFacing("That chat model isn't on your computer.")
+    if action != "get":
+        pack, values = packs[want], p.get("values")
+        if action == "set" and (not isinstance(values, dict) or not values):
+            raise UserFacing("Nothing to change was sent.")
+        before = _model_settings(pack=pack)["start"]["context"]
+        _change_settings(pack, values if action == "set" else None)
+        loaded = LLAMA.repo if LLAMA.repo in _drop_ins() else _switched_to() or DEFAULT_BRAIN
+        if _model_settings(pack=pack)["start"]["context"] != before and LLAMA.running() and packs.get(loaded) == pack:
+            end = time.monotonic() + 90                  # only a start flag needs a restart: not under an answer
+            while CHATS_ACTIVE > 1 and time.monotonic() < end:     # 1 = this request, counted like a chat
+                time.sleep(0.5)
+            LLAMA.stop()
+    emit({"t": "info", "model_settings": [_settings_entry(i, packs) for i in ([want] if want else packs)]})
+
+
 def _app_picked(repo: str) -> None:
     """12-23 (the owner: "I want to be able to select the default from in the app too"): an app that says "pick" names
     the chat model selected in its list, and that decides, both ways: a drop-in or the usual one. The typed switch is set
@@ -673,27 +966,25 @@ def _basalt_files(repo: str | None = None) -> tuple[Path, Path] | None:
 
 
 def _dense(repo: str | None = None) -> bool:
-    """Glimmer sits on the card whole: unlike the usual model it can't lend part of it, so it leaves while a picture is made."""
-    return "glimmer" in (_drop_in(repo) or "").lower()
+    """The model sits on the card whole: unlike the usual one it can't lend part of it."""
+    pack = _pack(repo)
+    return bool(pack and _model_settings(pack=pack)["start"].get("whole_card"))
 
 
 def _shares_card(repo: str | None = None) -> bool:
-    """12-23 (the owner: chatting and making pictures at once "is absolute best"): a Glimmer of up to ~13.4 GB, without
-    its drafter, leaves ComfyUI ~4.7 GB. Measured on the 5080: a picture in 7 s beside it (6 s with the card to itself,
-    11 s the first time), and the chat goes on at ~50 tokens a second meanwhile. So it stays loaded for pictures. The
-    bigger packs leave too little and still step aside, and a video takes the card from every Glimmer."""
-    brain = _drop_in(repo)
+    """12-23 (the owner: chatting and making pictures at once "is absolute best"): a whole-card model of up to ~13.4 GB
+    (a Glimmer without its drafter) leaves ComfyUI ~4.7 GB. Measured on the 5080: a picture in 7 s beside it (6 s with
+    the card to itself, 11 s the first time), and the chat goes on at ~50 tokens a second meanwhile. So it stays loaded
+    for pictures. The bigger packs leave too little and still step aside, and a video takes the card from all of them."""
     try:
-        return bool(brain) and _dense(brain) and _drop_ins()[brain].stat().st_size <= _tune("glimmer_share_gb", 13.6) * 1e9
-    except (KeyError, OSError):
+        return _dense(repo) and _pack(repo).stat().st_size <= _tune("glimmer_share_gb", 13.6) * 1e9
+    except OSError:
         return False
 
 
 def _chat_ctx(repo: str | None = None) -> int:
-    """The context window the chat engine runs with. Glimmer is a dense 30B that sits on the card whole (~12.7 GB of a
-    16 GB card); a 64K KV cache needs ~2.6 GB on top and does not fit, so it gets a smaller window (12-23). The usual
-    model shares the card elastically and keeps BASALT_CTX. Live-tunable: glimmer_ctx."""
-    return int(_tune("glimmer_ctx", 32768)) if _dense(repo) else BASALT_CTX
+    """The context window the chat engine runs with: the model's own setting."""
+    return int(_model_settings(repo)["start"]["context"])
 
 
 def _trial_said(text: str, emit) -> bool:
@@ -701,7 +992,7 @@ def _trial_said(text: str, emit) -> bool:
     if want is None:
         return False
     chosen = _switched_to()
-    glimmer = chosen if chosen and _dense(chosen) else next((i for i in _drop_ins() if "glimmer" in i.lower()), None)
+    glimmer = chosen if chosen and "glimmer" in chosen.lower() else next((i for i in _drop_ins() if "glimmer" in i.lower()), None)
     if want and glimmer is None:
         emit({"t": "text", "v": "Glimmer isn't on your computer."})
         return True
@@ -715,22 +1006,23 @@ def _trial_said(text: str, emit) -> bool:
 
 
 def _basalt_args(exe: Path, pack: Path, port: int, key_file: Path, reserve_mib: int | None = None, tight: bool = False) -> list[str]:
-    """Never the key itself: it is read once from a file only this start uses."""
-    if "glimmer" in pack.name.lower():               # its makers' settings for 16 GB; int8 keeps this kind of pack truest
-        # 12-23: the 14.9 GB packs miss the card by ~750 MiB with the engine's own 1 GiB spare; 256 is what their makers
-        # use. No drafter (glimmer_spec 0): its ~1.7 GB is what lets pictures be made beside the chat, and the first
-        # try fits. The same model and answers. `tight`: the second try leaves it out even if the knob asks for it.
-        return [str(exe), "serve", "--model", str(pack), "--alias", "fixer", "--host", "127.0.0.1", "--port", str(port),
-                "--api-key-file", str(key_file), "--health-loading", "503", "--kv", "int8",
-                "--max-context", str(int(_tune("glimmer_ctx", 32768))),
-                "--max-running", "1", "--spec", "0" if tight else str(int(_tune("glimmer_spec", 0))), "--vision", "dynamic",
-                "--vram-reserve-mib", str(int(_tune("glimmer_spare_mib", 256))),
-                "--totals-file", "none"]
+    """Never the key itself: it is read once from a file only this start uses. The flags that differ between models come
+    from the pack's settings ("start"). `tight`: the second try leaves the drafter out even if the settings ask for it."""
+    start = _model_settings(pack=pack)["start"]
+    elastic, spare = bool(start.get("elastic")), start.get("spare_mib")
     args = [str(exe), "serve", "--model", str(pack), "--alias", "fixer", "--host", "127.0.0.1", "--port", str(port),
-            "--api-key-file", str(key_file), "--health-loading", "503", "--kv", "nvfp4", "--max-context", str(BASALT_CTX),
-            "--max-running", str(_brain_slots()), "--vision", "dynamic", "--vram-elastic", "--ram-reserve-mib", "4096",
-            "--conversation-cache-disk-mib", "0", "--totals-file", "none"]
-    return args + (["--vram-reserve-mib", str(reserve_mib)] if reserve_mib else [])
+            "--api-key-file", str(key_file), "--health-loading", "503", "--max-context", str(int(start["context"])),
+            "--max-running", str(_brain_slots() if elastic else 1), "--vision", "dynamic", "--totals-file", "none"]
+    if start.get("kv"):
+        args += ["--kv", start["kv"]]
+    if "spec" in start:
+        args += ["--spec", "0" if tight else str(int(start["spec"]))]
+    if elastic:
+        args += ["--vram-elastic"]
+    if elastic or spare is None:                        # a pack with its own spare is left to the engine's defaults
+        args += ["--ram-reserve-mib", "4096", "--conversation-cache-disk-mib", "0"]
+    mib = (reserve_mib if elastic else None) or spare
+    return args + (["--vram-reserve-mib", str(int(mib))] if mib is not None else [])
 
 
 def _basalt_loaded(port: int) -> bool:
@@ -891,8 +1183,11 @@ class LlamaBrain:
                 if self.running() and self.repo == repo and (self.on_gpu == gpu or not gpu):
                     return self.port
                 if _dense(repo) and QUEUE.busy():
-                    raise UserFacing("Glimmer can't load while a picture or video is being made. Try again when it's done, or "
-                                     "pick Qwen4 in Settings, Chat model, to chat meanwhile.")
+                    usual = _pack_in(BASALT_DIR)         # offered only when it can chat beside a picture
+                    way = (f", or pick {_pack_name(usual[1])} in Settings, Chat model, to chat meanwhile"
+                           if usual and not _model_settings(pack=usual[1])["start"].get("whole_card") else "")
+                    raise UserFacing(f"{_pack_name(_pack(repo))} can't load while a picture or video is being made. Try "
+                                     f"again when it's done{way}.")
                 gen = self.gen
             return self._start(repo, choice, status, gpu, gen)
 
@@ -942,7 +1237,7 @@ class LlamaBrain:
                 if not drawing and "COMFY" in globals():
                     COMFY.unload_card()
                     if _dense(repo):                         # it needs the room at once, and ComfyUI (or the model
-                        need = pack.stat().st_size / 1024 ** 3   # before this one) lets go a moment after it is told
+                        need = min(pack.stat().st_size / 1024 ** 3, 0.85 * _gpu_info()[2])   # before this one) lets go late
                         for _ in range(16):
                             if _gpu_info()[1] >= need:
                                 break
@@ -1316,24 +1611,28 @@ def _chat_llama_once(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]
                                                    {"type": "text", "text": text}]})
         else:
             msgs.append({"role": role, "content": text})
-    think = bool(p.get("think", False))
-    last = next((m.get("text", "") for m in reversed(p.get("messages", [])) if m.get("role") != "assistant"), "")
-    if think and "\n\nMy message: " in last:
-        # A photo turn (the phone puts the photo tools before "My message:"): the brain only routes the change, so
-        # Think adds nothing but wait. 11-17: 40 s of thought on "More realistic please", then no answer at all.
-        think = False
-    temp = 0.6 if think else float(p.get("temperature", 0.7))      # Qwen3.6 card: thinking wants 0.6 / top_p 0.95
-    # Qwen's settings for chat without thinking (model cards): top_p 0.8, top_k 20. Thinking is off unless the phone
-    # asks for it: a thinking model (Qwen3.5) otherwise spends seconds to tens of seconds reasoning invisibly
-    # before every reply, and the reasoning counts against max_tokens (it could cut the picture JSON short).
-    # With Think on (11-17) the reasoning streams to the phone as "thought" frames and gets its own token room.
-    body = {"messages": msgs, "stream": True, "max_tokens": int(p.get("max_tokens", 1500)) + (8000 if think else 0),
-            "temperature": temp, "top_p": 0.95 if think else float(p.get("top_p", 0.8)), "top_k": int(p.get("top_k", 20)),
-            "presence_penalty": float(p.get("presence_penalty", 1.5)),   # Qwen3.6 card, non-thinking chat
-            "cache_prompt": True, "chat_template_kwargs": {"enable_thinking": think}}
-    if _dense():                                     # Glimmer's own settings (model card); its template has effort levels, no switch
-        body.update(temperature=1.0, top_p=0.95, top_k=64, presence_penalty=0.0, reasoning_effort="medium" if think else "none")
-        body.pop("chat_template_kwargs")
+    cfg = _model_settings()                          # the model's own settings (developer's, then the owner's)
+    asks = _turn_asks(p)
+    level = _effort(asks, cfg)
+    off = level == "off"
+    # Whether the phone is shown the thinking: only when it asked for some. A model that always thinks still does so at
+    # its lowest level, unseen.
+    show = not off and bool(asks.get("think") or asks.get("effort") in cfg["efforts"][1:])
+    # Thinking is off unless the phone asks for it: a thinking model otherwise spends seconds to tens of seconds reasoning
+    # invisibly before every reply, and the reasoning counts against max_tokens (it could cut the picture JSON short),
+    # so it gets its own token room.
+    body = {"messages": msgs, "stream": True, "max_tokens": int(p.get("max_tokens", 1500)) + (0 if off else 8000),
+            "cache_prompt": True, **cfg["not_thinking" if off else "thinking"]}
+    if off and p.get("_slot") == PROMPT_SLOT:        # a writer's own numbers win
+        body.update({k: p[k] for k in ("temperature", "top_p", "top_k", "presence_penalty") if k in p})
+    elif off and "temperature" in p and "temperature" not in cfg["owner"].get("not_thinking", {}):
+        body["temperature"] = float(p["temperature"])                # the phone's slider
+    if level not in ("off", "on"):
+        body["reasoning_effort"] = level
+    if "off" in cfg["efforts"]:
+        body["chat_template_kwargs"] = {"enable_thinking": not off}
+    thought = p.get("_thought")                      # for the log line: how much it thought, shown or not
+    had = len(thought) if thought is not None else 0
     if p.get("_tools"):
         body["tools"] = p["_tools"]
         if p.get("_closed"):
@@ -1396,8 +1695,11 @@ def _chat_llama_once(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]
             if isinstance(obj.get("timings"), dict) and obj["timings"].get("predicted_per_second"):
                 LAST_SPEED["tok_s"] = round(float(obj["timings"]["predicted_per_second"]), 1)   # for the "models" look-up
             d = ((obj.get("choices") or [{}])[0] or {}).get("delta", {})
-            if d.get("reasoning_content") and think:
-                emit({"t": "thought", "v": d["reasoning_content"]})
+            if d.get("reasoning_content"):
+                if thought is not None:
+                    thought.append(d["reasoning_content"])
+                if show:
+                    emit({"t": "thought", "v": d["reasoning_content"]})
             for c in d.get("tool_calls") or []:         # arrive in pieces, told apart by their index
                 got = calls.setdefault(int(c.get("index") or 0), {"id": "", "name": "", "arguments": ""})
                 f = c.get("function") or {}
@@ -1415,7 +1717,9 @@ def _chat_llama_once(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]
                         thinking = False
                     else:
                         inner, delta = delta, ""
-                    if think and inner:
+                    if thought is not None:
+                        thought.append(inner)
+                    if show and inner:
                         emit({"t": "thought", "v": inner})
                 elif "<think>" in delta:
                     pre, delta = delta.split("<think>", 1)
@@ -1428,7 +1732,7 @@ def _chat_llama_once(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]
                 said = True
                 words.append(out)
                 emit({"t": "text", "v": out})
-        if not finished and not said and not calls and not think and not cancel.is_set():
+        if not finished and not said and not calls and not show and not cancel.is_set():
             raise UserFacing("The model stopped before it answered. Try again.")   # the stream ended with nothing
     except (ConnectionError, http.client.HTTPException, OSError) as e:
         if isinstance(e, UserFacing):
@@ -1443,9 +1747,11 @@ def _chat_llama_once(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]
         done.set()
         if conn is not None:
             conn.close()
-    if think and not said and not calls and not cancel.is_set():
+    if show and not said and not calls and not cancel.is_set():
         # It thought and then said nothing (the phone was left showing "…"): answer again, without thinking.
-        return _chat_llama_once({**p, "think": False}, emit, cancel, port)
+        if thought is not None:
+            del thought[had:]
+        return _chat_llama_once({**p, "think": False, "effort": None}, emit, cancel, port)
     return "".join(words), [{**c, "id": c["id"] or f"call_{i}"} for i, c in sorted(calls.items()) if c["name"]]
 
 
@@ -2041,19 +2347,25 @@ def _installed_models() -> list[dict]:
                     "size": sizes[repo], "in_use": repo in (ENGINE.repo or "")})
     usual = _pack_in(BASALT_DIR)                          # 12-23: the usual chat model lives with its engine, not in the models folder
     if usual and not any(m["id"] == DEFAULT_BRAIN for m in out):
-        out.append({"id": DEFAULT_BRAIN, "name": "Qwen4 35B Uncensored", "kind": "chat", "repos": [],
+        out.append({"id": DEFAULT_BRAIN, "name": _pack_name(usual[1]).replace("-", " "), "kind": "chat", "repos": [],
                     "size": usual[1].stat().st_size, "in_use": LLAMA.running() and _drop_in() is None})
     answering = _drop_in() if LLAMA.running() else None
     for brain, pack in _drop_ins().items():               # 12-23: every file in the drop-in folder
         out.append({"id": brain, "name": brain.split("/", 1)[1].replace("-", " "), "kind": "chat", "repos": [],
                     "size": pack.stat().st_size, "in_use": brain == answering})
+    packs = _chat_packs()
+    for m in out:
+        if m["kind"] == "chat" and m["id"] in packs:
+            cfg = _model_settings(pack=packs[m["id"]])
+            m.update(stock=cfg["stock"], efforts=cfg["efforts"], effort=cfg["effort"], twin=_twin(m["id"], packs))
     return out
 
 
 def job_installed(p: dict, emit, cancel):
     """Every model on this computer the phone's Models screen can remove, one entry per model."""
     emit({"t": "info", "installed": [{"id": m["id"], "name": m["name"], "kind": m["kind"],
-                                      "size_gb": round(m["size"] / 1024 ** 3, 1), "in_use": m["in_use"]}
+                                      "size_gb": round(m["size"] / 1024 ** 3, 1), "in_use": m["in_use"],
+                                      **{k: m[k] for k in ("stock", "efforts", "effort", "twin") if m.get(k) is not None}}
                                      for m in _installed_models()]})
 
 
@@ -2315,14 +2627,45 @@ def _lookup_message(facts: str) -> str:
             "with the exact figures, no JSON, and don't mention the look-up.)\n" + facts)
 
 
+def _alike(a: str, b: str) -> float:
+    """How much two replies say the same words, 0 to 1 (runs of three words)."""
+    def runs(text):
+        words = text.lower().split()
+        return {tuple(words[i:i + 3]) for i in range(len(words) - 2)}
+    x, y = runs(a), runs(b)
+    if not x or not y:
+        return float(a.lower().split() == b.lower().split())
+    return 2 * len(x & y) / (len(x) + len(y))
+
+
+def _log_turn(p: dict, reply: str, tools: list[str], rounds: int) -> None:
+    """One line per chat turn, so a repeating or runaway model shows in the log. Never any of the chat's words."""
+    try:
+        before = next((m.get("text") or "" for m in reversed(p.get("messages") or []) if m.get("role") == "assistant"), "")
+        log.info("chat turn: model=%s effort=%s thought=%d reply=%d tools=%s rounds=%d alike=%.2f",
+                 _drop_in() or DEFAULT_BRAIN, _effort(_turn_asks(p), _model_settings()),
+                 len("".join(p.get("_thought") or [])), len(reply), ",".join(tools) or "none", rounds, _alike(reply, before))
+    except Exception as e:                               # noqa: BLE001 - a log line never costs an answer
+        log.warning("chat turn not logged: %s", e.__class__.__name__)
+
+
 def _chat_llama(p: dict, emit, cancel, port: int):
     """One answer, with up to LOOKUP_ROUNDS look-ups on the way (each: the brain asks, the PC gathers, it answers again)."""
     msgs = list(p.get("messages") or [])
+    said: list[str] = []
+    asked, p = p, {**p, "_thought": []}
+
+    def heard(frame):
+        if frame.get("t") == "text":
+            said.append(frame["v"])
+        emit(frame)
+
     for rnd in range(LOOKUP_ROUNDS + 1):
-        gate = _LookupGate(emit, allow=rnd < LOOKUP_ROUNDS)
+        gate = _LookupGate(heard, allow=rnd < LOOKUP_ROUNDS)
         _chat_llama_once({**p, "messages": msgs}, gate.frame, cancel, port)
         req = gate.finish()
         if req is None or cancel.is_set():
+            _log_turn({**asked, "_thought": p["_thought"]}, "".join(said), [], 1)
             return
         emit({"t": "status", "v": "Looking that up…"})
         try:
@@ -2427,7 +2770,7 @@ def _models_facts() -> str:
     repo = LLAMA.repo if LLAMA.running() else None
     shown = repo or LAST_BRAIN
     L.append("CHAT BRAIN")
-    L.append(f"- model: {_brain_name(shown)}, made by {_brain_maker()}, uncensored; it runs entirely on this computer. It is not "
+    L.append(f"- model: {_brain_name(shown)}, made by {_brain_maker()}{", uncensored" if _brain_changed() else ""}; it runs entirely on this computer. It is not "
              "Claude, ChatGPT or any online service")
     found = _basalt_files()                              # 12-23: read from what is really loaded, never a saved name
     if found:
@@ -2719,7 +3062,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                                mine="\n".join(m.get("text") or "" for m in history if m.get("role") != "assistant"),
                                before=next((m.get("text") or "" for m in reversed(history[:-1]) if m.get("role") == "assistant"), ""))
     system = "\n\n".join([(p.get("instructions") or "").strip(), brain_agent.GUIDE, *([brain_files.HOW] if hands else []),
-                          brain_agent.ABOUT.format(model=_brain_name(""), maker=_brain_maker()),
+                          brain_agent.ABOUT.format(model=_brain_name(""), maker=_brain_maker(), changed=_brain_changed()),
                           f"Today is {today:%A} {today.day} {today:%B %Y}.", *([notes.prompt()] if notes.on else [])])
     msgs: list[dict] = [{"role": "system", "content": system}]
     # 12-23 (the owner: a picture the chat made "attaches to future chats… breaks things"): the phone sends the open
@@ -2809,9 +3152,16 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     cap_on = {"browser"} if BROWSER.available() else set()      # extra capabilities (capabilities.py); browser when installed
     tools = tools + capabilities.extra_tools(cap_on) + notes.tools()
 
+    thought, replies, used_tools, rounds = [], [], [], [0]       # for the log line
+
     def turn(messages, offered, closed):
-        return _chat_llama_once({**p, "_raw": messages, "_tools": offered, "_closed": closed, "_slot": CHAT_SLOT},
-                                emit, cancel, port)
+        text, calls = _chat_llama_once({**p, "_raw": messages, "_tools": offered, "_closed": closed, "_slot": CHAT_SLOT,
+                                        "_thought": thought}, emit, cancel, port)
+        rounds[0] += 1
+        replies.append(text)
+        on_offer = {t["function"]["name"] for t in offered}
+        used_tools.extend(c["name"] if c["name"] in on_offer else "unknown" for c in calls)
+        return text, calls
 
     def search(query):
         return "\n\n".join(f"{i}. {r['title']}\n{r['url']}\n{r['content']}" for i, r in enumerate(_web_results(query, 8), 1))
@@ -2838,6 +3188,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                     caps=lambda name, args: capabilities.handle(name, args, BROWSER),
                     cap_names=frozenset(capabilities.tool_names(cap_on)),
                     cap_web=frozenset(capabilities.web_names(cap_on)), used=me.used, notes=notes)
+    _log_turn({**p, "_thought": thought}, "".join(replies), used_tools, rounds[0])
     me.finish(cancel.is_set())                           # hands over what was only prepared; starts an install or an undo
 
 
@@ -9715,7 +10066,7 @@ def job_video_scan(p: dict, emit, cancel):
 
 JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job_video, "search": job_search,
         "cutout": job_cutout, "upscale": job_upscale, "forget": job_forget,
-        "remove_model": job_remove_model, "installed": job_installed, "warm": job_warm,
+        "remove_model": job_remove_model, "installed": job_installed, "warm": job_warm, "model_settings": job_model_settings,
         "comfy_recipes": job_comfy_recipes, "comfy_run": job_comfy_run, "config": job_config,
         "make_recipes": job_make_recipes,
         "lora_search": job_lora_search, "lora_thumb": job_lora_thumb, "lora_inspect": job_lora_inspect,
@@ -9728,7 +10079,7 @@ JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job
         "leave": _no_job, "uninstall": job_uninstall}
 # 11-17: never wait for the line, stream as before. (comfy_recipes never needed the card: it waited behind videos and
 # left Make on "Asking your computer..." for minutes.)
-IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_recipes", "chat", "installed",
+IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_recipes", "chat", "installed", "model_settings",
              "song_write", "uninstall", "macros_get",
              "lora_search", "lora_thumb", "lora_inspect",   # 11-21: read-only lookups, never queue behind a job
              "describe_photo", "analyze_macro", "recommend_macros"}   # brain prompt slot, like chat
@@ -10228,7 +10579,8 @@ def instruction_sections() -> list[dict]:
         S("Chat", "Finding and handing over", "Sent with every message.", brain_files.HOW),
         S("Chat", "Your memory", "Sent when memory is on, followed by your notes. Notes live only on your iPhone.",
           brain_memory.HOW + brain_memory.AUTO + brain_memory.NEVER + "\n\nWith \"Save by itself\" off, instead:" + brain_memory.ASKED_ONLY),
-        S("Chat", "What Fixer is made of", "Sent with every message.", brain_agent.ABOUT.format(model=_brain_name(""), maker=_brain_maker())),
+        S("Chat", "What Fixer is made of", "Sent with every message.", brain_agent.ABOUT.format(model=_brain_name(""), maker=_brain_maker(),
+                                                                                  changed=_brain_changed())),
         S("Chat", "Added by itself", "Not instructions, but the model sees them.",
           "Today's date. What the computer is working on right now. Files and pictures this chat already holds. A note when an "
           "earlier photo is still open, or when several photos came with a message. Each starts with \"Added automatically\" or "
@@ -10565,7 +10917,11 @@ async def _watch(job: Job, send, phone: str, reattach: bool = False, after: int 
 
 
 def _brain_maker() -> str:
-    return "Meta" if _dense() else "Qwen (Alibaba)"
+    return _model_settings()["maker"]
+
+
+def _brain_changed() -> str:
+    return "" if _model_settings()["stock"] else " and uncensored by others"
 
 
 def _brain_name(repo: str) -> str:

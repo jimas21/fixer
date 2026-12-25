@@ -646,7 +646,10 @@ FAMILIES = {
     "qwen4": {"maker": "Qwen (Alibaba)", "efforts": ["off", "low", "high", "xhigh"], "effort": "high",
               "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
               "not_thinking": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5},
-              "start": {"kv": "nvfp4", "context": BASALT_CTX, "elastic": True}},
+              # 12-24, measured here: this model holds 24.5 GB of the 64 GB of RAM and the photo editor's models 23 GB,
+              # which leaves about 2 GB. Told to keep 4 GB free, the engine refused every request after the first
+              # edit ("RAM low ... request stopped"). 1 GB is what Mistral already runs with on this computer.
+              "start": {"kv": "nvfp4", "context": BASALT_CTX, "elastic": True, "ram_reserve_mib": 1024}},
     "museglimmer": {"maker": "Meta", "efforts": ["low", "medium", "high", "xhigh"], "effort": "xhigh",
                     "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
                     # a dense 30B that sits on the card whole: int8 keeps this kind of pack truest, a 64K KV cache doesn't
@@ -1887,7 +1890,51 @@ def _data_uri(b64: str) -> str:
 
 
 class _EngineGaveUp(UserFacing):
-    """The engine reported a failure of its own while answering."""
+    """The engine reported a failure of its own while answering. `why`: what it said, for the code only."""
+    why = ""
+
+
+def _gave_up(said: str) -> _EngineGaveUp:
+    log.warning("the chat engine gave up mid-answer: %s", said[:200])
+    e = _EngineGaveUp("The model hit a problem while answering. Try again.")
+    e.why = said
+    return e
+
+
+def _ram_guard_mib() -> int:
+    """The free RAM below which the chat engine refuses requests: what _basalt_args started it with."""
+    try:
+        start = _model_settings(LLAMA.repo or LAST_BRAIN)["start"]
+    except Exception:                                    # noqa: BLE001
+        return 2048
+    if start.get("elastic") or start.get("spare_mib") is None:
+        return int(start.get("ram_reserve_mib", 4096))
+    return 2048                                          # left to the engine: its own default
+
+
+def _room_for_chat(told: bool = False) -> bool:
+    """12-24: the engine refuses every request while less RAM is free than it was told to keep, in half a second and
+    for as long as that lasts. The picture engine's cached models are the one big thing Fixer can give back (the photo
+    editor's are 23 GB), so they go when the room is short; the next picture reads them from the disk again, about
+    40 s for the editor. `told`: the engine has just refused, so there is nothing to measure first. True = they went."""
+    need = (_ram_guard_mib() + 256) / 1024
+    free = _ram()[0]
+    if not told and (free <= 0 or free >= need):
+        return False
+    if not COMFY.running():
+        return False
+    try:
+        if (COMFY._get("/queue") or {}).get("queue_running"):
+            return False                                 # a picture is being made right now: its models stay
+    except Exception:                                    # noqa: BLE001
+        return False
+    log.info("making room for the chat model: %.1f GB of RAM free, %.1f wanted; the picture engine's cached models go",
+             free, need)
+    COMFY.free()
+    end = time.monotonic() + 15
+    while time.monotonic() < end and 0 < _ram()[0] < need:
+        time.sleep(0.25)
+    return True
 
 
 def _chat_llama_once(p: dict, emit, cancel, port: int):
@@ -1901,12 +1948,15 @@ def _chat_llama_once(p: dict, emit, cancel, port: int):
             out.append(1)
         emit(frame)
 
+    _room_for_chat()
     for attempt in (1, 2):
         try:
             return _chat_llama_try(p, heard, cancel, port)
-        except _EngineGaveUp:
+        except _EngineGaveUp as e:
             if attempt == 2 or out or cancel.is_set():
                 raise
+            if "RAM low" in e.why:
+                _room_for_chat(told=True)
             time.sleep(1.0)
 
 
@@ -1998,8 +2048,7 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
                 break                                   # closing the connection stops the generation
             line = raw.strip()
             if line.startswith(b"error:"):              # 11-22: llama-server's own way to report a failure mid-stream
-                log.warning("the chat engine gave up mid-answer: %s", line[6:].decode("utf-8", "replace").strip()[:200])
-                raise _EngineGaveUp("The model hit a problem while answering. Try again.")
+                raise _gave_up(line[6:].decode("utf-8", "replace").strip())
             if not line.startswith(b"data:"):
                 continue
             data = line[5:].strip()
@@ -2009,8 +2058,7 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
             obj = json.loads(data)
             if obj.get("error"):
                 said_ = obj["error"].get("message") if isinstance(obj["error"], dict) else obj["error"]
-                log.warning("the chat engine gave up mid-answer: %s", str(said_)[:200])
-                raise _EngineGaveUp("The model hit a problem while answering. Try again.")
+                raise _gave_up(str(said_))
             if isinstance(obj.get("timings"), dict) and obj["timings"].get("predicted_per_second"):
                 LAST_SPEED["tok_s"] = round(float(obj["timings"]["predicted_per_second"]), 1)   # for the "models" look-up
             d = ((obj.get("choices") or [{}])[0] or {}).get("delta", {})

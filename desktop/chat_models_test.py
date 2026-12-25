@@ -119,7 +119,7 @@ def same(got, want: list, what: str) -> None:
 def qwen_flags(exe: Path, reserve) -> list:
     return [str(exe), "serve", "--model", str(qwen), "--alias", "fixer", "--host", "127.0.0.1", "--port", "1",
             "--api-key-file", "k", "--health-loading", "503", "--kv", "nvfp4", "--max-context", "65536",
-            "--max-running", "2", "--vision", "dynamic", "--vram-elastic", "--ram-reserve-mib", "4096",
+            "--max-running", "2", "--vision", "dynamic", "--vram-elastic", "--ram-reserve-mib", "1024",
             "--conversation-cache-disk-mib", "0", "--totals-file", "none"] + (["--vram-reserve-mib", "8192"] if reserve else [])
 
 

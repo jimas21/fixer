@@ -305,6 +305,59 @@ def case_engine_gives_up():
         fd._chat_llama_try, fd.time.sleep = real, real_sleep
 
 
+def case_room_for_chat():
+    """When RAM is shorter than the engine was told to keep, the picture engine's cached models go: before a request
+    when Fixer can see it, and after the engine's own refusal otherwise. Never while a picture is being made."""
+    ram = [2.0]
+
+    class Comfy:
+        freed, busy, on = 0, False, True
+
+        def running(self):
+            return self.on
+
+        def _get(self, path, timeout=3):
+            return {"queue_running": [1] if self.busy else [], "queue_pending": []}
+
+        def free(self):
+            Comfy.freed += 1
+            ram[0] = 20.0
+
+    keep = fd.COMFY, fd._ram, fd._ram_guard_mib, fd._chat_llama_try, fd.time.sleep
+    fd.COMFY, fd._ram, fd._ram_guard_mib, fd.time.sleep = Comfy(), lambda: (ram[0], 64.0), lambda: 1024, lambda s: None
+    try:
+        check(fd._room_for_chat() is False and Comfy.freed == 0, "2 GB free beside a 1 GB guard: nothing is dropped")
+        ram[0] = 1.0
+        check(fd._room_for_chat() is True and Comfy.freed == 1, "1 GB free: the cached picture models go")
+        ram[0], Comfy.busy = 1.0, True
+        check(fd._room_for_chat() is False and Comfy.freed == 1, "not while a picture is being made")
+        Comfy.busy, fd.COMFY.on = False, False
+        check(fd._room_for_chat() is False and Comfy.freed == 1, "nothing to drop when the picture engine is off")
+        fd.COMFY.on, ram[0] = True, 0.0
+        check(fd._room_for_chat() is False and Comfy.freed == 1, "RAM that can't be read is not taken for none")
+        ram[0], calls = 2.0, []
+
+        def refused(p, emit, cancel, port):
+            calls.append(1)
+            if len(calls) == 1:
+                raise fd._gave_up("RAM low (2340 MiB free < 4096 MiB guard): request stopped")
+            emit({"t": "text", "v": "Blue."})
+            return "Blue.", []
+
+        fd._chat_llama_try = refused
+        out = fd._chat_llama_once({}, lambda f: None, threading.Event(), 1)
+        check(out == ("Blue.", []) and Comfy.freed == 2 and len(calls) == 2, f"the engine's own refusal makes room too: {out} {Comfy.freed}")
+        calls.clear()
+        fd._chat_llama_try = lambda p, emit, cancel, port: (calls.append(1), (_ for _ in ()).throw(fd._gave_up("something else")))[1]
+        try:
+            fd._chat_llama_once({}, lambda f: None, threading.Event(), 1)
+        except fd.UserFacing:
+            pass
+        check(Comfy.freed == 2 and len(calls) == 2, "another kind of failure drops nothing")
+    finally:
+        fd.COMFY, fd._ram, fd._ram_guard_mib, fd._chat_llama_try, fd.time.sleep = keep
+
+
 def case_thinking_kept():
     fd.MADE.clear()
     saw = []
@@ -736,7 +789,7 @@ def case_forget():
 
 
 for case in (case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
-             case_several_photos, case_stop, case_show_prompt, case_own_words, case_engine_gives_up, case_thinking_kept, case_pictures_in_history,
+             case_several_photos, case_stop, case_show_prompt, case_own_words, case_engine_gives_up, case_room_for_chat, case_thinking_kept, case_pictures_in_history,
              case_boilerplate_and_repeats, case_turn_log, case_carry_is_off_without_an_app_that_can, case_carry_goes_on,
              case_carry_without_a_look, case_carry_count, case_carry_one_try_at_a_time, case_carry_is_dropped, case_carry_waits, case_carry_holds_the_rules,
              case_carry_history, case_forget):

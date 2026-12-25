@@ -127,7 +127,7 @@ def qwen_flags(exe: Path, reserve) -> list:
 fd.MODEL_SETTINGS.write_text("{half a file", encoding="utf-8")
 with Warned() as warned:
     got = slots()
-    check([s["name"] for s in got["slots"]] == ["SFW", "Uncensored", "NSFW"] and got["active"] == "SFW"
+    check([s["name"] for s in got["slots"]] == ["Default", "Open", "Private"] and got["active"] == "Default"
           and fd._chat_model() == QWEN, f"unreadable: the slots in memory: {got}")
     refused(lambda: op(action="set", model=QWEN, values={"effort": "low"}), "a setting over a broken file")
     refused(lambda: slots(action="set", active="NSFW"), "a slot over a broken file")
@@ -137,7 +137,7 @@ fd.MODEL_SETTINGS.unlink()
 # the first run: three slots on the one model there is, saved, so that a model added later changes nothing
 check(fd._chat_model() == QWEN, "the one model answers")
 saved = json.loads(fd.sec.read_text(fd.MODEL_SETTINGS))["chat_slots"]
-check(saved == {"slots": [{"name": n, "model": QWEN} for n in ("SFW", "Uncensored", "NSFW")], "active": "SFW"}, f"saved: {saved}")
+check(saved == {"slots": [{"name": n, "model": QWEN} for n in ("Default", "Open", "Private")], "active": "Default"}, f"saved: {saved}")
 aardvark = put("Aardvark-1B.basalt")
 AARD = "basalt/Aardvark-1B"
 check(list(fd._chat_packs()) == [AARD, QWEN] and fd._chat_model() == QWEN and fd._answering() == QWEN
@@ -171,7 +171,7 @@ same(fd._basalt_args(*fd._basalt_files(QWEN), 1, k), qwen_flags(newest, None), "
 
 # which model answers what the phone asks for
 slots(action="set", slots=[{"name": "SFW", "model": QWEN}, {"name": "Uncensored", "model": OPEN},
-                           {"name": "NSFW", "model": UNBOUND}])
+                           {"name": "NSFW", "model": UNBOUND}], active="SFW")
 for said, want, what in ((None, QWEN, "nothing"), ("", QWEN, "empty"), ("slot:nsfw", UNBOUND, "a slot"),
                          ("slot:Uncensored", OPEN, "another"), ("slot:nobody", QWEN, "an unknown slot"), (OPEN, OPEN, "an id"),
                          (fd.MOE_BRAIN, QWEN, "today's app's built-in id"), (fd.QWEN36_BRAIN, QWEN, "an older one"),

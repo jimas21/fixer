@@ -616,7 +616,8 @@ BASALT_CTX = 65536
 
 NO_CHAT_MODEL = "There is no chat model on your computer. Put a .basalt file in Fixer's basalt/model folder."
 NO_ENGINE = "The chat engine isn't installed on your computer."
-FIRST_SLOTS = ("SFW", "Uncensored", "NSFW")     # what a new install starts with; the owner renames them as he likes
+FIRST_SLOTS = ("Default", "Open", "Private")    # what a new install starts with; the owner renames them as he likes.
+# 12-24, the owner: "SFW should just be called default" and "we need better more pc terms than sfw nsfw uncensored".
 MAX_SLOTS = 8
 _SLOT_WARNED: set = set()                       # said once in the log, not on every message
 

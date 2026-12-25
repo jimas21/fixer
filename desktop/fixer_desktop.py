@@ -3550,34 +3550,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     cap_on = {"browser"} if BROWSER.available() else set()      # extra capabilities (capabilities.py); browser when installed
     tools = tools + capabilities.extra_tools(cap_on) + notes.tools() + skills.tools()
 
-    thought, replies, used_tools, rounds = [], [], [], [0]       # for the log line
-
-    def turn(messages, offered, closed):
-        mind: list[str] = []                             # this round's thinking, to go back with its tool calls
-        text, calls = _chat_llama_once({**p, "_raw": messages, "_tools": offered, "_closed": closed, "_slot": CHAT_SLOT,
-                                        "_thought": mind}, emit, cancel, port)
-        thought.extend(mind)
-        rounds[0] += 1
-        replies.append(text)
-        on_offer = {t["function"]["name"] for t in offered}
-        used_tools.extend(c["name"] if c["name"] in on_offer else "unknown" for c in calls)
-        return text, calls, "".join(mind)
-
     now = _asked(turn_.get("text"))
-
-    def told(frame):                                     # what brain_agent itself says to the phone
-        if frame.get("t") == "plan":
-            for a in frame["v"]["actions"]:
-                # an edit comes back as "(a picture)" too, and in my words it must not be enhanced either
-                if tool := {"make": "make_image", "video": "make_video", "redraw": "make_image"}.get(a.get("tool")):
-                    MADE.append({"slot": slot, "asked": now, "tool": tool, "prompt": str(a.get("prompt") or "").strip(),
-                                 "exact": p.get("exact_words") is True})
-        elif frame.get("t") == "text" and brain_agent.DRAFT in frame["v"]:
-            replies.append(frame["v"])                   # a shown prompt counts as reply in the log line
-        emit(frame)
-
-    def search(query):
-        return "\n\n".join(f"{i}. {r['title']}\n{r['url']}\n{r['content']}" for i, r in enumerate(_web_results(query, 8), 1))
 
     # What tool results may take: the context less the reply, the thinking, the tools and guide, and the conversation.
     used = sum(len(m.get("text") or "") + (4000 * (1 + len((m.get("images") or [])[:9])) if m.get("image") else 0) for m in history)
@@ -3595,10 +3568,46 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                              or (m.get("role") == "assistant" and re.search(r"https?://|www\.|What it found:|^Web results for",
                                                                              m.get("text") or "", re.I | re.M))
                              for m in sent), approved=p.get("_approved") is True)
+    ctx = {"p": p, "msgs": msgs, "tools": tools, "slot": slot, "now": now, "open_photo": open_photo, "desk": desk,
+           "several": 1 + len((last.get("images") or [])[:9]) if last.get("image") and open_photo is None else 0,
+           "notes": notes, "skills": skills, "cap_on": cap_on, "room": room, "me": me}
+    _agent_run(ctx, emit, cancel, port)
+
+
+def _agent_run(ctx: dict, emit, cancel, port: int) -> None:
+    """The model's side of one answer, on what _chat_agent put together."""
+    p, msgs, tools, slot, now, open_photo, several, desk, notes, skills, cap_on, room, me = (ctx[k] for k in (
+        "p", "msgs", "tools", "slot", "now", "open_photo", "several", "desk", "notes", "skills", "cap_on", "room", "me"))
+    thought, replies, used_tools, rounds = [], [], [], [0]       # for the log line
+
+    def turn(messages, offered, closed):
+        mind: list[str] = []                             # this round's thinking, to go back with its tool calls
+        text, calls = _chat_llama_once({**p, "_raw": messages, "_tools": offered, "_closed": closed, "_slot": CHAT_SLOT,
+                                        "_thought": mind}, emit, cancel, port)
+        thought.extend(mind)
+        rounds[0] += 1
+        replies.append(text)
+        on_offer = {t["function"]["name"] for t in offered}
+        used_tools.extend(c["name"] if c["name"] in on_offer else "unknown" for c in calls)
+        return text, calls, "".join(mind)
+
+    def told(frame):                                     # what brain_agent itself says to the phone
+        if frame.get("t") == "plan":
+            for a in frame["v"]["actions"]:
+                # an edit comes back as "(a picture)" too, and in my words it must not be enhanced either
+                if tool := {"make": "make_image", "video": "make_video", "redraw": "make_image"}.get(a.get("tool")):
+                    MADE.append({"slot": slot, "asked": now, "tool": tool, "prompt": str(a.get("prompt") or "").strip(),
+                                 "exact": p.get("exact_words") is True})
+        elif frame.get("t") == "text" and brain_agent.DRAFT in frame["v"]:
+            replies.append(frame["v"])                   # a shown prompt counts as reply in the log line
+        emit(frame)
+
+    def search(query):
+        return "\n\n".join(f"{i}. {r['title']}\n{r['url']}\n{r['content']}" for i, r in enumerate(_web_results(query, 8), 1))
+
     brain_agent.run(msgs, tools, turn, search, lambda u: _read_page(u, cancel),
                     lambda what: lookup_facts(_lookup_topics(what), p), told, cancel, room,
-                    open_photo, me.tool,
-                    1 + len((last.get("images") or [])[:9]) if last.get("image") and open_photo is None else 0, desk,
+                    open_photo, me.tool, several, desk,
                     caps=lambda name, args: capabilities.handle(name, args, BROWSER),
                     cap_names=frozenset(capabilities.tool_names(cap_on)),
                     cap_web=frozenset(capabilities.web_names(cap_on)), used=me.used, notes=notes, skills=skills)

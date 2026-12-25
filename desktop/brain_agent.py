@@ -500,6 +500,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 results[c["id"]] = "Shown."
             elif name in MAKING and closed_making:
                 results[c["id"]] = NO_MORE
+            elif name in MAKING and resume and made:     # going on, it gets one try each time, however many it asks for
+                results[c["id"]] = NOT_RUN
             elif name in PLAN:
                 back = args.pop("come_back", None) is True   # never part of the phone's action
                 if name in MAKING:

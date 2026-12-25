@@ -566,6 +566,21 @@ def case_carry_count():
               "told once what to do, and that this is the last")
 
 
+def case_carry_one_try_at_a_time():
+    """Several making calls in one reply of a turn going on: only the first starts, so a message can't run away."""
+    with engine():
+        _, back = first([[make(), make(), make()]])
+        check(len(fd.CARRY) == 1, "parked")
+        more = [make(), make(prompt="a second fox")]
+        frames, _ = carry(back, (more,))
+        check([a["prompt"] for a in plan(frames)["actions"]] == ["a fox"], f"one try: {plan(frames)}")
+        check(ba.NOT_RUN in json.dumps(fd.CARRY["chat"]["state"]["msgs"]), "the other is answered as not run")
+        frames, _ = carry(plan(frames)["back"], (more,))
+        check(len(plan(frames)["actions"]) == 1 and "back" in plan(frames), "and again on the next")
+        frames, saw = carry(plan(frames)["back"], (more, "Still off."))
+        check(plan(frames) is None and ba.NO_MORE in results(saw), "the last look makes nothing")
+
+
 def case_carry_is_dropped():
     with engine():
         _, back = first()
@@ -684,7 +699,7 @@ def case_forget():
 for case in (case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
              case_several_photos, case_stop, case_show_prompt, case_own_words, case_thinking_kept, case_pictures_in_history,
              case_boilerplate_and_repeats, case_turn_log, case_carry_is_off_without_an_app_that_can, case_carry_goes_on,
-             case_carry_without_a_look, case_carry_count, case_carry_is_dropped, case_carry_waits, case_carry_holds_the_rules,
+             case_carry_without_a_look, case_carry_count, case_carry_one_try_at_a_time, case_carry_is_dropped, case_carry_waits, case_carry_holds_the_rules,
              case_carry_history, case_forget):
     try:
         case()

@@ -636,14 +636,21 @@ FAMILIES = {
     # 60 s "no progress" limit ended it every time; after that read it writes at 14 to 22 tokens a second
     "mistral5": {"maker": "Mistral AI", "efforts": ["low", "high", "max"], "effort": "high",
                  "thinking": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
-                 "start": {"kv": "fp8", "context": 32768, "whole_card": True, "stall_s": 300}},
+                 # 12-24, measured here after the page file went from 4 to 64 GB: the whole model must sit in RAM and on
+                 # the card, because this disk is SATA and anything read from the file is slow. With pictures on (3.1 GiB
+                 # of RAM) and the usual 4 GiB kept free, 11 GiB stayed on the disk: first read 70 s, 50 tokens a second.
+                 # Without them nothing is on the disk: first read 12 s, 75 to 88 tokens a second. So it cannot see
+                 # photos unless a settings file beside the pack says "vision": true.
+                 "start": {"kv": "fp8", "context": 32768, "whole_card": True, "stall_s": 300, "vision": False,
+                           "ram_reserve_mib": 1024}},
     "": {"maker": "others", "efforts": ["off", "on"], "effort": "on", "start": {"context": 32768, "whole_card": True}},
 }
 RANGES = {"temperature": (0, 2, float), "top_p": (0.01, 1, float), "top_k": (0, 200, int), "min_p": (0, 1, float),
           "presence_penalty": (-2, 2, float), "frequency_penalty": (-2, 2, float), "repetition_penalty": (0.5, 2, float),
           "penalty_last_n": (0, 4096, int), "context": (16384, 131072, int)}
 SAMPLING = tuple(k for k in RANGES if k != "context")
-_START_TYPES = {"kv": str, "context": int, "spec": int, "spare_mib": int, "elastic": bool, "whole_card": bool, "stall_s": int}
+_START_TYPES = {"kv": str, "context": int, "spec": int, "spare_mib": int, "elastic": bool, "whole_card": bool, "stall_s": int,
+                "vision": bool, "ram_reserve_mib": int}
 _FAMILY: dict[tuple, str] = {}
 
 
@@ -1110,7 +1117,9 @@ def _basalt_args(exe: Path, pack: Path, port: int, key_file: Path, reserve_mib: 
     elastic, spare = bool(start.get("elastic")), start.get("spare_mib")
     args = [str(exe), "serve", "--model", str(pack), "--alias", "fixer", "--host", "127.0.0.1", "--port", str(port),
             "--api-key-file", str(key_file), "--health-loading", "503", "--max-context", str(int(start["context"])),
-            "--max-running", str(_brain_slots() if elastic else 1), "--vision", "dynamic", "--totals-file", "none"]
+            "--max-running", str(_brain_slots() if elastic else 1), "--totals-file", "none"]
+    if start.get("vision", True):
+        args += ["--vision", "dynamic"]
     if start.get("kv"):
         args += ["--kv", start["kv"]]
     if "spec" in start:
@@ -1120,7 +1129,7 @@ def _basalt_args(exe: Path, pack: Path, port: int, key_file: Path, reserve_mib: 
     if elastic:
         args += ["--vram-elastic"]
     if elastic or spare is None:                        # a pack with its own spare is left to the engine's defaults
-        args += ["--ram-reserve-mib", "4096", "--conversation-cache-disk-mib", "0"]
+        args += ["--ram-reserve-mib", str(int(start.get("ram_reserve_mib", 4096))), "--conversation-cache-disk-mib", "0"]
     mib = (reserve_mib if elastic else None) or spare
     return args + (["--vram-reserve-mib", str(int(mib))] if mib is not None else [])
 
@@ -1398,7 +1407,8 @@ class LlamaBrain:
                 self._cancelled(gen)                         # a stop during the load has already ended the process
                 self.keyed = True
                 self.slots = _brain_slots()
-                self.port, self.repo, self.vision, self.on_gpu = port, repo, True, True
+                sees = bool(_model_settings(repo)["start"].get("vision", True))     # a model started without it can't
+                self.port, self.repo, self.vision, self.on_gpu = port, repo, sees, True
                 self.moe = True
                 self.lent, self.short = 0, drawing
                 try:

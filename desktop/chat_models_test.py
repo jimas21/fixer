@@ -300,7 +300,8 @@ got = flags(fd._basalt_args(e, m, 1, k, 8192))[0]
 check(got.get("--stall-seconds") == "300" and "--stall-seconds" not in flags(fd._basalt_args(e, qwen, 1, k))[0],
       "Mistral gets longer before the engine calls it stuck (its first read took 77 s here); Qwen4 does not")
 check(got["--kv"] == "fp8" and "--vram-elastic" not in got and "--vram-reserve-mib" not in got and got["--max-running"] == "1"
-      and got["--ram-reserve-mib"] == "4096" and fd._chat_ctx(MISTRAL) == 32768, f"Mistral's flags: {got}")
+      and got["--ram-reserve-mib"] == "1024" and "--vision" not in got and fd._chat_ctx(MISTRAL) == 32768,
+      f"Mistral's flags (no pictures, little RAM kept back: the whole model has to fit in RAM here): {got}")
 
 
 def fabricated(name: str, meta: str) -> Path:

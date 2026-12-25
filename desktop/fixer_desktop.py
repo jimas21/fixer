@@ -681,7 +681,8 @@ RANGES = {"temperature": (0, 2, float), "top_p": (0.01, 1, float), "top_k": (0, 
           "penalty_last_n": (0, 4096, int), "context": (16384, 131072, int)}
 SAMPLING = tuple(k for k in RANGES if k != "context")
 _START_TYPES = {"kv": str, "context": int, "spec": int, "spare_mib": int, "elastic": bool, "whole_card": bool, "stall_s": int,
-                "vision": bool, "ram_reserve_mib": int}
+                "vision": bool, "ram_reserve_mib": int,
+                "from_memory": bool}
 _FAMILY: dict[tuple, str] = {}
 
 
@@ -926,9 +927,14 @@ def _in_range(key: str, v):
     return kind(v)
 
 
+def _settings_key(pack: Path) -> str:
+    """What the owner's changes for this pack are kept under: its id, so that a second packing of one model has its own."""
+    return next((i for i, f in _chat_packs().items() if f == pack), "basalt/" + _pack_name(pack))
+
+
 def _owner(pack: Path, developer: dict) -> dict:
     """The owner's changes for this model; anything that no longer fits it is left out."""
-    said = _owner_file().get("basalt/" + _pack_name(pack))
+    said = _owner_file().get(_settings_key(pack))
     if not isinstance(said, dict):
         return {}
     out: dict = {}
@@ -992,8 +998,9 @@ def _settings_entry(model_id: str, packs: dict[str, Path]) -> dict:
 
     changed = [name for block, v in current["owner"].items()
                for name in ([block] if block == "effort" else [f"{block}.{k}" for k in v])]
-    return {"id": model_id, "name": _pack_name(pack).replace("-", " "),
+    return {"id": model_id, "name": model_id.split("/", 1)[1].replace("-", " "),
             **({} if current["stock"] is None else {"stock": current["stock"]}),
+            **({"from_memory": True} if _from_memory(pack=pack) else {}),
             "efforts": current["efforts"], "developer": view(developer),
             "current": view(current), "changed": changed,
             "keys": {k: {"min": lo, "max": hi} for k, (lo, hi, _) in RANGES.items()}}
@@ -1002,7 +1009,7 @@ def _settings_entry(model_id: str, packs: dict[str, Path]) -> dict:
 def _change_settings(pack: Path, values: dict | None) -> None:
     """Keeps the owner's changes for one model: all of `values` or none of it; None as a value = the developer's again,
     no `values` at all (reset) = everything the developer's."""
-    developer, key = _developer(pack), "basalt/" + _pack_name(pack)
+    developer, key = _developer(pack), _settings_key(pack)
     with SETTINGS_LOCK:
         everything = _settings_to_change()
         kept = everything.get(key)
@@ -1276,7 +1283,29 @@ def _shares_card(repo: str | None = None) -> bool:
         return False
 
 
-def _loading_line(pack: Path) -> str:
+def _from_memory(repo: str | None = None, pack: Path | None = None) -> bool:
+    """12-25: a model that fills the card and is run "from memory": its engine runs in Ubuntu with the file held in RAM,
+    so it leaves the card at once and is back in seconds. Only when the pack's settings ask ("from_memory": true)."""
+    pack = pack or _pack(repo)
+    if not pack:
+        return False
+    start = _model_settings(pack=pack)["start"]
+    return bool(start.get("from_memory") and start.get("whole_card"))
+
+
+def _card_busy(repo: str | None) -> bool:
+    """Is the card taken, so that this whole-card model can't go on it now? A from-memory model may still load while a
+    job only waits for the words that model is writing for it."""
+    return _card_taken() if _from_memory(repo) else QUEUE.busy()
+
+
+def _card_taken() -> bool:
+    """A job is on the card: running, and past handing the chat model off it."""
+    job = QUEUE.running() if "QUEUE" in globals() else None
+    return bool(job and getattr(job, "on_card", True))
+
+
+def _loading_line(pack: Path, linux: bool = False) -> str:
     """12-25: what the chat shows while a model loads, with an honest time. It said "about a minute" for every model;
     Mistral's 59 GB take 133 s from this disk and the chat looked dead for the second minute. A load is the file read
     from the disk, measured here at about 0.45 GB a second (Qwen4's 36 GB: 64 s)."""
@@ -1285,6 +1314,11 @@ def _loading_line(pack: Path) -> str:
     except OSError:
         return "Loading model…"
     name = _pack_name(pack).replace("-", " ")
+    if linux:                                            # from memory: a copy the first time, then a few seconds
+        if MEMORY.holds(pack):
+            return f"Loading {name}…"
+        secs = pack.stat().st_size / 1e9 / max(0.05, float(_tune("memory_fill_gb_s", 0.52))) + 5
+        return f"Loading {name}… about {max(10, round(secs / 10) * 10)} s"
     if secs < 45:
         return f"Loading {name}…"
     return f"Loading {name}… about {max(1, round(secs / 60))} min"
@@ -1422,6 +1456,216 @@ def _engine_words(proc) -> tuple[list, threading.Event]:
     return said, loaded
 
 
+# ---- A chat model run "from memory" (12-25) ------------------------------------------------------------------------
+# The owner: "It's imperative that we have both the chat model and pictures side by side, or at least minimal to no delay
+# in swapping." A model that fills the card takes 32 s to read from this disk, and Windows cannot put it to sleep. In
+# Ubuntu (WSL2, the same card) with the file on a RAM disk it leaves the card in a third of a second and is back in 5.
+# Ubuntu side: /opt/fixer (desktop/linux_engine.sh) and a RAM disk on /run/fixer that only Fixer's processes see. Both
+# scripts end by themselves when their input closes or no line arrives for 20 s: killing wsl.exe alone does not end them.
+UBUNTU_HOLD = r'''
+exec 3<&0; top=/run/fixer; src="$1"; size="$2"; b=16777216; n=$(( (size+b-1)/b )); per=$(( (n+7)/8 ))
+ls /opt/fixer/engine/*/bin/basalt >/dev/null 2>&1 || { echo "failed: the engine is not set up in Ubuntu (desktop/linux_engine.sh)"; exit 1; }
+[ -r "$src" ] || { echo "failed: the model file can't be read from Ubuntu"; exit 1; }
+pkill -KILL -f '^/opt/fixer/engine/'
+mkdir -p "$top" && mount -t tmpfs -o size=$((size+1073741824)),mode=700,noswap fixer "$top" || { echo "failed: no RAM disk"; exit 1; }
+pids=; for i in 0 1 2 3 4 5 6 7; do
+  dd if="$src" of="$top/model.basalt" bs=$b skip=$((i*per)) seek=$((i*per)) count=$per conv=notrunc status=none & pids="$pids $!"
+done
+{ while IFS= read -r -t 20 _ <&3; do :; done; kill -KILL $pids $$; } 2>/dev/null & watch=$!
+for p in $pids; do wait "$p" || { echo "failed: the copy to memory broke off"; kill $pids $watch 2>/dev/null; exit 1; }; done
+[ "$(stat -c %s "$top/model.basalt")" = "$size" ] || { echo "failed: the copy to memory is not complete"; kill $watch; exit 1; }
+echo "held $$"
+wait $watch
+'''
+# (In UBUNTU_RUN the input can close before setsid has made the session, so the leader is also ended by its pid.)
+UBUNTU_RUN = r'''
+H=/run/fixer/run; E=$(ls -d /opt/fixer/engine/*/ | sort -V | tail -1); rm -rf "$H"; mkdir -p "$H" && cd "$E" || exit 1
+exec 3<&0; IFS= read -r key <&3; umask 077; printf %s "$key" > "$H/key"; unset key
+export HOME="$H" TMPDIR="$H" LD_LIBRARY_PATH="$(dirname "$(find .venv -name 'libcublas.so.13*' | head -1)"):/usr/lib/wsl/lib"
+setsid "${E}bin/basalt" "$@" --api-key-file "$H/key" 3<&- & pid=$!
+{ while IFS= read -r -t 20 w <&3; do [ "$w" = loaded ] && rm -f "$H/key"; done; pkill -KILL -s "$pid"; kill -KILL "$pid"; } 2>/dev/null &
+wait "$pid"; code=$?; pkill -KILL -s "$pid"; rm -rf "$H"; exit "$code"
+'''
+UBUNTU_MODEL = "/run/fixer/model.basalt"
+
+
+def _ubuntu_command(script: str, *args: str, inside: int | None = None) -> list[str]:
+    """The command that runs one of the two scripts (the tests replace this). Without `inside`: in a mount namespace of
+    its own, so the RAM disk goes when its processes do. `inside`: in the namespace of that process."""
+    way = ["nsenter", "-t", str(inside), "-m"] if inside else ["unshare", "-m"]
+    return ["wsl.exe", "-d", _tune_text("ubuntu", "Ubuntu"), "-u", "root", "--exec", *way, "bash", "-c", script, "fixer",
+            *args]
+
+
+def _in_ubuntu(path: Path) -> str:
+    """C:\\a\\b -> /mnt/c/a/b"""
+    said = str(path).replace("\\", "/")
+    return f"/mnt/{said[0].lower()}{said[2:]}" if said[1:2] == ":" else said
+
+
+def _ubuntu_args(args: list[str]) -> list[str]:
+    """What _basalt_args built, for the engine in Ubuntu: no program, no key file (the key goes in by stdin) and the
+    model on the RAM disk."""
+    out, rest = [], iter(args[1:])
+    for a in rest:
+        if a == "--api-key-file":
+            next(rest)
+        elif a == "--model":
+            next(rest)
+            out += [a, UBUNTU_MODEL]
+        else:
+            out.append(a)
+    return out
+
+
+class _InUbuntu(subprocess.Popen):
+    """One of the two scripts, fed an empty line every few seconds. Ending it closes its input first: that is what ends
+    the processes in Ubuntu."""
+
+    def __init__(self, command: list[str], first: str | None = None):
+        super().__init__(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        _JOB.add(self)
+        self._writing = threading.Lock()
+        self._over = threading.Event()
+        if first is not None:
+            self.say(first)
+        threading.Thread(target=self._beat, daemon=True, name="ubuntu-beat").start()
+
+    def say(self, line: str) -> None:
+        with self._writing:
+            try:
+                self.stdin.write(line.encode() + b"\n")
+                self.stdin.flush()
+            except (OSError, ValueError):                # it has ended
+                pass
+
+    def _beat(self) -> None:
+        while not self._over.wait(5):
+            if self.poll() is not None:
+                return
+            self.say("")
+
+    def end(self) -> None:
+        self._over.set()
+        with self._writing:
+            try:
+                self.stdin.close()
+            except (OSError, ValueError):
+                pass
+        try:
+            self.wait(5)
+        except subprocess.TimeoutExpired:
+            subprocess.Popen.kill(self)
+
+    kill = terminate = end                               # whoever stops a process gets the same careful end
+
+
+class _Memory:
+    """The one model file held in RAM in Ubuntu."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.proc: _InUbuntu | None = None
+        self.pid = 0                                     # the holder's pid in Ubuntu, once the file is all there
+        self.key: tuple | None = None                    # (path, size, mtime_ns) of the file held or being copied
+        self.why = ""
+        self.since = 0.0
+
+    @staticmethod
+    def _key(pack: Path) -> tuple:
+        st = pack.stat()
+        return str(pack), st.st_size, st.st_mtime_ns
+
+    def _copying(self, key: tuple) -> bool:
+        return self.proc is not None and self.proc.poll() is None and self.key == key
+
+    def holds(self, pack: Path | None) -> bool:
+        try:
+            return bool(pack and self.pid and self._copying(self._key(pack)))
+        except OSError:
+            return False
+
+    def fill(self, pack: Path, gave_up) -> str | None:
+        """None: the file is in memory. "stopped": whoever asked gave up (the copy goes on, and the next start finds it).
+        Anything else: why it can't be, in words."""
+        try:
+            key = self._key(pack)
+        except OSError:
+            return "the model file can't be read"
+        if not self._copying(key):
+            emptied = self.empty("another model")
+            need = key[1] / 1024 ** 3 + _tune("memory_spare_gb", 4)
+            end = time.monotonic() + (60 if emptied else 0)     # Ubuntu hands the old file's RAM back over some seconds
+            while 0 < _ram()[0] < need and time.monotonic() < end and not gave_up():
+                time.sleep(0.25)
+            if 0 < _ram()[0] < need and not _card_taken():
+                COMFY.free()
+                end = time.monotonic() + 15
+                while 0 < _ram()[0] < need and time.monotonic() < end and not gave_up():
+                    time.sleep(0.25)
+            if gave_up():
+                return "stopped"
+            if 0 < _ram()[0] < need:
+                return f"not enough memory ({_ram()[0]:.0f} GB free, {need:.0f} needed)"
+            try:
+                proc = _InUbuntu(_ubuntu_command(UBUNTU_HOLD, _in_ubuntu(pack), str(key[1])))
+            except FileNotFoundError:
+                return "Windows has no Linux layer"
+            except OSError as e:
+                return f"Ubuntu did not start ({e.__class__.__name__})"
+            with self.lock:
+                self.proc, self.pid, self.key, self.why, self.since = proc, 0, key, "", time.monotonic()
+            threading.Thread(target=self._listen, args=(proc, pack.name, key[1]), daemon=True, name="memory").start()
+        proc = self.proc
+        while True:
+            if gave_up() or proc is None or self.proc is not proc:
+                return "stopped"
+            if self.pid:
+                return None
+            why = self.why
+            if not why and time.monotonic() > self.since + _tune("memory_fill_s", 180):
+                why = "the copy took too long"
+            if why:
+                self.empty()
+                return why
+            time.sleep(0.1)
+
+    def _listen(self, proc, name: str, size: int) -> None:
+        try:
+            for raw in proc.stdout:
+                line = raw.decode("utf-8", "replace").strip()
+                with self.lock:
+                    if self.proc is not proc:
+                        continue
+                    if line.startswith("held ") and line[5:].isdigit():
+                        self.pid = int(line[5:])
+                        log.info("chat model file in memory: %s, %.1f GB in %.0f s", name, size / 1e9,
+                                 time.monotonic() - self.since)
+                    elif line.startswith("failed: "):
+                        self.why = line[8:]
+            proc.wait(10)
+        except Exception:                                # noqa: BLE001
+            pass
+        with self.lock:
+            if self.proc is proc and not self.pid and not self.why:
+                self.why = f"Ubuntu did not start (exit code {proc.returncode})"
+
+    def empty(self, why: str | None = None) -> bool:
+        """Gives the RAM back. True when there was something to give."""
+        with self.lock:
+            proc, self.proc, self.pid, self.key, self.why = self.proc, None, 0, None, ""
+        if proc is None:
+            return False
+        if why:
+            log.info("chat model file out of memory (%s)", why)
+        proc.end()
+        return True
+
+
+MEMORY = _Memory()
+
+
 class LlamaBrain:
     """The chat model on Basalt's server (12-23; llama.cpp's before, hence the name), listening on 127.0.0.1 only.
     Started on the first chat and kept running: it takes about a minute to load, holds the whole card while nothing
@@ -1451,6 +1695,10 @@ class LlamaBrain:
         self.short = False                   # 12-23: started while a picture had the card: it can't grow past that
         self.lend_lock = threading.Lock()    # one resize at a time
         self.stepped_aside: str | None = None    # a model that can't share the card left it for a picture, and comes back
+        self.linux = False                   # 12-25: loaded and running in Ubuntu, "from memory"
+        self.drafter = False                 # ...with its drafter
+        self.linux_off = 0.0                 # no Ubuntu before this time (it failed)
+        self.room_off = 0.0                  # no drafter before this time (there was no room for it)
 
     def key_state(self) -> bool | None:
         """11-18: for /local/state: True = the running server refuses keyless requests (proven at start), False =
@@ -1459,6 +1707,10 @@ class LlamaBrain:
 
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
+
+    def quick(self, repo: str | None) -> bool:
+        """This model can be back on the card in seconds: its file is in memory."""
+        return _from_memory(repo) and time.monotonic() >= self.linux_off and MEMORY.holds(_pack(repo))
 
     def ensure(self, repo: str, choice, status, epoch: int | None = None) -> int:
         """Starts (or keeps) the server for `repo`; returns its port. One start at a time (start_lock); `lock` is held
@@ -1479,7 +1731,7 @@ class LlamaBrain:
                 gpu = moe or not VIDEO_BUSY.is_set()         # the MoE never moves to RAM-only for a video: it keeps its share
                 if self.running() and self.repo == repo and (self.on_gpu == gpu or not gpu):
                     return self.port
-                if _dense(repo) and QUEUE.busy():
+                if _dense(repo) and _card_busy(repo):
                     other = next((f for f in _chat_packs().values()      # one that can chat beside a picture
                                   if not _model_settings(pack=f)["start"].get("whole_card")), None)
                     way = f", or pick {_pack_name(other)} in Settings, Chat model, to chat meanwhile" if other else ""
@@ -1521,17 +1773,37 @@ class LlamaBrain:
             gen = self.gen
         self.tight = False
         self.wanted = repo                                   # self.repo is only set once it has loaded
-        try:
+
+        def once() -> tuple[int | None, UserFacing | None]:
             try:
-                return self._start_once(repo, choice, status, gpu, gen)
+                return self._start_once(repo, choice, status, gpu, gen), None
             except UserFacing as e:
                 if not getattr(e, "ended_early", False):
                     raise
+                return None, e
+        try:
+            port, gone = once()
+            # 12-25, from memory: no room for the drafter -> Ubuntu again without it; anything else -> the Windows engine
+            if gone and getattr(gone, "in_ubuntu", False):
+                if gone.ended_early == "room" and gone.drafted:
+                    self.tight = True
+                    port, gone = once()
+                if gone and getattr(gone, "in_ubuntu", False):
+                    self._leave_ubuntu("the engine did not load there")
+                    self.tight = False
+                    port, gone = once()
+            if gone:
                 time.sleep(3)
                 self.tight = True                            # a model with a drafter asks for less of the card this time
                 return self._start_once(repo, choice, status, gpu, gen)
+            return port
         finally:
             self.wanted = None
+
+    def _leave_ubuntu(self, why: str) -> None:
+        log.warning("the chat model can't run from memory: %s. The Windows engine is used for the next 10 minutes", why)
+        self.linux_off = time.monotonic() + 600
+        MEMORY.empty("stopped")
 
     def _start_once(self, repo: str, choice, status, gpu: bool, gen: int) -> int:
         self.starting = True
@@ -1540,40 +1812,78 @@ class LlamaBrain:
             if found is None:
                 raise UserFacing(NO_ENGINE)
             exe, pack = found
+            began = time.monotonic()
+            memory = _from_memory(pack=pack)
+            linux = memory and began >= self.linux_off
             with self.lock:
                 self._cancelled(gen)
                 self._stop()
-                status(_loading_line(pack))
+                status(_loading_line(pack, linux))
+            if linux:                                        # outside the lock: a copy takes half a minute
+                why = MEMORY.fill(pack, lambda: self.gen != gen)
+                if why == "stopped":
+                    self._cancelled(gen)
+                    raise UserFacing("The chat model was stopped before it was ready. Try again.")
+                if why:
+                    self._leave_ubuntu(why)
+                    linux = False
+                    status(_loading_line(pack))
+            elif not memory and MEMORY.empty("another model"):   # a big model needs that RAM back first
+                need, end = pack.stat().st_size / 1024 ** 3 - 12, time.monotonic() + 60
+                while 0 < _ram()[0] < need and time.monotonic() < end and self.gen == gen:
+                    time.sleep(0.25)
+            with self.lock:
+                self._cancelled(gen)
+                if memory and _card_taken():                 # a picture took the card while this was getting ready
+                    self.stepped_aside = repo
+                    raise UserFacing(f"{_pack_name(pack)} can't load while a picture or video is being made. Try "
+                                     f"again when it's done.")
+                if linux and not MEMORY.holds(pack):
+                    raise UserFacing("The chat model was stopped before it was ready. Try again.")
                 port = _free_port()
                 key = secrets.token_urlsafe(32)
                 # It sizes its share of the card from what is free now and can't grow past it later: picture models
                 # step aside first, unless a picture is being made this moment.
-                drawing = "QUEUE" in globals() and QUEUE.busy()
+                drawing = "QUEUE" in globals() and (_card_taken() if memory else QUEUE.busy())
                 if not drawing and "COMFY" in globals():
                     COMFY.unload_card()
-                    if _dense(repo):                         # it needs the room at once, and ComfyUI (or the model
+                    if linux:
+                        self._room_for_drafter(pack)
+                    elif _dense(repo):                       # it needs the room at once, and ComfyUI (or the model
                         need = min(pack.stat().st_size / 1024 ** 3, 0.85 * _gpu_info()[2])   # before this one) lets go late
                         for _ in range(16):
                             if _gpu_info()[1] >= need:
                                 break
                             time.sleep(0.5)
                 _wipe_basalt_private()
-                BASALT_PRIVATE.mkdir(parents=True, exist_ok=True)
                 key_file = BASALT_KEY                        # not beside the chat's photos: this path is on the command line
-                key_file.parent.mkdir(parents=True, exist_ok=True)
-                key_file.write_text(key, encoding="ascii")
+                if not linux:                                # in Ubuntu the key goes in by stdin and nothing is here
+                    BASALT_PRIVATE.mkdir(parents=True, exist_ok=True)
+                    key_file.parent.mkdir(parents=True, exist_ok=True)
+                    key_file.write_text(key, encoding="ascii")
                 args = _basalt_args(exe, pack, port, key_file, int(_tune("basalt_lend_mib", 8192)) if drawing else None, self.tight)
                 try:
                     before = _gpu_info()[1] if gpu else 0.0
                 except Exception:                            # noqa: BLE001
                     before = 0.0
                 self.key = key
-                proc = self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                                    stderr=subprocess.STDOUT, env=_basalt_env(), cwd=str(exe.parents[1]),
-                                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                _JOB.add(proc)
+                drafted = linux and not self.tight and int(_model_settings(pack=pack)["start"].get("spec") or 0) > 0
+                if linux:
+                    try:
+                        proc = self.proc = _InUbuntu(_ubuntu_command(UBUNTU_RUN, *_ubuntu_args(args), inside=MEMORY.pid),
+                                                     first=key)
+                    except OSError:
+                        gone = UserFacing("The chat model couldn't start on your computer.")
+                        gone.ended_early, gone.in_ubuntu, gone.drafted = "other", True, drafted
+                        raise gone from None
+                else:
+                    proc = self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                                        stderr=subprocess.STDOUT, env=_basalt_env(), cwd=str(exe.parents[1]),
+                                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    _JOB.add(proc)
                 said, loaded = _engine_words(proc)           # what it prints while it loads, for the log if it gives up
-            deadline = time.time() + 300                     # the wait for the model to load: no lock held
+            # the wait for the model to load: no lock held. In Ubuntu it is seconds, so a long wait means it can't be reached
+            deadline = time.time() + (_tune("memory_start_s", 60) if linux else 300)
             while time.time() < deadline:
                 if proc.poll() is not None:
                     with self.lock:
@@ -1584,7 +1894,10 @@ class LlamaBrain:
                     log.warning("the chat engine ended while loading (exit code %s). Its last words: %s", proc.returncode,
                                 " | ".join(x for x in "".join(said)[-1800:].replace("\r", "\n").splitlines() if x.strip())[-1500:])
                     gone = UserFacing("The chat model couldn't start on your computer.")
-                    gone.ended_early = True                  # _start tries once more
+                    gone.ended_early = "room" if "MiB available" in "".join(said) else "other"   # _start tries once more
+                    gone.in_ubuntu, gone.drafted = linux, drafted
+                    if linux and gone.ended_early == "room":
+                        self.room_off = time.monotonic() + 600   # one refused try, not one after every picture
                     raise gone
                 if _basalt_loaded(port):
                     loaded.set()                             # from here on nothing it prints is kept
@@ -1592,8 +1905,17 @@ class LlamaBrain:
                 time.sleep(0.25)
             else:
                 self._stop_if(proc)
-                raise UserFacing("The model took too long to start.")
-            key_file.unlink(missing_ok=True)                 # read once at the start
+                gone = UserFacing("The model took too long to start.")
+                if linux:
+                    self._cancelled(gen)
+                    log.warning("the chat engine in Ubuntu did not load in time. Its last words: %s",
+                                " | ".join(x for x in "".join(said)[-1800:].replace("\r", "\n").splitlines() if x.strip())[-1500:])
+                    gone.ended_early, gone.in_ubuntu, gone.drafted = "other", True, drafted
+                raise gone
+            if linux:
+                proc.say("loaded")                           # the engine has read the key: its file on the RAM disk goes
+            else:
+                key_file.unlink(missing_ok=True)             # read once at the start
             if key:
                 # 11-18: prove the key is required before anything is sent: a keyless request to a protected endpoint
                 # must be refused and a keyed one answered. If not, stop it and refuse to use it (fail closed).
@@ -1601,7 +1923,10 @@ class LlamaBrain:
                 if proof is not True:
                     log.warning("chat model key check failed (%s); chat model stopped", proof)
                     self._stop_if(proc)
-                    raise UserFacing("The chat model couldn't start on your computer.")
+                    gone = UserFacing("The chat model couldn't start on your computer.")
+                    if linux:
+                        gone.ended_early, gone.in_ubuntu, gone.drafted = "other", True, drafted
+                    raise gone
             with self.lock:
                 self._cancelled(gen)                         # a stop during the load has already ended the process
                 self.keyed = True
@@ -1610,22 +1935,47 @@ class LlamaBrain:
                 self.port, self.repo, self.vision, self.on_gpu = port, repo, sees, True
                 self.moe = True
                 self.lent, self.short = 0, drawing
+                self.linux, self.drafter = linux, drafted
+                self.stepped_aside = None                    # a model since switched away from must not come back over this
                 try:
                     self.card_gb = max(0.0, before - _gpu_info()[1]) if gpu else 0.0
                 except Exception:                            # noqa: BLE001
                     self.card_gb = 0.0
+            if linux:
+                log.info("the chat model runs from memory: loaded in %.1f s, drafter %s", time.monotonic() - began,
+                         "on" if drafted else "off")
             return port
         finally:
             self.starting = False
 
+    def _room_for_drafter(self, pack: Path) -> None:
+        """Before a start in Ubuntu: wait for the card to settle, then leave the drafter out at once when what Windows and
+        other programs hold leaves no room for it (a refused start costs some seconds)."""
+        want, last, free = _tune("full_card_free_mib", 14880), None, 0.0
+        for i in range(16):
+            free = _gpu_info()[1] * 1024
+            # settled: two readings agree. Short of room, give the picture engine 2 s to begin letting go first
+            if last is not None and abs(free - last) <= 30 and (free >= want or free <= 0 or i >= 4):
+                break
+            last = free
+            time.sleep(0.5)
+        if self.tight or int(_model_settings(pack=pack)["start"].get("spec") or 0) <= 0:
+            return
+        if 0 < free < want or time.monotonic() < self.room_off:
+            self.tight = True
+            log.info("no room for the drafter: %d MiB of the card free, %d wanted; started without it", free, want)
+
     def stop(self):
+        """The chat model leaves. A model file held in memory stays there (MEMORY.empty gives that back)."""
         with self.lock:
             self.gen += 1                    # a start under way gives up
             self._stop()
 
     def _stop(self):
         if self.proc is not None:
-            if self.proc.poll() is None:
+            if isinstance(self.proc, _InUbuntu):
+                self.proc.end()              # closes its input: killing wsl.exe would leave the engine running
+            elif self.proc.poll() is None:
                 # basalt.exe runs its server and the engine as children: end the whole tree, not just the launcher
                 try:
                     subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"], capture_output=True, timeout=20,
@@ -1638,6 +1988,7 @@ class LlamaBrain:
         _reap_stray_basalt()
         _wipe_basalt_private()
         self.proc = None
+        self.linux = self.drafter = False
         self.lent, self.short = 0, False
         self.port = self.repo = None
         self.key = self.keyed = None
@@ -1675,15 +2026,47 @@ class LlamaBrain:
             if not video and _shares_card():
                 return                                       # 12-23: chat and pictures both stay live
             if _dense():
-                if self.running():
-                    self.stepped_aside = self.repo
+                # 12-25: a model run from memory that is still loading leaves too, and comes back. Others as before.
+                loading = self.wanted if self.wanted and _from_memory(self.wanted) else None
+                if self.running() or (self.starting and loading):
                     end = time.monotonic() + 90              # an answer being written is finished first
                     while CHATS_ACTIVE and time.monotonic() < end:
                         time.sleep(0.5)
-                    self.stop()
+                    self.stepped_aside = self.repo or loading
+                    self._leave_card()
+                if video:
+                    MEMORY.empty("video")                    # a video needs that RAM
                 return
+            if video:
+                MEMORY.empty("video")
             if self.running() and self.port and not self.short and self.lent != mib and self._resize(mib):
                 self.lent = mib
+
+    def _leave_card(self) -> None:
+        """stop(), and for the engine in Ubuntu the wait until the card really is free: it lets go a moment after it
+        ends. 12-25: one still loading there counts too (self.linux is only set once it is in)."""
+        began = time.monotonic()
+        if job := (QUEUE.running() if "QUEUE" in globals() else None):
+            job.on_card = True                               # from here a new start of this model waits (_card_taken)
+        with self.lock:
+            linux = isinstance(self.proc, _InUbuntu)
+            before = _gpu_info()[1] if linux else 0.0
+            self.stop()
+        if not linux:
+            return
+        # Free: nearly the whole card. Where other programs hold more than that leaves: a reading that stays put, for
+        # longer when nothing has come back yet (an engine early in its load may hold next to nothing).
+        floor, last, since = 0.85 * _gpu_info()[2], None, began
+        while time.monotonic() < began + 5:
+            free = _gpu_info()[1]
+            if free >= floor or free <= 0:
+                break
+            if last is None or abs(free - last) > 0.03:
+                last, since = free, time.monotonic()
+            elif time.monotonic() - since >= (1.0 if free > before + 0.03 else 2.0):
+                break
+            time.sleep(0.1)
+        log.info("the chat model left the card in %.1f s", time.monotonic() - began)
 
     def take_back(self, still_idle) -> None:
         """After picture work: picture models move to RAM and the chat model gets the whole card again (0.5 s)."""
@@ -1692,13 +2075,25 @@ class LlamaBrain:
             if self.stepped_aside and still_idle():
                 again, self.stepped_aside = self.stepped_aside, None
                 COMFY.unload_card()
-                time.sleep(1.0)
+                if not self.quick(again):
+                    time.sleep(1.0)                          # (from memory the start itself waits for the card)
         if again:
+            epoch, began = self.epoch, time.monotonic()
             try:
                 choice = gguf_choice(again)
             except UserFacing:                               # no model or no engine any more: nothing to bring back
                 return
-            self.ensure(again, choice, lambda s: None)
+            try:
+                self.ensure(again, choice, lambda s: None)
+            except UserFacing:
+                if still_idle():
+                    raise
+                with self.lock:                              # new picture work began: it comes back after that instead
+                    if self.epoch == epoch and not self.stepped_aside and not self.running() and not self.starting:
+                        self.stepped_aside = again
+                return
+            if self.linux:
+                log.info("the chat model is back on the card in %.1f s", time.monotonic() - began)
             return
         with self.lend_lock:
             if not still_idle() or not self.running() or not self.port:
@@ -2883,6 +3278,8 @@ def _remove_chat_pack(entry: dict, emit) -> None:
     pack = _chat_packs()[entry["id"]]
     if LLAMA.running() and _loaded() == entry["id"]:
         LLAMA.stop()
+    if MEMORY.key and MEMORY.key[0] == str(pack):
+        MEMORY.empty("stopped")
     freed = 0
     for f in (pack,):
         size = f.stat().st_size
@@ -3283,7 +3680,9 @@ def _models_facts(slot: str = "") -> str:
     L.append(f"- context window: {_chat_ctx()} tokens")
     if repo:
         L.append(f"- state: {LLAMA.state()}; sees photos: {'yes' if LLAMA.vision else 'no'}; "
-                 f"{'running on the processor only' if not LLAMA.on_gpu else 'dense, whole model on the card' if _dense() else 'mixture of experts, expert weights kept in system memory, the rest on the card'}")
+                 f"{'running on the processor only' if not LLAMA.on_gpu else 'dense, whole model on the card' if _dense() else 'mixture of experts, expert weights kept in system memory, the rest on the card'}"
+                 + (f"; run from memory in Ubuntu, drafter {'on' if LLAMA.drafter else 'off: no room on the card'}"
+                    if getattr(LLAMA, "linux", False) else ""))
         sh = share(LLAMA.proc.pid if LLAMA.proc else None)
         L.append(f"- holds: {sh or ('about %.1f GB on the card' % LLAMA.card_gb if LLAMA.card_gb else 'figures not available')}")
     else:
@@ -3933,7 +4332,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     repo, back = _chat_model(p.get("model")), ""
     if "carry" in (p.get("caps") or []) and _tune("look_legs", 3) >= 1:
         back = brain_agent.COME_BACK if LLAMA.vision else brain_agent.COME_BACK_BLIND
-        if _dense(repo) and not _shares_card(repo):      # it leaves the card for a picture and has to load again
+        if _dense(repo) and not _shares_card(repo) and not LLAMA.quick(repo):   # it has to load again after a picture
             back += brain_agent.COME_BACK_SLOW
     tools = brain_agent.toolbox(photo=bool(last.get("image")), unseen=open_photo is not None, scan=bool(p.get("scan")), jobs=bool(jobs),
                                 exact=p.get("exact_words") is True, back=back)
@@ -6275,6 +6674,31 @@ def _prepare_pictures(target, p: dict | None, emit, cancel) -> None:
         _TL.rec = rec
 
 
+def _start_words(job, loop) -> None:
+    """Right after the job is lined up: has the words written while it waits. 12-25: not for a model run from memory,
+    which is off the card while a job holds it (the words were lost): that job asks at its own start (_words_first)."""
+    if _from_memory(LLAMA.repo or LAST_BRAIN):
+        job.words_later = True
+    else:
+        loop.run_in_executor(None, _enhance_job, job)
+
+
+def _words_first(job, emit) -> None:
+    """12-25: a model run from memory leaves the card for a picture. When that job's words are still being written (improve
+    my words, a change, a painted edit), let it finish them first; it used to be ended under them."""
+    if job.words_later:
+        job.words_later = False
+        if not job.cancel.is_set():
+            threading.Thread(target=_enhance_job, args=(job,), daemon=True, name="words-first").start()
+    elif job.enhance_done.is_set() or not _from_memory(LLAMA.repo or LAST_BRAIN):
+        return
+    emit({"t": "status", "v": "Working out your change…" if _refine_values(job.op, job.payload) is not None
+          or _paint_values(job.op, job.payload) is not None else "Reading your description…"})
+    limit = time.monotonic() + _tune("enhance_wait_s", 240)
+    while not job.enhance_done.wait(0.25) and not job.cancel.is_set() and time.monotonic() < limit:
+        pass
+
+
 def _apply_enhance(job, payload, emit):
     """At the job's start: wait for its enhancement (usually done while it queued) and draw from the enhanced words;
     if there are none, say why in plain words and draw from the original ones."""
@@ -6480,6 +6904,7 @@ class Comfy:
         self.guarded = None
         self.warmed.clear()
         self.last_recipe = None
+        LLAMA.room_off = 0.0                             # its share of the card is free: try the drafter again
         shutil.rmtree(COMFY_PRIVATE, ignore_errors=True)
 
     def stop(self):
@@ -9763,11 +10188,14 @@ def job_comfy_warm(p: dict, emit, cancel):
 def _wait_for_the_card(repo: str, status, cancel) -> None:
     """12-23: a chat on a whole-card model that is not loaded, while a picture is being made: it can't load beside a picture under
     way, so the chat waits those few seconds instead of being refused. Never for a video (minutes): that is said."""
-    if not (_shares_card(repo) and QUEUE.busy()) or (LLAMA.running() and LLAMA.repo == repo):
+    memory = _from_memory(repo)                          # 12-25: it is back in seconds, so it is worth the wait too
+    if not ((_shares_card(repo) or memory) and _card_busy(repo)) or (LLAMA.running() and LLAMA.repo == repo):
         return
+    if memory and VIDEO_BUSY.is_set():
+        return                                           # minutes: ensure says why at once
     status("Finishing a picture first…")
     end = time.monotonic() + _tune("glimmer_wait_s", 90)
-    while QUEUE.busy() and not VIDEO_BUSY.is_set() and not cancel.is_set() and time.monotonic() < end:
+    while _card_busy(repo) and not VIDEO_BUSY.is_set() and not cancel.is_set() and time.monotonic() < end:
         time.sleep(0.25)
 
 
@@ -9856,6 +10284,7 @@ def job_forget(p: dict, emit, cancel):
     conversation in its prompt cache for as long as it runs, and the helper holds the last photo's job; stopping
     both releases it. Nothing was ever written to disk. Runs at once, even mid-job (ending that job is the point)."""
     LLAMA.stop()
+    MEMORY.empty("stopped")
     ENGINE.unload()                                    # also ends the helper process
     COMFY.stop()                                       # and ComfyUI, with its private folder; it restarts on next use
     SHELF.clear()                                      # pictures, frames and files the chat could refer back to
@@ -11476,6 +11905,8 @@ class Job:
         self.enhance = (_enhance_inputs(op, payload) is not None or _refine_values(op, payload) is not None
                         or _paint_values(op, payload) is not None)
         self.enhance_done = threading.Event()
+        self.words_later = False                             # 12-25: asked at the job's start, not at submit
+        self.on_card = False                                 # True once the chat model has made way (_card_taken)
         if not self.enhance:
             self.enhance_done.set()
         self.enhanced: str | None = None                     # the brain's improved prompt (memory only)
@@ -12096,7 +12527,11 @@ def _card_back(ended: float) -> None:
     """12-23: when no more picture work follows within a moment, the chat model gets the whole card back."""
     global CARD_WANTED
     CARD_WANTED = ended
-    time.sleep(max(1.0, _tune("basalt_back_s", 120)))
+    back = LLAMA.stepped_aside
+    if back and _from_memory(back) and time.monotonic() >= LLAMA.linux_off:
+        time.sleep(max(1.0, _tune("memory_back_s", 1)))      # 12-25: seconds to come back, so no reason to hold off
+    else:
+        time.sleep(max(1.0, _tune("basalt_back_s", 120)))
     if CARD_WANTED == ended:
         LLAMA.take_back(lambda: CARD_WANTED == ended and not QUEUE.busy() and not QUEUE.waiting())
 
@@ -12145,7 +12580,10 @@ async def queue_runner(app):
                         _TL.rec = _rec
                         _TL.safe = isinstance(payload_, dict) and payload_.get("safe") is True
                         try:
+                            if getattr(_job, "enhance", False):
+                                _words_first(_job, emit_)
                             LLAMA.lend(int(_tune("basalt_lend_video_mib", 9216)) if _job.kind == "video" else None)
+                            _job.on_card = True
                             if _job.op == "cutout":
                                 _timing(model=CUT_GENERAL)
                             elif _job.op == "upscale":
@@ -12349,6 +12787,7 @@ def _unload_everything():
     LLAMA.resume_wanted = False
     LLAMA.paused_for = None
     LLAMA.stop()
+    MEMORY.empty("stopped")
     ENGINE.unload()                                    # also ends the helper process
     COMFY.free()                                       # ComfyUI keeps running, empty: no cold start next time
 
@@ -12540,6 +12979,10 @@ async def idle_unloader(app):
             # The chat model too: its prompt cache holds the last conversation, so it never outlives the idle time.
             if LLAMA.running() and not GPU.locked() and CHATS_ACTIVE == 0 and idle > limit:
                 await asyncio.get_running_loop().run_in_executor(None, LLAMA.stop)
+            # A model file kept in memory (after a picture, or after "leave") goes by the same rule.
+            if (MEMORY.proc is not None and not LLAMA.running() and not LLAMA.starting and not GPU.locked()
+                    and CHATS_ACTIVE == 0 and idle > limit):
+                await asyncio.get_running_loop().run_in_executor(None, MEMORY.empty, "idle")
             # ComfyUI holds the last photos, prompts and results in memory and its private folder: same idle rule.
             if COMFY.running() and not GPU.locked() and idle > limit:
                 async with GPU:
@@ -12691,7 +13134,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
             if any(j.state == "running" for j in replaced):
                 await send({"t": "status", "v": "Stopping the previous request…"})
             if job.enhance:                            # the brain improves the words while the job waits in line
-                loop.run_in_executor(None, _enhance_job, job)
+                _start_words(job, loop)
             await _watch(job, send, phone)
         else:
             if op == "chat" and isinstance(payload, dict) and payload.get("background") is True:
@@ -12899,7 +13342,7 @@ def _shutdown_cleanup():
                 proc.kill()
         except Exception:                              # noqa: BLE001
             pass
-    for step in (LLAMA.stop_for_good, WORKER.stop, COMFY.stop):
+    for step in (LLAMA.stop_for_good, MEMORY.empty, WORKER.stop, COMFY.stop):
         try:
             step()
         except Exception:                              # noqa: BLE001
@@ -12970,6 +13413,7 @@ async def local_unload(request: web.Request) -> web.Response:
         async with GPU:
             await asyncio.get_running_loop().run_in_executor(None, ENGINE.unload)
             await asyncio.get_running_loop().run_in_executor(None, LLAMA.stop)   # restarts in seconds on the next chat
+            await asyncio.get_running_loop().run_in_executor(None, MEMORY.empty, "stopped")
             # 11-19: the picture models too (it used to leave ComfyUI's ~15 GB in place), the same as the app's Free;
             # ComfyUI itself keeps running, empty, so the next picture has no cold engine start.
             await asyncio.get_running_loop().run_in_executor(None, COMFY.free)

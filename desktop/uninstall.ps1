@@ -50,6 +50,12 @@ if ($env:FIXER_NO_STARTUP -ne "1") {
     }
 }
 
+# The chat engine inside Ubuntu (linux_engine.sh), for a model run from memory: only for the real install.
+if ($resolved -eq "C:\FixerDesktop" -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+    & wsl.exe -d Ubuntu -u root --exec rm -rf /opt/fixer 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { Say "Removed the chat engine in Ubuntu" }
+}
+
 # Its hidden folders refuse to be listed, and what can't be listed can't be emptied: show them first.
 foreach ($d in "run", "models", ".fixer-private", "skills") {
     $p = Join-Path $HomeDir $d

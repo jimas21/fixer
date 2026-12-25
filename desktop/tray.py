@@ -393,6 +393,20 @@ class Tray:
     def open_folder(self, *_):
         os.startfile(str(ROOT))
 
+    def open_skills(self, *_):
+        # never made here: the server makes it, hidden and with the examples in it (brain_skills.make_first)
+        folder = sec.at(ROOT, ".fixer-private/skills")
+        if folder.is_dir():
+            os.startfile(str(folder))
+            return
+        log("skills: no folder yet")
+        notify = getattr(self.icon, "notify", None)
+        if callable(notify):
+            try:
+                notify("Turn Fixer on once first.", "Fixer Desktop")
+            except Exception:                            # noqa: BLE001
+                pass
+
     def quit(self, *_):
         self.stop_all(True)                             # the server first, then the icon
 
@@ -411,6 +425,7 @@ class Tray:
             pystray.MenuItem("Pair a phone…", self.pair),
             pystray.MenuItem("Fixer may update itself", self.toggle_self_update, checked=lambda i: self.may_self_update()),
             pystray.MenuItem("Undo Fixer's last update", self.undo_update, visible=lambda i: self.own_update()),
+            pystray.MenuItem("My skills", self.open_skills),
             pystray.MenuItem("Open folder", self.open_folder),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", self.quit),

@@ -23,6 +23,7 @@ from html.parser import HTMLParser
 
 import brain_files
 import brain_memory
+import brain_skills
 import capabilities
 
 ROUNDS = 8                    # model turns in one answer; the last one has no tools, so it always ends in words
@@ -340,7 +341,8 @@ def _blocked(name: str, args: dict, read_web: bool, known: str, web_readers: fro
 
 def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emit, cancel, room: int = 24000,
         photo: dict | None = None, own=None, several: int = 0, desk=None,
-        caps=None, cap_names: frozenset = frozenset(), cap_web: frozenset = frozenset(), used=None, notes=None) -> None:
+        caps=None, cap_names: frozenset = frozenset(), cap_web: frozenset = frozenset(), used=None, notes=None,
+        skills=None) -> None:
     """One answer. `turn(messages, tools, closed)` streams the model's words to the phone itself and returns (text, tool calls),
     each call {"id", "name", "arguments"}, and after those, if it has it, the thinking behind them. The rest are the helpers behind the research tools (text in, text out).
     `photo`: the open picture as a message part, shown only when the model asks to look. `room`: characters all tool results together may take in the model's memory.
@@ -391,7 +393,11 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         if used:                                         # before any of them runs: what an answer takes in decides what it may install
             for c in calls:
                 # a note or a shown prompt brings nothing in
-                if parsed[c["id"]] is not None and c["name"] in names and c["name"] not in brain_memory.NAMES and c["name"] != SHOW:
+                # A skill is a folder I put there myself: my instruction, not outside content, so opening one leaves the
+                # chat clean for the self-change rules (fixer_self.py). What it has you fetch from the web still counts, by
+                # that tool's own call.
+                if (parsed[c["id"]] is not None and c["name"] in names and c["name"] not in brain_memory.NAMES
+                        and c["name"] not in brain_skills.NAMES and c["name"] != SHOW):
                     used(c["name"])
         for c in calls:
             name, args = c["name"], parsed[c["id"]]
@@ -412,6 +418,9 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 results[c["id"]] = brain_memory.LEAK
             elif notes and name in brain_memory.NAMES:
                 results[c["id"]] = notes.handle(name, args, read_web or seen_outside)
+            elif skills and name == brain_skills.OPEN:
+                rounds = max(rounds, DESK_ROUNDS)
+                results[c["id"]] = skills.open(args, room - spent - sum(map(len, results.values())))
             elif name == "look_at_photo":
                 results[c["id"]] = "It follows below." if photo else "You have already seen it."
                 shown, photo = photo or shown, None
@@ -496,7 +505,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             ex.shutdown(wait=False, cancel_futures=True)  # Stop never waits for a slow page
             if cancel.is_set():
                 return
-            share = max(1500, min(RESULT_CHARS, (room - spent) // len(work)))
+            share = max(1500, min(RESULT_CHARS, (room - spent - sum(map(len, results.values()))) // len(work)))
             for w, f in zip(work, futures):
                 got = f.result() or "Nothing found."
                 if isinstance(got, tuple):

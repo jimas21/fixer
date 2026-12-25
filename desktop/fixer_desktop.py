@@ -27,6 +27,9 @@ Protocol (version "fixer1"):
                   finished result is held in memory only, up to 30 min, for the phone to collect.
   queue           POST /v1/queue {"action": list | watch | cancel | move | ack, ...}: the line, re-attach, cancel
                   (ids or slot), reorder, acknowledge a collected result. Never waits for the card.
+  skills          POST /v1/skills {"action": list (default) | set ("name", "on") | remove ("name")}: the owner's skill
+                  folders (brain_skills.py). Replies {"t":"info","skills":[{"name","title","description","size","on",
+                  "problem"?}],"listed":40}; "listed" is how many the model is told about.
   free_memory     stop everything and unload every model (ComfyUI, the chat model, the helper); reports the figures.
   chat "caps":["queue"] adds the queue tools and a live note of the line to that chat turn.
   11-18 additions:
@@ -76,7 +79,13 @@ from pathlib import Path
 ROOT = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
 import fixer_secure as sec  # noqa: E402  (sealing at rest, the hidden folders; standard library only)
 
-SHOWN = sec.tuck(ROOT) if __name__ == "__main__" and "--selfcheck" not in sys.argv else []   # 12-24: before anything opens a model
+SHOWN = []
+if __name__ == "__main__" and "--selfcheck" not in sys.argv:
+    try:                                                 # there before the hiding, or my skills' names show until next start
+        (ROOT / ".fixer-private").mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    SHOWN = sec.tuck(ROOT)                               # 12-24: before anything opens a model
 MODELS = sec.at(ROOT, "models")
 KEYS = ROOT / "keys.json"
 CAP_GB = float(os.environ.get("FIXER_MODEL_CAP_GB", "250"))   # the model folder's size limit (12-20: 200 -> 250: it already held 229 GB; room for the video scan's object finder)
@@ -138,6 +147,7 @@ from aiohttp import web  # noqa: E402
 import brain_agent  # noqa: E402
 import brain_files  # noqa: E402
 import brain_memory  # noqa: E402
+import brain_skills  # noqa: E402
 import capabilities  # noqa: E402
 import fixer_self  # noqa: E402
 import fixer_update  # noqa: E402
@@ -1080,6 +1090,53 @@ def job_chat_slots(p: dict, emit, cancel):
                 raise UserFacing("Say which of the slots is the active one.")
             _save_owner({**everything, "chat_slots": {"slots": slots, "active": name}})
     emit({"t": "info", "chat_slots": {**_slots(), "models": list(packs), "max": MAX_SLOTS}})
+
+
+def job_skills(p: dict, emit, cancel):
+    """My skills, for the phone: {"action": "list"}, {"action": "set", "name", "on"} or {"action": "remove", "name"}.
+    Every one answers with the whole list."""
+    action = p.get("action") or "list"
+    if action not in ("list", "set", "remove"):
+        raise UserFacing("Your computer doesn't know that request.")
+    with SETTINGS_LOCK:
+        everything = _settings_to_change()               # first: nothing is deleted when the switches can't be read
+        try:
+            off = _skills_off(everything)
+        except ValueError:
+            raise UserFacing("Your computer can't read which skills are switched off, so nothing was changed.")
+        if action != "list":
+            name = p.get("name")
+            found = next((s["name"] for s in brain_skills.find(SKILLS_DIR)
+                          if isinstance(name, str) and s["name"].casefold() == name.casefold()), None)
+            if found is None:
+                raise UserFacing("There's no skill by that name on your computer.")
+            on = p.get("on")
+            if action == "set" and not isinstance(on, bool):
+                raise UserFacing("Say whether that skill should be on or off.")
+            if action == "remove":
+                try:
+                    brain_skills.remove(SKILLS_DIR, found)
+                except brain_skills.Refused as e:
+                    raise UserFacing(str(e))
+                on = True                                # gone: nothing to remember about it
+            kept = [n for n in everything.get("skills_off", []) if n.casefold() != found.casefold()]
+            kept += [] if on else [found]
+            if {n.casefold() for n in kept} != off:
+                if kept:
+                    everything["skills_off"] = kept
+                else:
+                    everything.pop("skills_off", None)
+                _save_owner(everything)
+                off = {n.casefold() for n in kept}
+    out = []
+    for s in brain_skills.find(SKILLS_DIR):
+        try:
+            big = brain_skills.size(SKILLS_DIR, s["name"])
+        except brain_skills.Refused:                     # taken out this moment
+            continue
+        out.append({"name": s["name"], "title": s["title"], "description": s["description"], "size": big,
+                    "on": s["name"].casefold() not in off, **({"problem": s["problem"]} if s["problem"] else {})})
+    emit({"t": "info", "skills": out, "listed": brain_skills.LISTED})
 
 
 def _basalt_files(repo: str | None = None) -> tuple[Path, Path] | None:
@@ -2757,13 +2814,14 @@ def _alike(a: str, b: str) -> float:
     return 2 * len(x & y) / (len(x) + len(y))
 
 
-def _log_turn(p: dict, reply: str, tools: list[str], rounds: int) -> None:
+def _log_turn(p: dict, reply: str, tools: list[str], rounds: int, skills=()) -> None:
     """One line per chat turn, so a repeating or runaway model shows in the log. Never any of the chat's words."""
     try:
         before = next((m.get("text") or "" for m in reversed(p.get("messages") or []) if m.get("role") == "assistant"), "")
-        log.info("chat turn: model=%s effort=%s thought=%d reply=%d tools=%s rounds=%d alike=%.2f",
+        log.info("chat turn: model=%s effort=%s thought=%d reply=%d tools=%s rounds=%d alike=%.2f skills=%s",
                  _answering() or "none", _effort(_turn_asks(p), _model_settings()),
-                 len("".join(p.get("_thought") or [])), len(reply), ",".join(tools) or "none", rounds, _alike(reply, before))
+                 len("".join(p.get("_thought") or [])), len(reply), ",".join(tools) or "none", rounds, _alike(reply, before),
+                 ",".join(skills) or "none")
     except Exception as e:                               # noqa: BLE001 - a log line never costs an answer
         log.warning("chat turn not logged: %s", e.__class__.__name__)
 
@@ -3196,6 +3254,23 @@ def _past_words(history: list) -> list[str]:
     return out
 
 
+def _skills_off(everything: dict) -> set[str]:
+    """The skills I switched off, casefolded. Anything but a list of names raises: it must never read as "all on"."""
+    off = everything.get("skills_off", [])
+    if not isinstance(off, list) or not all(isinstance(n, str) for n in off):
+        raise ValueError("not a list of skill names")
+    return {n.casefold() for n in off}
+
+
+def _skills(emit) -> brain_skills.Skills:
+    """This turn's skills. When my settings can't be read none are offered: that must never switch one on."""
+    try:
+        return brain_skills.Skills(SKILLS_DIR, _skills_off(_read_owner()), emit)
+    except Exception as e:                               # noqa: BLE001
+        log.warning("skills not offered: %s", e.__class__.__name__)
+        return brain_skills.Skills(None)
+
+
 def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     """12-23: a chat turn where the model has real tools and decides for itself (brain_agent.py). Phones that can take
     a "plan" frame say "agent" in their caps and send the personality alone; the rest of the prompt is written here."""
@@ -3218,9 +3293,12 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     notes = brain_memory.Notes(p.pop("memory", None), turn_.get("text") or "", foreign, emit,
                                mine="\n".join(m.get("text") or "" for m in history if m.get("role") != "assistant"),
                                before=next((m.get("text") or "" for m in reversed(history[:-1]) if m.get("role") == "assistant"), ""))
+    skills = _skills(emit)
+    listed = skills.prompt()
     system = "\n\n".join([(p.get("instructions") or "").strip(), brain_agent.GUIDE, *([brain_files.HOW] if hands else []),
                           _about(p.get("_for") or ""),
-                          f"Today is {today:%A} {today.day} {today:%B %Y}.", *([notes.prompt()] if notes.on else [])])
+                          f"Today is {today:%A} {today.day} {today:%B %Y}.", *([listed] if listed else []),
+                          *([notes.prompt()] if notes.on else [])])
     msgs: list[dict] = [{"role": "system", "content": system}]
     # 12-23 (the owner: a picture the chat made "attaches to future chats… breaks things"): the phone sends the open
     # picture with every message. It is shown to the model only when it was added with this message; otherwise the model
@@ -3356,7 +3434,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     if desk:
         tools = tools + desk.tools()
     cap_on = {"browser"} if BROWSER.available() else set()      # extra capabilities (capabilities.py); browser when installed
-    tools = tools + capabilities.extra_tools(cap_on) + notes.tools()
+    tools = tools + capabilities.extra_tools(cap_on) + notes.tools() + skills.tools()
 
     thought, replies, used_tools, rounds = [], [], [], [0]       # for the log line
 
@@ -3389,7 +3467,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
 
     # What tool results may take: the context less the reply, the thinking, the tools and guide, and the conversation.
     used = sum(len(m.get("text") or "") + (4000 * (1 + len((m.get("images") or [])[:9])) if m.get("image") else 0) for m in history)
-    room = min(120_000, max(8000, (_chat_ctx() - int(p.get("max_tokens", 1500)) - 8000 - 4000) * 3 - used))
+    room = min(120_000, max(8000, (_chat_ctx() - int(p.get("max_tokens", 1500)) - 8000 - 4000) * 3 - used - len(listed)))
+    skills.room = min(brain_skills.SHARE, room // 2)                  # what is opened leaves room for the looking up
     p["max_tokens"] = max(int(p.get("max_tokens", 1500)), 8000)       # a ceiling, not a goal: code can be long
     # 12-23: its own code (fixer_self.py). A conversation that carries pictures, files or found things is not one whose
     # changes are installed: only the owner's words become code.
@@ -3408,8 +3487,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                     1 + len((last.get("images") or [])[:9]) if last.get("image") and open_photo is None else 0, desk,
                     caps=lambda name, args: capabilities.handle(name, args, BROWSER),
                     cap_names=frozenset(capabilities.tool_names(cap_on)),
-                    cap_web=frozenset(capabilities.web_names(cap_on)), used=me.used, notes=notes)
-    _log_turn({**p, "_thought": thought}, "".join(replies), used_tools, rounds[0])
+                    cap_web=frozenset(capabilities.web_names(cap_on)), used=me.used, notes=notes, skills=skills)
+    _log_turn({**p, "_thought": thought}, "".join(replies), used_tools, rounds[0], skills.opened)
     _keep_thought(slot, "".join(replies), "".join(thought))
     me.finish(cancel.is_set())                           # hands over what was only prepared; starts an install or an undo
 
@@ -6118,6 +6197,7 @@ def _krea2_workflow(prompt: str, w: int, h: int, seed: int, steps: int = 8, samp
 SHAPES = {"square": (1024, 1024), "portrait": (832, 1216), "landscape": (1216, 832), "wallpaper": (704, 1472)}
 COMFY_LORAS = sec.at(ROOT, ".fixer-private")      # LoRA files, kept in a hidden store OUTSIDE the models/HF cache so nothing
                                            # else on this PC browses or indexes them; still size-capped (accounted below)
+SKILLS_DIR = COMFY_LORAS / "skills"        # my skills (brain_skills.py): in the same hidden store, ordinary files I edit
 COMFY_VAE = MODELS / "comfy-vae"           # ae.safetensors, copied out of the old Z-Image repo (inside the capped folder)
 
 
@@ -10392,7 +10472,7 @@ def job_video_scan(p: dict, emit, cancel):
 JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job_video, "search": job_search,
         "cutout": job_cutout, "upscale": job_upscale, "forget": job_forget,
         "remove_model": job_remove_model, "installed": job_installed, "warm": job_warm, "model_settings": job_model_settings,
-        "chat_slots": job_chat_slots,
+        "chat_slots": job_chat_slots, "skills": job_skills,
         "comfy_recipes": job_comfy_recipes, "comfy_run": job_comfy_run, "config": job_config,
         "make_recipes": job_make_recipes,
         "lora_search": job_lora_search, "lora_thumb": job_lora_thumb, "lora_inspect": job_lora_inspect,
@@ -10405,7 +10485,7 @@ JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job
         "leave": _no_job, "uninstall": job_uninstall}
 # 11-17: never wait for the line, stream as before. (comfy_recipes never needed the card: it waited behind videos and
 # left Make on "Asking your computer..." for minutes.)
-IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_recipes", "chat", "installed", "model_settings", "chat_slots",
+IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_recipes", "chat", "installed", "model_settings", "chat_slots", "skills",
              "song_write", "uninstall", "macros_get",
              "lora_search", "lora_thumb", "lora_inspect",   # 11-21: read-only lookups, never queue behind a job
              "describe_photo", "analyze_macro", "recommend_macros"}   # brain prompt slot, like chat
@@ -10896,7 +10976,7 @@ def instruction_sections() -> list[dict]:
     cfg = _phone_cfg()
     every: dict[str, dict] = {}
     for t in (brain_agent.toolbox(True, False, True, True) + brain_agent.toolbox(True, True, True, True) + brain_files.TOOLS + brain_memory.TOOLS
-              + capabilities.extra_tools({"browser"})):
+              + brain_skills.TOOLS + capabilities.extra_tools({"browser"})):
         every.setdefault(t["function"]["name"], t)
     S = lambda group, title, note, text: {"group": group, "title": title, "note": note, "text": str(text)}  # noqa: E731
     out = [
@@ -10907,6 +10987,7 @@ def instruction_sections() -> list[dict]:
         S("Chat", "Finding and handing over", "Sent with every message.", brain_files.HOW),
         S("Chat", "Your memory", "Sent when memory is on, followed by your notes. Notes live only on your iPhone.",
           brain_memory.HOW + brain_memory.AUTO + brain_memory.NEVER + "\n\nWith \"Save by itself\" off, instead:" + brain_memory.ASKED_ONLY),
+        S("Chat", "Your skills", "Sent when a skill is switched on, followed by their names.", brain_skills.HOW),
         S("Chat", "What Fixer is made of", "Sent with every message.", _about(_slots()["active"])),
         S("Chat", "Added by itself", "Not instructions, but the model sees them.",
           "Today's date. What the computer is working on right now. Files and pictures this chat already holds. A note when an "
@@ -12027,6 +12108,10 @@ def main():
     sec.temp_inside(ROOT, empty=True)                  # what versions before this one left in ROOT/tmp
     sec.temp_inside(ROOT, folder=sec.run_folder(ROOT) / "tmp")   # before anything can write: temp files inside, and
     sec.confine(ROOT)                                  # nothing this server's code writes lands outside its folder
+    try:
+        brain_skills.make_first(SKILLS_DIR)              # the first time only, with the two examples
+    except Exception as e:                               # noqa: BLE001
+        log.warning("the skills folder could not be made: %s", e.__class__.__name__)
     if not hidden or SHOWN:
         log.warning("some folders could not be hidden (run: %s, lasting ones: %d); tried again at the next start", hidden, len(SHOWN))
     lower_priority()

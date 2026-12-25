@@ -28,7 +28,7 @@ $CudartSha = "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"
 $ComfySha = "7f2807f842de6a0da8d31d42214feb0adcb0a7f20e7cff458efd21d9871d8346"
 $Torch = @("torch==2.11.0", "torchvision==0.26.0")
 $TorchIndex = "https://download.pytorch.org/whl/cu128"
-$Files = @("fixer_desktop.py", "brain_agent.py", "brain_files.py", "brain_memory.py", "capabilities.py", "browser_service.py", "video_scan.py", "fixer_secure.py", "comfy_guard.py", "tray.py", "taehv.py", "pair.py", "fixerctl.py", "client_test.py",
+$Files = @("fixer_desktop.py", "brain_agent.py", "brain_files.py", "brain_memory.py", "brain_skills.py", "capabilities.py", "browser_service.py", "video_scan.py", "fixer_secure.py", "comfy_guard.py", "tray.py", "taehv.py", "pair.py", "fixerctl.py", "client_test.py",
            "trace_test.py", "browser_test.py", "fixer_update.py", "fixer_self.py", "fixer_probe.py", "uninstall.ps1", "requirements.txt", "requirements-lock.txt", "comfyui-lock.txt",
            "prompt_toggles.json", "phone_config.json", "local.example.json")
 

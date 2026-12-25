@@ -17,6 +17,7 @@ sys.path.insert(0, str(HERE))
 import brain_agent as ba  # noqa: E402
 import brain_files as bf  # noqa: E402
 import brain_memory as bm  # noqa: E402
+import brain_skills as bs  # noqa: E402
 import fixer_desktop as fd  # noqa: E402
 import video_scan as vs  # noqa: E402
 
@@ -35,14 +36,14 @@ sections = fd.instruction_sections()
 shown = "\n".join(s["text"] for s in sections)
 check(len(sections) > 20 and all(s["group"] and s["title"] for s in sections), "sections with names")
 # Anything named like an instruction, in every file the model's words come from. A new one must be added to the page.
-for mod in (fd, vs, ba, bf, bm):
+for mod in (fd, vs, ba, bf, bm, bs):
     for name, value in vars(mod).items():
         if isinstance(value, str) and re.search(r"(_SYSTEM|^GUIDE|^HOW|^MY_WORD|^JUDGE|^PROMPT_CRAFT|^AUTO|^ASKED_ONLY|^NEVER|^ENHANCE_(FILL|SENT|TIGHT)\w*)$", name):
             parts = [x for x in re.split(r"\{[^{}]*\}", value) if x.strip()] if name == "ENHANCE_FILL" else [value]
             parts = [x.replace(ba.MY_WORD, "") if name == "GUIDE" else x for x in parts]
             check(all(x.strip() in shown for x in parts), f"{mod.__name__}.{name} is on the page")
 tools = {t["function"]["name"]: t["function"]["description"] for k in (0, 1) for t in ba.toolbox(True, bool(k), True, True)}
-tools.update({t["function"]["name"]: t["function"]["description"] for t in bf.TOOLS + bm.TOOLS})
+tools.update({t["function"]["name"]: t["function"]["description"] for t in bf.TOOLS + bm.TOOLS + bs.TOOLS})
 check(all(n in shown and d in shown for n, d in tools.items()), "every tool with what the model is told about it")
 check("{model}" not in shown, "nothing half filled in")
 check(ba.PROMPT_OWN_WORDS in shown, "what replaces the prompt advice with my own words is on the page")

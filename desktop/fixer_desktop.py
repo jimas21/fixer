@@ -4259,7 +4259,7 @@ DESCRIBE_SYSTEM = (
 def _describe_system(safe: bool) -> str:
     base = DESCRIBE_SYSTEM
     if safe:
-        base += ("\nThis is a safe session: describe people as clothed, keep the description non-sexual, and set "
+        base += ("\nThis is a safe session: describe people as clothed, keep the description as described, and set "
                  '"explicit" to false.')
     extra = _tune_text("describe_system_extra", "")
     return base + ("\n" + extra if extra else "")

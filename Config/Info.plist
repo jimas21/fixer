@@ -54,6 +54,10 @@
 	<string>Unlock your chats, pictures and songs.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Fixer can take a photo to edit.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Dictate messages by voice. The sound is not saved or sent.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Turn your speech into text on this iPhone.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

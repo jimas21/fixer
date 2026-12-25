@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// The message bar. At rest one capsule: +, the words, Send. With words, photos, files or something to say about the
+/// The message bar. At rest one capsule: +, the words, the microphone, Send. With words, photos, files or something to say about the
 /// chat's work it grows: the strip, the files, the words across the full width, then + at the left and Stop and Send
 /// side by side at the right. Messages waiting their turn sit above it.
 /// 12-20: that Stop never stops a video scan (the scan's card has its own two buttons).
@@ -23,6 +23,7 @@ struct QuietComposer: View {
     @ObservedObject private var desktop = Desktop.shared
     @ObservedObject private var clip = ClipboardWatch.shared
     @State private var stopTick = 0
+    @StateObject private var dictation = Dictation()
     /// The pencil took a waiting message back into the bar: the place it had in the line.
     @State private var editingPlace: Int? = nil
 
@@ -57,7 +58,12 @@ struct QuietComposer: View {
         .onChange(of: typed) { _, now in
             if !now { editingPlace = nil }
         }
-        .onChange(of: chat.conversation.id) { _, _ in editingPlace = nil }
+        .onChange(of: chat.conversation.id) { _, _ in
+            editingPlace = nil
+            dictation.cancel()
+        }
+        .onChange(of: input) { _, now in dictation.boxChanged(now) }
+        .onDisappear { dictation.cancel() }         // another screen, or the chat locked
         .task(id: desktop.isOn) {
             guard desktop.isOn else { return }
             await ChatModels.shared.refresh()
@@ -229,7 +235,7 @@ struct QuietComposer: View {
                     .accessibilityHidden(true)
             }
             .padding(.leading, tall ? 0 : Size.touch + Space.tight)
-            .padding(.trailing, tall ? 0 : (running ? 2 : 1) * (Size.touch + Space.tight))
+            .padding(.trailing, tall ? 0 : (running ? 3 : 2) * (Size.touch + Space.tight))
             .padding(.bottom, tall ? Size.touch : 0)
     }
 
@@ -240,6 +246,7 @@ struct QuietComposer: View {
                 plusOpen.toggle()
             }
             Spacer(minLength: 0)
+            dictateButton
             if running {
                 FxStopButton {
                     stopTick += 1
@@ -250,11 +257,25 @@ struct QuietComposer: View {
         }
     }
 
+    /// Left of Stop and Send, so neither moves for it.
+    private var dictateButton: some View {
+        let listening = dictation.isListening
+        return FxRoundButton(listening ? "stop.fill" : "mic.fill", listening ? .listening : .plus,
+                             label: listening ? "Stop Dictation" : "Dictate") {
+            if dictation.isListening {
+                dictation.stop()
+            } else {
+                dictation.start(into: $input) { [chat] line in chat.notice = line }
+            }
+        }
+    }
+
     // MARK: sending
 
     /// Goes now when Fixer can answer it now; otherwise it waits in line. An edited waiting message goes back to its
     /// old place while others still wait.
     private func send() {
+        dictation.cancel()          // late words must not land in the emptied box
         let backInLine = editingPlace != nil && !chat.waitingHere.isEmpty
         if chat.goesNow && !backInLine {
             editingPlace = nil
@@ -270,6 +291,7 @@ struct QuietComposer: View {
 
     private func edit(_ id: UUID) {
         guard let taken = chat.takeWaiting(id) else { return }
+        dictation.cancel()
         input = taken.message.text
         attachments = taken.message.photos
         files = taken.message.files

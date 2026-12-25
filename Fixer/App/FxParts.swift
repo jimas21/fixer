@@ -245,7 +245,7 @@ struct FxCircleButton: View {
     }
 }
 
-enum FxRoundLook { case send, stop, plus, play }
+enum FxRoundLook { case send, stop, plus, play, listening }
 
 struct FxRoundButton: View {
     private let icon: String
@@ -270,11 +270,12 @@ struct FxRoundButton: View {
         case .send: return Fx.sendFill
         case .stop, .plus: return Fx.raisedBar
         case .play: return Fx.chipOn
+        case .listening: return Fx.accent
         }
     }
     private var words: Color {
         switch look {
-        case .send: return Fx.onBrand
+        case .send, .listening: return Fx.onBrand
         case .stop, .plus: return Fx.text
         case .play: return Fx.onChip
         }

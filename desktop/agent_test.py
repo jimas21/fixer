@@ -266,6 +266,45 @@ def case_own_words():
     check(image("a fox the model wrote") and run("another one"), "others still are")
 
 
+def case_engine_gives_up():
+    """A look that fails before a word is out is tried once more; one that fails after words is not repeated."""
+    real, real_sleep = fd._chat_llama_try, fd.time.sleep
+    fd.time.sleep = lambda s: None
+    calls = []
+
+    def flaky(p, emit, cancel, port):
+        calls.append(1)
+        if len(calls) == 1:
+            raise fd._EngineGaveUp("x")
+        emit({"t": "text", "v": "Red."})
+        return "Red.", []
+
+    def half(p, emit, cancel, port):
+        calls.append(1)
+        emit({"t": "text", "v": "Re"})
+        raise fd._EngineGaveUp("x")
+
+    try:
+        fd._chat_llama_try, got = flaky, []
+        out = fd._chat_llama_once({}, got.append, threading.Event(), 1)
+        check(out == ("Red.", []) and len(calls) == 2 and got == [{"t": "text", "v": "Red."}], f"tried once more: {out} {calls}")
+        fd._chat_llama_try = half
+        calls.clear()
+        try:
+            fd._chat_llama_once({}, got.append, threading.Event(), 1)
+            check(False, "half an answer and then a failure is reported")
+        except fd._EngineGaveUp:
+            check(len(calls) == 1, f"not said twice: {calls}")
+        fd._chat_llama_try = lambda p, emit, cancel, port: (_ for _ in ()).throw(fd._EngineGaveUp("x"))
+        try:
+            fd._chat_llama_once({}, got.append, threading.Event(), 1)
+            check(False, "two failures in a row are reported")
+        except fd.UserFacing:
+            check(True, "two failures in a row are reported")
+    finally:
+        fd._chat_llama_try, fd.time.sleep = real, real_sleep
+
+
 def case_thinking_kept():
     fd.MADE.clear()
     saw = []
@@ -697,7 +736,7 @@ def case_forget():
 
 
 for case in (case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
-             case_several_photos, case_stop, case_show_prompt, case_own_words, case_thinking_kept, case_pictures_in_history,
+             case_several_photos, case_stop, case_show_prompt, case_own_words, case_engine_gives_up, case_thinking_kept, case_pictures_in_history,
              case_boilerplate_and_repeats, case_turn_log, case_carry_is_off_without_an_app_that_can, case_carry_goes_on,
              case_carry_without_a_look, case_carry_count, case_carry_one_try_at_a_time, case_carry_is_dropped, case_carry_waits, case_carry_holds_the_rules,
              case_carry_history, case_forget):

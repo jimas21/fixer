@@ -1886,7 +1886,31 @@ def _data_uri(b64: str) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def _chat_llama_once(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
+class _EngineGaveUp(UserFacing):
+    """The engine reported a failure of its own while answering."""
+
+
+def _chat_llama_once(p: dict, emit, cancel, port: int):
+    """12-24: one more try when the engine gives up before a word is out. Seen with photos: a look fails in half a
+    second ("the model hit a problem"), and the same look right after it works. The painted-spot step lost its
+    instruction that way three times in four."""
+    out = []
+
+    def heard(frame):
+        if frame.get("t") in ("text", "thought"):
+            out.append(1)
+        emit(frame)
+
+    for attempt in (1, 2):
+        try:
+            return _chat_llama_try(p, heard, cancel, port)
+        except _EngineGaveUp:
+            if attempt == 2 or out or cancel.is_set():
+                raise
+            time.sleep(1.0)
+
+
+def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
     """One streamed reply. Returns its words and the tool calls it asked for (12-23: "_raw" = messages already in the
     engine's own shape, "_tools" = the tools offered; both come from the chat agent, see brain_agent.py)."""
     import http.client
@@ -1974,7 +1998,8 @@ def _chat_llama_once(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]
                 break                                   # closing the connection stops the generation
             line = raw.strip()
             if line.startswith(b"error:"):              # 11-22: llama-server's own way to report a failure mid-stream
-                raise UserFacing("The model hit a problem while answering. Try again.")
+                log.warning("the chat engine gave up mid-answer: %s", line[6:].decode("utf-8", "replace").strip()[:200])
+                raise _EngineGaveUp("The model hit a problem while answering. Try again.")
             if not line.startswith(b"data:"):
                 continue
             data = line[5:].strip()
@@ -1983,7 +2008,9 @@ def _chat_llama_once(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]
                 break
             obj = json.loads(data)
             if obj.get("error"):
-                raise UserFacing("The model hit a problem while answering. Try again.")
+                said_ = obj["error"].get("message") if isinstance(obj["error"], dict) else obj["error"]
+                log.warning("the chat engine gave up mid-answer: %s", str(said_)[:200])
+                raise _EngineGaveUp("The model hit a problem while answering. Try again.")
             if isinstance(obj.get("timings"), dict) and obj["timings"].get("predicted_per_second"):
                 LAST_SPEED["tok_s"] = round(float(obj["timings"]["predicted_per_second"]), 1)   # for the "models" look-up
             d = ((obj.get("choices") or [{}])[0] or {}).get("delta", {})
@@ -5269,7 +5296,7 @@ def paint_plan(v: dict, cancel) -> tuple[dict, str]:
             raw = _ask_writer(port, PAINT_SYSTEM, ask, cancel, views, max_tokens=700, temperature=0.2)
         except Exception as e:                           # noqa: BLE001
             log.warning("painted spot: the chat model's look failed: %s %s", e.__class__.__name__, str(e)[:120])
-            break
+            continue
         if cancel.is_set():
             return plain, ""
         a, b = raw.find("{"), raw.rfind("}")

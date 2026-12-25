@@ -627,17 +627,19 @@ FAMILIES = {
                     # drafter (~1.7 GB) a picture can be made beside the chat
                     "start": {"kv": "int8", "context": 32768, "spec": 0, "spare_mib": 256, "whole_card": True},
                     "knobs": {"context": "glimmer_ctx", "spec": "glimmer_spec", "spare_mib": "glimmer_spare_mib"}},
-    # the engine refuses nvfp4 for it, and it can't resize without elastic, so it steps aside for pictures
+    # the engine refuses nvfp4 for it, and it can't resize without elastic, so it steps aside for pictures. 12-24, measured
+    # here (64 GB RAM, SATA disk): the first read of the chat's 3,100-token instructions took 77 s, and the engine's own
+    # 60 s "no progress" limit ended it every time; after that read it writes at 14 to 22 tokens a second
     "mistral5": {"maker": "Mistral AI", "efforts": ["low", "high", "max"], "effort": "high",
                  "thinking": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
-                 "start": {"kv": "fp8", "context": 32768, "whole_card": True}},
+                 "start": {"kv": "fp8", "context": 32768, "whole_card": True, "stall_s": 300}},
     "": {"maker": "others", "efforts": ["off", "on"], "effort": "on", "start": {"context": 32768, "whole_card": True}},
 }
 RANGES = {"temperature": (0, 2, float), "top_p": (0.01, 1, float), "top_k": (0, 200, int), "min_p": (0, 1, float),
           "presence_penalty": (-2, 2, float), "frequency_penalty": (-2, 2, float), "repetition_penalty": (0.5, 2, float),
           "penalty_last_n": (0, 4096, int), "context": (16384, 131072, int)}
 SAMPLING = tuple(k for k in RANGES if k != "context")
-_START_TYPES = {"kv": str, "context": int, "spec": int, "spare_mib": int, "elastic": bool, "whole_card": bool}
+_START_TYPES = {"kv": str, "context": int, "spec": int, "spare_mib": int, "elastic": bool, "whole_card": bool, "stall_s": int}
 _FAMILY: dict[tuple, str] = {}
 
 
@@ -1109,6 +1111,8 @@ def _basalt_args(exe: Path, pack: Path, port: int, key_file: Path, reserve_mib: 
         args += ["--kv", start["kv"]]
     if "spec" in start:
         args += ["--spec", "0" if tight else str(int(start["spec"]))]
+    if start.get("stall_s"):
+        args += ["--stall-seconds", str(int(start["stall_s"]))]
     if elastic:
         args += ["--vram-elastic"]
     if elastic or spare is None:                        # a pack with its own spare is left to the engine's defaults

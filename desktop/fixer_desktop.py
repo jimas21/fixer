@@ -82,7 +82,8 @@ import fixer_secure as sec  # noqa: E402  (sealing at rest, the hidden folders; 
 SHOWN = []
 if __name__ == "__main__" and "--selfcheck" not in sys.argv:
     try:                                                 # there before the hiding, or my skills' names show until next start
-        (ROOT / ".fixer-private").mkdir(parents=True, exist_ok=True)
+        for _d in (".fixer-private", "skills"):
+            (ROOT / _d).mkdir(parents=True, exist_ok=True)
     except OSError:
         pass
     SHOWN = sec.tuck(ROOT)                               # 12-24: before anything opens a model
@@ -6197,7 +6198,7 @@ def _krea2_workflow(prompt: str, w: int, h: int, seed: int, steps: int = 8, samp
 SHAPES = {"square": (1024, 1024), "portrait": (832, 1216), "landscape": (1216, 832), "wallpaper": (704, 1472)}
 COMFY_LORAS = sec.at(ROOT, ".fixer-private")      # LoRA files, kept in a hidden store OUTSIDE the models/HF cache so nothing
                                            # else on this PC browses or indexes them; still size-capped (accounted below)
-SKILLS_DIR = COMFY_LORAS / "skills"        # my skills (brain_skills.py): in the same hidden store, ordinary files I edit
+SKILLS_DIR = sec.skills_folder(ROOT)       # my skills (brain_skills.py): a hidden folder of their own, ordinary files I edit
 COMFY_VAE = MODELS / "comfy-vae"           # ae.safetensors, copied out of the old Z-Image repo (inside the capped folder)
 
 

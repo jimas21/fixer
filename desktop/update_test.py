@@ -631,6 +631,8 @@ def drill_19() -> None:
     (sb.root / ".fixer-private").mkdir()
     (sb.root / ".fixer-private" / "library.json").write_text('{"a": 1}', encoding="utf-8")
     (sb.root / "recipes.json").write_text('{"r": 1}', encoding="utf-8")
+    (sb.root / ".fixer-private" / "skills" / "mine").mkdir(parents=True)
+    (sb.root / ".fixer-private" / "skills" / "mine" / "SKILL.md").write_text("how", encoding="utf-8")
     check(sec.recovery_knows(sb.root), "the frozen recovery code can open what is closed")
     check(sec.tuck(sb.root) == [] and sec.seal_settings(sb.root) == [], "closed")
     sb.py(f"fu.put({latest!r})")
@@ -652,6 +654,14 @@ def drill_19() -> None:
     sb.py(f"fu.put({latest!r})")
     check(sec.tuck(sb.root) == [] and sec.seal_settings(sb.root) == [] and (sec.at(sb.root, "models") / "hub" / "m").read_text() == "weights",
           "forward again: closed again, nothing lost")
+    check((sec.skills_folder(sb.root) / "mine" / "SKILL.md").read_text() == "how" and sec.skills_folder(sb.root).name == "My skills", "my skills too")
+    (sb.root / "fixer_secure.py").write_bytes(b"STYLE = 2\n")    # the version that kept skills with the add-ons
+    two = sb.py("out = fu.adopt_owner()")
+    (sb.root / "fixer_secure.py").write_bytes(new)
+    sb.py(f"fu.put({two!r})")
+    check((sb.root / ".fixer-private" / "skills" / "mine" / "SKILL.md").read_text() == "how" and not (sb.root / "skills").exists(),
+          "a version that knows hidden folders but not this one finds my skills where it kept them")
+    sb.py(f"fu.put({latest!r})")
     # freezing: the recovery code from before is not kept as the fallback
     k = sb.root / "self" / "kernels" / sb.json("self/kernel.json")["now"] / "fixer_secure.py"
     k.write_bytes(b"# a version that knows nothing of it\n")

@@ -55,7 +55,7 @@ def tree(folder: Path) -> dict:
 
 # ---- folders that last
 h = home("a")
-before = {n: tree(h / n) for n in sec.HIDDEN}
+before = {n: tree(h / n) for n in ("models", ".fixer-private")}
 check(sec.tuck(h) == [], "both folders are hidden")
 check(not seen(h / "models").strip() and not seen(h / ".fixer-private").strip(), "no name and no content shows in either")
 check(sec.is_sealed(h / "hidden.json") and all(v not in (h / "hidden.json").read_bytes().decode("latin-1") for v in sec._index(h).values()),
@@ -152,11 +152,48 @@ for now, bef, want in (("old", None, False), ("new", "old", False), ("old", "new
     (h / "self" / "kernel.json").write_text(json.dumps({"now": now, "before": bef}), encoding="utf-8")
     check(sec.recovery_knows(h) is want, f"recovery code now={now} before={bef}: {want}")
 (h / "self" / "kernel.json").write_text(json.dumps({"now": "new", "before": "old"}), encoding="utf-8")
-check(sec.tuck(h) == list(sec.HIDDEN) and (h / "models" / "hub").is_dir() and not (h / "hidden.json").exists(), "an old one: nothing is hidden")
+check(sec.tuck(h) == ["models", ".fixer-private"] and (h / "models" / "hub").is_dir() and not (h / "hidden.json").exists(), "an old one: nothing is hidden")
 sec.save_settings(h / "recipes.json", '{"b": 1}', h)
 check((h / "recipes.json").read_text() == '{"b": 1}', "and settings are saved plain")
 (h / "self" / "kernel.json").write_text("{broken", encoding="utf-8")
 check(sec.recovery_knows(h) is False, "an unreadable kernel.json: nothing is closed")
+
+# ---- my skills: a hidden folder of their own
+def skill(folder: Path, name: str, text: str) -> None:
+    (folder / name).mkdir(parents=True)
+    (folder / name / "SKILL.md").write_text(text, encoding="utf-8")
+
+
+h = home("skills")
+skill(h / ".fixer-private" / "skills", "mine", WORD)             # as the version before kept them
+old = h / "self" / "kernels" / "k2"
+old.mkdir(parents=True)
+(old / "fixer_secure.py").write_text("STYLE = 2\n", encoding="utf-8")
+(h / "self" / "kernel.json").write_text(json.dumps({"now": "k2", "before": None}), encoding="utf-8")
+(h / "skills").mkdir()                                           # the server makes it before hiding
+check(sec.recovery_knows(h) and not sec.recovery_knows(h, 3), "recovery code that knows hidden folders, but not this one")
+check(sec.tuck(h) == [] and (sec.at(h, ".fixer-private") / "skills" / "mine" / "SKILL.md").is_file()
+      and sec.skills_folder(h) == sec.at(h, ".fixer-private") / "skills", "with it, the skills stay where it finds them, and are found there")
+(old / "fixer_secure.py").write_text("STYLE = 3\n", encoding="utf-8")
+with open(sec.skills_folder(h) / "mine" / "SKILL.md", "rb"):
+    check(sec.tuck(h) == ["skills"] and (sec.skills_folder(h) / "mine" / "SKILL.md").read_text() == WORD, "one is open: they stay, whole, and are found")
+check(sec.tuck(h) == [], "the next start moves them")
+sk = sec.skills_folder(h)
+check(sk == sec.at(h, "skills") / "My skills" and (sk / "mine" / "SKILL.md").read_text() == WORD, "to their own folder")
+check(not (sec.at(h, ".fixer-private") / "skills").exists() and (sec.at(h, ".fixer-private") / "one.safetensors").is_file(), "the add-ons stay behind")
+check(sec.at(h, ".fixer-private").name not in str(sk) and not any("safetensors" in x for x in os.listdir(sk.parent)),
+      "the path the tray opens says nothing about the add-ons, and nothing of theirs is beside it")
+check(not seen(h / "skills").strip(), "no skill shows from outside")
+skill(sec.at(h, ".fixer-private") / "skills", "late", "late")    # an older program made some again
+skill(sec.at(h, ".fixer-private") / "skills", "mine", "other")
+check(sec.tuck(h) == [] and (sk / "late" / "SKILL.md").read_text() == "late" and (sk / "mine" / "SKILL.md").read_text() == WORD
+      and [x.read_text() for x in (sk / "mine").glob("SKILL.md.outside-*")] == ["other"], "both places had some: together, none written over")
+sec.open_up(h)
+check((h / ".fixer-private" / "skills" / "mine" / "SKILL.md").read_text() == WORD and not (h / "skills").exists()
+      and sec.skills_folder(h) == h / ".fixer-private" / "skills", "going back: where the version before looks for them")
+check(sec.tuck(h) == [] and not seen(h / "skills").strip() and (h / "skills").is_dir(), "forward again: hidden at once, also when the folder was not there")
+check((sec.skills_folder(h) / "mine" / "SKILL.md").read_text() == WORD and sec.skills_folder(h) == sec.at(h, "skills") / "My skills", "with all of them")
+sec.open_up(h)
 
 # ---- settings
 h = home("e")

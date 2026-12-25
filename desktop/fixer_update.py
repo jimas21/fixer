@@ -419,7 +419,7 @@ def _lay_open(gen: str) -> None:
     """12-24: a generation from before settings were sealed and folders hidden finds both the way it knows them. Here, in the
     one place every way back goes through. Never raises: the older version still runs without them, and a later one mends it."""
     sec = _fx()._sec()
-    if sec.knows_style(ROOT) or not (ROOT / "fixer_secure.py").is_file():
+    if sec.knows_style(ROOT, sec.STYLE) or not (ROOT / "fixer_secure.py").is_file():
         return
     for tries in range(12):                              # a program that is just ending may still hold a file
         try:
@@ -683,7 +683,7 @@ def refresh_kernel(suites_from: Path | None = None) -> tuple[str, list[str]]:
         raise Trouble("the new kernel does not start: " + r.stderr.decode("utf-8", "replace")[-400:])
     if name != old:
         # the one before is only kept if it, too, can open what this version seals and hides (fixer_secure.recovery_knows)
-        _save(SELF / "kernel.json", {"now": name, "before": old if _fx()._sec().knows_style(was) else None, "at": time.time()})
+        _save(SELF / "kernel.json", {"now": name, "before": old if _fx()._sec().knows_style(was, _fx()._sec().STYLE) else None, "at": time.time()})
     if not (SELF / "start.pyw").is_file() or (SELF / "start.pyw").read_text(encoding="utf-8") != START_STUB:
         _write(SELF / "start.pyw", START_STUB.encode("utf-8"))
     kept = _load(SELF / "kernel.json", {}) or {}

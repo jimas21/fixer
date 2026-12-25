@@ -121,16 +121,16 @@ system, tools, _, _ = talk(["ok"])
 check("open_skill" not in tools and "I keep skills" not in system, "no skills: nothing is said and there is no tool")
 
 other = Path(tempfile.mkdtemp(prefix="fixer-skills-home-"))
-(other / ".fixer-private").mkdir()                      # what the server does before it hides, on a home without it
-check(sec.tuck(other) == [], "an empty private folder is hidden")
-store = sec.at(other, ".fixer-private") / "skills"
+(other / "skills").mkdir()                              # what the server does before it hides, on a home without it
+check(sec.tuck(other) == [], "an empty skills folder is hidden")
+store = sec.skills_folder(other)
 bs.make_first(store)
 try:
-    shown = subprocess.run(["cmd", "/d", "/c", "dir", "/s", "/b", "/a", str(other / ".fixer-private")],
+    shown = subprocess.run(["cmd", "/d", "/c", "dir", "/s", "/b", "/a", str(other / "skills")],
                            capture_output=True, text=True).stdout
-    check("skills" not in shown and "web-research" not in shown and "SKILL.md" not in shown,
+    check("My skills" not in shown and "web-research" not in shown and "SKILL.md" not in shown,
           "an ordinary listing shows no skill, on the very first start too")
-    check([s["name"] for s in bs.find(sec.at(other, ".fixer-private/skills"))] == ["picture-prompt", "web-research"],
+    check([s["name"] for s in bs.find(sec.at(other, "skills/My skills"))] == ["picture-prompt", "web-research"],
           "the store still finds them")
 finally:
     sec.open_up(other)
@@ -298,10 +298,10 @@ empty.mkdir()
 with mock.patch.object(tray, "ROOT", empty), mock.patch.object(tray, "LOG", empty / "tray.log"), \
         mock.patch.object(os, "startfile", opened_at.append, create=True):
     tray.Tray.open_skills(me)
-    check(not opened_at and told_ and not (empty / ".fixer-private").exists(), "no folder yet: said, not made")
-    (empty / ".fixer-private" / "skills").mkdir(parents=True)
+    check(not opened_at and told_ and not list(empty.glob("*skills*")), "no folder yet: said, not made")
+    (empty / "skills" / "My skills").mkdir(parents=True)
     tray.Tray.open_skills(me)
-    check(opened_at == [str(empty / ".fixer-private" / "skills")], "opens it")
+    check(opened_at == [str(empty / "skills" / "My skills")], "opens it")
 
 print(f"{checks} checks, {failed} failed", flush=True)
 shutil.rmtree(HOME, ignore_errors=True)

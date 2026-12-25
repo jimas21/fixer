@@ -204,7 +204,7 @@ The install is encrypted by Windows, but that opens every file for your own acco
   settings file: `fixerctl.py settings recipes.json --export FILE`, change it, `--import FILE`, delete the copy. A plain file put
   in place by hand works at once and is sealed at the next start.
 - **Models, add-ons and the files of a running job** sit in a randomly named folder inside one that refuses to be listed
-  (`models`, `.fixer-private`, `run`). Job files get another name at every start and the last run's are wiped.
+  (`models`, `.fixer-private`, `skills`, `run`). Job files get another name at every start and the last run's are wiped.
 - **Every local port wants a key**: ComfyUI and the browser service (a new key and port at every start, handed over on stdin,
   never on a command line), and the server's this-PC-only pages (`local_key`, sealed).
 - `fixerctl.py private` checks all of this from the outside and prints verdicts only. `fixerctl.py open-up` (Fixer stopped) lays

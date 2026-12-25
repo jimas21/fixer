@@ -201,10 +201,11 @@ def confined() -> bool:
 # ComfyUI opens, a model) sits in a folder with a random name, inside one that refuses to be listed: whoever knows the name
 # works in it as usual, everything else sees nothing. This stops commands, searches and browsing. It does not stop a program
 # written to get in under the owner's own account: that one can lift the lock or ask Windows to unseal, as Fixer does.
-STYLE = 2                                  # a version whose fixer_secure has this line reads sealed settings and hidden folders
+STYLE = 3                                  # 2: this version reads sealed settings and hidden folders. 3: skills have their own
 SETTINGS = ("recipes.json", "recipes.example.json", "prompt_toggles.json", "phone_config.json", "local.json",
             "model_settings.json", "scan_memory.json")
-HIDDEN = ("models", ".fixer-private")      # folders that last (the picture models, the add-ons); see tuck()
+HIDDEN = ("models", ".fixer-private", "skills")   # folders that last (the picture models, the add-ons, my skills); see tuck()
+SKILLS, SKILLS_BEFORE = "skills/My skills", ".fixer-private/skills"   # where they are, and where STYLE 2 kept them
 LOG_MARK = b"FXL1:"
 _RUN_NAMES: dict[str, str] = {}
 
@@ -252,7 +253,7 @@ def open_run(root: str | os.PathLike) -> bool:
     return hide_names(outer)
 
 
-def recovery_knows(root: str | os.PathLike) -> bool:
+def recovery_knows(root: str | os.PathLike, need: int = 2) -> bool:
     """May this install seal and hide things? Only when every frozen copy of the recovery code (self/kernel.json) can undo
     it, so going back to an older version never leaves that version with files it cannot read."""
     here = Path(root) / "self"
@@ -263,15 +264,16 @@ def recovery_knows(root: str | os.PathLike) -> bool:
         return True                                        # no recovery code at all (a fresh or test install)
     except Exception:                                      # noqa: BLE001
         return False
-    return all(knows_style(here / "kernels" / str(d)) for d in frozen if d)
+    return all(knows_style(here / "kernels" / str(d), need) for d in frozen if d)
 
 
-def knows_style(folder: str | os.PathLike) -> bool:
-    """Is the fixer_secure.py in this folder one that reads sealed settings and hidden folders?"""
+def knows_style(folder: str | os.PathLike, need: int = 2) -> bool:
+    """Is the fixer_secure.py in this folder of this STYLE or a later one?"""
     try:
-        return re.search(r"^STYLE = [2-9]", (Path(folder) / "fixer_secure.py").read_text(encoding="utf-8"), re.M) is not None
+        m = re.search(r"^STYLE = ([0-9]+)", (Path(folder) / "fixer_secure.py").read_text(encoding="utf-8"), re.M)
     except OSError:
         return False
+    return m is not None and int(m[1]) >= need
 
 
 # -- settings
@@ -351,6 +353,25 @@ def at(root: str | os.PathLike, rel: str) -> Path:
     return base / rest if rest else base
 
 
+def skills_folder(root: str | os.PathLike) -> Path:
+    """Where my skills are: a hidden folder of their own (the owner, 12-24), because the tray opens it in Explorer and Windows
+    remembers what was opened there; that path must not lead to the add-ons. The old place until they have been moved."""
+    before = at(root, SKILLS_BEFORE)
+    return before if before.is_dir() else at(root, SKILLS)
+
+
+def _move_skills(src: Path, dst: Path) -> None:
+    """All of them in one rename. Should both places have some, they are brought together; none is written over."""
+    if not src.is_dir():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        _move_all(src, dst)
+        src.rmdir()
+    else:
+        os.rename(src, dst)
+
+
 def _inner_name(folder: Path, known: str | None = None) -> str | None:
     """The hidden folder's inner name read from the disk (its names must be showing), so a lost index loses nothing. Should
     there ever be two, their contents are brought together."""
@@ -380,7 +401,10 @@ def tuck(root: str | os.PathLike) -> list[str]:
 
 def _tuck_locked(root) -> list[str]:
     left = []
-    for rel in HIDDEN:
+    own = recovery_knows(root, 3)                          # else the skills stay where the frozen recovery code knows them
+    if own and at(root, SKILLS_BEFORE).is_dir():
+        (Path(root) / "skills").mkdir(exist_ok=True)       # hidden first, then they move in: never a moment in the open
+    for rel in HIDDEN if own else [r for r in HIDDEN if r != "skills"]:
         outer = Path(root) / rel
         if not outer.is_dir():
             continue
@@ -401,6 +425,11 @@ def _tuck_locked(root) -> list[str]:
                 _untuck_one(root, rel)
             except Exception:                              # noqa: BLE001
                 pass                                       # part in, part out: untuck or the next start finishes it
+    if own and "skills" not in left:
+        try:
+            _move_skills(at(root, SKILLS_BEFORE), at(root, SKILLS))
+        except Exception:                                  # noqa: BLE001
+            left.append("skills")                          # one is open: they stay in the old place until the next start
     return left
 
 
@@ -444,6 +473,10 @@ def open_up(root: str | os.PathLike) -> None:
     (still in use, damaged); nothing is lost, and it can be called again."""
     left = []
     with file_lock(Path(root) / "hidden.json", timeout=60):
+        try:
+            _move_skills(at(root, SKILLS), at(root, SKILLS_BEFORE))
+        except Exception:                                  # noqa: BLE001
+            left.append("my skills")
         for rel in HIDDEN:
             try:
                 _untuck_one(root, rel)
@@ -451,6 +484,10 @@ def open_up(root: str | os.PathLike) -> None:
                 left.append(rel)
         if not left:
             (Path(root) / "hidden.json").unlink(missing_ok=True)
+        try:
+            (Path(root) / "skills").rmdir()                # only when empty
+        except OSError:
+            pass
     try:
         open_settings(root)
     except RuntimeError as e:

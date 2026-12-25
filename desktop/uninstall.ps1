@@ -51,7 +51,7 @@ if ($env:FIXER_NO_STARTUP -ne "1") {
 }
 
 # Its hidden folders refuse to be listed, and what can't be listed can't be emptied: show them first.
-foreach ($d in "run", "models", ".fixer-private") {
+foreach ($d in "run", "models", ".fixer-private", "skills") {
     $p = Join-Path $HomeDir $d
     if (Test-Path -LiteralPath $p) { & "$env:SystemRoot\System32\icacls.exe" $p /remove:d "*S-1-1-0" 2>&1 | Out-Null }
 }

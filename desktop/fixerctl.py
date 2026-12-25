@@ -915,7 +915,7 @@ def _deploy_files(args) -> int:
             except Exception as ex:
                 ok = False
                 print(f"could not restore {n}: {ex}")
-        if not _sec().knows_style(ROOT):                 # that version reads plain settings and folders in their old places
+        if not _sec().knows_style(ROOT, _sec().STYLE):                 # that version reads plain settings and folders in their old places
             try:
                 cmd_stop([])
                 _sec().open_up(ROOT)

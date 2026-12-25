@@ -395,7 +395,7 @@ class Tray:
 
     def open_skills(self, *_):
         # never made here: the server makes it, hidden and with the examples in it (brain_skills.make_first)
-        folder = sec.at(ROOT, ".fixer-private/skills")
+        folder = sec.skills_folder(ROOT)
         if folder.is_dir():
             os.startfile(str(folder))
             return

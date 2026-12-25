@@ -348,6 +348,38 @@ def case_fits_the_model():
         fd._engine_json = real
 
 
+def case_switch_waits_for_an_answer():
+    """Asking for another model while one is answering waits for that answer (two minutes at most), and says so once."""
+    said, real_sleep = [], fd.time.sleep
+    fd.ANSWERING = 1
+
+    def napping(sec):
+        fd.ANSWERING = 0                                 # the answer in progress ends during the first nap
+
+    fd.time.sleep = napping
+    try:
+        fd.LLAMA._let_answers_finish(said.append)
+        check(said == ["Finishing another answer first…"] and fd.ANSWERING == 0, f"waited and said so once: {said}")
+        said.clear()
+        fd.LLAMA._let_answers_finish(said.append)
+        check(said == [], "nothing answering: no wait and no line")
+        fd.ANSWERING, fd.time.sleep = 1, lambda sec: None
+        t0 = time.monotonic()
+        fd.LLAMA._let_answers_finish(said.append, limit=0.3)
+        check(0.25 < time.monotonic() - t0 < 3, "an answer that never ends holds the switch only for the limit")
+        calls = []
+        real = fd._chat_llama_counted
+        fd.ANSWERING = 0
+        fd._chat_llama_counted = lambda p, emit, cancel, port: calls.append(fd.ANSWERING) or ("ok", [])
+        try:
+            fd._chat_llama_once({}, lambda f: None, threading.Event(), 1)
+        finally:
+            fd._chat_llama_counted = real
+        check(calls == [1] and fd.ANSWERING == 0, f"a request counts while it is answered and not after: {calls} {fd.ANSWERING}")
+    finally:
+        fd.ANSWERING, fd.time.sleep = 0, real_sleep
+
+
 def case_room_for_chat():
     """When RAM is shorter than the engine was told to keep, the picture engine's cached models go: before a request
     when Fixer can see it, and after the engine's own refusal otherwise. Never while a picture is being made."""
@@ -832,7 +864,7 @@ def case_forget():
 
 
 for case in (case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
-             case_several_photos, case_stop, case_show_prompt, case_own_words, case_engine_gives_up, case_room_for_chat, case_fits_the_model, case_thinking_kept, case_pictures_in_history,
+             case_several_photos, case_stop, case_show_prompt, case_own_words, case_engine_gives_up, case_room_for_chat, case_fits_the_model, case_switch_waits_for_an_answer, case_thinking_kept, case_pictures_in_history,
              case_boilerplate_and_repeats, case_turn_log, case_carry_is_off_without_an_app_that_can, case_carry_goes_on,
              case_carry_without_a_look, case_carry_count, case_carry_one_try_at_a_time, case_carry_is_dropped, case_carry_waits, case_carry_holds_the_rules,
              case_carry_history, case_forget):

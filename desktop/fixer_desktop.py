@@ -1467,7 +1467,21 @@ class LlamaBrain:
                     raise UserFacing(f"{_pack_name(_pack(repo))} can't load while a picture or video is being made. Try "
                                      f"again when it's done{way}.")
                 gen = self.gen
+                switching = self.running() and self.repo != repo
+            if switching:
+                self._let_answers_finish(status)
             return self._start(repo, choice, status, gpu, gen)
+
+    def _let_answers_finish(self, status, limit: float = 120.0) -> None:
+        """12-25: another model was asked for while this one is answering. Its engine used to be stopped at once, which
+        cut the answer off with a broken connection (seen when two chats asked for different models). Now the answer
+        in progress is finished first, for two minutes at most."""
+        end, told = time.monotonic() + limit, False
+        while ANSWERING > 0 and time.monotonic() < end:
+            if not told:
+                status("Finishing another answer first…")
+                told = True
+            time.sleep(0.25)
 
     def _cancelled(self, gen: int) -> None:
         """Under `lock`: a stop, pause or leave came in while this start was under way; give up (it has already
@@ -1937,7 +1951,23 @@ def _room_for_chat(told: bool = False) -> bool:
     return True
 
 
+ANSWERING = 0                             # requests the chat engine is answering right now (LlamaBrain._let_answers_finish)
+ANSWERING_LOCK = threading.Lock()
+
+
 def _chat_llama_once(p: dict, emit, cancel, port: int):
+    """Counts the request as one the engine is answering, so a switch to another model waits for it."""
+    global ANSWERING
+    with ANSWERING_LOCK:
+        ANSWERING += 1
+    try:
+        return _chat_llama_counted(p, emit, cancel, port)
+    finally:
+        with ANSWERING_LOCK:
+            ANSWERING -= 1
+
+
+def _chat_llama_counted(p: dict, emit, cancel, port: int):
     """12-24: one more try when the engine gives up before a word is out. Seen with photos: a look fails in half a
     second ("the model hit a problem"), and the same look right after it works. The painted-spot step lost its
     instruction that way three times in four."""
@@ -2195,6 +2225,8 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
         if not LLAMA.running():
             LLAMA.stop()
             raise UserFacing("The model stopped unexpectedly. Try again.")
+        if LLAMA.port != port:                          # another model was loaded under this answer
+            raise UserFacing("The chat model was switched while it was answering. Send it again.")
         raise
     finally:
         done.set()

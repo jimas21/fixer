@@ -197,7 +197,7 @@ struct ResponseSettings: View {
             Section {
                 Toggle("Use my words for pictures", isOn: $rules.useMyWords)
             } footer: {
-                Text("On: pictures and videos are made from exactly what you typed. Off: Fixer adds detail to your words, but if it ever adds clothing or covering you didn't ask for, your own words are used instead.")
+                Text("On: pictures and videos are described in your own words from the conversation, with nothing added. Off: Fixer adds detail to your words.")
             }
         }
         .navigationTitle("Responses")

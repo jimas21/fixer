@@ -350,6 +350,7 @@ final class Desktop: ObservableObject {
         // 12-23: "pick": the model named above is the one selected in my list, and the computer runs exactly that one.
         payload["caps"] = ["queue", "agent", "files", "pick"]
         payload["safe"] = !rules.explicitNow            // picture searches keep to the 18+ switch
+        payload["exact_words"] = rules.useMyWords       // the computer's model builds the prompt from my own wording
         if let notes = MemoryStore.shared.payload, plain != nil { payload["memory"] = notes }
         // 12-23: the reply is a job of its own on the computer: it finishes without this phone, and the part that was missed
         // comes when the phone is back. An older computer ignores this and streams as before.

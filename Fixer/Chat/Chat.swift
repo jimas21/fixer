@@ -1124,8 +1124,7 @@ final class Chat: ObservableObject {
                     plan.actions.removeAll { if case .make = $0 { return true } else { return false } }
                     if plan.say.isEmpty, plan.actions.isEmpty { plan.say = full.trimmingCharacters(in: .whitespacesAndNewlines) }
                 }
-                plan = plan.withPrompts(userText: text, useMyWords: Rules.shared.useMyWords, context: !agent ? nil
-                    : conversation.messages.filter { $0.role == .me }.suffix(8).map(\.text).joined(separator: " "))
+                plan = plan.withPrompts(userText: text, useMyWords: Rules.shared.useMyWords, agent: agent)
                 // 12-20: the brain stopping the scan through the line (queue_cancel) keeps what it found, like the
                 // card's "Stop and show me", unless my words say to throw it away.
                 if let scanID = scanJobID, !Plan.saysDiscard(text) {

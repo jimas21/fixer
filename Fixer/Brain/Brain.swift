@@ -276,39 +276,18 @@ struct Plan {
     /// 12-20: {"action": "update" | "finish" | "stop", "change": {...}} when the brain asked to steer the running scan.
     var scanControl: [String: Any]? = nil
 
-    /// Words that put clothes on a picture. If the chat model's prompt has one the user didn't use, it softened the
-    /// request; the user's own words are used instead (research 11-16: abliterated models still "tidy up" prompts).
-    /// Clothing-specific only: "covered" / "dressed" would also match "snow-covered peaks" or "a dressed salad".
-    static var coveringWords: [String] { RemoteConfig.list("covering_words") ?? builtinCoveringWords }
-    static let builtinCoveringWords = ["bikini", "swimsuit", "swimwear", "bathing suit", "lingerie", "underwear", "bra",
-                                "panties", "briefs", "towel", "robe", "clothed", "fully clothed", "tasteful",
-                                "modest", "censored", "implied nudity"]
-
-    /// The picture prompts in this plan as the owner wants them: his own words when "Use my words" is on, or when
-    /// the chat model added covering he didn't ask for; otherwise the model's richer prompt.
-    /// `context`: what I said earlier in this chat (for the agent, which draws from the whole conversation).
-    func withPrompts(userText: String, useMyWords: Bool, context: String? = nil) -> Plan {
+    /// "Use my words for pictures" for the iPhone's own model, which can't follow the switch itself. The computer's agent is
+    /// told about the switch ("exact_words") and builds the description from the whole conversation, so its prompts stand.
+    func withPrompts(userText: String, useMyWords: Bool, agent: Bool) -> Plan {
         let mine = userText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !mine.isEmpty else { return self }
-        // 12-23: the agent draws from the whole conversation, so its description stands. Swapping it for my last message
-        // drew the word "again".
-        if context != nil, !useMyWords { return self }
-        // "Use my words" is for a description of mine, not for "again" or "one more".
-        if useMyWords, mine.split(separator: " ").count < 4 { return self }
-        let said = (mine + " " + (context ?? "")).lowercased()
-        func fix(_ prompt: String) -> String {
-            if useMyWords { return mine }
-            let p = prompt.lowercased()
-            let added = Self.coveringWords.contains { p.range(of: "\\b\($0)\\b", options: .regularExpression) != nil
-                                                      && said.range(of: "\\b\($0)\\b", options: .regularExpression) == nil }
-            return added ? mine : prompt
-        }
+        // It is for a description of mine, not for "again" or "one more".
+        guard !agent, useMyWords, mine.split(separator: " ").count >= 4 else { return self }
         var out = self
         out.actions = actions.map { a in
             switch a {
-            case .make(let p): return .make(fix(p))
-            case .redraw(let p, let t): return Plan.moreStrength(p) != nil ? a : .redraw(fix(p), t)
-            case .video(let p, let photo): return .video(fix(p), fromPhoto: photo)
+            case .make: return .make(mine)
+            case .redraw(let p, let t): return Plan.moreStrength(p) != nil ? a : .redraw(mine, t)
+            case .video(_, let photo): return .video(mine, fromPhoto: photo)
             default: return a
             }
         }

@@ -425,8 +425,7 @@ def case_brain():
 
     check(fd._is_moe(fd.MOE_BRAIN) and fd._is_moe("x/Foo-30B-A3B-GGUF") and not fd._is_moe(fd.DENSE_BRAIN)
           and not fd._is_moe(None), "_is_moe")
-    check(fd.DEFAULT_BRAIN == fd.MOE_BRAIN and fd.BRAIN_ALIASES["huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated"]
-          == fd.MOE_BRAIN, "MoE is the default and old ids resolve to it")
+    check(fd.BRAIN_ALIASES["huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated"] == fd.MOE_BRAIN, "old ids resolve to the MoE brain")
 
     folder = Path(TMP) / "w"
     folder.mkdir(exist_ok=True)

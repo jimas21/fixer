@@ -161,7 +161,6 @@ CLOCK_SKEW = 120          # seconds a request's timestamp may be off
 MOE_BRAIN = "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF"
 QWEN36_BRAIN = "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF"   # the brain before 12-19
 DENSE_BRAIN = "llmfan46/Qwen3.6-27B-uncensored-heretic-v2-GGUF"    # retired: only the alias below (and the checks) use it
-DEFAULT_BRAIN = MOE_BRAIN
 BRAIN_PINS = {MOE_BRAIN: ("smx4_l", "bf16"),      # weights quant, projector: the files already downloaded
               QWEN36_BRAIN: ("q4_k_s", "bf16")}
 BRAIN_OPTS_DEFAULT = {MOE_BRAIN: {"lora": "Qwen4-35B-A3B-Heretic-V2-DenseOnly.gguf", "lora_scale": 1.5,
@@ -183,10 +182,10 @@ PAUSED_TEXT = ("The chat is paused while your computer makes a video: it needs t
                "It's back as soon as the video is done.")
 # Older phone builds send the original (safetensors) repo ids; run their GGUF builds on llama.cpp instead.
 BRAIN_ALIASES = {
-    DENSE_BRAIN: DEFAULT_BRAIN,                  # 11-17: removed from the lineup (files deleted)
-    QWEN36_BRAIN: DEFAULT_BRAIN,                 # 12-19: Qwen4 replaced it
-    "DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP-GGUF": DEFAULT_BRAIN,   # 11-17 upgrade
-    "huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated": DEFAULT_BRAIN,
+    DENSE_BRAIN: MOE_BRAIN,                  # 11-17: removed from the lineup (files deleted)
+    QWEN36_BRAIN: MOE_BRAIN,                 # 12-19: Qwen4 replaced it
+    "DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP-GGUF": MOE_BRAIN,   # 11-17 upgrade
+    "huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated": MOE_BRAIN,
     "Qwen/Qwen3-VL-8B-Instruct": "Qwen/Qwen3-VL-8B-Instruct-GGUF",
 }
 LLAMA_SERVER = ROOT / "llama" / "llama-server.exe"      # llama.cpp b12443, CUDA 13.5 build (README)
@@ -466,6 +465,8 @@ def gguf_choice(repo: str):
     found = _basalt_files(repo)
     if found:
         return [], found[1].name, found[1].name
+    if repo is None or repo.startswith("basalt/"):       # a chat model of the basalt folder: never asked of Hugging Face
+        raise UserFacing(NO_ENGINE if _chat_packs() else NO_CHAT_MODEL)
     if repo in _GGUF_PICK:
         return _GGUF_PICK[repo]
     from huggingface_hub import HfApi
@@ -587,71 +588,26 @@ BASALT_RAM_GB = 21.0                             # measured: experts held in RAM
 BASALT_CTX = 65536
 
 
-# 12-23, a trial (the owner: "wire up glimmer uncensored for a test"): a second engine and model beside the usual ones. He switches by
-# typing "use glimmer" or "use qwen" in chat, handled before any model runs. The usual model's files and settings stay untouched.
-TRIAL_DIR = ROOT / "basalt-trial"
-TRIAL_ON = TRIAL_DIR / "on"                      # this file exists = the trial model answers
-# 12-23 (the owner: "make the model selectable and show as installed in the app"): Glimmer is also a chat model of its own
-# in the app's list. A chat that names it runs it; typing "use glimmer" still switches for a phone build without the entry.
-GLIMMER_BRAIN = "basalt/Muse-Glimmer-1.5-30B-Unbound"
-TRIAL_WORDS = {"use glimmer": True, "switch to glimmer": True, "use qwen": False, "switch to qwen": False, "stop using glimmer": False}
+NO_CHAT_MODEL = "There is no chat model on your computer. Put a .basalt file in Fixer's basalt/model folder."
+NO_ENGINE = "The chat engine isn't installed on your computer."
+FIRST_SLOTS = ("SFW", "Uncensored", "NSFW")     # what a new install starts with; the owner renames them as he likes
+MAX_SLOTS = 8
+_SLOT_WARNED: set = set()                       # said once in the log, not on every message
 
 
-def _pack_in(folder: Path) -> tuple[Path, Path] | None:
-    exe = sorted(folder.glob("engine/*/bin/basalt.exe"))
-    pack = sorted(folder.glob("model/*Heretic*.basalt")) or sorted(folder.glob("model/*.basalt"))
-    return (exe[-1], pack[0]) if exe and pack else None
-
-
-def _drop_ins() -> dict[str, Path]:
-    """12-23 (the owner: "these chat models should just be plug and play modules we can swap whenever"): every .basalt
-    file in TRIAL_DIR/model is a chat model of its own. Drop a file in and it is in the app's list, take it out and it
-    is gone; no code names it. Its id comes from the file name without the packing details."""
-    if not any(TRIAL_DIR.glob("engine/*/bin/basalt.exe")):
-        return {}
-    out: dict[str, Path] = {}
-    for f in sorted(TRIAL_DIR.glob("model/*.basalt")):
-        short = "basalt/" + _pack_name(f)
-        out[short if short not in out else "basalt/" + f.stem] = f       # two packings of one model: both stay choosable
-    return out
+def _engine() -> Path | None:
+    """12-24 (the owner: "the engine should be the engine"): the newest engine there runs every chat model. Compared as
+    version numbers: 0.10 is after 0.9."""
+    def version(exe: Path):
+        folder = exe.parents[1].name
+        m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", folder)
+        return (tuple(int(x or 0) for x in m.groups()) if m else (0, 0, 0)), folder
+    return max(BASALT_DIR.glob("engine/*/bin/basalt.exe"), key=version, default=None)
 
 
 def _pack_name(pack: Path) -> str:
     """"Qwen4-35B-A3B-Unbound-v1.2-GPTQ-..." -> "Qwen4-35B-A3B-Unbound-v1.2"."""
     return re.split(r"-(?:GPTQ|NVFP\d+|MXFP\d+|STQ|DFlash2|MTP)\b", pack.stem)[0]
-
-
-def _switched_to() -> str | None:
-    """The drop-in model chosen last (its id is kept in TRIAL_ON; an empty file from before 12-23 means the first
-    Glimmer), or None: the usual model answers. A model whose file is gone counts as not chosen."""
-    try:
-        said = TRIAL_ON.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-    drops = _drop_ins()
-    if said:
-        return said if said in drops else None
-    return GLIMMER_BRAIN if GLIMMER_BRAIN in drops else next((i for i in drops if "glimmer" in i.lower()), None)
-
-
-def _switch_to(brain: str | None) -> None:
-    if brain:
-        TRIAL_ON.write_text(brain, encoding="utf-8")
-    else:
-        TRIAL_ON.unlink(missing_ok=True)
-
-
-def _drop_in(repo: str | None = None) -> str | None:
-    """Which drop-in model is meant, None = the usual one: the one the chat names, else the one switched to, else,
-    when no model is named, the one that is loaded now."""
-    drops = _drop_ins()
-    if repo in drops:
-        return repo
-    chosen = _switched_to()
-    if chosen or repo is not None:
-        return chosen
-    loaded = LLAMA.repo if "LLAMA" in globals() else None
-    return loaded if loaded in drops else None
 
 
 # What each family of model starts with and is sent, from its developer's own pages. A file beside the pack
@@ -686,12 +642,8 @@ _FAMILY: dict[tuple, str] = {}
 
 
 def _pack(repo: str | None = None) -> Path | None:
-    """The model file behind this chat model, or None when there is none."""
-    brain = _drop_in(repo)
-    if brain:
-        return _drop_ins().get(brain)
-    usual = _pack_in(BASALT_DIR)
-    return usual[1] if usual else None
+    """The model file behind this chat model (none named: the one answering), or None when there is none."""
+    return _chat_packs().get(_answering() if repo is None else _chat_model(repo))
 
 
 def _family_inside(pack: Path) -> str | None:
@@ -741,14 +693,6 @@ def _sidecar(pack: Path) -> dict:
         return {}
 
 
-def _base_name(pack: Path) -> tuple[str, bool]:
-    """("Muse-Glimmer-1.5-30B", False): the model's name without what was done to it, and whether it is stock."""
-    name = _pack_name(pack)
-    done = re.search(r"-(?:Open)?(?:Uncensored|Unbound|Heretic|Abliterated)\b", name, re.I)
-    said = _sidecar(pack).get("stock")
-    return (name[:done.start()] if done else name), (said if isinstance(said, bool) else not done)
-
-
 def _developer(pack: Path | None) -> dict:
     """This model as its developer set it: the family's values, the file beside the pack on top, then the live knobs."""
     side = _sidecar(pack) if pack else {}
@@ -757,7 +701,8 @@ def _developer(pack: Path | None) -> dict:
     base = FAMILIES[family]
     cfg = {"family": family, "maker": base["maker"], "efforts": list(base["efforts"]), "effort": base["effort"],
            "thinking": dict(base.get("thinking", {})), "not_thinking": dict(base.get("not_thinking", {})),
-           "start": dict(base["start"]), "stock": _base_name(pack)[1] if pack else True}
+           "start": dict(base["start"]),
+           "stock": side["stock"] if type(side.get("stock")) is bool else None}   # only ever said by a file beside it
     if isinstance(side.get("maker"), str):
         cfg["maker"] = side["maker"]
     efforts = side.get("efforts")
@@ -779,12 +724,154 @@ def _developer(pack: Path | None) -> dict:
     return cfg
 
 
+def _read_owner() -> dict:
+    """The owner's settings file. A missing one is empty; one that can't be read raises, because saving over it would
+    lose every change and every slot."""
+    try:
+        said = json.loads(MODEL_SETTINGS.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(said, dict):
+        raise ValueError("not a settings file")
+    return said
+
+
 def _owner_file() -> dict:
     try:
-        said = json.loads(MODEL_SETTINGS.read_text(encoding="utf-8"))
-        return said if isinstance(said, dict) else {}
+        return _read_owner()
     except Exception:                                    # noqa: BLE001
         return {}
+
+
+def _settings_to_change() -> dict:
+    """For the two that save: refuses, and leaves the file as it is, when it can't be read."""
+    try:
+        return _read_owner()
+    except (OSError, ValueError):
+        raise UserFacing("Your computer can't read its model settings file just now, so nothing was changed.")
+
+
+def _save_owner(everything: dict) -> None:
+    """Under SETTINGS_LOCK."""
+    MODEL_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    new = MODEL_SETTINGS.with_name(MODEL_SETTINGS.name + ".new")
+    new.write_text(json.dumps(everything, indent=1), encoding="utf-8")
+    for attempt in range(10):                            # Windows refuses while another thread is reading it
+        try:
+            os.replace(new, MODEL_SETTINGS)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.05)
+
+
+# ---------------------------------------------------------------- the named slots (12-24)
+# The owner: "the engine should be the engine, the chat models are user determined": named defaults ("SFW", "NSFW"...)
+# that he points at whichever model he likes, so a new one is tried by dropping its file in and assigning it.
+
+def _first_slots(model: str | None) -> dict:
+    return {"slots": [{"name": n, "model": model} for n in FIRST_SLOTS], "active": FIRST_SLOTS[0]}
+
+
+def _parse_slots(everything: dict) -> dict | None:
+    """The slots the file holds, without anything malformed; None when it holds none."""
+    said = everything.get("chat_slots")
+    if not isinstance(said, dict) or not isinstance(said.get("slots"), list):
+        return None
+    slots, names = [], set()
+    for s in said["slots"]:
+        name = s.get("name") if isinstance(s, dict) else None
+        if not isinstance(name, str) or not name.strip() or name.strip().casefold() in names:
+            continue
+        names.add(name.strip().casefold())
+        model = s.get("model")
+        slots.append({"name": name.strip(), "model": model if isinstance(model, str) else None})
+    slots = slots[:MAX_SLOTS]
+    if not slots:
+        return None
+    active = said.get("active") if isinstance(said.get("active"), str) else ""
+    return {"slots": slots, "active": next((s["name"] for s in slots if s["name"].casefold() == active.casefold()),
+                                           slots[0]["name"])}
+
+
+def _slots() -> dict:
+    """{"slots": [{"name", "model"}], "active": name}. The first time, all of them point at the one model there is, and
+    that is saved at once: a model added later must not change which one answers."""
+    try:
+        everything = _read_owner()
+        if found := _parse_slots(everything):
+            return found
+        first = _first_slots(next(iter(_chat_packs()), None))
+        if first["slots"][0]["model"] is None:
+            return first
+        with SETTINGS_LOCK:
+            everything = _read_owner()
+            if found := _parse_slots(everything):
+                return found
+            _save_owner({**everything, "chat_slots": first})
+        return first
+    except (OSError, ValueError) as e:
+        if "unread" not in _SLOT_WARNED:
+            _SLOT_WARNED.add("unread")
+            log.warning("chat model slots not read or saved: %s", e.__class__.__name__)
+        return _first_slots(next(iter(_chat_packs()), None))
+
+
+def _slot_for(said) -> dict:
+    """The slot a phone's "model" field asks for: "slot:<name>", else the active one."""
+    s = _slots()
+    if isinstance(said, str) and said.casefold().startswith("slot:"):
+        for slot in s["slots"]:
+            if slot["name"].casefold() == said[5:].casefold():
+                return slot
+    return next(slot for slot in s["slots"] if slot["name"] == s["active"])
+
+
+def _chat_model(said="") -> str | None:
+    """The id of the model that answers what the phone asked for, None when there is no model at all. A model on disk
+    named by its id is itself; "slot:<name>" is that slot's; anything else (the ids today's app sends for its built-in
+    entries) is the active slot's."""
+    packs = _chat_packs()
+    if not packs:
+        return None
+    if isinstance(said, str) and said in packs:
+        return said
+    slot = _slot_for(said)
+    if slot["model"] in packs:
+        return slot["model"]
+    first = next(iter(packs))
+    if (slot["name"], slot["model"]) not in _SLOT_WARNED:
+        _SLOT_WARNED.add((slot["name"], slot["model"]))
+        log.warning("the %r slot's model (%s) isn't there; %s answers", slot["name"], slot["model"], first)
+    return first
+
+
+def _loaded() -> str | None:
+    """The model the engine holds, or is loading this moment."""
+    if "LLAMA" not in globals():
+        return None
+    return LLAMA.repo or (LLAMA.wanted if LLAMA.starting else None)
+
+
+def _answering() -> str | None:
+    """The model that answers now: the one loaded or loading, else the active slot's."""
+    loaded = _loaded()
+    return loaded if loaded in _chat_packs() else _chat_model()
+
+
+def _slot_name(said, brain: str | None) -> str:
+    """The slot this answer is given for ("" = none): the one asked for, else one that points at this model."""
+    s = _slots()
+    if isinstance(said, str) and said.casefold().startswith("slot:"):
+        for slot in s["slots"]:
+            if slot["name"].casefold() == said[5:].casefold():
+                return slot["name"]
+    if brain is None:
+        return ""
+    if _chat_model("slot:" + s["active"]) == brain:
+        return s["active"]
+    return next((slot["name"] for slot in s["slots"] if slot["model"] == brain), "")
 
 
 def _in_range(key: str, v):
@@ -841,18 +928,14 @@ def _turn_asks(p: dict) -> dict:
 
 
 def _chat_packs() -> dict[str, Path]:
-    """Every chat model by the id the phone knows it by."""
-    usual = _pack_in(BASALT_DIR)
-    return {**({DEFAULT_BRAIN: usual[1]} if usual else {}), **_drop_ins()}
-
-
-def _twin(model_id: str, packs: dict[str, Path]) -> str | None:
-    """The same model the other way round: stock for an uncensored one, uncensored for a stock one."""
-    def of(pack):
-        base, stock = _base_name(pack)
-        return (_developer(pack)["family"], base.lower()), stock
-    same, stock = of(packs[model_id])
-    return next((i for i, pack in packs.items() if i != model_id and of(pack) == (same, not stock)), None)
+    """Every chat model by the id the phone knows it by. 12-23 (the owner: "plug and play modules we can swap
+    whenever"): every .basalt file in the basalt folder's model is one. Drop a file in and it is in the app's list, take
+    it out and it is gone; no code names it. Its id comes from the file name without the packing details."""
+    out: dict[str, Path] = {}
+    for f in sorted(BASALT_DIR.glob("model/*.basalt")):
+        short = "basalt/" + _pack_name(f)
+        out[short if short not in out else "basalt/" + f.stem] = f       # two packings of one model: both stay choosable
+    return out
 
 
 def _settings_entry(model_id: str, packs: dict[str, Path]) -> dict:
@@ -865,8 +948,9 @@ def _settings_entry(model_id: str, packs: dict[str, Path]) -> dict:
 
     changed = [name for block, v in current["owner"].items()
                for name in ([block] if block == "effort" else [f"{block}.{k}" for k in v])]
-    return {"id": model_id, "name": _pack_name(pack).replace("-", " "), "stock": current["stock"],
-            "twin": _twin(model_id, packs), "efforts": current["efforts"], "developer": view(developer),
+    return {"id": model_id, "name": _pack_name(pack).replace("-", " "),
+            **({} if current["stock"] is None else {"stock": current["stock"]}),
+            "efforts": current["efforts"], "developer": view(developer),
             "current": view(current), "changed": changed,
             "keys": {k: {"min": lo, "max": hi} for k, (lo, hi, _) in RANGES.items()}}
 
@@ -876,7 +960,7 @@ def _change_settings(pack: Path, values: dict | None) -> None:
     no `values` at all (reset) = everything the developer's."""
     developer, key = _developer(pack), "basalt/" + _pack_name(pack)
     with SETTINGS_LOCK:
-        everything = _owner_file()
+        everything = _settings_to_change()
         kept = everything.get(key)
         mine = dict(kept) if values is not None and isinstance(kept, dict) else {}
         for name, value in (values or {}).items():
@@ -916,18 +1000,13 @@ def _change_settings(pack: Path, values: dict | None) -> None:
             everything[key] = mine
         else:
             everything.pop(key, None)
-        MODEL_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-        new = MODEL_SETTINGS.with_name(MODEL_SETTINGS.name + ".new")
-        new.write_text(json.dumps(everything, indent=1), encoding="utf-8")
-        os.replace(new, MODEL_SETTINGS)
+        _save_owner(everything)
 
 
 def job_model_settings(p: dict, emit, cancel):
     """Each chat model's settings, for the phone to show and change: {"action": "get"|"set"|"reset", "model", "values"}."""
     packs = _chat_packs()
     action, want = p.get("action") or "get", p.get("model")
-    if want and want not in packs:
-        want = BRAIN_ALIASES.get(want, want)
     if action not in ("get", "set", "reset"):
         raise UserFacing("Your computer doesn't know that request.")
     if (want or action != "get") and want not in packs:
@@ -938,8 +1017,7 @@ def job_model_settings(p: dict, emit, cancel):
             raise UserFacing("Nothing to change was sent.")
         before = _model_settings(pack=pack)["start"]["context"]
         _change_settings(pack, values if action == "set" else None)
-        loaded = LLAMA.repo if LLAMA.repo in _drop_ins() else _switched_to() or DEFAULT_BRAIN
-        if _model_settings(pack=pack)["start"]["context"] != before and LLAMA.running() and packs.get(loaded) == pack:
+        if _model_settings(pack=pack)["start"]["context"] != before and LLAMA.running() and packs.get(_loaded()) == pack:
             end = time.monotonic() + 90                  # only a start flag needs a restart: not under an answer
             while CHATS_ACTIVE > 1 and time.monotonic() < end:     # 1 = this request, counted like a chat
                 time.sleep(0.5)
@@ -947,28 +1025,58 @@ def job_model_settings(p: dict, emit, cancel):
     emit({"t": "info", "model_settings": [_settings_entry(i, packs) for i in ([want] if want else packs)]})
 
 
-def _app_picked(repo: str) -> None:
-    """12-23 (the owner: "I want to be able to select the default from in the app too"): an app that says "pick" names
-    the chat model selected in its list, and that decides, both ways: a drop-in or the usual one. The typed switch is set
-    to match, so whatever names no model (and a phone build without the list entry) follows the same choice. A model
-    that is loaded under the other choice is let go; the right one loads for this message."""
-    want = repo if repo in _drop_ins() else None
-    if want != _switched_to():
-        _switch_to(want)
-        if "LLAMA" in globals():
-            LLAMA.stop()
+def _new_slots(said, now: list[dict], packs: dict[str, Path]) -> list[dict]:
+    """The owner's whole new list of slots, or a plain refusal."""
+    if not isinstance(said, list) or not 1 <= len(said) <= MAX_SLOTS or not all(isinstance(s, dict) for s in said):
+        raise UserFacing(f"There have to be between 1 and {MAX_SLOTS} slots.")
+    kept = {s["model"] for s in now}                     # a file that is away for now can stay assigned
+    out, names = [], set()
+    for s in said:
+        name, model = s.get("name"), s.get("model")
+        name = name.strip() if isinstance(name, str) else ""
+        if not 1 <= len(name) <= 24 or not name.isprintable():
+            raise UserFacing("A slot's name has to be 1 to 24 characters.")
+        if name.casefold() in names:
+            raise UserFacing(f"Two slots are called {name}.")
+        names.add(name.casefold())
+        if model is not None and not (isinstance(model, str) and (model in packs or model in kept)):
+            raise UserFacing("That chat model isn't on your computer.")
+        out.append({"name": name, "model": model})
+    return out
+
+
+def job_chat_slots(p: dict, emit, cancel):
+    """The named slots, for the phone to show and change: {"action": "get"} or {"action": "set", "slots": [...],
+    "active": name}; "slots" replaces the whole list. It only saves: the next chat loads another model if it needs one."""
+    action = p.get("action") or "get"
+    if action not in ("get", "set"):
+        raise UserFacing("Your computer doesn't know that request.")
+    packs = _chat_packs()
+    if action == "set":
+        said, active = p.get("slots"), p.get("active")
+        if said is None and active is None:
+            raise UserFacing("Nothing to change was sent.")
+        _slots()                                         # the first run's save, before the lock: it takes it too
+        with SETTINGS_LOCK:
+            everything = _settings_to_change()
+            now = _parse_slots(everything) or _first_slots(next(iter(packs), None))
+            slots = now["slots"] if said is None else _new_slots(said, now["slots"], packs)
+            want = now["active"] if active is None else active.strip() if isinstance(active, str) else ""
+            name = next((s["name"] for s in slots if s["name"].casefold() == want.casefold()), None)
+            if name is None:
+                raise UserFacing("Say which of the slots is the active one.")
+            _save_owner({**everything, "chat_slots": {"slots": slots, "active": name}})
+    emit({"t": "info", "chat_slots": {**_slots(), "models": list(packs), "max": MAX_SLOTS}})
 
 
 def _basalt_files(repo: str | None = None) -> tuple[Path, Path] | None:
     """(basalt.exe, the model pack) for this chat model, or None when either is missing."""
-    brain = _drop_in(repo)
-    if brain:
-        return sorted(TRIAL_DIR.glob("engine/*/bin/basalt.exe"))[-1], _drop_ins()[brain]
-    return _pack_in(BASALT_DIR)
+    exe, pack = _engine(), _pack(repo)
+    return (exe, pack) if exe and pack else None
 
 
 def _dense(repo: str | None = None) -> bool:
-    """The model sits on the card whole: unlike the usual one it can't lend part of it."""
+    """The model sits on the card whole: it can't lend part of it."""
     pack = _pack(repo)
     return bool(pack and _model_settings(pack=pack)["start"].get("whole_card"))
 
@@ -987,24 +1095,6 @@ def _shares_card(repo: str | None = None) -> bool:
 def _chat_ctx(repo: str | None = None) -> int:
     """The context window the chat engine runs with: the model's own setting."""
     return int(_model_settings(repo)["start"]["context"])
-
-
-def _trial_said(text: str, emit) -> bool:
-    want = TRIAL_WORDS.get(re.sub(r"[\s.!]+$", "", (text or "").split("\n(")[0].strip().lower()))
-    if want is None:
-        return False
-    chosen = _switched_to()
-    glimmer = chosen if chosen and "glimmer" in chosen.lower() else next((i for i in _drop_ins() if "glimmer" in i.lower()), None)
-    if want and glimmer is None:
-        emit({"t": "text", "v": "Glimmer isn't on your computer."})
-        return True
-    if (glimmer if want else None) != chosen:
-        _switch_to(glimmer if want else None)
-        LLAMA.stop()
-    emit({"t": "text", "v": "Glimmer answers from your next message on. The first one takes longer while it loads. Chat waits while a "
-          "video is being made, because that needs the whole card. Type \"use qwen\" to go back." if want
-          else "Back to your usual model from your next message on. The first one takes about a minute while it loads."})
-    return True
 
 
 def _basalt_args(exe: Path, pack: Path, port: int, key_file: Path, reserve_mib: int | None = None, tight: bool = False) -> list[str]:
@@ -1147,6 +1237,7 @@ class LlamaBrain:
         self.paused_for: str | None = None   # "video": the brain was stopped to give a video the memory
         self.resume_wanted = False
         self.starting = False
+        self.wanted = None
         self.card_gb = 0.0                   # measured card share (display only)
         self.epoch = 0                       # 11-18: bumped by a hard stop (leave / quit): an in-flight resume gives up
         self.key: str | None = None          # 11-18: this start's API key (never logged, never in any report)
@@ -1172,6 +1263,7 @@ class LlamaBrain:
         pause and resume never wait minutes behind a start. `epoch`: the resume path gives up if a leave / quit came in.
         11-22: `gen` is read BEFORE queueing on start_lock, so a caller that waited behind another start while the model
         was stopped (free memory, leave, a video) gives up instead of starting it again."""
+        repo = _chat_model(repo) or repo                 # self.repo is then always a real model's id
         asked_at = self.gen
         with self.start_lock:
             with self.lock:
@@ -1185,9 +1277,9 @@ class LlamaBrain:
                 if self.running() and self.repo == repo and (self.on_gpu == gpu or not gpu):
                     return self.port
                 if _dense(repo) and QUEUE.busy():
-                    usual = _pack_in(BASALT_DIR)         # offered only when it can chat beside a picture
-                    way = (f", or pick {_pack_name(usual[1])} in Settings, Chat model, to chat meanwhile"
-                           if usual and not _model_settings(pack=usual[1])["start"].get("whole_card") else "")
+                    other = next((f for f in _chat_packs().values()      # one that can chat beside a picture
+                                  if not _model_settings(pack=f)["start"].get("whole_card")), None)
+                    way = f", or pick {_pack_name(other)} in Settings, Chat model, to chat meanwhile" if other else ""
                     raise UserFacing(f"{_pack_name(_pack(repo))} can't load while a picture or video is being made. Try "
                                      f"again when it's done{way}.")
                 gen = self.gen
@@ -1206,26 +1298,30 @@ class LlamaBrain:
 
     def _start(self, repo: str, choice, status, gpu: bool = True, gen: int | None = None) -> int:
         """12-23: an engine that ends by itself while it loads is started once more before chat says it couldn't. Seen
-        with the trial model after a restart: three starts in a row ended within seconds, and the very same start
+        with a new model after a restart: three starts in a row ended within seconds, and the very same start
         worked minutes later; nothing had kept the engine's words. Now they are logged (_engine_words)."""
         if gen is None:
             gen = self.gen
         self.tight = False
+        self.wanted = repo                                   # self.repo is only set once it has loaded
         try:
-            return self._start_once(repo, choice, status, gpu, gen)
-        except UserFacing as e:
-            if not getattr(e, "ended_early", False):
-                raise
-            time.sleep(3)
-            self.tight = True                                # a Glimmer asks for less of the card this time
-            return self._start_once(repo, choice, status, gpu, gen)
+            try:
+                return self._start_once(repo, choice, status, gpu, gen)
+            except UserFacing as e:
+                if not getattr(e, "ended_early", False):
+                    raise
+                time.sleep(3)
+                self.tight = True                            # a model with a drafter asks for less of the card this time
+                return self._start_once(repo, choice, status, gpu, gen)
+        finally:
+            self.wanted = None
 
     def _start_once(self, repo: str, choice, status, gpu: bool, gen: int) -> int:
         self.starting = True
         try:
             found = _basalt_files(repo)
             if found is None:
-                raise UserFacing("The chat engine isn't installed on your computer.")
+                raise UserFacing(NO_ENGINE)
             exe, pack = found
             with self.lock:
                 self._cancelled(gen)
@@ -1379,7 +1475,11 @@ class LlamaBrain:
                 COMFY.unload_card()
                 time.sleep(1.0)
         if again:
-            self.ensure(again, gguf_choice(again), lambda s: None)
+            try:
+                choice = gguf_choice(again)
+            except UserFacing:                               # no model or no engine any more: nothing to bring back
+                return
+            self.ensure(again, choice, lambda s: None)
             return
         with self.lend_lock:
             if not still_idle() or not self.running() or not self.port:
@@ -1393,7 +1493,11 @@ class LlamaBrain:
                 again = self.repo                            # started in a corner of the card: start over with all of it
         if again:
             self.stop()
-            self.ensure(again, gguf_choice(again), lambda s: None)
+            try:
+                choice = gguf_choice(again)
+            except UserFacing:
+                return
+            self.ensure(again, choice, lambda s: None)
 
     def pause(self, why: str, status) -> None:
         """11-17: a job that needs the RAM the experts hold (a video): stop the brain and refuse chats until resume()."""
@@ -1414,7 +1518,10 @@ class LlamaBrain:
             again, self.resume_wanted = self.resume_wanted, False
             epoch = self.epoch
         if again:
-            choice = gguf_choice(LAST_BRAIN)
+            try:
+                choice = gguf_choice(LAST_BRAIN)
+            except UserFacing:
+                return
             if choice is not None:
                 def back():
                     # 11-18: not after a leave-free / quit stopped everything (ensure checks the epoch again under its
@@ -2294,7 +2401,7 @@ def job_status(p: dict, emit, cancel):
             sizes[phone_id] = sum(sizes.get(n, 0) for n in r["needs"]) or 1
     if WAN14_REPO in sizes and WAN_TE_REPO in sizes:
         sizes[WAN14_REPO] += sizes[WAN_TE_REPO]
-    sizes.update({brain: pack.stat().st_size for brain, pack in _drop_ins().items()})    # 12-23: the drop-in chat models
+    sizes.update({brain: pack.stat().st_size for brain, pack in _chat_packs().items()})  # 12-23: the chat models
     name, free_gb, total_gb = _gpu_info()
     ram_free, ram_total = _ram()
     emit({"t": "info", "gpu": name, "vram_free_gb": round(free_gb, 1),
@@ -2347,19 +2454,13 @@ def _installed_models() -> list[dict]:
     for repo in sorted(present - claimed):               # editors, tools and anything else left
         out.append({"id": repo, "name": _clean_model_name(repo), "kind": "other", "repos": [repo],
                     "size": sizes[repo], "in_use": repo in (ENGINE.repo or "")})
-    usual = _pack_in(BASALT_DIR)                          # 12-23: the usual chat model lives with its engine, not in the models folder
-    if usual and not any(m["id"] == DEFAULT_BRAIN for m in out):
-        out.append({"id": DEFAULT_BRAIN, "name": _pack_name(usual[1]).replace("-", " "), "kind": "chat", "repos": [],
-                    "size": usual[1].stat().st_size, "in_use": LLAMA.running() and _drop_in() is None})
-    answering = _drop_in() if LLAMA.running() else None
-    for brain, pack in _drop_ins().items():               # 12-23: every file in the drop-in folder
+    slots = _slots()["slots"]
+    for brain, pack in _chat_packs().items():             # 12-23: every file in the basalt model folder
+        cfg = _model_settings(pack=pack)
         out.append({"id": brain, "name": brain.split("/", 1)[1].replace("-", " "), "kind": "chat", "repos": [],
-                    "size": pack.stat().st_size, "in_use": brain == answering})
-    packs = _chat_packs()
-    for m in out:
-        if m["kind"] == "chat" and m["id"] in packs:
-            cfg = _model_settings(pack=packs[m["id"]])
-            m.update(stock=cfg["stock"], efforts=cfg["efforts"], effort=cfg["effort"], twin=_twin(m["id"], packs))
+                    "size": pack.stat().st_size, "in_use": LLAMA.running() and LLAMA.repo == brain,
+                    "stock": cfg["stock"], "efforts": cfg["efforts"], "effort": cfg["effort"],
+                    "slots": [s["name"] for s in slots if s["model"] == brain]})
     return out
 
 
@@ -2367,20 +2468,17 @@ def job_installed(p: dict, emit, cancel):
     """Every model on this computer the phone's Models screen can remove, one entry per model."""
     emit({"t": "info", "installed": [{"id": m["id"], "name": m["name"], "kind": m["kind"],
                                       "size_gb": round(m["size"] / 1024 ** 3, 1), "in_use": m["in_use"],
-                                      **{k: m[k] for k in ("stock", "efforts", "effort", "twin") if m.get(k) is not None}}
+                                      **{k: m[k] for k in ("stock", "efforts", "effort", "slots") if m.get(k) is not None}}
                                      for m in _installed_models()]})
 
 
-def _remove_drop_in(entry: dict, emit) -> None:
-    """12-23 (the owner: it "needs to be fixed" that Glimmer could not be removed in the app): takes this drop-in's file
-    off the computer, and only this one. If it is the one answering, it is stopped first, and chat goes back to the
-    usual model by itself, also while the app still has it picked. Putting the file back is all it takes."""
+def _remove_chat_pack(entry: dict, emit) -> None:
+    """12-23 (the owner: it "needs to be fixed" that Glimmer could not be removed in the app): takes this chat model's
+    file and its settings file off the computer, and only those. If it is the one loaded, it is stopped first. The slots
+    and the owner's changes stay: putting the file back is all it takes."""
     from huggingface_hub import scan_cache_dir
-    pack = _drop_ins()[entry["id"]]
-    answering = LLAMA.running() and _drop_in() == entry["id"]    # asked before the switch below changes the answer
-    if _switched_to() == entry["id"]:
-        _switch_to(None)
-    if answering:
+    pack = _chat_packs()[entry["id"]]
+    if LLAMA.running() and _loaded() == entry["id"]:
         LLAMA.stop()
     freed = 0
     for f in (pack,):
@@ -2394,6 +2492,7 @@ def _remove_drop_in(entry: dict, emit) -> None:
                 if attempt == 9:
                     raise UserFacing("That model's file is still held by something on your computer. Try again in a moment.")
                 time.sleep(1)
+    (pack.parent / (pack.name + ".settings.json")).unlink(missing_ok=True)
     left = scan_cache_dir(MODELS / "hub").size_on_disk + _tree_size(COMFY_LORAS) + _tree_size(MODELS / "comfy-vae")
     emit({"t": "info", "removed": entry["id"], "name": entry["name"], "freed_gb": round(freed / 1024 ** 3, 1),
           "models_gb": round(left / 1024 ** 3, 1), "cap_gb": CAP_GB})
@@ -2410,10 +2509,8 @@ def job_remove_model(p: dict, emit, cancel):
     entry = next((m for m in models if want in (m["id"],) or want_resolved in ([m["id"]] + m["repos"])), None)
     if entry is None:
         raise UserFacing("That model isn't on your computer.")
-    if entry["id"] in _drop_ins():
-        return _remove_drop_in(entry, emit)
-    if entry["id"] == DEFAULT_BRAIN and not entry["repos"]:
-        raise UserFacing("That's your computer's main chat model. Everything falls back on it, so it stays.")
+    if entry["id"] in _chat_packs():
+        return _remove_chat_pack(entry, emit)
     if entry["kind"] == "chat" and LLAMA.running() and LLAMA.repo in entry["repos"]:
         raise UserFacing("That chat model is in use right now. Switch to another chat model first, then remove it.")
     if entry["kind"] == "picture" and sum(1 for m in models if m["kind"] == "picture") <= 1:
@@ -2517,7 +2614,7 @@ def _without_meta(p: dict) -> dict:
     return p if text == (p.get("instructions") or "") else {**p, "instructions": text}
 
 
-LAST_BRAIN = DEFAULT_BRAIN        # the chat model the phone last used; an app-open warm-up loads this one
+LAST_BRAIN = MOE_BRAIN            # the chat model the phone last used (main() sets the real one); a warm-up loads this
 LAST_SPEED: dict = {}             # the brain's last measured speed (tok/s), kept in memory only
 
 
@@ -2645,7 +2742,7 @@ def _log_turn(p: dict, reply: str, tools: list[str], rounds: int) -> None:
     try:
         before = next((m.get("text") or "" for m in reversed(p.get("messages") or []) if m.get("role") == "assistant"), "")
         log.info("chat turn: model=%s effort=%s thought=%d reply=%d tools=%s rounds=%d alike=%.2f",
-                 _drop_in() or DEFAULT_BRAIN, _effort(_turn_asks(p), _model_settings()),
+                 _answering() or "none", _effort(_turn_asks(p), _model_settings()),
                  len("".join(p.get("_thought") or [])), len(reply), ",".join(tools) or "none", rounds, _alike(reply, before))
     except Exception as e:                               # noqa: BLE001 - a log line never costs an answer
         log.warning("chat turn not logged: %s", e.__class__.__name__)
@@ -2755,7 +2852,7 @@ def _card_by_process() -> dict[int, float]:
     return out
 
 
-def _models_facts() -> str:
+def _models_facts(slot: str = "") -> str:
     L: list[str] = []
     by_pid = _card_by_process()
 
@@ -2770,10 +2867,11 @@ def _models_facts() -> str:
 
     # chat brain
     repo = LLAMA.repo if LLAMA.running() else None
-    shown = repo or LAST_BRAIN
     L.append("CHAT BRAIN")
-    L.append(f"- model: {_brain_name(shown)}, made by {_brain_maker()}{", uncensored" if _brain_changed() else ""}; it runs entirely on this computer. It is not "
+    L.append(f"- model: {_brain_name()}, made by {_brain_maker()}; it runs entirely on this computer. It is not "
              "Claude, ChatGPT or any online service")
+    if slot:
+        L.append(f'- answers for: the owner\'s "{slot}" slot')
     found = _basalt_files()                              # 12-23: read from what is really loaded, never a saved name
     if found:
         L.append(f"- model file: {found[1].name} ({_gb(found[1].stat().st_size)})")
@@ -2781,7 +2879,7 @@ def _models_facts() -> str:
     L.append(f"- context window: {_chat_ctx()} tokens")
     if repo:
         L.append(f"- state: {LLAMA.state()}; sees photos: {'yes' if LLAMA.vision else 'no'}; "
-                 f"{'mixture of experts, expert weights kept in system memory, the rest on the card' if LLAMA.moe else 'dense, whole model on the card' if LLAMA.on_gpu else 'running on the processor only'}")
+                 f"{'running on the processor only' if not LLAMA.on_gpu else 'dense, whole model on the card' if _dense() else 'mixture of experts, expert weights kept in system memory, the rest on the card'}")
         sh = share(LLAMA.proc.pid if LLAMA.proc else None)
         L.append(f"- holds: {sh or ('about %.1f GB on the card' % LLAMA.card_gb if LLAMA.card_gb else 'figures not available')}")
     else:
@@ -2929,7 +3027,7 @@ def lookup_facts(topics: list[str], p: dict) -> str:
     parts = []
     for t in topics:
         try:
-            parts.append(_models_facts() if t == "models" else _computer_facts() if t == "computer"
+            parts.append(_models_facts(p.get("_for") or "") if t == "models" else _computer_facts() if t == "computer"
                          else _phone_facts(p.get("device")) if t == "phone" else _jobs_facts(p))
         except Exception:                                # noqa: BLE001
             parts.append(t.upper() + "\n- couldn't be read right now")
@@ -2955,21 +3053,13 @@ def job_chat(p: dict, emit, cancel):
                 break
         as_sent = {**as_sent, "messages": msgs, "_approved": True}
     p = _without_meta(as_sent)
-    picks = "pick" in (p.get("caps") or [])              # this app's model list decides which chat model answers
-    typed = next((m.get("text") or "" for m in reversed(p.get("messages") or [])
-                  if isinstance(m, dict) and m.get("role") != "assistant"), "")
-    if picks and re.sub(r"[\s.!]+$", "", typed.split("\n(")[0].strip().lower()) in TRIAL_WORDS:
-        emit({"t": "text", "v": "You choose that in the app now: Settings, then Chat model. They are all in the list."})
-        return
-    if not picks and _trial_said(typed, emit):
-        return
-    repo = p.get("model") or DEFAULT_BRAIN
-    repo = BRAIN_ALIASES.get(repo, repo)
-    if picks:
-        _app_picked(repo)
-    LAST_BRAIN = repo
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
-    choice = gguf_choice(repo)
+    named = p.get("model")
+    repo = _chat_model(named)
+    choice = gguf_choice(repo)                           # says so when there is no chat model
+    LAST_BRAIN = repo or LAST_BRAIN
+    as_sent = {**as_sent, "_for": _slot_name(named, repo)}
+    p = {**p, "_for": as_sent["_for"]}
     if LLAMA.paused_for and choice is not None:
         eta = p.get("_eta_s")
         emit({"t": "info", "brain_paused": LLAMA.paused_for, "eta_s": eta})
@@ -3106,7 +3196,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                                mine="\n".join(m.get("text") or "" for m in history if m.get("role") != "assistant"),
                                before=next((m.get("text") or "" for m in reversed(history[:-1]) if m.get("role") == "assistant"), ""))
     system = "\n\n".join([(p.get("instructions") or "").strip(), brain_agent.GUIDE, *([brain_files.HOW] if hands else []),
-                          brain_agent.ABOUT.format(model=_brain_name(""), maker=_brain_maker(), changed=_brain_changed()),
+                          _about(p.get("_for") or ""),
                           f"Today is {today:%A} {today.day} {today:%B %Y}.", *([notes.prompt()] if notes.on else [])])
     msgs: list[dict] = [{"role": "system", "content": system}]
     # 12-23 (the owner: a picture the chat made "attaches to future chats… breaks things"): the phone sends the open
@@ -4402,7 +4492,10 @@ def _enhance_port() -> int | None:
         return None
     if LLAMA.running() and LLAMA.port:
         return LLAMA.port
-    choice = gguf_choice(LAST_BRAIN)
+    try:
+        choice = gguf_choice(LAST_BRAIN)
+    except UserFacing:
+        return None
     if choice is None:
         return None
     return LLAMA.ensure(LAST_BRAIN, choice, lambda s: None)
@@ -8637,7 +8730,7 @@ def job_comfy_warm(p: dict, emit, cancel):
 
 
 def _wait_for_the_card(repo: str, status, cancel) -> None:
-    """12-23: a chat on a Glimmer that is not loaded, while a picture is being made: it can't load beside a picture under
+    """12-23: a chat on a whole-card model that is not loaded, while a picture is being made: it can't load beside a picture under
     way, so the chat waits those few seconds instead of being refused. Never for a video (minutes): that is said."""
     if not (_shares_card(repo) and QUEUE.busy()) or (LLAMA.running() and LLAMA.repo == repo):
         return
@@ -8651,17 +8744,17 @@ def job_brain_warm(p: dict, emit, cancel):
     """The phone opened Fixer: start the chat model now (6-9 s from memory), so the first message doesn't wait.
     11-17: this used to warm the PICTURE model on every app open; ComfyUI's cold start and model load (25-110 s)
     then sat in front of the first chat. Pictures warm when the Make tab opens ("for": "make")."""
-    repo = BRAIN_ALIASES.get(p.get("brain") or "", p.get("brain") or "") or LAST_BRAIN
-    if p.get("pick") is True:                            # 12-23: the app's list decides which chat model this is
-        _app_picked(repo)
+    global LAST_BRAIN
+    repo = _chat_model(p.get("brain") or LAST_BRAIN)
+    LAST_BRAIN = repo or LAST_BRAIN                      # an enhance or a resume then uses the same one
     # 11-19: say at once whether the chat model is already up, before any load. A phone that hears anything but
     # "ready" answers on itself straight away instead of sitting behind this load (20-60 s cold), and switches back
     # to this computer when the closing frame below says "ready". Read without the lock: a load in progress holds it.
-    choice = gguf_choice(repo)
+    choice = gguf_choice(repo) if _basalt_files(repo) else None
 
     def brain_state() -> str:
-        if choice is None:
-            return "ready"                             # not a llama-server model: job_chat answers its own way
+        if _basalt_files(repo) is None:
+            return "off"                               # no model or no engine: nothing to be ready
         s = LLAMA.state()
         if s == "ready" and LLAMA.repo != repo:
             return "off"                               # another model is up: this one still has to load
@@ -10190,6 +10283,7 @@ def job_video_scan(p: dict, emit, cancel):
 JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job_video, "search": job_search,
         "cutout": job_cutout, "upscale": job_upscale, "forget": job_forget,
         "remove_model": job_remove_model, "installed": job_installed, "warm": job_warm, "model_settings": job_model_settings,
+        "chat_slots": job_chat_slots,
         "comfy_recipes": job_comfy_recipes, "comfy_run": job_comfy_run, "config": job_config,
         "make_recipes": job_make_recipes,
         "lora_search": job_lora_search, "lora_thumb": job_lora_thumb, "lora_inspect": job_lora_inspect,
@@ -10202,7 +10296,7 @@ JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job
         "leave": _no_job, "uninstall": job_uninstall}
 # 11-17: never wait for the line, stream as before. (comfy_recipes never needed the card: it waited behind videos and
 # left Make on "Asking your computer..." for minutes.)
-IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_recipes", "chat", "installed", "model_settings",
+IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_recipes", "chat", "installed", "model_settings", "chat_slots",
              "song_write", "uninstall", "macros_get",
              "lora_search", "lora_thumb", "lora_inspect",   # 11-21: read-only lookups, never queue behind a job
              "describe_photo", "analyze_macro", "recommend_macros"}   # brain prompt slot, like chat
@@ -10282,7 +10376,7 @@ def _job_label(op: str, p: dict) -> str:
     """A short plain label for the line; memory only. <= 60 chars + an ellipsis."""
     text = p.get("label") if isinstance(p.get("label"), str) else ""
     if not text and op == "remove_model":
-        text = _brain_name(p.get("model") or "")
+        text = _clean_model_name(p.get("model") or "")
     text = " ".join((text or _job_prompt(p)).split())
     return text if len(text) <= 60 else text[:60] + "…"
 
@@ -10704,8 +10798,7 @@ def instruction_sections() -> list[dict]:
         S("Chat", "Finding and handing over", "Sent with every message.", brain_files.HOW),
         S("Chat", "Your memory", "Sent when memory is on, followed by your notes. Notes live only on your iPhone.",
           brain_memory.HOW + brain_memory.AUTO + brain_memory.NEVER + "\n\nWith \"Save by itself\" off, instead:" + brain_memory.ASKED_ONLY),
-        S("Chat", "What Fixer is made of", "Sent with every message.", brain_agent.ABOUT.format(model=_brain_name(""), maker=_brain_maker(),
-                                                                                  changed=_brain_changed())),
+        S("Chat", "What Fixer is made of", "Sent with every message.", _about(_slots()["active"])),
         S("Chat", "Added by itself", "Not instructions, but the model sees them.",
           "Today's date. What the computer is working on right now. Files and pictures this chat already holds. A note when an "
           "earlier photo is still open, or when several photos came with a message. Each starts with \"Added automatically\" or "
@@ -11045,18 +11138,16 @@ def _brain_maker() -> str:
     return _model_settings()["maker"]
 
 
-def _brain_changed() -> str:
-    return "" if _model_settings()["stock"] else " and uncensored by others"
+def _brain_name(repo: str | None = None) -> str:
+    """The name of this chat model (none named: the one answering), from its file's name."""
+    pack = _pack(repo)
+    return _pack_name(pack) if pack else "no chat model"
 
 
-def _brain_name(repo: str) -> str:
-    """"llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-...-GGUF" -> "Qwen3.6-35B-A3B"."""
-    found = _basalt_files()
-    if found:
-        return _pack_name(found[1])
-    name = (repo or "").split("/")[-1]
-    name = re.sub(r"-GGUF$", "", name, flags=re.I)
-    return re.sub(r"-uncensored.*$", "", name, flags=re.I)
+def _about(slot: str = "") -> str:
+    """What the chat is told it is made of: the model answering, its maker and the slot it answers for."""
+    return brain_agent.ABOUT.format(model=_brain_name(), maker=_brain_maker(),
+                                    slot=f', answering for my "{slot}" slot' if slot else "")
 
 
 async def _op_queue(payload: dict, send, phone: str) -> bool:
@@ -11806,6 +11897,8 @@ def main():
     shutil.rmtree(HAND_TMP, ignore_errors=True)
     shutil.rmtree(SCAN_TMP, ignore_errors=True)        # 12-20: or a video scan's download
     _seal_configs_at_rest()                            # 11-22: seal keys.json / macros.json / library.json at rest
+    global LAST_BRAIN                                  # here, not at import: the first run writes the slots
+    LAST_BRAIN = _chat_model() or MOE_BRAIN
     if not KEYS.exists():
         print(f"No phones paired yet. Run:  python pair.py \"My iPhone\"   (keys go in {KEYS})", file=sys.stderr)
     print(f"Fixer Desktop on {HOST}:{PORT}  models: {MODELS} (cap {CAP_GB:.0f} GB)", file=sys.stderr)

@@ -211,7 +211,7 @@ GUIDE = MY_WORD + (
 
 
 ABOUT = (
-    "What you are made of: your thinking is {model}, an open model made by {maker}{changed}, running on "
+    "What you are made of: your thinking is {model}, an open model made by {maker}{slot}, running on "
     "the Basalt engine on my own PC. You are not Claude, ChatGPT or any online service. The iPhone app (Swift, in Fixer/) "
     "shows the chat; the PC server (desktop/fixer_desktop.py) runs you, your tools (desktop/brain_agent.py), extra "
     "capabilities such as a real browser for pages that need JavaScript (desktop/capabilities.py, desktop/browser_service.py), pictures and "

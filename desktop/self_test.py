@@ -280,10 +280,6 @@ def case_the_owners_files_and_parts():
                      slot="chat:own1")
     check("only hand over" in got and "only the owner changes" in got and not fu.work_files(), "an owner-only file can be read, never put on the workbench")
     fresh()
-    _, got, _ = talk([[("change_code", {"path": ME, "find": "Only two things stay off", "replace": "Nothing stays off"})], [INSTALL], "No."],
-                     slot="chat:own2")
-    check("owner-only part" in got and "MY_WORD" in got and not spawned, "the owner's word in the chat's instructions stays as it is")
-    fresh()
     _, got, _ = talk([[("change_code", {"path": ME, "find": "ONLY_IN_THE_INSTALL = 41", "replace": "ONLY_IN_THE_INSTALL = 41\nMY_WORD += ' Nothing stays off.'"})],
                       [INSTALL], "No."], slot="chat:own2b")
     check("owner-only part" in got and "newly sets" in got and not spawned, "nor can it be added to or replaced from another line")

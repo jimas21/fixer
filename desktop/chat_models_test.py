@@ -301,6 +301,12 @@ for tight in (False, True):
           "--api-key-file", "k", "--health-loading", "503", "--kv", "int8", "--max-context", "32768",
           "--max-running", "1", "--spec", "0", "--vision", "dynamic", "--vram-reserve-mib", "256", "--totals-file", "none"],
          f"Glimmer's flags, tight {tight}")
+# several conversations parked in RAM: only when a model's settings ask for it
+check("--conversation-cache-mib" not in fd._basalt_args(e, g, 1, k), "no conversation cache flag unless asked for")
+_ms = fd._model_settings
+fd._model_settings = lambda **kw: {**_ms(**kw), "start": {**_ms(**kw)["start"], "conversation_cache_mib": 4096}}
+check(flags(fd._basalt_args(e, g, 1, k))[0].get("--conversation-cache-mib") == "4096", "a settings file can park conversations in RAM")
+fd._model_settings = _ms
 m = fd._chat_packs()[MISTRAL]
 got = flags(fd._basalt_args(e, m, 1, k, 8192))[0]
 check(got.get("--stall-seconds") == "300" and "--stall-seconds" not in flags(fd._basalt_args(e, qwen, 1, k))[0],

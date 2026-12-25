@@ -690,7 +690,7 @@ RANGES = {"temperature": (0, 2, float), "top_p": (0.01, 1, float), "top_k": (0, 
           "penalty_last_n": (0, 4096, int), "context": (16384, 131072, int)}
 SAMPLING = tuple(k for k in RANGES if k != "context")
 _START_TYPES = {"kv": str, "context": int, "spec": int, "spare_mib": int, "elastic": bool, "whole_card": bool, "stall_s": int,
-                "vision": bool, "ram_reserve_mib": int,
+                "vision": bool, "ram_reserve_mib": int, "conversation_cache_mib": int,
                 "from_memory": bool}
 _FAMILY: dict[tuple, str] = {}
 
@@ -1387,6 +1387,8 @@ def _basalt_args(exe: Path, pack: Path, port: int, key_file: Path, reserve_mib: 
         args += ["--spec", "0" if tight else str(int(start["spec"]))]
     if start.get("stall_s"):
         args += ["--stall-seconds", str(int(start["stall_s"]))]
+    if start.get("conversation_cache_mib"):            # parks more than one displaced conversation in RAM, so going back to a
+        args += ["--conversation-cache-mib", str(int(start["conversation_cache_mib"]))]   # long chat is not a full read again
     if elastic:
         args += ["--vram-elastic"]
     if elastic or spare is None:                        # a pack with its own spare is left to the engine's defaults

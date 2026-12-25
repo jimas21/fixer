@@ -4105,7 +4105,8 @@ def job_chat(p: dict, emit, cancel):
         if ENGINE.brain_repo:
             ENGINE.unload_brain()                      # a transformers fallback model, no longer needed
         if agent:
-            own = _without_meta({**as_sent, "instructions": as_sent.get("personality")})
+            own = _without_meta({**as_sent, "instructions": as_sent.get("personality"),
+                                 "_voice": _personality(as_sent.get("personality"))[1]})   # the log word is what is used
             own["messages"] = list(own.get("messages") or [])
             if own["messages"]:
                 own["messages"][-1] = {**own["messages"][-1], "text": own["agent_text"]}

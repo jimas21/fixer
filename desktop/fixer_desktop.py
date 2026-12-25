@@ -112,6 +112,11 @@ IDLE_UNLOAD = float(os.environ.get("FIXER_IDLE_MINUTES", "20")) * 60   # give th
 # Must be set before huggingface_hub / transformers / diffusers are imported.
 import fixer_secure as sec  # noqa: E402  (DPAPI at-rest sealing for keys.json, macros.json, library.json, tokens)
 
+WINDOWS_TEMP = sec.windows_temp(ROOT)                    # only for the uninstaller, which can't sit in what it deletes
+try:
+    sec.temp_inside(ROOT)                                # 12-24: temp files (the browser's profile too) stay in the encrypted install
+except OSError:
+    pass                                                 # main() tries again, and there it must work
 os.environ["HF_HOME"] = str(MODELS)
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
@@ -1759,6 +1764,7 @@ def _worker_main(inbox, outbox):
     server once held 41 GB after "unloading", and Windows paged it to disk)."""
     import queue
     global LLAMA
+    sec.confine(ROOT)                                    # 12-24: like the server: writes only inside its own folder
     lower_priority()
     lock = threading.Lock()
 
@@ -8240,7 +8246,7 @@ def job_uninstall(p: dict, emit, cancel):
         raise UserFacing("This computer's Fixer Desktop is too old to remove itself. Update it, or delete "
                          f"{ROOT} by hand.")
     tag = secrets.token_hex(4)
-    tmp = Path(os.environ.get("TEMP") or tempfile.gettempdir()) / f"fixer-uninstall-{tag}.ps1"
+    tmp = WINDOWS_TEMP / f"fixer-uninstall-{tag}.ps1"
     shutil.copyfile(src, tmp)
     _schedule_uninstall(tmp, f"FixerUninstall-{tag}")
     log.warning("uninstall requested by a paired phone; the uninstaller starts in 5 s")
@@ -11310,6 +11316,8 @@ def main():
     if "--selfcheck" in sys.argv:                      # 12-23: a gate of the updater: everything imports, the tools are well formed
         sys.exit(fixer_self.selfcheck())
     _JOB.own()                                         # 11-18: first, before any child: every child dies with us
+    sec.temp_inside(ROOT, empty=True)                  # 12-24: before anything can write: temp files inside, and
+    sec.confine(ROOT)                                  # nothing this server's code writes lands outside its folder
     lower_priority()
     FREE_AFTER_MIN = FREE_AFTER_SAVED = _load_free_after()   # 11-18: the owner's last "free my computer after" choice
     import shutil

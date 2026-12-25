@@ -35,6 +35,7 @@ import sys
 import time
 import zipfile
 
+import fixer_secure as sec
 import fixer_update as fu
 
 OWN = {"my_code", "change_code", "update_myself", "look_up"}      # their results are my own code or my own computer
@@ -364,8 +365,9 @@ class Turn:
             self.emit({"t": "text", "v": f"\n\n**Not started:** {e}."})
 
     def _hand_over(self) -> None:
-        """The changed files and a readable list of the changes: as a zip to the phone, and in a folder inside the
-        install (self/handover). Nothing is installed."""
+        """The changed files and a readable list of the changes: as a zip to the phone, and the same zip sealed inside the
+        install (self/handover/<stamp>.sealed; the owner reads it with fixerctl handover). Never as readable files on
+        the PC. Nothing is installed."""
         changes, out = [], {}
         mine = {r: "desktop/" + r.rsplit("/", 1)[-1] for r in self.touched}
         for path, new in [*self.draft.items(), *((p, fu.work_read(r) or "") for r, p in mine.items())]:
@@ -387,13 +389,17 @@ class Turn:
                 z.writestr(f, data)
         self.emit({"t": "file", "name": f"Fixer changes {stamp}.zip", "v": base64.b64encode(buf.getvalue()).decode()})
         try:
-            for f, data in out.items():
-                fu._write(fu.SELF / "handover" / stamp / f, data)
-            where = f"On your PC: the Fixer folder, self, handover, {stamp}."
-        except OSError:
-            where = "They couldn't be saved on your PC."
+            sec.write_text(fu.SELF / "handover" / f"{stamp}.sealed", base64.b64encode(buf.getvalue()).decode())
+            where = f"Your PC keeps only a sealed copy, inside my own folder ({stamp})."
+        except Exception:                                # noqa: BLE001 - not sealed means not saved, never saved in the clear
+            where = "No copy was kept on your PC."
         names = [f for f in out if f != "CHANGES.txt"]
         self.emit({"t": "text", "v": f"\n\n**Files ready:** {', '.join(names)}, plus CHANGES.txt with every change. Not installed. {where}"})
+
+
+# a service is code of Fixer's own too: the same guard, on before its first line runs
+SERVICE_START = ("import runpy, sys; script, root = sys.argv[1:3]; sys.path.insert(0, root); import fixer_secure as s; "
+                 "s.temp_inside(root); s.confine(root); sys.argv = [script]; runpy.run_path(script, run_name='__main__')")
 
 
 class Services:
@@ -420,7 +426,7 @@ class Services:
             self.said[name] = "failed: not one of my scripts, or not a port of mine"
             return
         self.said[name] = "starting"
-        p = subprocess.Popen([sys.executable, "-u", str(fu.ROOT / script)], cwd=str(fu.ROOT), stdin=subprocess.DEVNULL,
+        p = subprocess.Popen([sys.executable, "-u", "-c", SERVICE_START, str(fu.ROOT / script), str(fu.ROOT)], cwd=str(fu.ROOT), stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env={**os.environ, "FIXER_SERVICE_PORT": str(port), "FIXER_SERVICE_HOST": "127.0.0.1"},
                              creationflags=NO_WINDOW if sys.platform == "win32" else 0)
@@ -649,6 +655,8 @@ def undo_now(emit) -> None:
 def health() -> dict:
     """For /local/health after an update: the chat still has its own-code tools and they still work. {"ok", "why"}."""
     try:
+        if not sec.confined():
+            return {"ok": False, "why": "the guard that keeps my files inside my own folder is off"}
         import brain_agent
         names = {t["function"]["name"] for t in brain_agent.toolbox(photo=False, scan=False, jobs=False)}
         gone = {"my_code", "change_code", "update_myself"} - names

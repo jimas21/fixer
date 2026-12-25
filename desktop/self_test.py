@@ -18,6 +18,7 @@ import io
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -36,6 +37,7 @@ sys.path.insert(0, str(HERE))
 from PIL import Image  # noqa: E402
 import brain_agent as ba  # noqa: E402,F401
 import fixer_desktop as fd  # noqa: E402
+import fixer_secure as sec  # noqa: E402
 import fixer_self as fs  # noqa: E402
 import fixer_update as fu  # noqa: E402
 
@@ -54,7 +56,7 @@ def check(ok, what: str) -> None:
 
 # the throwaway install: the chat agent's file as "the running code" (with a line only this copy has), the kernel's two
 # files, a secret, a log, and a frozen kernel
-for name in ("brain_agent.py", "fixer_update.py", "fixerctl.py"):
+for name in ("brain_agent.py", "fixer_update.py", "fixerctl.py", "fixer_secure.py"):
     (ROOT / name).write_bytes((HERE / name).read_bytes())
 (ROOT / "brain_agent.py").write_bytes((HERE / "brain_agent.py").read_bytes() + b"\nONLY_IN_THE_INSTALL = 41\n")
 (ROOT / "keys.json").write_text('{"secret": 1}', encoding="utf-8")
@@ -146,7 +148,11 @@ def case_change_is_a_copy():
     z = zipfile.ZipFile(io.BytesIO(base64.b64decode(sent[0]["v"]))) if sent else None
     check(z and sorted(z.namelist()) == ["CHANGES.txt", ME] and "+ONLY_IN_THE_INSTALL = 42" in z.read("CHANGES.txt").decode(),
           "what was only prepared is handed over")
-    check(list((fu.SELF / "handover").glob("*/CHANGES.txt")), "and saved inside the install, nowhere else")
+    kept = [p for p in (fu.SELF / "handover").rglob("*") if p.is_file()]
+    check(len(kept) == 1 and kept[0].suffix == ".sealed" and sec.is_sealed(kept[0]) and b"ONLY_IN_THE_INSTALL" not in kept[0].read_bytes(),
+          "and the PC keeps one sealed file of it inside the install, nothing readable")
+    r = subprocess.run([sys.executable, str(HERE / "fixerctl.py"), "handover", kept[0].stem], capture_output=True, text=True, encoding="utf-8")
+    check("+ONLY_IN_THE_INSTALL = 42" in r.stdout, "which the owner can still read")
     check(not spawned, "nothing was installed")
 
 
@@ -465,11 +471,66 @@ def case_what_became_of_it():
     check("did NOT stay" in said and "did not answer within 120 s" in said and "boom" in said, "the next answer is told an update went back, and why")
     _, _, first = talk(["Hello."], text="hi", slot="chat:after")
     check("did NOT stay" not in json.dumps(first), "once")
+    check("guard" in str(fs.health().get("why")), "a server that runs without the folder guard is not healthy, so such an update goes back")
+    sec.confine(TMP)
     check(fs.health().get("ok") is True, "the health check the updater asks for passes on a whole install")
     check(fs.selfcheck() == 0, "and so does the start check")
 
 
-for case in (case_reads_what_runs, case_change_is_a_copy, case_install_when_clean, case_his_yes_is_good,
+STAY = r"""
+import os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+import fixer_secure as sec
+root, out = Path(sys.argv[1]), Path(sys.argv[2])
+wtemp = sec.windows_temp(root)
+sec.temp_inside(root)
+print("temp", Path(tempfile.mkdtemp()).is_relative_to(root), Path(os.environ["TEMP"]).is_relative_to(root))
+print("before", sec.confined())
+sec.confine(root)
+print("after", sec.confined())
+(root / "a.txt").write_text("x")
+os.replace(root / "a.txt", root / "b.txt")
+subprocess.run([sys.executable, "-c", "pass"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+open(os.devnull, "w").close()
+(out / "there.txt").read_text()
+print("inside ok")
+def no(what, f):
+    try:
+        f()
+        print("LET THROUGH", what)
+    except PermissionError:
+        print("refused", what)
+no("write", lambda: (out / "new.txt").write_text("x"))
+no("append", lambda: open(out / "there.txt", "a"))
+no("os.open", lambda: os.open(out / "new.txt", os.O_CREAT | os.O_WRONLY))
+no("copy", lambda: shutil.copyfile(root / "b.txt", out / "new.txt"))
+no("move", lambda: os.replace(root / "b.txt", out / "new.txt"))
+no("folder", lambda: os.mkdir(out / "sub"))
+no("dots", lambda: open(root / ".." / out.name / "new.txt", "w"))
+no("neighbour", lambda: open(str(root) + "2.txt", "w"))
+no("long name", lambda: open("\\\\?\\" + str(out / "new.txt"), "w"))
+no("device name", lambda: open("\\\\.\\" + str(out / "new.txt"), "w"))
+no("uninstaller elsewhere", lambda: open(out / "fxu-00112233.ps1", "w"))
+print("uninstaller", sec._may_write(wtemp / "fxu-00112233.ps1"), sec._may_write(wtemp / "fxu-0011.ps1.txt"))
+"""
+
+
+def case_stays_inside():
+    """12-24: temp files inside the install, and Python code can write nowhere else."""
+    a, b = ROOT / "in" / "home", ROOT / "in" / "out"
+    a.mkdir(parents=True), b.mkdir()
+    (b / "there.txt").write_text("x", encoding="utf-8")
+    r = subprocess.run([sys.executable, "-c", STAY, str(a), str(b)], capture_output=True, text=True, cwd=HERE)
+    got = r.stdout.splitlines()
+    check(got[:4] == ["temp True True", "before False", "after True", "inside ok"], f"temp and its own files work: {got[:4]} {r.stderr[-300:]}")
+    check(len([x for x in got if x.startswith("refused")]) == 11 and "LET THROUGH" not in r.stdout, f"every way out is refused: {got[4:]}")
+    check(got[-1:] == ["uninstaller True False"], "only the uninstaller may sit in the Windows Temp folder")
+    check([p.name for p in b.iterdir()] == ["there.txt"] and not (a.parent / "home2.txt").exists(), "nothing landed outside")
+    env = fu._scratch_env(str(a))
+    check(env["TEMP"] == env["TMP"] == str(a) and fu._tmp("x-").is_relative_to(fu.SELF), "the updater's checks keep their files inside too")
+
+
+for case in (case_stays_inside, case_reads_what_runs, case_change_is_a_copy, case_install_when_clean, case_his_yes_is_good,
              case_the_owners_files_and_parts, case_undo, case_packages, case_services, case_what_became_of_it):
     try:
         case()

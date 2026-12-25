@@ -29,6 +29,10 @@ import contextlib
 import ctypes
 import json
 import os
+import re
+import shutil
+import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -90,6 +94,99 @@ def _unprotect(data: bytes) -> bytes:
         return ctypes.string_at(out.pbData, out.cbData)
     finally:
         _kernel32.LocalFree(out.pbData)
+
+
+# ---- staying inside (12-24, the owner: "Fixer is supposed to be confined, secure, and encrypted")
+# The install folder is encrypted by Windows (EFS) and closed to other accounts; the Windows Temp folder, Documents and the
+# rest of the disk are not. So temporary files go to a folder inside the install, and Fixer's own code cannot write anywhere
+# else. This file is one a self-update cannot change, and fixer_self.health() fails an update that runs without the guard.
+_OUTER: Path | None = None                 # the Windows Temp folder, remembered when temp_inside() moves away from it
+_INSIDE: str | None = None                # the folder this process may write in, once confine() has run
+_UNINSTALLER = re.compile(r"(fixer-uninstall|fxu)-[0-9a-f]{8}[.]ps1")   # must sit outside: it deletes the install
+_WRITES = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+
+
+def _norm(path) -> str:
+    p = os.path.normcase(os.path.abspath(os.fsdecode(path)))
+    return p[4:] if p.startswith("\\\\?\\") and p[5:6] == ":" else p
+
+
+def _within(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def windows_temp(root: str | os.PathLike) -> Path:
+    """The user's ordinary Temp folder (unencrypted), also when this process was started with its own inside `root`.
+    Only the uninstaller belongs there."""
+    if _OUTER is not None:
+        return _OUTER
+    t = os.environ.get("TEMP") or tempfile.gettempdir()
+    if _within(_norm(t), _norm(root)) and os.environ.get("LOCALAPPDATA"):
+        t = os.path.join(os.environ["LOCALAPPDATA"], "Temp")
+    return Path(t)
+
+
+def temp_inside(root: str | os.PathLike, empty: bool = False) -> Path:
+    """Temporary files of this process and of every program it starts (the browser's profile too) go to `root`/tmp.
+    empty=True clears what an earlier run left there."""
+    global _OUTER
+    _OUTER = windows_temp(root)
+    d = Path(root) / "tmp"
+    if empty:
+        shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True, exist_ok=True)
+    os.environ["TEMP"] = os.environ["TMP"] = tempfile.tempdir = str(d)
+    return d
+
+
+def _may_write(path) -> bool:
+    if isinstance(path, int) or path is None:            # already open
+        return True
+    p = _norm(path)
+    if _within(p, _INSIDE) or p == os.path.normcase(os.devnull):
+        return True
+    if p.startswith("\\\\.\\") and p[5:6] != ":":          # a device (NUL, a pipe), not a disk by its device name
+        return True
+    return bool(_UNINSTALLER.fullmatch(os.path.basename(p))) and os.path.dirname(p) == _norm(windows_temp(_INSIDE))
+
+
+def _guard(event: str, args) -> None:
+    if event == "open":
+        path, mode, flags = args
+        if not (set(mode) & set("wax+") if isinstance(mode, str) else (flags or 0) & _WRITES):
+            return
+    elif event in ("os.rename", "os.link", "os.symlink"):   # (os.replace raises os.rename) from, to
+        path = args[1]
+    elif event == "os.mkdir":
+        path = args[0]
+    else:
+        return
+    if not _may_write(path):
+        raise PermissionError(13, "Fixer only writes inside its own folder", os.fsdecode(path))
+
+
+def confine(root: str | os.PathLike) -> None:
+    """From here on this process's Python code can only write inside `root`; anything else is refused with a
+    PermissionError. It cannot be taken off again. It covers Python code, not the programs it starts (those get their
+    folders inside `root` by their own settings and temp_inside)."""
+    global _INSIDE
+    if _INSIDE is None:
+        _INSIDE = _norm(root)
+        sys.addaudithook(_guard)
+
+
+def confined() -> bool:
+    """Is the guard on? Tried, not assumed: a write beside the install must be refused (nothing is created if it isn't:
+    the folder in the path does not exist)."""
+    if _INSIDE is None:
+        return False
+    try:
+        open(os.path.join(os.path.dirname(_INSIDE), "fixer-no-such-folder", "x"), "w").close()
+    except PermissionError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def is_sealed(path: str | os.PathLike) -> bool:

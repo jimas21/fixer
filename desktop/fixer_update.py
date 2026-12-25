@@ -212,6 +212,20 @@ def _replace(tmp: Path, dst: Path) -> None:
             time.sleep(0.25)
 
 
+def _tmp(prefix: str) -> Path:
+    """A scratch folder inside the install (encrypted like the rest of it), never the Windows Temp folder. What a run that
+    was cut off left there more than a day ago goes first."""
+    base = SELF / "tmp"
+    base.mkdir(parents=True, exist_ok=True)
+    for d in base.iterdir():
+        try:
+            if time.time() - d.stat().st_mtime > 86400:
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=base))
+
+
 def _write(dst: Path, data: bytes) -> None:
     """Whole or not at all: a temp file beside it, flushed to disk, then swapped in."""
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -519,7 +533,7 @@ def ask_packages(specs: list[str], slot: str = "") -> dict:
                 "meant; not a link, a file or an option" + (": " + ", ".join(bad)[:200] if bad else "")}
     counted = sorted({*installed_bundles(), *(work_meta().get("bundles") or [])})
     have = bundle_packages(counted)
-    tmp = Path(tempfile.mkdtemp(prefix="fixer-ask-"))
+    tmp = _tmp("fixer-ask-")
     try:
         (tmp / "have.txt").write_text("\n".join(have) + "\n", encoding="utf-8")
         rc, out = _uv(["pip", "install", "--dry-run", "--python", _python(), "--only-binary", ":all:", "--constraint",
@@ -576,7 +590,7 @@ def approve() -> dict:
         _log(f"approved the service {a['service']['name']}")
         return {"ok": True, "kind": "service", "service": a["service"]}
     bid = new_id()
-    d, tmp = SITE / bid, Path(tempfile.mkdtemp(prefix="fixer-get-"))
+    d, tmp = SITE / bid, _tmp("fixer-get-")
     try:
         (tmp / "req.txt").write_text(str(a.get("req") or ""), encoding="utf-8")
         pinned = ["--require-hashes"] if "--hash=" in str(a.get("req") or "") else []
@@ -827,14 +841,15 @@ def _scratch_env(home: str) -> dict:
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("FIXER_") and not re.search(r"TOKEN|SECRET|API_?KEY|PASSWORD", k, re.I)}
     # no package index either: what is checked must not be able to add a package on the side (add_packages is the way)
-    return {**env, "FIXER_HOME": home, "FIXER_COMFY": "0", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8",
+    # its temporary files go into the throwaway folder as well, so they are gone with it (12-24: 522 folders were left behind)
+    return {**env, "FIXER_HOME": home, "TEMP": home, "TMP": home, "FIXER_COMFY": "0", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8",
             "UV_OFFLINE": "1", "PIP_NO_INDEX": "1"}
 
 
 def _run_scratch(args: list[str], cwd: Path, limit: float, bundles=()) -> tuple[bool, str]:
     """Runs candidate code in a throwaway Fixer folder, at low priority, with the candidate's package bundles in
     reach. (ok, what it printed)."""
-    home = tempfile.mkdtemp(prefix="fixer-gate-")
+    home = str(_tmp("fixer-gate-"))
     env = _scratch_env(home)
     if bundles:
         env["PYTHONPATH"] = os.pathsep.join(str(SITE / b) for b in bundles)
@@ -1475,7 +1490,7 @@ def _mirror(repo: Path) -> None:
 def _merge3(cur: bytes, base: bytes, new: bytes) -> bytes | None:
     """`cur` with the change base -> new brought in (git merge-file; line endings aside). None when they clash, or git
     is not there. Never part of going back: only of remembering what Fixer changed."""
-    d = Path(tempfile.mkdtemp(prefix="fixer-merge-"))
+    d = _tmp("fixer-merge-")
     try:
         for n, data in (("cur", cur), ("base", base), ("new", new)):
             (d / n).write_bytes(_lf(data))

@@ -14,6 +14,8 @@
     python fixerctl.py history           the saved generations, newest first
     python fixerctl.py undo [generation] take back Fixer's last update of itself (or go to a named generation)
     python fixerctl.py adopt             only bring Fixer's own changes into this folder
+    python fixerctl.py handover [name]   what Fixer only prepared, kept sealed: the list, or one's changes shown here;
+                                         with --to FOLDER its files are written there, readable
     python fixerctl.py self on|off       may Fixer install its own changes (off: it only hands them over)
 
 Never kill Fixer processes by hand: the tray owns the server, and hand kills are how duplicates got made.
@@ -828,6 +830,38 @@ def cmd_undo(args) -> int:
     return r.returncode
 
 
+def cmd_handover(args) -> int:
+    """The sealed hand-overs (self/handover/<stamp>.sealed). Shown on screen; only --to writes readable files."""
+    import base64
+    import io
+    import zipfile
+    import fixer_secure as sec
+    args, to = list(args), None
+    if "--to" in args:
+        i = args.index("--to")
+        if i + 1 >= len(args):
+            print("--to needs a folder")
+            return 2
+        to = Path(args[i + 1])
+        del args[i:i + 2]
+    want, found = " ".join(args).strip(), False
+    for p in sorted((ROOT / "self" / "handover").glob("*.sealed")):
+        if want and p.stem != want:
+            continue
+        found = True
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(sec.read_text(p) or ""))) as z:
+            if not want:
+                print(f"{p.stem}   " + ", ".join(n for n in z.namelist() if n != "CHANGES.txt"))
+            elif to:
+                z.extractall(to)
+                print(f"written, readable by anything on this PC: {to}")
+            else:
+                sys.stdout.buffer.write(z.read("CHANGES.txt") + b"\n")
+    if not found:
+        print("no such hand-over" if want else "no hand-overs")
+    return 0 if found or not want else 1
+
+
 def cmd_self(args) -> int:
     fu = _fu()
     if args and args[0] in ("on", "off"):
@@ -906,7 +940,8 @@ def _deploy_files(args) -> int:
 
 
 COMMANDS = {"status": cmd_status, "stop": cmd_stop, "start": cmd_start, "restart": cmd_restart, "deploy": cmd_deploy,
-            "own": cmd_own, "history": cmd_history, "undo": cmd_undo, "adopt": cmd_adopt, "self": cmd_self}
+            "own": cmd_own, "history": cmd_history, "undo": cmd_undo, "adopt": cmd_adopt, "self": cmd_self,
+            "handover": cmd_handover}
 
 
 def main(argv=None) -> int:

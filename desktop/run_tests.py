@@ -34,6 +34,8 @@ def run(suite: Path) -> tuple[str, bool, float, str]:
         ok, out = r.returncode == 0, r.stdout + r.stderr
     except subprocess.TimeoutExpired as e:
         ok, out = False, f"{e.stdout or ''}\nstill running after {LIMIT_S} s: stopped"
+    except Exception as e:                               # noqa: BLE001 - one suite that can't be started is one failure,
+        ok, out = False, f"FAIL: could not be run: {type(e).__name__}: {e}"   # not the end of the whole run
     finally:
         shutil.rmtree(home, ignore_errors=True)          # (a suite that hid a folder shows it again itself)
     return suite.name, ok, time.time() - t, out

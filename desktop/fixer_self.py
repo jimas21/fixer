@@ -41,7 +41,8 @@ import fixer_update as fu
 OWN = {"my_code", "change_code", "update_myself", "look_up"}      # their results are my own code or my own computer
 MAKES = {"make_image", "make_video", "cancel_jobs", "move_job", "stop_everything", "free_memory"}   # bring nothing in
 KINDS = {".py", ".swift", ".md", ".json", ".yml", ".sh", ".ps1", ".html", ".txt"}
-NEVER = re.compile(r"(token|secret|credential|local[.]json|keys[.]json|macros[.]json|tray[.]json|[.]env)", re.I)
+NEVER = re.compile(r"(token|secret|credential|passw|api[_-]?key|private[_-]?key|local[.]json|keys[.]json|macros[.]json|"
+                   r"tray[.]json|[.]env)", re.I)
 UNDO_WORDS = {"undo the last update", "undo your last update", "undo last update"}
 YES_WORDS = {"approve", "approved", "i approve", "yes", "yes approve", "yep", "ok", "okay", "go", "go ahead", "yes go ahead",
              "do it", "yes do it", "install", "install it", "yes install it", "approve it"}
@@ -113,7 +114,10 @@ class Turn:
         if self._seen is None:
             out: dict[str, tuple[str, object]] = {}
             for rel in [*fu.managed(), *fu.work_files()]:
-                out.setdefault("desktop/" + rel.rsplit("/", 1)[-1], ("mine", rel))
+                name = "desktop/" + rel.rsplit("/", 1)[-1]
+                if out.get(name, ("mine", rel))[1] != rel:
+                    name = "desktop/" + rel                 # a second file of the same name keeps its folder in its name
+                out.setdefault(name, ("mine", rel))
             if fu.SOURCE.is_dir():
                 for p in sorted(fu.SOURCE.rglob("*")):
                     name = p.relative_to(fu.SOURCE).as_posix()
@@ -258,6 +262,24 @@ class Turn:
         if act == "history":
             return _history()
         if act == "discard":
+            meta, a = fu.work_meta(), fu.waiting()
+            if not (fu.work_files() or meta.get("bundles") or meta.get("services")) and not a:
+                return "There is no working copy and nothing is waiting for the owner: nothing to throw away."
+            # 12-25: the discard action follows the rule for going back. In a chat that has read things from outside,
+            # words on a page could otherwise make it drop a change the owner had me build, or a request that waits for
+            # his yes. There he is asked first; one yes in the chat does it (owner_said). (Such a chat can still edit the
+            # working copy with change_code; what it cannot do is install anything without his yes.)
+            if not self.clean and not (self.approved and not self.took_in):
+                if a and not (a.get("kind") == "discard" and str(a.get("slot")) == self.slot):
+                    # Something else waits for his yes: a chat that has read outside text never replaces it.
+                    return ("Nothing was thrown away: something else is waiting for the owner's yes (" + _request_words(a).rstrip(".")
+                            + "). His yes or no settles that first. Say so in a sentence and stop.")
+                fu._save(fu.SELF / "ask.json", {"kind": "discard", "digest": fu.work_digest(), "at": time.time(), "slot": self.slot})
+                fu._log("asked the owner: discard")
+                self.emit({"t": "text", "v": "\n\n**Throw my working copy away?** This chat has read things from outside, so I "
+                           "ask first. Reply **approve** and it is gone, or **no**.\n\n"})
+                return ("The owner has been asked to approve throwing the working copy away, himself. Don't ask again; say so "
+                        "in a sentence and stop.")
             fu.work_clear()
             fu.drop_request()
             self.touched.clear()
@@ -356,8 +378,8 @@ class Turn:
             if self.draft or (self.touched and not self.install):
                 self._hand_over()
             a = fu.waiting()
-            if a and a.get("kind") == "skill" and a.get("slot") != self.slot:
-                a = None                                 # asked in another chat, and only a yes there counts
+            if a and a.get("slot") and str(a.get("slot")) != self.slot:
+                a = None                                 # asked in another chat, and only a yes there counts (owner_said)
             if a and time.time() - float(a.get("at") or 0) > 20:   # asked in an earlier answer and still open: say so, every time
                 word = "yes" if a.get("kind") == "skill" else "approve"
                 self.emit({"t": "text", "v": "\n\n**Still waiting for your yes:** " + _request_words(a) + f" Reply **{word}**, or **no** to drop it."})
@@ -373,7 +395,8 @@ class Turn:
         install (self/handover/<stamp>.sealed; the owner reads it with fixerctl handover). Never as readable files on
         the PC. Nothing is installed."""
         changes, out = [], {}
-        mine = {r: "desktop/" + r.rsplit("/", 1)[-1] for r in self.touched}
+        named = {ref: name for name, (kind, ref) in self.view().items() if kind == "mine"}   # as view() names them
+        mine = {r: named.get(r, "desktop/" + r.rsplit("/", 1)[-1]) for r in self.touched}
         for path, new in [*self.draft.items(), *((p, fu.work_read(r) or "") for r, p in mine.items())]:
             kind, ref = self.view().get(path, ("new", None))
             src = (fu.ROOT / ref) if kind == "mine" else ref
@@ -504,7 +527,13 @@ def _kernel(command: list[str], limit: float = 1200) -> dict:
                             "--mutex", fu._mutex(), *command], capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=limit, cwd=str(fu.ROOT),
                            creationflags=NO_WINDOW if sys.platform == "win32" else 0)
-        return next(json.loads(x) for x in reversed(r.stdout.splitlines()) if x.strip().startswith("{"))
+        res = next(json.loads(x) for x in reversed(r.stdout.splitlines()) if x.strip().startswith("{"))
+        if r.returncode != 0 and (not isinstance(res, dict) or res.get("ok")):
+            # 12-25: every kernel command ends with 0 exactly when it says "ok". One that said "ok" and then ended
+            # badly (it stopped part way, after an earlier line) is never taken for a success.
+            return {"ok": False, "failed": [{"gate": "ready", "name": "the checks",
+                                             "why": f"they ended badly (exit code {r.returncode})"}]}
+        return res
     except Exception as e:                               # noqa: BLE001
         return {"ok": False, "failed": [{"gate": "ready", "name": "the checks", "why": f"they could not be run ({type(e).__name__})"}]}
 
@@ -545,6 +574,7 @@ def outcome_note(slot=None) -> str:
         return (f"(Added automatically: at {when} you {what}. It restarted, passed its checks and answered a real test "
                 "message, so it is what is running now. Tell me so in a sentence, once.)")
     if o.get("result") == "went_back":
+        mark_outside(str(slot or "chat"))                # the piece of the log below is not the owner's words
         return (f"(Added automatically: the change to your own code that you installed at {when} did NOT stay. Why: "
                 f"{o.get('why')}. The version before is running again and nothing else was lost"
                 + ("; it had to be the last version the owner deployed" if o.get("last_resort") else "") + ". The end of "
@@ -567,6 +597,8 @@ def _request_words(a: dict) -> str:
         return f"running {x.get('script')} beside me as \"{x.get('name')}\" on port {x.get('port')}."
     if kind == "undo":
         return "taking my last update back."
+    if kind == "discard":
+        return "throwing my working copy away."
     return "installing the changes I made to myself" + (" (" + ", ".join(sorted("desktop/" + r.rsplit("/", 1)[-1] for r in fu.work_files())) + ")."
                                                         if fu.work_files() else ".")
 
@@ -588,7 +620,6 @@ def owner_said(text: str, emit, skills=None, slot=None):
         undo_now(emit)
         return True
     said, a = _plain(text), fu.waiting()
-    said = "approve" if re.fullmatch(r"approve\s+\d{4}", said) else said     # the earlier form, with a code
     if not a:
         return False
     if a.get("kind") == "skill":                         # never the kernel's business: it must not fall through to packages
@@ -605,6 +636,10 @@ def owner_said(text: str, emit, skills=None, slot=None):
         if said not in YES_WORDS | SKILL_YES:
             return False
         return skills.accept(a, emit)
+    if a.get("slot") and str(slot or "chat") != str(a.get("slot")):
+        # 12-25: his yes or no counts in the chat he was asked in, as a skill's always did. Before, an "ok" typed in any
+        # other chat within the half hour, about something else, let an install, packages or a service through.
+        return False
     if said in NO_WORDS:
         fu.drop_request()
         emit({"t": "text", "v": "Dropped: " + _request_words(a).rstrip(".") + " will not happen.\n\n"})
@@ -612,6 +647,14 @@ def owner_said(text: str, emit, skills=None, slot=None):
     if said not in YES_WORDS:
         return False                                     # a question, or something else: the request keeps waiting
     kind = a.get("kind") or ("service" if a.get("service") else "packages")
+    if kind == "discard":                                # never the kernel's business: nothing is installed or fetched
+        fu.drop_request()
+        if a.get("digest") != fu.work_digest():          # his yes was for the working copy as it was when he was asked
+            emit({"t": "text", "v": "Not done: the working copy changed after I asked. Ask me again if it should go."})
+            return True
+        fu.work_clear()
+        emit({"t": "text", "v": "Approved. The working copy is gone; nothing was installed."})
+        return True
     if kind == "packages":
         emit({"t": "status", "v": "Getting the packages…"})
     res = _kernel(["approve"], limit=1500)
@@ -648,11 +691,6 @@ def owner_said(text: str, emit, skills=None, slot=None):
     except fu.Trouble as e:
         emit({"t": "text", "v": f"Approved, but not started: {e}."})
     return True
-
-
-def mask(text: str) -> str:
-    """An earlier answer as the model gets to see it again: without the approval code the server showed the owner."""
-    return re.sub(r"(?i)\bapprove\s+\d{4}\b", "approve ####", text or "")
 
 
 def undo_words(text: str) -> bool:
@@ -700,11 +738,8 @@ def selfcheck() -> int:
     well formed. Opens no port and starts no engine. 0 = fine."""
     import brain_agent
     boxes = [brain_agent.toolbox(photo=True, scan=False, jobs=True, unseen=True), brain_agent.toolbox(photo=True, scan=True, jobs=True)]
-    try:
-        import capabilities
-        boxes.append(capabilities.extra_tools())
-    except ImportError:
-        pass
+    import capabilities                                  # the server imports it too: one that can't be imported is a failure
+    boxes.append(capabilities.extra_tools())
     for box in boxes:
         names = [t["function"]["name"] for t in box]
         if len(names) != len(set(names)):

@@ -3697,7 +3697,6 @@ def _past_words(history: list) -> list[str]:
     for m in history:
         text = m.get("text") or ""
         if m.get("role") == "assistant":
-            text = fixer_self.mask(text)               # 12-23: never the approval code the owner was shown
             text = skill_store.fold(text)              # nor a stranger's skill text, as if it were the model's own words
             if not MEDIA_LINE.match(text):
                 text = WAITING.sub("", text).strip()
@@ -12678,8 +12677,11 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 CHATS_ACTIVE -= 1
                 LAST_CHAT = time.monotonic()
             await send({"t": "done"})
-    except (ConnectionResetError, asyncio.CancelledError):
+    except ConnectionResetError:
         cancel.set()                               # phone went away: stop what is generating for it (not a queued job)
+        return resp                                # 12-25: quietly. Raised on, each one wrote 25 lines of error into the log
+    except asyncio.CancelledError:
+        cancel.set()
         raise
     except Exception as e:
         cancel.set()

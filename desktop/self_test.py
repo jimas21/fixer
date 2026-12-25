@@ -113,10 +113,11 @@ def fresh() -> None:
     spawned.clear()
 
 
-def say(text: str):
-    """One message typed by the owner, as the server takes it before any model: (what owner_said returned, what he was told)."""
+def say(text: str, slot: str | None = None):
+    """One message typed by the owner, as the server takes it before any model: (what owner_said returned, what he was told).
+    Typed in the chat the waiting request was asked in, unless another is named."""
     frames: list = []
-    got = fs.owner_said(text, frames.append)
+    got = fs.owner_said(text, frames.append, slot=slot or (fu.waiting() or {}).get("slot"))
     return got, words(frames)
 
 
@@ -215,7 +216,9 @@ def case_his_yes_is_good():
     talk([[("web_search", {"query": "how"})], [EDIT], [INSTALL], "Asked."], slot="chat:web")
     got, told = say("No.")
     check(got is False and not fu.waiting() and "Dropped" in told and not spawned, "his no drops it, and the model hears the no")
-    for word in ("yes", "ok", "go ahead", "do it", "approve 4821"):
+    talk([[("web_search", {"query": "how"})], [EDIT], [INSTALL], "Asked."], slot="chat:web")
+    check(say("approve 4821")[0] is False and fu.waiting() and not spawned, "the old form with a code is no longer a yes")
+    for word in ("yes", "ok", "go ahead", "do it", "approve"):
         fresh()
         talk([[("web_search", {"query": "how"})], [EDIT], [INSTALL], "Asked."], slot="chat:web")
         check(say(word)[0] is True and len(spawned) == 1, f"his {word!r} is a yes")
@@ -302,6 +305,8 @@ def case_undo():
     frames, got, _ = talk([[("web_search", {"query": "x"})], [("update_myself", {"action": "undo"})], "Asked."], slot="chat:undo-web")
     check((fu.waiting() or {}).get("kind") == "undo" and not spawned and "Take my last update back?" in words(frames),
           "after outside text an undo waits for his yes too")
+    check(say("ok", slot="chat:about-something-else")[0] is False and not spawned and (fu.waiting() or {}).get("kind") == "undo",
+          "an ok typed in another chat lets nothing through")
     check(say("yes")[0] is True and spawned == [["back"]], "and his yes lets it through")
     spawned.clear()
     frames, got, _ = talk([[("update_myself", {"action": "undo"})], "Going back."], slot="chat:undo")
@@ -313,6 +318,81 @@ def case_undo():
     check(not fs.undo_words("please undo the last update you made to the picture"), "only those exact words")
     check(fs.undo_words("undo the last update\n(This is the current photo.)"), "also with the line the phone adds for an open photo")
     spawned.clear()
+
+
+def case_discard():
+    """Throwing the working copy away: at once in a chat with only his words, only on his yes after outside text."""
+    fresh()
+    _, got, _ = talk([[("update_myself", {"action": "discard"})], "ok"], slot="chat:discard")
+    check("nothing to throw away" in got, "nothing there: said so, nothing asked")
+    talk([[EDIT], [("update_myself", {"action": "discard"})], "Gone."], slot="chat:discard")
+    check(not fu.work_files() and fu.waiting() is None, "in a chat with only his words the working copy goes at once")
+    frames, _, _ = talk([[EDIT], [("web_search", {"query": "x"})], [("update_myself", {"action": "discard"})], "Asked."],
+                        slot="chat:discard-web")
+    check(fu.work_files() and (fu.waiting() or {}).get("kind") == "discard" and "Throw my working copy away?" in words(frames),
+          "after outside text it stays, and he is asked")
+    check(say("what would go?")[0] is False and fu.work_files() and fu.waiting(), "a question leaves it waiting")
+    check(say("yes", slot="chat:something-else")[0] is False and say("no", slot="chat:something-else")[0] is False
+          and fu.work_files() and (fu.waiting() or {}).get("kind") == "discard",
+          "a yes or a no typed in another chat is not an answer to it")
+    aged = {**fu.waiting(), "at": time.time() - 60}
+    fu._save(fu.SELF / "ask.json", aged)
+    frames, _, _ = talk(["Hello."], slot="chat:another")
+    check("Still waiting" not in words(frames), "another chat is not told to approve what it cannot approve")
+    frames, _, _ = talk(["Hello."], slot="chat:discard-web")
+    check("Still waiting for your yes" in words(frames) and "throwing my working copy away" in words(frames),
+          "the chat that asked is reminded")
+    check(fu.waiting()["slot"] == "chat:discard-web", "the request carries the name of the chat that asked")
+    done, told = say("yes", slot="chat:discard-web")
+    check(done is True and not fu.work_files() and fu.waiting() is None and "is gone" in told and not spawned,
+          f"his yes throws it away, and nothing is installed: {told}")
+    talk([[EDIT], [("web_search", {"query": "x"})], [("update_myself", {"action": "discard"})], "Asked."], slot="chat:discard-web2")
+    done, told = say("no")
+    check(fu.work_files() and fu.waiting() is None and "throwing my working copy away" in told, f"his no keeps it: {told}")
+    talk([[("web_search", {"query": "x"})], [("update_myself", {"action": "discard"})], "Asked."], slot="chat:discard-web3")
+    fs.Turn("chat:other", "", lambda f: None).tool({"action": "change", "path": ME, "find": "ONLY_IN_THE_INSTALL = 42",
+                                                   "replace": "ONLY_IN_THE_INSTALL = 43"})
+    before = fu.work_digest()
+    done, told = say("yes")
+    check(done is True and fu.work_digest() == before and fu.work_files() and "changed after I asked" in told,
+          f"a yes for an older working copy throws nothing away: {told}")
+    fresh()
+    # something else waiting for his yes is never replaced by a chat that has read outside text
+    talk([[EDIT], [("web_search", {"query": "x"})], [INSTALL], "Asked."], slot="chat:inst")
+    waiting = fu.waiting()
+    check((waiting or {}).get("kind") == "install", "an install waits for his yes")
+    _, got, _ = talk([[("web_search", {"query": "x"})], [("update_myself", {"action": "discard"})], "Told."], slot="chat:page")
+    check(fu.waiting() == waiting and fu.work_files() and "Nothing was thrown away" in got,
+          f"a discard from another chat that read a page leaves it waiting: {got[-200:]}")
+    _, got, _ = talk([[("update_myself", {"action": "discard"})], "Told."], slot="chat:inst")
+    check(fu.waiting() == waiting and fu.work_files() and "Nothing was thrown away" in got, "and so does one from the same chat")
+    fresh()
+    # approved packages or a service with no changed file are still a working copy that can be thrown away
+    fu._save(fu.WORK / "meta.json", {"bundles": ["made-up"]})
+    _, got, _ = talk([[("update_myself", {"action": "discard"})], "Gone."], slot="chat:discard")
+    check("is gone" in got and not fu.work_meta().get("bundles"), f"packages waiting on the workbench can be thrown away: {got[-160:]}")
+    fresh()
+
+
+def case_kernel_word_and_exit_code():
+    """What the kernel printed is believed only when its exit code agrees."""
+    class R:
+        def __init__(self, code, out):
+            self.returncode, self.stdout = code, out
+
+    real = fs.subprocess.run
+    try:
+        fs.subprocess.run = lambda *a, **k: R(0, 'noise\n{"ok": true, "suites": 3}\n')
+        check(fs._kernel(["check"]).get("ok") is True, "ok and exit code 0: believed")
+        fs.subprocess.run = lambda *a, **k: R(1, '{"ok": false, "failed": [{"gate": "tests", "name": "x", "why": "y"}]}\n')
+        check(fs._kernel(["check"]).get("failed")[0]["gate"] == "tests", "a failure keeps its own reasons")
+        fs.subprocess.run = lambda *a, **k: R(1, '{"ok": true}\nTraceback (most recent call last):\n  boom\n')
+        got = fs._kernel(["check"])
+        check(got.get("ok") is False and "ended badly" in got["failed"][0]["why"], f"ok printed, then a bad end: not a success: {got}")
+        fs.subprocess.run = lambda *a, **k: R(3, 'no json at all\n')
+        check(fs._kernel(["check"]).get("ok") is False, "nothing readable: not a success")
+    finally:
+        fs.subprocess.run = real
 
 
 def make_wheel(folder: Path, name: str, top: str | None = None) -> None:
@@ -527,7 +607,7 @@ def case_stays_inside():
 
 
 for case in (case_stays_inside, case_reads_what_runs, case_change_is_a_copy, case_install_when_clean, case_his_yes_is_good,
-             case_the_owners_files_and_parts, case_undo, case_packages, case_services, case_what_became_of_it):
+             case_the_owners_files_and_parts, case_undo, case_discard, case_kernel_word_and_exit_code, case_packages, case_services, case_what_became_of_it):
     try:
         case()
     except Exception as e:                               # noqa: BLE001

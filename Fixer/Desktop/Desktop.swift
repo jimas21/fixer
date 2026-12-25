@@ -408,7 +408,9 @@ final class Desktop: ObservableObject {
     private func stopReply(_ id: String?, slot: String?) async {
         var ids = id.map { [$0] } ?? []
         if ids.isEmpty, let slot, let q = try? await queueList() {
-            ids = q.jobs.filter { $0.mine && $0.kind == "chat" && $0.slot == slot }.map(\.id)
+            for j in q.jobs where j.mine && j.kind == "chat" && j.slot == slot {
+                if !(await Self.live.contains(j.id)) { ids.append(j.id) }      // one being listened to is a later message
+            }
         }
         if !ids.isEmpty { _ = try? await cancelJobs(ids) }
     }
@@ -1492,6 +1494,7 @@ final class Desktop: ObservableObject {
                 var seen = Set<Int>()
                 var frames = first
                 var tries = 0
+                var lost = false, said = ""         // 12-25: a lost line says "Reconnecting…", then the last line again
                 defer { if let id = jobID { Task { await Self.live.remove(id) } } }
                 if let id = jobID { await Self.live.add(id) }
                 while true {
@@ -1499,6 +1502,10 @@ final class Desktop: ObservableObject {
                         for try await f in frames {
                             let t = f["t"] as? String
                             if t == "queued" {
+                                if lost {
+                                    lost = false
+                                    continuation.yield(["t": "status", "v": said.isEmpty ? "Working…" : said])
+                                }
                                 if jobID == nil, let id = f["id"] as? String {
                                     jobID = id
                                     await Self.live.add(id)
@@ -1506,6 +1513,7 @@ final class Desktop: ObservableObject {
                                 }
                                 continue
                             }
+                            if t == "status" { said = f["v"] as? String ?? said }
                             if let n = (f["n"] as? NSNumber)?.intValue {
                                 if seen.contains(n) || n <= (resume?.after ?? 0) { continue }
                                 seen.insert(n)
@@ -1522,12 +1530,16 @@ final class Desktop: ObservableObject {
                         }
                         if !single, let id = jobID {
                             await Self.live.markCollected(id)
-                            await self.ackNow(id, link: link)
+                            // Its own task: finishing below cancels this one, and waiting for the computer's answer
+                            // here kept the chat on "Thinking…" with the whole reply already on the screen.
+                            Task.detached(priority: .userInitiated) { await self.ackNow(id, link: link) }
                         }
                         continuation.finish()
                         return
                     } catch let e where Self.isDrop(e) && jobID != nil && !Task.isCancelled && tries < 40 {
                         tries += 1
+                        lost = true
+                        continuation.yield(["t": "status", "v": "Reconnecting…"])
                         try? await Task.sleep(nanoseconds: UInt64(min(10, 1 + tries)) * 1_000_000_000)
                         frames = self.call("queue", ["action": "watch", "id": jobID ?? "", "after": last], link: link)
                     } catch {

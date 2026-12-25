@@ -368,7 +368,12 @@ final class Chat: ObservableObject {
     @Published var pickedMask: CGImage? { didSet { refreshMask() } }
     @Published private(set) var maskOverlay: UIImage?
     @Published var busy: String? {
-        didSet { if busy == nil, oldValue != nil { scheduleNext() } }
+        didSet {
+            // 12-25: while an answer is on its way the screen stays on. A chat model that has to load takes a minute or
+            // two; the screen locked meanwhile, iOS cut the line, and the chat sat on "Thinking" with nothing coming.
+            if (busy == nil) != (oldValue == nil) { UIApplication.shared.isIdleTimerDisabled = busy != nil }
+            if busy == nil, oldValue != nil { scheduleNext() }
+        }
     }
     @Published var progress: Double?
     /// 12-20: a video scan in progress (drawn by ScanCard), and the checklist when "Let me pick the videos" is on.
@@ -459,6 +464,7 @@ final class Chat: ObservableObject {
 
     func newChat() {
         holdLine(conversation.id)
+        finishWork(stopped: true)      // an answer cut by leaving the chat says "Stopped", not an empty "Worked for"
         stop()
         save()
         conversation = Conversation()
@@ -496,6 +502,7 @@ final class Chat: ObservableObject {
     func open(_ c: Conversation) {
         History.keepOpen(c.id)        // keeps every key in its folder, so it stays readable after the Library re-locks
         holdLine(conversation.id)
+        finishWork(stopped: true)
         stop()
         save()
         conversation = c
@@ -635,7 +642,7 @@ final class Chat: ObservableObject {
     /// for this chat's jobs.
     private func sendNextWaiting() {
         guard canSend, !isHeld, carryPending == 0, pendingPlan == nil || pendingPlanChat != conversation.id,
-              !jobs.contains(where: { $0.conversation == conversation.id }),
+              !jobs.contains(where: { $0.slot == "chat:\(conversation.id.uuidString)" }),
               let i = waiting.firstIndex(where: { $0.conversation == conversation.id }) else { return }
         let next = waiting.remove(at: i)
         send(next.text, attachments: next.photos, files: next.files)
@@ -1555,6 +1562,13 @@ final class Chat: ObservableObject {
                         if plan.say.isEmpty { plan.say = "Stopping the scan. What it found so far is on its way." }
                     }
                 }
+                // 12-25: the computer ended the turn with nothing (seen when its chat model was swapped under the
+                // request). That was drawn as a bare "…" for ever; now it is an error with Retry, and waiting
+                // messages hold. Replies that are only a file, a memory, a skill question or a hunt are not empty.
+                if pc, plan.say.isEmpty, plan.actions.isEmpty, conversation.messages.last?.id == replyID,
+                   conversation.messages.last?.skill == nil, !jobs.contains(where: { $0.conversation == conversation.id }) {
+                    throw PCError.server("No answer came back.")
+                }
                 update(replyID, text: plan.say.isEmpty ? (plan.actions.isEmpty ? "…" : "On it.") : plan.say)
                 answered = true
                 // 11-17: managing the computer's line (stop, move, free memory) runs at once, before any picture work.
@@ -1946,6 +1960,7 @@ final class Chat: ObservableObject {
         if pc {
             do {
                 let full = try await streamTurn(prompt, image: image, history: history, recap: recap, pc: true, into: replyID)
+                try Task.checkCancellation()           // a stopped turn says nothing about the model being up
                 Desktop.shared.noteBrain(ready: true)  // 11-19: it answered, so its model is up: keep using it
                 Brain.shared.resetChat()               // 11-19: the iPhone's session lacks this turn: rebuild from the recap
                 return full
@@ -1991,6 +2006,11 @@ final class Chat: ObservableObject {
                                              thought: { [weak self] t in
                                                  thought += t
                                                  self?.setThought(replyID, thought, seconds: Date().timeIntervalSince(started))
+                                                 // the "Loading model…" line would otherwise stay while it thinks
+                                                 if let self, self.live?.step == nil, self.busy != self.thinkingLabel {
+                                                     self.busy = self.thinkingLabel
+                                                     self.noteStatus(self.thinkingLabel, into: replyID)
+                                                 }
                                              },
                                              agent: { [weak self] in self?.agentTurn = true },
                                              wrote: { [weak self] name in self?.setWriter(replyID, name) },

@@ -72,6 +72,9 @@ PROMPT_OWN_WORDS = (
     "description. Leave out what I said to you about the request, such as asking you to make, show or change it. Add "
     "nothing of your own: no detail, style, light or mood I didn't mention. The picture model sees only this text, never "
     "our chat.")
+EDIT_OWN_WORDS = (                                       # the same switch, for a change to a photo
+    "The change, as an instruction in my own wording: what I said about how the picture should differ, not the words I "
+    "used to ask you. Add nothing of your own. With several photos say which part comes from which, by number.")
 # 12-24: working on the words of a prompt is not asking for the picture; with only make tools, it drew one anyway.
 SHOW = "show_prompt"
 DRAFT = "**Prompt**"                                     # heads a shown prompt in the chat (the history rebuild knows it)
@@ -221,12 +224,13 @@ ABOUT = (
 def toolbox(photo: bool, scan: bool, jobs: bool, unseen: bool = False, exact: bool = False) -> list[dict]:
     """Only what can work right now is offered: photo tools with a photo, line tools with work in the line. `exact`: prompts
     are to be in my own words."""
-    make = MAKE
+    make, edit = MAKE, PHOTO
     if exact:
-        make = copy.deepcopy(MAKE)
+        make, edit = copy.deepcopy(MAKE), copy.deepcopy(PHOTO)
         for t in make:
             t["function"]["parameters"]["properties"]["prompt"]["description"] = PROMPT_OWN_WORDS
-    return RESEARCH + make + (LOOK if unseen else []) + (PHOTO if photo else []) + (SCAN if scan else WATCH) + (QUEUE if jobs else [])
+        edit[0]["function"]["parameters"]["properties"]["change"]["description"] = EDIT_OWN_WORDS
+    return RESEARCH + make + (LOOK if unseen else []) + (edit if photo else []) + (SCAN if scan else WATCH) + (QUEUE if jobs else [])
 
 
 class _Text(HTMLParser):

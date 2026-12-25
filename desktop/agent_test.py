@@ -248,6 +248,13 @@ def case_own_words():
              for t in ba.toolbox(False, False, False, exact=True) if t["function"]["name"] in ("make_image", "make_video", "show_prompt")}
     check(len(tools) == 3 and set(tools.values()) == {ba.PROMPT_OWN_WORDS}, "exact words change all three descriptions")
     check(json.dumps(ba.MAKE) == before, "and the tools themselves are untouched afterwards")
+    edit = next(t for t in ba.toolbox(True, False, False, exact=True) if t["function"]["name"] == "edit_photo")
+    check(edit["function"]["parameters"]["properties"]["change"]["description"] == ba.EDIT_OWN_WORDS
+          and ba.EDIT_OWN_WORDS not in json.dumps(ba.PHOTO), "an edit is asked for in my words too")
+    fd.MADE.append({"slot": "chat", "asked": "x", "tool": "make_image", "prompt": "unrelated", "exact": False})
+    talk([[("edit_photo", {"change": "a red scarf on him", "explicit": False})]], last={"image": "/9j/4AAQSkZJRg=="}, exact_words=True)
+    check(fd._enhance_inputs("image", {"enhance": True, "prompt": "a red scarf on him", "image": "/9j/4AAQSkZJRg=="}) is None,
+          "and an edit in my words is not enhanced")
     talk([[("make_image", {"prompt": "my own fox", "explicit": False})]], exact_words=True)
     talk([[("make_image", {"prompt": "a fox the model wrote", "explicit": False})]])
     image = lambda words: fd._enhance_inputs("image", {"enhance": True, "prompt": words})  # noqa: E731
@@ -292,10 +299,22 @@ def case_pictures_in_history():
     check(not calls_in(msgs) and msgs[-1]["content"].startswith("(Added automatically: a picture I asked for earlier")
           and "a fox in snow" in msgs[-1]["content"] and msgs[-1]["content"].endswith("next"),
           "a late picture is a note on the next message, not the call of another answer")
-    msgs = seen_past([me("a clip"), it("Sure, about waves."), it("(a video)")])
+    msgs = seen_past([me("a clip"), it("On it."), me("and tides?"), it("Sure, about waves."), it("(a video)")])
     check(not calls_in(msgs) and "a video I asked" in msgs[-1]["content"] and fd.NOT_RECORDED in msgs[-1]["content"],
           "a video with no record is never said to be made from my words")
     check(calls_in(seen_past([me("waves rolling in at night"), it("(a video)")])) == [fd.NOT_RECORDED], "nor as its call")
+
+    # nothing recorded (a restart, or an edit from before one): the words said with a picture are the answer that made it
+    fd.MADE.clear()
+    for words, record in (("Here is a fox in the snow for you.", "\nDrawn from: a fox in snow"), ("Making it blue now.", "")):
+        msgs = seen_past([me("a fox please"), it(words), it("(a picture)" + record)])
+        made = [m for m in msgs if m.get("tool_calls")]
+        check(len(made) == 1 and made[0]["content"] == words and "Added automatically" not in json.dumps(msgs),
+              f"words and picture are one call: {msgs}")
+    # still running and recorded, with words and no record from the phone: not the call of the later answer
+    fd.MADE.append({"slot": "chat", "asked": "a fox please", "tool": "make_image", "prompt": "a fox in snow", "exact": False})
+    msgs = seen_past([me("a fox please"), it("Drawing it."), me("capital of Peru?"), it("Lima."), it("(a picture)")])
+    check(not calls_in(msgs), f"a late picture after worded answers: {msgs}")
 
     # the current turn carries a note the history later doesn't, and the enhancer rewrote the prompt
     fd.MADE.clear()

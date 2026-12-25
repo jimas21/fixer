@@ -3138,6 +3138,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     words = _past_words(history)
     asked, before_it = "", ""                            # the latest message of mine; what came just before this one
     late: list[str] = []                                 # pictures that arrived after other talk: told with my next message
+    owed = False                                         # an earlier answer started a picture that hasn't turned up
     for i, m in enumerate(history):
         role = "assistant" if m.get("role") == "assistant" else "user"
         text = words[i]
@@ -3158,7 +3159,10 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
             entries = [e for e in list(MADE) if e["slot"] == slot and e["tool"] == tool]
             hit = next((e for e in reversed(entries) if e["asked"] == asked and _fits(e, record)), None)
             # A picture can finish after I have said something else: it must not become the call of that later answer.
-            if hit or (before_it in ("user", "on_it", "belonged") and not (record and any(_fits(e, record) for e in entries))):
+            # With nothing recorded (a restart since), it is the call of the words right before it, unless one is owed.
+            follows = before_it in ("user", "on_it", "belonged") or (before_it == "reply" and not owed)
+            owed = False
+            if hit or (follows and not (record and any(_fits(e, record) for e in entries))):
                 prompt = record or (hit or {}).get("prompt") or NOT_RECORDED
                 before = msgs.pop() if msgs[-1]["role"] == "assistant" and not msgs[-1].get("tool_calls") else {"content": ""}
                 msgs += [{"role": "assistant", "content": before["content"], "tool_calls": [{"id": call, "type": "function", "function": {
@@ -3171,7 +3175,10 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                             f"made from: {record or NOT_RECORDED})")
                 before_it = "other"
             continue
-        before_it = "user" if role == "user" else "other"
+        if role == "user" and (before_it == "on_it" or (before_it == "reply" and any(
+                e["slot"] == slot and e["asked"] == asked for e in list(MADE)))):
+            owed = True
+        before_it = "user" if role == "user" else "reply" if before_it == "user" and not MEDIA_LINE.match(text) else "other"
         given = re.match(r"\((a found picture|a found clip|a file|video frames)\)\s*", text) if role == "assistant" else None
         if given:
             # What was handed over reads as the call that did it, several in a row as one; words alone would teach it to only talk
@@ -3231,7 +3238,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     def told(frame):                                     # what brain_agent itself says to the phone
         if frame.get("t") == "plan":
             for a in frame["v"]["actions"]:
-                if tool := {"make": "make_image", "video": "make_video"}.get(a.get("tool")):
+                # an edit comes back as "(a picture)" too, and in my words it must not be enhanced either
+                if tool := {"make": "make_image", "video": "make_video", "redraw": "make_image"}.get(a.get("tool")):
                     MADE.append({"slot": slot, "asked": now, "tool": tool, "prompt": str(a.get("prompt") or "").strip(),
                                  "exact": p.get("exact_words") is True})
         elif frame.get("t") == "text" and brain_agent.DRAFT in frame["v"]:

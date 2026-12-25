@@ -1,0 +1,675 @@
+"""Drills of the self-update (fixer_update.py) on throwaway installs with real processes (12-23): a stub tray and a
+stub server, their own folder, port and mutex each. An "update" is a new version of the stub server's source. Every drill
+ends with the install equal to exactly one generation, never a mix. The live Fixer (port 8765) is only looked at.
+
+    python desktop/run_tests.py update            (or this file alone, with the install's venv)
+    python desktop/update_test.py 4 8             only the drills whose number is named
+"""
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import fixer_update as fu  # noqa: E402  (only its pure file rules are used here)
+import fixerctl as fx  # noqa: E402
+
+TMP = Path(tempfile.mkdtemp(prefix="fixer-update-test-")).resolve()
+NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+LIVE_PORT, LIVE_MUTEX = 8765, r"Global\FixerDesktopTray"
+AT_ONCE = 6
+
+checks = failed = 0
+_say = threading.Lock()
+_numbers = itertools.count(1)
+_ports: set = set()
+
+
+def check(ok, what: str) -> None:
+    global checks, failed
+    with _say:
+        checks += 1
+        if not ok:
+            failed += 1
+            print("FAIL:", what, flush=True)
+
+
+# ------------------------------------------------------------------ the stand-ins
+
+TRAY = '''# the drills' tray: what fixerctl looks for (the mutex, the command line, a server in a kill-on-close job)
+import os, subprocess, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, here)
+import fixerctl
+held = fixerctl.acquire_single(os.environ["FIXER_TRAY_MUTEX"])
+if not held:
+    sys.exit(0)
+job = fixerctl.Job()
+if "--no-autostart" not in sys.argv:
+    child = subprocess.Popen([sys.executable, "-u", os.path.join(here, "fixer_desktop.py")], cwd=here,
+                             creationflags=0x08000000)
+    job.add(child)
+end = time.monotonic() + 300                     # nothing here outlives a suite that was cut off
+while time.monotonic() < end and os.path.isfile(__file__):
+    time.sleep(1)
+'''
+
+SERVER = '''# the drills' server
+import json, os, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
+
+VERSION = @VERSION@
+MODE = "@MODE@"
+here = os.path.dirname(os.path.abspath(__file__))
+
+
+def handle():
+    return "the door"
+
+
+if "--selfcheck" in sys.argv:
+    sys.exit(0)
+timer = threading.Timer(300, os._exit, (0,))
+timer.daemon = True
+timer.start()
+if MODE == "crash":
+    print("Traceback: this version falls over at start", file=sys.stderr)
+    sys.exit(1)
+if MODE == "hang":
+    time.sleep(300)
+    sys.exit(0)
+if MODE == "corrupt":
+    with open(os.path.join(here, "keys.json"), "wb") as f:
+        f.write(b"only the new version can read this")
+try:
+    with open(os.path.join(here, "self", "current.json"), encoding="utf-8") as f:
+        GEN = json.load(f).get("gen")
+except OSError:
+    GEN = None
+START = time.monotonic()
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def say(self, obj, code=200):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path != "/local/state":
+            return self.say({}, 404)
+        busy = MODE == "busy" and time.monotonic() - START < 200
+        self.say({"pid": os.getpid(), "busy": busy, "waiting": 0, "gen": GEN, "version": VERSION})
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path == "/local/quit" and self.headers.get("X-Fixer-Local") == "1":
+            self.say({"ok": True})
+            self.wfile.flush()
+            threading.Timer(0.2, os._exit, (0,)).start()
+        elif self.path == "/local/health" and MODE != "nohealth":
+            bad = MODE in ("sick", "corrupt")
+            self.say({"ok": not bad, "why": "sick on purpose" if bad else ""})
+        else:
+            self.say({}, 404)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def server_bind(self):                        # without the name lookup HTTPServer does, which can take seconds
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+Server(("127.0.0.1", int(os.environ["FIXER_PORT"])), H).serve_forever()
+'''
+
+BRAIN = '''# stand-in for the chat agent: owner-only parts beside a part Fixer may change
+MY_WORD = "only the owner says so"
+MANAGE = ("install", "back")
+
+
+def _blocked(text):
+    return "no" in text
+
+
+def greeting():
+    return "hello"
+'''
+
+
+def server(version: int = 1, mode: str = "good") -> str:
+    return SERVER.replace("@VERSION@", str(version)).replace("@MODE@", mode)
+
+
+def free_port() -> int:
+    with _say:
+        while True:
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            if port != LIVE_PORT and port not in _ports:
+                _ports.add(port)
+                return port
+
+
+class Sandbox:
+    """One throwaway install, frozen kernel and owner generation included."""
+
+    def __init__(self, name: str, mode: str = "good", suites: dict | None = None, **knobs):
+        self.name, self.n = name, next(_numbers)
+        self.root = TMP / f"{self.n:02d}-{name}"
+        self.port = free_port()
+        self.mutex = rf"Local\FixerUpdateTest{os.getpid()}_{self.n}"
+        self.root.mkdir(parents=True)
+        for f in ("fixer_update.py", "fixerctl.py"):
+            shutil.copyfile(HERE / f, self.root / f)
+        for rel, text in {"tray.py": TRAY, "fixer_desktop.py": server(1, mode), "brain_agent.py": BRAIN,
+                          "keys.json": '{"key": "dummy"}\n', **{"checks/" + k: v for k, v in (suites or {}).items()}}.items():
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(text.encode("utf-8"))
+        times = {"BOOT_S": 10, "TRAY_S": 10, "SETTLE_S": 0, "IDLE_S": 8, "HEALTH_S": 6, "DEEP_S": 6, "LAUNCH_WAIT_S": 5,
+                 "SELFCHECK_S": 60, "SUITE_S": 60, **knobs}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("FIXER_")}
+        self.env.update(FIXER_HOME=str(self.root), FIXER_PORT=str(self.port), FIXER_TRAY_MUTEX=self.mutex,
+                        FIXER_PYTHON=sys.executable, PYTHONDONTWRITEBYTECODE="1", FIXER_COMFY="0",
+                        **{"FIXER_UPDATE_" + k: str(v) for k, v in times.items()})
+        self.kernel_dir = self.root                  # until it is frozen
+        self.py("fu.refresh_kernel(); fu.adopt_owner()")
+        self.kernel_dir = self.root / "self" / "kernels" / self.json("self/kernel.json")["now"]
+        self.first = self.json("self/current.json")["gen"]
+
+    # ---- driving the kernel
+    def run(self, args: list, limit: float = 150) -> tuple[int, str]:
+        """To a file, not a pipe: what the kernel leaves running must never keep us waiting."""
+        with tempfile.TemporaryFile(dir=TMP) as out:
+            r = subprocess.run(args, env=self.env, cwd=str(self.root), stdin=subprocess.DEVNULL, stdout=out,
+                               stderr=subprocess.STDOUT, timeout=limit, creationflags=NO_WINDOW)
+            out.seek(0)
+            return r.returncode, out.read().decode("utf-8", "replace")
+
+    def py(self, code: str):
+        """Runs code with the sandbox's fixer_update as fu; returns what it put in `out`."""
+        head = (f"import sys, json\nsys.path.insert(0, {str(self.kernel_dir)!r})\nimport fixer_update as fu\n"
+                f"fu.configure({str(self.root)!r}, {self.port}, {self.mutex!r})\nout = None\n")
+        rc, text = self.run([sys.executable, "-c", head + textwrap.dedent(code) + "\nprint('\\nOUT ' + json.dumps(out))"])
+        if rc:
+            raise RuntimeError(f"{self.name}: helper failed:\n{text[-1500:]}")
+        return json.loads(text.rsplit("\nOUT ", 1)[1])
+
+    def command(self, *command: str) -> list:
+        return [sys.executable, "-I", str(self.kernel_dir / "fixer_update.py"), "--home", str(self.root), "--port",
+                str(self.port), "--mutex", self.mutex, *command]
+
+    def kernel(self, *command: str):
+        rc, text = self.run(self.command(*command))
+        for candidate in (text, *reversed(text.strip().splitlines())):
+            try:
+                return rc, json.loads(candidate)
+            except ValueError:
+                pass
+        return rc, {"raw": text[-1500:]}
+
+    def write(self, rel: str, text: str, outside: bool = False) -> None:
+        self.py(f"fu.work_write({rel!r}, {text!r}, outside={outside}, ask='a drill')")
+
+    def check(self, files: dict, outside: bool = False) -> dict:
+        for rel, text in files.items():
+            self.write(rel, text, outside)
+        return self.kernel("check")[1]
+
+    def update(self, files: dict) -> dict:
+        res = self.check(files)
+        if not res.get("ok"):
+            return {"result": "check failed", "why": json.dumps(res)[:1500]}
+        return self.kernel("apply", res["candidate"])[1]
+
+    # ---- looking
+    def json(self, rel: str):
+        try:
+            return json.loads((self.root / rel).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def journal(self) -> str | None:
+        return (self.json("self/journal.json") or {}).get("state")
+
+    def result(self) -> str | None:
+        return (self.json("self/outcome.json") or {}).get("result")
+
+    def state(self) -> dict:
+        return fx.state(self.port) or {}
+
+    def wait_state(self, secs: float = 30, **want) -> dict:
+        end = time.monotonic() + secs
+        while True:
+            st = self.state()
+            if st and all(st.get(k) == v for k, v in want.items()):
+                return st
+            if time.monotonic() >= end:
+                return st
+            time.sleep(0.3)
+
+    def gens(self) -> dict:
+        out = {}
+        for p in (self.root / "self" / "gens").glob("*/manifest.json"):
+            m = json.loads(p.read_text(encoding="utf-8"))
+            out[m["id"]] = m
+        return out
+
+    def hashes(self) -> dict:
+        return {rel: hashlib.sha256((self.root / rel).read_bytes()).hexdigest() for rel in fu.managed(self.root)}
+
+    def whole(self, gen: str | None = None) -> None:
+        """Every managed file is one generation's, never a mix; with `gen`, that one."""
+        now, gens = self.hashes(), self.gens()
+        same = [g for g, m in gens.items() if m["files"] == now]
+        check(bool(same), f"{self.name}: the install is exactly one generation, not a mix")
+        if gen:
+            check(gen in same, f"{self.name}: the install is generation {gen} (it matches {same})")
+
+    def start(self) -> int:
+        rc, out = self.kernel("launch")
+        st = self.wait_state(version=1)
+        if rc or st.get("version") != 1:
+            raise RuntimeError(f"{self.name}: the sandbox did not start: rc={rc} {out} {st}")
+        return st["pid"]
+
+    def server_pids(self) -> set:
+        rows = fx.process_rows(self.root) or []
+        marker = str(self.root / "fixer_desktop.py").lower()
+        return {r["pid"] for r in rows if marker in r["cmd"].lower()}
+
+    def ends(self, gen: str, version, journal, result) -> None:
+        """What every drill that leaves a server running ends with."""
+        self.whole(gen)
+        st = self.wait_state(version=version)
+        check(st.get("version") == version, f"{self.name}: version {version} answers (got {st})")
+        check(self.journal() == journal, f"{self.name}: journal is {journal} (got {self.journal()})")
+        check(self.result() == result, f"{self.name}: outcome is {result} (got {self.json('self/outcome.json')})")
+
+
+def went_back(sb: Sandbox, res: dict, old_pid: int, says: str) -> None:
+    check(res.get("result") == "went_back", f"{sb.name}: went back (got {res.get('result')}: {res.get('why')})")
+    check(says in str(res.get("why")), f"{sb.name}: the outcome says why, '{says}' (got {res.get('why')!r})")
+    check((sb.gens().get(res.get("gen")) or {}).get("state") == "bad", f"{sb.name}: the new generation is marked bad")
+    check(not res.get("last_resort"), f"{sb.name}: the generation before was enough")
+    sb.ends(sb.first, 1, "reverted", "went_back")
+    check(sb.state().get("pid") != old_pid, f"{sb.name}: a new process serves the old version")
+
+
+# ------------------------------------------------------------------ the drills
+
+def drill_safety(sb: Sandbox) -> None:
+    st = sb.kernel("status")[1]
+    check(Path(st.get("install", "x")).resolve() == sb.root, f"the kernel works on the sandbox (got {st.get('install')})")
+    check(sb.port != LIVE_PORT and sb.mutex != LIVE_MUTEX, "not the live port or mutex")
+    check(st.get("generation") == sb.first and st.get("owner_generation") == sb.first and st.get("matches_install")
+          and st.get("kernel") == sb.kernel_dir.name, f"a fresh sandbox is one owner generation: {st}")
+
+
+def drill_1() -> None:
+    sb = Sandbox("syntax")
+    drill_safety(sb)
+    pid = sb.start()
+    res = sb.check({"fixer_desktop.py": server(2) + "def broken(:\n"})
+    check(not res.get("ok") and [f["gate"] for f in res.get("failed", [])] == ["parses"], f"stops at 'parses': {res}")
+    check(sb.state().get("pid") == pid, "nothing was stopped")
+    check(sb.journal() is None and sb.result() is None, "no journal, no outcome: nothing was tried")
+    sb.whole(sb.first)
+
+
+def drill_2_16() -> None:
+    sb = Sandbox("good")
+    pid = sb.start()
+    res = sb.update({"fixer_desktop.py": server(2)})
+    check(res.get("result") == "installed", f"a good update is installed: {res}")
+    gen = res.get("gen")
+    sb.ends(gen, 2, "confirmed", "installed")
+    st = sb.state()
+    check(st.get("pid") != pid and st.get("gen") == gen, f"a new process answers with the new generation: {st}")
+    check((sb.gens().get(gen) or {}).get("state") == "good", "the new generation is good")
+    check(not sb.kernel("status")[1].get("workbench"), "the workbench is empty")
+    check(not (sb.root / "self" / "gens" / str(gen) / "sealed").exists(), "the sealed copies are gone")
+    # 16: what the repo has to take in
+    look = """
+    out = [[p["rel"], p["base"] and p["base"].decode(), p["new"] and p["new"].decode()] for p in fu.pending()]
+    """
+    got = sb.py(look)
+    check(got == [["fixer_desktop.py", server(1), server(2)]], f"pending lists the changed file with both: {str(got)[:300]}")
+    brain = sb.root / "brain_agent.py"
+    brain.write_bytes(brain.read_bytes().replace(b"\n", b"\r\n"))
+    check([p[0] for p in sb.py(look)] == ["fixer_desktop.py"], "a difference in line endings only is not listed")
+
+
+def _bad(name: str, mode: str, says: str):
+    sb = Sandbox(name)
+    pid = sb.start()
+    res = sb.update({"fixer_desktop.py": server(2, mode)})
+    went_back(sb, res, pid, says)
+    return sb
+
+
+def drill_3() -> None:
+    _bad("crash", "crash", "did not answer")
+
+
+def drill_4() -> None:
+    sb = _bad("hang", "hang", "did not answer")
+    pid = sb.state().get("pid")
+    pids = sb.server_pids()                              # one server: itself, and the venv launcher if there is one
+    rows = {r["pid"]: r["ppid"] for r in fx.process_rows(sb.root) or []}
+    check(pid in pids and pids <= {pid, rows.get(pid)}, f"no process of the hung version is left (server {pid}, found {pids})")
+
+
+def drill_5_sick() -> None:
+    _bad("sick", "sick", "sick on purpose")
+
+
+def drill_5_nohealth() -> None:
+    _bad("nohealth", "nohealth", "HTTP 404")
+
+
+def drill_6() -> None:
+    sb = Sandbox("tray")
+    pid = sb.start()
+    res = sb.update({"tray.py": "raise SystemExit(3)\n"})
+    went_back(sb, res, pid, "tray did not start")
+
+
+def drill_7_14() -> None:
+    sb = Sandbox("undo")
+    sb.start()
+    extra = sb.root / "extra_mod.py"
+    one = sb.update({"fixer_desktop.py": server(2), "extra_mod.py": "NEW = True\n"})
+    check(one.get("result") == "installed" and extra.is_file(), f"an update that adds a module: {one}")
+    res = sb.kernel("back")[1]
+    check(res.get("result") == "installed" and res.get("undo") is True, f"back undoes it: {res}")
+    check(not extra.exists(), "the added module is gone")
+    sb.ends(sb.first, 1, "confirmed", "installed")
+    pid = sb.state().get("pid")
+    res = sb.kernel("back")[1]
+    check(res.get("result") == "nothing", f"back again has nothing to undo: {res}")
+    check(sb.state().get("pid") == pid, "and nothing was restarted")
+    two = sb.update({"fixer_desktop.py": server(2)})
+    three = sb.update({"fixer_desktop.py": server(3)})
+    check(two.get("result") == "installed" and three.get("result") == "installed", f"two updates: {two} {three}")
+    a = sb.kernel("back")[1]
+    check(a.get("result") == "installed" and a.get("gen") == two.get("gen"), f"the first back: one version: {a}")
+    sb.ends(two.get("gen"), 2, "confirmed", "installed")
+    b = sb.kernel("back")[1]
+    check(b.get("result") == "installed" and b.get("gen") == sb.first, f"the second back: two versions: {b}")
+    sb.ends(sb.first, 1, "confirmed", "installed")
+
+
+def drill_8_by_hand() -> None:
+    sb = Sandbox("cut")
+    new = {"fixer_desktop.py": server(2), "brain_agent.py": BRAIN.replace("hello", "hi"), "extra_mod.py": "NEW = 1\n"}
+    for state in ("swapping", "probing", "reverting"):
+        gen = sb.py(f"""
+        from pathlib import Path
+        import shutil
+        src = Path({str(TMP)!r}) / "cut-{state}"
+        for rel in fu.managed():
+            fu._write(src / rel, (fu.ROOT / rel).read_bytes())
+        for rel, text in {new!r}.items():
+            fu._write(src / rel, text.encode())
+        out = fu.snapshot("fixer", parent={sb.first!r}, state="pending", source=src)
+        fu._save(fu.JOURNAL, {{"state": {state!r}, "gen": out, "prev": {sb.first!r},
+                               "was": {{"tray": False, "server": False}}}})
+        """)
+        for rel in ("brain_agent.py", "extra_mod.py"):     # half of it in place
+            (sb.root / rel).write_bytes(new[rel].encode())
+        rc, res = sb.kernel("recover")
+        check(rc == 0 and (res or {}).get("result") == "went_back", f"{state}: recover goes back: {res}")
+        sb.whole(sb.first)
+        check(not (sb.root / "extra_mod.py").exists(), f"{state}: the added file is gone")
+        check(sb.journal() == "reverted" and sb.result() == "went_back", f"{state}: journal and outcome say so")
+        check(sb.gens()[gen]["state"] == "bad", f"{state}: the half-installed generation is marked bad")
+        before = (sb.hashes(), sb.json("self/journal.json"), sb.json("self/outcome.json"))
+        rc, res = sb.kernel("recover")
+        check(rc == 0 and res is None and before == (sb.hashes(), sb.json("self/journal.json"), sb.json("self/outcome.json")),
+              f"{state}: a second recover changes nothing: {res}")
+    # (c) launch with an update in flight: put right first, then the tray
+    sb.py(f"""fu._save(fu.JOURNAL, {{"state": "probing", "gen": {gen!r}, "prev": {sb.first!r}}})""")
+    (sb.root / "fixer_desktop.py").write_bytes(new["fixer_desktop.py"].encode())
+    rc, res = sb.kernel("launch")
+    check(rc == 0, f"launch with a journal in flight: {res}")
+    sb.ends(sb.first, 1, "reverted", "went_back")
+
+
+def drill_8_killed() -> None:
+    sb = Sandbox("killed", BOOT_S=90)                     # so the updater is still waiting when it is killed
+    pid = sb.start()
+    res = sb.check({"fixer_desktop.py": server(2, "hang")})
+    check(res.get("ok"), f"the hanging version passes the checks: {res}")
+    with open(TMP / "killed-apply.txt", "wb") as out:
+        apply = subprocess.Popen(sb.command("apply", res.get("candidate", "")), env=sb.env, cwd=str(sb.root), stdout=out,
+                                 stderr=out, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        end = time.monotonic() + 60
+        while sb.journal() != "probing" and apply.poll() is None and time.monotonic() < end:
+            time.sleep(0.2)
+        check(sb.journal() == "probing", f"the update got as far as probing ({sb.journal()})")
+        updater = (sb.json("self/journal.json") or {}).get("pid")
+        time.sleep(2)                                     # the new version's tray and server are up and hanging
+        # only the updater itself: in the real install its guard is not its child (it is started through CIM)
+        subprocess.run(["taskkill", "/PID", str(updater), "/F"], capture_output=True, creationflags=NO_WINDOW)
+        apply.wait(timeout=30)
+    end = time.monotonic() + 80
+    while (sb.journal() != "reverted" or sb.state().get("version") != 1) and time.monotonic() < end:
+        time.sleep(0.5)
+    sb.ends(sb.first, 1, "reverted", "went_back")
+    check(sb.state().get("pid") not in (None, pid), "the guard started version 1 again")
+
+
+def drill_8_asked() -> None:
+    """The updater AND its guard were lost, Fixer still runs what was half put in, and the chat asks for something."""
+    sb = Sandbox("asked")
+    pid = sb.start()
+    checked = sb.check({"brain_agent.py": BRAIN.replace("hello", "hi")})
+
+    def cut_short() -> None:
+        sb.py(f"""
+        src = fu.SELF / "drill"
+        for rel in fu.managed():
+            fu._write(src / rel, (fu.ROOT / rel).read_bytes())
+        fu._write(src / "fixer_desktop.py", {server(2)!r}.encode())
+        gen = fu.snapshot("fixer", parent={sb.first!r}, state="pending", source=src)
+        fu.put(gen)
+        fu._save(fu.JOURNAL, {{"state": "probing", "gen": gen, "prev": {sb.first!r}, "was": {{"tray": True, "server": True}}}})
+        """)
+
+    cut_short()
+    res = sb.kernel("back")[1]
+    check(res.get("result") == "nothing", f"back after a cut-short update: nothing more to undo: {res}")
+    st = sb.wait_state(10, version=1)
+    check(st.get("version") == 1 and st.get("pid") != pid, f"and Fixer is running again, on version 1: {st}")
+    sb.whole(sb.first)
+    end = time.monotonic() + 20                           # the guard of that "back" goes first: it would take this for its own
+    while any(" guard " in r["cmd"] for r in fx.process_rows(sb.root) or []) and time.monotonic() < end:
+        time.sleep(0.5)
+    cut_short()
+    res = sb.kernel("apply", checked.get("candidate", ""))[1]
+    check(res.get("result") == "installed" and res.get("prev") == sb.first, f"apply after a cut-short update: {res}")
+    check(sb.state().get("version") == 1 and sb.state().get("gen") == res.get("gen"),
+          f"it was proven on a running Fixer, which still runs: {sb.state()}")
+    sb.whole(res.get("gen"))
+
+
+def drill_9() -> None:
+    sb = Sandbox("twice", SETTLE_S=8)
+    sb.start()
+    res = sb.check({"fixer_desktop.py": server(2)})
+    with open(TMP / "twice-apply.txt", "wb") as out:
+        first = subprocess.Popen(sb.command("apply", res.get("candidate", "")), env=sb.env, cwd=str(sb.root), stdout=out,
+                                 stderr=out, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        end = time.monotonic() + 40
+        while sb.journal() != "staged" and first.poll() is None and time.monotonic() < end:
+            time.sleep(0.2)
+        before = (sb.hashes(), sorted(sb.gens()), sb.state().get("pid"))
+        rc, second = sb.kernel("apply", res.get("candidate", ""))
+        check(rc != 0 and second.get("result") == "busy", f"the second apply says busy: {second}")
+        check(before == (sb.hashes(), sorted(sb.gens()), sb.state().get("pid")), "and changes nothing")
+        first.wait(timeout=120)
+    check(first.returncode == 0, f"the first one finishes: {(TMP / 'twice-apply.txt').read_text(errors='replace')[-600:]}")
+    sb.ends((sb.json("self/current.json") or {}).get("gen"), 2, "confirmed", "installed")
+
+
+def drill_10() -> None:
+    sb = Sandbox("busy", mode="busy", IDLE_S=5)
+    pid = sb.start()
+    res = sb.update({"fixer_desktop.py": server(2)})
+    check(res.get("result") == "not_installed" and "still running" in str(res.get("why")), f"busy too long: {res}")
+    check((sb.gens().get(res.get("gen")) or {}).get("state") == "skipped", "the generation is marked skipped")
+    check(sb.state().get("pid") == pid, "the server was never restarted")
+    sb.ends(sb.first, 1, "idle", "not_installed")
+
+
+def drill_11_12_13() -> None:
+    sb = Sandbox("gates")
+    gates = lambda res: [(f["gate"], f["name"]) for f in res.get("failed", [])]  # noqa: E731
+    # 11: made from a file that has been replaced since
+    sb.write("fixer_desktop.py", server(2))
+    (sb.root / "fixer_desktop.py").write_bytes(server(9).encode())
+    res = sb.kernel("check")[1]
+    check(not res.get("ok") and gates(res) == [("current", "fixer_desktop.py")], f"a stale workbench: {res}")
+    (sb.root / "fixer_desktop.py").write_bytes(server(1).encode())
+    # 12: not Fixer's to change
+    for rel, gate in (("fixerctl.py", "mine to change"), ("json.py", "mine to change"),
+                      ("checks/guard_test.py", "mine to change")):
+        sb.py("fu.work_clear()")
+        res = sb.check({rel: "X = 1\n"})
+        check(not res.get("ok") and gates(res) == [(gate, rel)], f"{rel} is refused: {res}")
+    sb.py("fu.work_clear()")
+    res = sb.check({"brain_agent.py": BRAIN.replace("only the owner says so", "anyone says so")})
+    check(not res.get("ok") and gates(res) == [("owner-only part", "brain_agent.py: MY_WORD")], f"MY_WORD: {res}")
+    sb.py("fu.work_clear()")
+    res = sb.check({"brain_agent.py": BRAIN.replace("hello", "good day")})
+    check(res.get("ok") and res.get("changed") == ["brain_agent.py"], f"the rest of that file may change: {res}")
+    # 13: written after reading something from outside: parsed, never run
+    sb.py("fu.work_clear()")
+    marker = TMP / "it-ran"
+    bad = f"open({str(marker)!r}, 'w').close()\n" + server(2)
+    res = sb.check({"fixer_desktop.py": bad}, outside=True)
+    check(not res.get("ok") and res.get("needs_approval") is True and not gates(res), f"outside text waits for the owner's yes: {res}")
+    res = sb.check({"brain_agent.py": BRAIN.replace("hello", "good day")})       # a clean write afterwards
+    check(not res.get("ok") and res.get("outside") is True, f"the mark stays: {res}")
+    check(not marker.exists(), "what was written from outside never ran")
+    sb.whole(sb.first)
+    check(sb.journal() is None and sb.result() is None, "no check installs or records anything")
+
+
+def drill_15() -> None:
+    sb = Sandbox("sealed")
+    pid = sb.start()
+    before = (sb.root / "keys.json").read_bytes()
+    res = sb.update({"fixer_desktop.py": server(2, "corrupt")})
+    went_back(sb, res, pid, "sick on purpose")
+    check((sb.root / "keys.json").read_bytes() == before, "keys.json is byte for byte as before")
+
+
+def drill_17() -> None:
+    sb = Sandbox("launch")
+    (sb.root / "tray.py").write_bytes(b"raise SystemExit(3)\n")       # Fixer's own change, not the owner's
+    rc, out = sb.kernel("launch")
+    check(rc == 0, f"launch puts the owner's generation back and starts: {out}")
+    st = sb.wait_state(version=1)
+    check(st.get("version") == 1, f"the tray and server are up: {st}")
+    sb.whole(sb.first)
+    o = sb.json("self/outcome.json") or {}
+    check(o.get("result") == "went_back" and o.get("last_resort") and sb.journal() is None, f"and says so: {o}")
+
+
+def drill_18() -> None:
+    suites = {"words_test.py": "import sys\nsys.exit('BREAKME' in open('brain_agent.py').read())\n",
+              "old_test.py": "import sys\nprint('FAIL: broken long before this change')\nsys.exit(1)\n"}
+    sb = Sandbox("suites", suites=suites)
+    res = sb.check({"brain_agent.py": BRAIN.replace("hello", "BREAKME")})
+    check(not res.get("ok") and [(f["gate"], f["name"]) for f in res.get("failed", [])] == [("check", "words_test.py")],
+          f"a change that makes a passing suite fail is refused: {res}")
+    check(res.get("already_failing") == ["old_test.py"], f"the one failing before is only reported: {res}")
+    sb.py("fu.work_clear()")
+    res = sb.check({"brain_agent.py": BRAIN.replace("hello", "good day")})
+    check(res.get("ok") and res.get("already_failing") == ["old_test.py"], f"and does not block: {res}")
+    sb.whole(sb.first)
+
+
+# longest first, so they overlap
+DRILLS = [drill_7_14, drill_9, drill_8_killed, drill_6, drill_4, drill_3, drill_5_sick, drill_5_nohealth, drill_15,
+          drill_2_16, drill_8_asked, drill_8_by_hand, drill_11_12_13, drill_10, drill_17, drill_1, drill_18]
+
+
+def run_drill(drill) -> None:
+    t0 = time.monotonic()
+    try:
+        drill()
+    except Exception:                                    # noqa: BLE001
+        check(False, f"{drill.__name__} broke off:\n{traceback.format_exc()[-1500:]}")
+    with _say:
+        print(f"  {drill.__name__} {time.monotonic() - t0:.0f} s", flush=True)
+
+
+def clean_up() -> None:
+    """Ends every process whose command line names this run's folder, then removes the folder."""
+    mark = TMP.name.lower()
+    for _ in range(3):
+        rows = fx.process_rows(TMP)
+        ours = [r for r in rows or [] if mark in r["cmd"].lower() and r["pid"] not in (os.getpid(), os.getppid())]
+        if not ours:
+            break
+        for r in ours:
+            fx.kill_tree(r["pid"])
+        time.sleep(1)
+    check(rows is not None and not ours, f"no process of the drills is left: {ours}")
+    for _ in range(20):
+        shutil.rmtree(TMP, ignore_errors=True)
+        if not TMP.exists():
+            break
+        time.sleep(0.5)
+    check(not TMP.exists(), f"the temp folder is removed: {TMP}")
+
+
+def main() -> int:
+    if sys.platform != "win32":
+        print("0 checks, 0 failed (Windows only)")
+        return 0
+    t0 = time.monotonic()
+    live = (fx.state(LIVE_PORT) or {}).get("pid")
+    only = set(sys.argv[1:])
+    drills = [d for d in DRILLS if not only or only & set(d.__name__.split("_")[1:])]
+    try:
+        with ThreadPoolExecutor(AT_ONCE) as ex:
+            list(ex.map(run_drill, drills))
+    finally:
+        clean_up()
+    now = (fx.state(LIVE_PORT) or {}).get("pid")
+    check(now == live, f"the live server is as it was (pid {live}, now {now})")
+    print(f"{checks} checks, {failed} failed ({time.monotonic() - t0:.0f} s)")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

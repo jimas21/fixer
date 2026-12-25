@@ -1,0 +1,54 @@
+# SearXNG settings for Fixer. __SECRET__ is replaced with a random key on the NAS at deploy time.
+use_default_settings: true
+general:
+  instance_name: "searxng"
+  debug: false
+server:
+  secret_key: "__SECRET__"
+  limiter: false          # LAN only, single user
+  image_proxy: false
+  public_instance: false
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json                # Fixer reads results as JSON
+ui:
+  query_in_title: false
+outgoing:
+  request_timeout: 6.0      # 12-19: a few engines answer in 3-5 s from the NAS
+  max_request_timeout: 10.0
+# 12-19: only Brave and DuckDuckGo were on for web results, and both refused the NAS (rate limit, CAPTCHA), so web
+# searches came back empty. More engines on, so one engine pushing back never leaves the brain with nothing.
+engines:
+  - name: google
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: startpage
+    disabled: false
+  - name: mojeek
+    disabled: false
+  - name: qwant
+    disabled: false
+  - name: wikipedia
+    disabled: false
+  - name: google images
+    disabled: false
+  - name: bing images
+    disabled: false
+  - name: qwant images
+    disabled: false
+  - name: flickr
+    disabled: false
+  - name: openverse
+    disabled: false
+  - name: unsplash
+    disabled: false
+  # 12-19: Brave's official Search API (the owner's own key, free tier ~2,000 searches/month). Off until
+  # set_brave_key.py on the PC writes the key into the NAS copy; the key never goes into this repo.
+  - name: braveapi
+    engine: braveapi
+    api_key: "__BRAVE_KEY__"
+    results_per_page: 20
+    inactive: true

@@ -1,0 +1,292 @@
+{
+ "groups": [
+  {
+   "name": "Quality",
+   "items": [
+    {
+     "id": "q_photoreal",
+     "label": "Photoreal",
+     "zimage": {
+      "p": "a realistic candid photograph",
+      "n": ""
+     },
+     "chroma": {
+      "p": "A photograph, realistic",
+      "n": "painting, anime, CGI, illustration"
+     },
+     "sdxl": {
+      "p": "photo \\(medium\\)",
+      "n": "cartoon"
+     }
+    },
+    {
+     "id": "q_pro",
+     "label": "Pro photo",
+     "zimage": {
+      "p": "a high-end professional photograph",
+      "n": ""
+     },
+     "chroma": {
+      "p": "A professional photograph",
+      "n": "low quality"
+     },
+     "sdxl": {
+      "p": "professional photo, high aesthetic",
+      "n": "amateur"
+     }
+    },
+    {
+     "id": "q_amateur",
+     "label": "Amateur photo",
+     "zimage": {
+      "p": "a casual amateur snapshot",
+      "n": ""
+     },
+     "chroma": {
+      "p": "An amateur photo, candid snapshot",
+      "n": "airbrushed"
+     },
+     "sdxl": {
+      "p": "candid amateur photo, reddit",
+      "n": ""
+     }
+    },
+    {
+     "id": "q_skin",
+     "label": "Skin texture",
+     "zimage": {
+      "p": "visible pores, fine skin texture",
+      "n": ""
+     },
+     "chroma": {
+      "p": "skin with pores and slight blemishes",
+      "n": "plastic skin, waxy skin"
+     },
+     "sdxl": {
+      "p": "detailed skin texture, pores",
+      "n": "plastic skin"
+     }
+    },
+    {
+     "id": "q_sharp",
+     "label": "Sharp focus",
+     "zimage": {
+      "p": "sharp focus, crisp details",
+      "n": ""
+     },
+     "chroma": {
+      "p": "sharp focus, fine detail",
+      "n": "smudged, out of focus"
+     },
+     "sdxl": {
+      "p": "sharp focus, high detail",
+      "n": "blurry"
+     }
+    },
+    {
+     "id": "q_imperfect",
+     "label": "Imperfect real",
+     "zimage": {
+      "p": "slightly asymmetrical, unretouched",
+      "n": ""
+     },
+     "chroma": {
+      "p": "an ordinary, slightly asymmetric face",
+      "n": "doll face"
+     },
+     "sdxl": {
+      "p": "natural face, freckles",
+      "n": "beauty filter"
+     }
+    }
+   ]
+  },
+  {
+   "name": "Look",
+   "items": [
+    {
+     "id": "s_portra",
+     "label": "Film Portra",
+     "zimage": {
+      "p": "Kodak Portra 400, fine grain",
+      "n": ""
+     },
+     "chroma": {
+      "p": "35mm Portra film, subtle grain",
+      "n": ""
+     },
+     "sdxl": {
+      "p": "35mm film, film grain, analog photo",
+      "n": ""
+     }
+    },
+    {
+     "id": "s_editorial",
+     "label": "Editorial",
+     "zimage": {
+      "p": "fashion editorial photograph",
+      "n": ""
+     },
+     "chroma": {
+      "p": "high fashion editorial photograph",
+      "n": ""
+     },
+     "sdxl": {
+      "p": "editorial, glamour photography",
+      "n": "amateur"
+     }
+    },
+    {
+     "id": "s_boudoir",
+     "label": "Boudoir",
+     "zimage": {
+      "p": "intimate boudoir photograph",
+      "n": ""
+     },
+     "chroma": {
+      "p": "intimate boudoir photography",
+      "n": ""
+     },
+     "sdxl": {
+      "p": "boudoir photography, sensual",
+      "n": ""
+     },
+     "explicit": true
+    },
+    {
+     "id": "s_bw",
+     "label": "Black and white",
+     "zimage": {
+      "p": "Ilford HP5 black-and-white",
+      "n": ""
+     },
+     "chroma": {
+      "p": "black and white film photo",
+      "n": "color"
+     },
+     "sdxl": {
+      "p": "monochrome, film grain",
+      "n": "color"
+     }
+    },
+    {
+     "id": "s_anime",
+     "label": "Anime",
+     "zimage": {
+      "p": "anime illustration, soft cel shading",
+      "n": ""
+     },
+     "chroma": {
+      "p": "anime illustration, cel shading",
+      "n": "photo, realistic"
+     },
+     "sdxl": {
+      "p": "anime style, illustration",
+      "n": "photo, realistic"
+     }
+    }
+   ]
+  },
+  {
+   "name": "Fixes",
+   "items": [
+    {
+     "id": "f_base",
+     "label": "Base negative",
+     "zimage": {
+      "p": "sharp focus, finished image",
+      "n": ""
+     },
+     "chroma": {
+      "p": "",
+      "n": "low quality, ugly, unfinished, out of focus, deformed, smudged, flat colors"
+     },
+     "sdxl": {
+      "p": "",
+      "n": "blurry"
+     }
+    },
+    {
+     "id": "f_anatomy",
+     "label": "Anatomy",
+     "zimage": {
+      "p": "correct anatomy, proportionate body",
+      "n": ""
+     },
+     "chroma": {
+      "p": "",
+      "n": "bad anatomy, extra limbs, fused limbs"
+     },
+     "sdxl": {
+      "p": "",
+      "n": "bad anatomy, extra limbs, mutated"
+     }
+    },
+    {
+     "id": "f_hands",
+     "label": "Hands",
+     "zimage": {
+      "p": "natural hands, five fingers each",
+      "n": ""
+     },
+     "chroma": {
+      "p": "",
+      "n": "extra fingers, fused fingers, bad hands"
+     },
+     "sdxl": {
+      "p": "",
+      "n": "extra fingers, fused fingers, bad hands"
+     }
+    },
+    {
+     "id": "f_plastic",
+     "label": "Not plastic",
+     "zimage": {
+      "p": "unretouched skin, visible pores",
+      "n": ""
+     },
+     "chroma": {
+      "p": "",
+      "n": "plastic skin, airbrushed, doll"
+     },
+     "sdxl": {
+      "p": "",
+      "n": "airbrushed, plastic skin, beauty filter"
+     }
+    },
+    {
+     "id": "f_dupes",
+     "label": "Single image",
+     "zimage": {
+      "p": "a single photo, no text",
+      "n": ""
+     },
+     "chroma": {
+      "p": "",
+      "n": "duplicate, extra person, watermark, text"
+     },
+     "sdxl": {
+      "p": "",
+      "n": "collage, split view, watermark, text"
+     }
+    },
+    {
+     "id": "f_adult",
+     "label": "Clearly adult",
+     "zimage": {
+      "p": "clearly adult, mature features",
+      "n": ""
+     },
+     "chroma": {
+      "p": "",
+      "n": "teenager, youthful, baby face, child"
+     },
+     "sdxl": {
+      "p": "",
+      "n": "teenager, child, baby face"
+     }
+    }
+   ]
+  }
+ ]
+}

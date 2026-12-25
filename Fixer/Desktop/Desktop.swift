@@ -1,0 +1,1836 @@
+import CryptoKit
+import Foundation
+import Security
+import UIKit
+
+/// The link to the owner's PC (Fixer Desktop): addresses, this phone's id and its own 256-bit key.
+/// Kept in the keychain (this device only). Made by scanning the QR code `pair.py` shows on the PC.
+struct PCLink: Codable, Equatable {
+    var home: String            // e.g. http://192.0.2.10:8765
+    var away: String?           // e.g. https://fixer.example.org (Cloudflare), optional
+    var id: String
+    var key: String             // base64url
+    var name: String
+
+    static func from(url: URL) -> PCLink? {
+        guard url.scheme == "fixer", url.host == "pair",
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
+        func q(_ k: String) -> String? { items.first { $0.name == k }?.value.flatMap { $0.isEmpty ? nil : $0 } }
+        guard let home = q("u"), let id = q("id"), let key = q("k"), PCLink.decode(key)?.count == 32 else { return nil }
+        return PCLink(home: home, away: q("r"), id: id, key: key, name: q("n") ?? "your computer")
+    }
+
+    static func decode(_ s: String) -> Data? {
+        var b = s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        b += String(repeating: "=", count: (4 - b.count % 4) % 4)
+        return Data(base64Encoded: b)
+    }
+
+    var symmetricKey: SymmetricKey? { PCLink.decode(key).map { SymmetricKey(data: $0) } }
+
+    // MARK: keychain
+
+    private static let account = "pc-link"
+    private static let service = "org.immortaldual.fixer"
+
+    static func load() -> PCLink? {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                kSecAttrAccount as String: account, kSecReturnData as String: true]
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
+        return try? JSONDecoder().decode(PCLink.self, from: data)
+    }
+
+    func save() {
+        PCLink.forget()
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: PCLink.service,
+                                kSecAttrAccount as String: PCLink.account, kSecValueData as String: data,
+                                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        SecItemAdd(q as CFDictionary, nil)
+    }
+
+    static func forget() {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                kSecAttrAccount as String: account]
+        SecItemDelete(q as CFDictionary)
+    }
+}
+
+enum PCError: LocalizedError {
+    case notPaired, unreachable(String), refused, server(String), bad
+    case dropped                 // 11-17: the connection ended mid-reply (phone backgrounded, network change)
+    case stopped(String)         // 11-17: the computer stopped this job (replaced, cancelled, stop all, cleared)
+    case paused(String)          // 11-17: the computer paused the chat for a video
+    case gone(String)            // 11-17: the computer no longer has this job
+    var isUnreachable: Bool { if case .unreachable = self { return true } else { return false } }
+
+    var errorDescription: String? {
+        switch self {
+        case .notPaired: "Fixer Desktop isn't connected. Connect it in Settings."
+        case .unreachable: "Can't reach your computer. Check that Fixer Desktop is on."
+        case .refused: "Your computer didn't accept this iPhone. Pair it again in Settings."
+        case .server(let s): s
+        case .bad: "Got an unreadable response from your computer. Try again."
+        case .dropped: "Lost the connection to your computer. Try again."
+        case .stopped(let s): s
+        case .paused(let s): s
+        case .gone(let s): s
+        }
+    }
+}
+
+/// Runs one piece of work at a time; callers arriving while it runs wait for that same run.
+actor ForgetGate {
+    private var running: Task<Void, Error>?
+
+    func run(_ work: @escaping @Sendable () async throws -> Void) async throws {
+        if let running { try await running.value; return }
+        let t = Task { try await work() }
+        running = t
+        defer { running = nil }
+        try await t.value
+    }
+}
+
+/// Talks to Fixer Desktop. Every request and every reply frame is AES-GCM sealed with this phone's key;
+/// the request's timestamp and the frame number are part of what's authenticated, so nothing can be
+/// replayed, reordered or swapped. Nothing is cached: the URL session keeps no cookies, cache or credentials.
+@MainActor
+final class Desktop: ObservableObject {
+    static let shared = Desktop()
+
+    @Published private(set) var link: PCLink? = PCLink.load()
+
+    private nonisolated static let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.urlCache = nil
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.timeoutIntervalForRequest = 600
+        c.timeoutIntervalForResource = 3600
+        c.waitsForConnectivity = false
+        return URLSession(configuration: c)
+    }()
+
+    private init() {}
+
+    var isPaired: Bool { link != nil }
+    var isOn: Bool { isPaired && Rules.shared.usePC }
+
+    /// Set by "clear everything" until the PC confirms it dropped its memory; a yes/no flag, no content.
+    /// UserDefaults is thread-safe, so the request code reads it off the main actor.
+    nonisolated static var forgetOwed: Bool {
+        get { UserDefaults.standard.bool(forKey: "pc.forgetOwed") }
+        set { UserDefaults.standard.set(newValue, forKey: "pc.forgetOwed") }
+    }
+    var forgetOwed: Bool {
+        get { Self.forgetOwed }
+        set { Self.forgetOwed = newValue }
+    }
+
+    /// One owed "forget" at a time: requests that start together wait for the same one instead of each sending
+    /// their own (a second one arriving late would stop the chat model mid-answer).
+    nonisolated static let forgetGate = ForgetGate()
+
+    /// 11-19: contacts the computer at once: a new pairing code works only if it is used within 60 s, and this first
+    /// request is what confirms it (the computer then keeps the pairing for good).
+    func pair(_ l: PCLink) {
+        l.save(); link = l; Rules.shared.usePC = true
+        brainReadyAt = nil
+        Task {
+            await Self.routeMemory.clear()             // the new addresses race fresh
+            warmUp(force: true)
+        }
+    }
+    func unpair() {
+        PCLink.forget(); link = nil; Rules.shared.usePC = false
+        try? FileManager.default.removeItem(at: Self.recipeFile)      // 11-19: that computer's recipe list
+    }
+
+    /// 11-17: set once any reply frame reached the caller, so a drop after that is never re-sent to the other address
+    /// (the computer already accepted the request; sending it again would replace itself and start over).
+    final class Seen: @unchecked Sendable { var got = false }
+
+    /// One call: yields the decrypted reply frames until "done" (errors throw).
+    nonisolated func call(_ op: String, _ payload: [String: Any], link: PCLink) -> AsyncThrowingStream<[String: Any], Error> {
+        let body = try? JSONSerialization.data(withJSONObject: payload)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    guard let key = link.symmetricKey else { throw PCError.notPaired }
+                    guard let body else { throw PCError.bad }
+                    var lastError: Error = PCError.unreachable("no address")
+                    let seen = Seen()
+                    for base in await Self.routes(link) {
+                        do {
+                            // A "clear everything" the PC hasn't confirmed yet goes first: the PC must not hold
+                            // the old conversation while it serves anything new.
+                            if op != "forget", Self.forgetOwed {
+                                try await Self.forgetGate.run {
+                                    guard Self.forgetOwed else { return }       // another request just delivered it
+                                    let (_, sink) = AsyncThrowingStream<[String: Any], Error>.makeStream()
+                                    do {
+                                        try await Self.exchange(base: base, op: "forget", body: Data("{}".utf8),
+                                                                key: key, link: link, into: sink)
+                                    } catch let e as URLError {
+                                        throw e                                 // not reached: stays owed, next address
+                                    } catch PCError.refused {
+                                        // The PC no longer knows this phone (unpaired): nothing of it to erase
+                                        // there, and owing it forever would fail every request.
+                                    }
+                                    Self.forgetOwed = false
+                                }
+                            }
+                            try await Self.exchange(base: base, op: op, body: body, key: key, link: link, into: continuation,
+                                                    seen: seen)
+                            continuation.finish()
+                            return
+                        } catch let e as URLError where e.code != .cancelled {
+                            if seen.got { throw PCError.dropped }                   // 11-17: accepted already: never re-send
+                            await Self.routeMemory.clear()                          // race again next time
+                            lastError = PCError.unreachable(e.localizedDescription)   // try the next address
+                        }
+                    }
+                    throw lastError
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// The order to try the addresses in. Both are knocked on at once and whichever answers first goes first, so
+    /// away from home nothing waits on the home address timing out (11-17: replies from away started late). The
+    /// winner is remembered for 30 s; a request that fails on it clears the memory and the next one races again.
+    private nonisolated static let routeMemory = RouteMemory()
+
+    /// 11-19: when NO address answers the knock, the computer is off or out of reach: return none, so the caller fails
+    /// in seconds (and chat answers on the iPhone) instead of trying each address in turn with a 90 s timeout.
+    nonisolated static func routes(_ link: PCLink) async -> [String] {
+        let all = [link.home, link.away].compactMap { $0 }
+        guard !all.isEmpty else { return all }
+        if let best = await routeMemory.current(), all.contains(best) { return [best] + all.filter { $0 != best } }
+        let winner: String? = await withTaskGroup(of: String?.self) { group in
+            for base in all {
+                group.addTask { await knock(base) ? base : nil }
+            }
+            for await r in group where r != nil { group.cancelAll(); return r }
+            return nil
+        }
+        guard let winner else { return [] }
+        await routeMemory.set(winner)
+        return [winner] + all.filter { $0 != winner }
+    }
+
+    /// Any HTTP answer below 500 means the address is reachable (the content doesn't matter; nothing is sent).
+    /// 11-19: a 5xx is Cloudflare saying the tunnel or the computer behind it is down, so it doesn't count.
+    private nonisolated static func knock(_ base: String) async -> Bool {
+        guard let url = URL(string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/") else { return false }
+        var req = URLRequest(url: url, timeoutInterval: 6)
+        req.httpMethod = "HEAD"
+        do {
+            let (_, response) = try await session.data(for: req)
+            return ((response as? HTTPURLResponse)?.statusCode ?? 0) < 500
+        } catch { return false }
+    }
+
+    /// 11-19: HTTP codes that mean "the computer isn't there" (Cloudflare's own 52x pages, gateway errors), handled
+    /// like a failed connection: try the other address, then the iPhone answers. Fixer itself never sends these.
+    private nonisolated static func meansUnreachable(_ code: Int) -> Bool { (502...504).contains(code) || (520...530).contains(code) }
+
+    private nonisolated static func exchange(base: String, op: String, body: Data, key: SymmetricKey, link: PCLink,
+                                             into out: AsyncThrowingStream<[String: Any], Error>.Continuation,
+                                             seen: Seen? = nil) async throws {
+        guard let url = URL(string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/" + op)
+        else { throw PCError.unreachable("bad address") }
+        let stamp = String(Int(Date().timeIntervalSince1970))
+        let aad = "fixer1|\(op)|\(link.id)|\(stamp)"
+        guard let sealed = try AES.GCM.seal(body, using: key, authenticating: Data(aad.utf8)).combined else { throw PCError.bad }
+        var req = URLRequest(url: url, timeoutInterval: 90)
+        req.httpMethod = "POST"
+        req.httpBody = sealed
+        req.setValue(link.id, forHTTPHeaderField: "X-Fixer-Phone")
+        req.setValue(stamp, forHTTPHeaderField: "X-Fixer-Time")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let (bytes, response) = try await session.bytes(for: req)
+        guard let http = response as? HTTPURLResponse else { throw PCError.bad }
+        if http.statusCode == 401 {
+            // The computer answers 401 for a clock that is off too, not only for an unknown phone. Its own Date
+            // header tells them apart; a clock problem is not "this phone is unknown", so nothing is forgotten.
+            if let said = http.value(forHTTPHeaderField: "Date"), let theirs = httpDate(said), abs(theirs.timeIntervalSinceNow) > 100 {
+                throw PCError.server("The time on your iPhone and your computer differ by more than 2 minutes. Set both to automatic time, then try again.")
+            }
+            throw PCError.refused
+        }
+        if meansUnreachable(http.statusCode) { throw URLError(.cannotConnectToHost) }
+        if http.statusCode == 413 { throw PCError.server("That photo is too large to send to your computer. Try a smaller one.") }
+        guard http.statusCode == 200 else { throw PCError.server("HTTP \(http.statusCode)") }
+
+        var it = bytes.makeAsyncIterator()
+        var seq = 0
+        var stopped: String?, paused = false, gone = false
+        while true {
+            guard let head = try await read(4, from: &it) else { throw PCError.dropped }
+            let n = head.reduce(0) { $0 << 8 | Int($1) }
+            guard n > 28, n < 200_000_000, let frame = try await read(n, from: &it) else { throw PCError.bad }
+            let box = try AES.GCM.SealedBox(combined: frame)
+            let plain = try AES.GCM.open(box, using: key, authenticating: Data("\(aad)|\(seq)".utf8))
+            seq += 1
+            guard let obj = try JSONSerialization.jsonObject(with: plain) as? [String: Any],
+                  let t = obj["t"] as? String else { throw PCError.bad }
+            if t == "done" { return }
+            if t == "info" {
+                if let why = obj["stopped"] as? String { stopped = why }
+                if obj["brain_paused"] != nil { paused = true }
+                if obj["gone"] != nil { gone = true }
+            }
+            if t == "error" {
+                let v = obj["v"] as? String ?? "failed"
+                throw stopped != nil ? PCError.stopped(v) : paused ? PCError.paused(v) : gone ? PCError.gone(v) : PCError.server(v)
+            }
+            seen?.got = true
+            out.yield(obj)
+        }
+    }
+
+    /// A reply's HTTP "Date" header ("Sun, 22 Nov 2026 10:00:00 GMT") as a date.
+    private nonisolated static func httpDate(_ s: String) -> Date? {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "GMT")
+        f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return f.date(from: s)
+    }
+
+    private nonisolated static func read(_ n: Int, from it: inout URLSession.AsyncBytes.Iterator) async throws -> Data? {
+        var d = Data(capacity: n)
+        while d.count < n {
+            guard let b = try await it.next() else { return nil }
+            d.append(b)
+        }
+        return d
+    }
+
+    // MARK: jobs
+
+    /// A chat turn on the PC's brain. The PC keeps no memory, so the conversation so far travels with it.
+    func chat(history: [(role: String, text: String)], text: String, image: CGImage?,
+              slot: String? = nil, plain: String? = nil, scanning: Bool = false, attached: Bool = false,
+              files: [(name: String, data: Data)] = [], others: [CGImage] = [],
+              status: @escaping (String) -> Void,
+              thought: @escaping (String) -> Void = { _ in },
+              agent: @escaping () -> Void = {},
+              job: @escaping @Sendable (String) -> Void = { _ in },
+              started: @escaping (String, String) -> Void = { _, _ in },
+              memory: @escaping ([String: Any]) -> Void = { _ in },
+              file: @escaping (Handed) -> Void = { _ in }) throws -> AsyncThrowingStream<String, Error> {
+        guard let link else { throw PCError.notPaired }
+        let rules = Rules.shared
+        var messages: [[String: Any]] = history.map { ["role": $0.role, "text": $0.text] }
+        var turn: [String: Any] = ["role": "user", "text": text]
+        if let image, let jpeg = Self.jpeg(image, longest: others.isEmpty || !attached ? 1280 : 1024) { turn["image"] = jpeg }
+        if attached, !others.isEmpty {
+            turn["images"] = others.prefix(9).compactMap { Self.jpeg($0, longest: others.count > 2 ? 768 : 1024) }
+        }
+        if !files.isEmpty { turn["files"] = files.map { ["name": $0.name, "v": $0.data.base64EncodedString()] } }
+        messages.append(turn)
+        var payload: [String: Any] = ["messages": messages, "temperature": rules.temperature, "max_tokens": rules.maxTokens,
+                                      "model": rules.pcBrainID, "think": rules.thinkMode]
+        // 12-23: "agent": the computer's model has real tools and decides for itself (desktop/brain_agent.py), so it gets
+        // my personality alone, never the phone's tool rules. An older computer ignores the cap and reads "instructions".
+        if let i = Brain.fullInstructions() { payload["instructions"] = i }
+        payload["personality"] = rules.instructions
+        if let plain { payload["agent_text"] = plain }   // absent (a scan's findings, say) = answer in words, no tools
+        payload["scan"] = scanning
+        payload["extra_photos"] = others.count
+        payload["attached"] = attached          // added with this message; otherwise the picture is only still open
+        payload["device"] = Self.deviceFacts()       // 11-17: what the computer says when asked about this phone
+        // 11-17: this phone can run the line actions the brain may ask for; 12-23: and show pictures, clips and files it hands over
+        // 12-23: "pick": the model named above is the one selected in my list, and the computer runs exactly that one.
+        payload["caps"] = ["queue", "agent", "files", "pick"]
+        payload["safe"] = !rules.explicitNow            // picture searches keep to the 18+ switch
+        if let notes = MemoryStore.shared.payload, plain != nil { payload["memory"] = notes }
+        // 12-23: the reply is a job of its own on the computer: it finishes without this phone, and the part that was missed
+        // comes when the phone is back. An older computer ignores this and streams as before.
+        payload["background"] = true
+        let mine = JobIDBox()
+        let frames = jobStream("chat", payload, slot: slot, link: link, queued: { mine.id = $0; job($0) })
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await f in frames {
+                        if f["t"] as? String == "text", let v = f["v"] as? String { continuation.yield(v) }
+                        if f["t"] as? String == "status", let v = f["v"] as? String { status(v) }
+                        if f["t"] as? String == "thought", let v = f["v"] as? String { thought(v) }
+                        if f["t"] as? String == "agent" { agent() }
+                        if f["t"] as? String == "memory" { memory(f) }
+                        if f["t"] as? String == "started", let id = f["id"] as? String { started(id, f["label"] as? String ?? "") }
+                        // 12-23: files it made for me (changes to its own code), as one zip
+                        if f["t"] as? String == "file", let v = f["v"] as? String, let d = Data(base64Encoded: v) {
+                            file(Handed(name: f["name"] as? String ?? "files.zip", data: d, kind: f["kind"] as? String ?? "file",
+                                        place: f["place"] as? String ?? "none", title: f["title"] as? String ?? "",
+                                        link: f["url"] as? String ?? "", n: (f["n"] as? NSNumber)?.intValue ?? 0))
+                        }
+                        // The plan it settled on, whole: `Plan.parse` reads it from the end of the reply.
+                        if f["t"] as? String == "plan", let v = f["v"] as? [String: Any],
+                           let d = try? JSONSerialization.data(withJSONObject: v), let s = String(data: d, encoding: .utf8) {
+                            continuation.yield(Plan.mark + s)
+                        }
+                    }
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { reason in
+                task.cancel()
+                // Stop was pressed: losing the connection no longer ends the reply, so the computer is told.
+                guard case .cancelled = reason else { return }
+                Task { @MainActor in await Desktop.shared.stopReply(mine.id, slot: slot) }
+            }
+        }
+    }
+
+    /// Ends a chat reply on the computer. Its id isn't known when Stop came at once: then it is found by its place.
+    private func stopReply(_ id: String?, slot: String?) async {
+        var ids = id.map { [$0] } ?? []
+        if ids.isEmpty, let slot, let q = try? await queueList() {
+            ids = q.jobs.filter { $0.mine && $0.kind == "chat" && $0.slot == slot }.map(\.id)
+        }
+        if !ids.isEmpty { _ = try? await cancelJobs(ids) }
+    }
+
+    /// A few plain facts about this phone, sent with each chat so "what phone am I on" can be answered exactly.
+    /// Read fresh every time, kept nowhere; the computer uses it only for that question.
+    @MainActor static func deviceFacts() -> [String: Any] {
+        let dev = UIDevice.current
+        dev.isBatteryMonitoringEnabled = true
+        var model = [UInt8](repeating: 0, count: 64)
+        var size = model.count
+        sysctlbyname("hw.machine", &model, &size, nil, 0)
+        let identifier = String(decoding: model.prefix { $0 != 0 }, as: UTF8.self)
+        var out: [String: Any] = ["model": identifier, "ios": dev.systemVersion,
+                                  "low_power": ProcessInfo.processInfo.isLowPowerModeEnabled ? "on" : "off"]
+        if let v = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey]) {
+            if let free = v.volumeAvailableCapacityForImportantUsage { out["storage_free_gb"] = (Double(free) / 1e9 * 10).rounded() / 10 }
+            if let total = v.volumeTotalCapacity { out["storage_total_gb"] = (Double(total) / 1e9 * 10).rounded() / 10 }
+        }
+        if dev.batteryLevel >= 0 { out["battery"] = Double(dev.batteryLevel) }
+        switch dev.batteryState {
+        case .charging: out["battery_state"] = "charging"
+        case .full: out["battery_state"] = "full"
+        case .unplugged: out["battery_state"] = "on battery"
+        default: break
+        }
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: out["thermal"] = "normal"
+        case .fair: out["thermal"] = "slightly warm"
+        case .serious: out["thermal"] = "hot"
+        case .critical: out["thermal"] = "very hot"
+        @unknown default: break
+        }
+        let info = Bundle.main.infoDictionary
+        if let v = info?["CFBundleShortVersionString"] as? String { out["app_version"] = v }
+        if let b = info?["CFBundleVersion"] as? String { out["app_build"] = b }
+        return out
+    }
+
+    /// What the computer said about the last picture it made for the chat (the seed, and which recipe Auto picked).
+    var lastImageSeed: Int?
+    var lastImageRecipe: String?
+    /// 11-17: the prompt the computer's chat model wrote from the owner's words ("Enhance my prompt"), when it did.
+    var lastImageEnhanced: String?
+
+    /// One image from the PC: a new one from `prompt`, or an edit of `start`. `explicit` is the chat model's call on
+    /// whether the request is nude or sexual (nil = it didn't say); `enhance` asks the computer to enrich the prompt.
+    func image(prompt: String, start: CGImage?, slot: String? = nil, explicit: Bool? = nil, enhance: Bool = false,
+               change: PCChange? = nil, vary: Double? = nil, others: [CGImage] = [],
+               queued: @escaping @Sendable (String) -> Void = { _ in },
+               status: @escaping @Sendable (String) -> Void,
+               progress: @escaping @Sendable (Double) -> Void,
+               preview: @escaping @Sendable (Data) -> Void = { _ in },
+               produced: @escaping @Sendable (PCImageInfo) -> Void = { _ in }) async throws -> CGImage {
+        guard let link else { throw PCError.notPaired }
+        let rules = Rules.shared
+        lastImageSeed = nil
+        lastImageRecipe = nil
+        lastImageEnhanced = nil
+        var enhancedHere: String?           // this request's own, so a job running beside it can't swap it
+        let choice = rules.chatModelChoice
+        // "model" stays for older computers: the chosen recipe's own model, otherwise the saved picture model.
+        let legacyModel = choice == "auto" ? rules.pcImageID
+            : (recipeCache?.first { $0.id == choice }?.model ?? rules.pcImageID)
+        var payload: [String: Any] = ["prompt": prompt, "steps": rules.pcSteps, "guidance": rules.pcGuidance,
+                                      "strength": rules.editStrength, "model": legacyModel, "model_choice": choice,
+                                      "longest": rules.pcSize, "width": rules.pcSize, "height": rules.pcSize]
+        if let explicit { payload["explicit"] = explicit }
+        // 11-19: Explicit off this session -> the computer uses no explicit model, editor or add-on, whatever the words.
+        payload["safe"] = !rules.explicitNow
+        if enhance { payload["enhance"] = true }
+        if start == nil {
+            // 12-17: the same two saved switches as Make's tiles (the chat's + menu shows them too).
+            if UserDefaults.standard.bool(forKey: "make.check") { payload["check"] = true }
+            if UserDefaults.standard.bool(forKey: "make.faces") { payload["faces"] = true }
+        } else if let vary {
+            payload["vary"] = vary                      // "More like this"
+            payload["base_prompt"] = change?.words ?? ""
+        } else if let change {
+            payload["refine"] = "auto"
+            payload["base_prompt"] = change.words
+            payload["from_photo"] = change.fromPhoto
+        }
+        if let start {
+            guard var png = Self.png(start) else { throw PCError.bad }
+            // A big noisy photo as PNG can pass the computer's upload limit: send it as a high-quality JPEG instead.
+            if png.utf8.count > 20_000_000,
+               let smaller = Self.jpeg(start, longest: CGFloat(max(start.width, start.height)), quality: 0.95) { png = smaller }
+            payload["image"] = png
+            let more = others.prefix(2).compactMap { Self.jpeg($0, longest: 1536, quality: 0.92) }
+            if !more.isEmpty { payload["images"] = more }
+        }
+        for try await f in jobStream("image", payload, slot: slot, link: link, queued: queued) {
+            switch f["t"] as? String {
+            case "progress": progress(f["v"] as? Double ?? 0)
+            case "status": status(f["v"] as? String ?? "")
+            case "enhanced": lastImageEnhanced = f["v"] as? String; enhancedHere = lastImageEnhanced
+            case "preview":
+                if let b = f["v"] as? String, let d = Data(base64Encoded: b) { preview(d) }
+            case "image":
+                guard let b64 = f["v"] as? String, let data = Data(base64Encoded: b64),
+                      let cg = UIImage(data: data)?.cgImage else { throw PCError.bad }
+                lastImageSeed = (f["seed"] as? NSNumber)?.intValue
+                lastImageRecipe = f["recipe"] as? String
+                produced(PCImageInfo(seed: lastImageSeed, recipe: lastImageRecipe, enhanced: enhancedHere,
+                                     words: f["words"] as? String, how: f["how"] as? String))
+                return cg
+            default: break
+            }
+        }
+        throw PCError.server("no image came back")
+    }
+
+    /// A short video from the computer: from `prompt`, or animating `start` when given. Returns MP4 data.
+    /// `explicit` is "off", "on" or "auto" (the chat always sends "auto": the computer decides from the words).
+    func video(prompt: String, start: CGImage?, explicit: String, slot: String? = nil,
+               style: String? = nil, loras: [LoraSetting] = [], seconds: Int = 5,
+               queued: @escaping @Sendable (String) -> Void = { _ in },
+               status: @escaping @Sendable (String) -> Void,
+               progress: @escaping @Sendable (Double) -> Void) async throws -> Data {
+        guard let link else { throw PCError.notPaired }
+        var payload: [String: Any] = ["prompt": prompt, "model": Rules.shared.pcVideoID,
+                                      "explicit": explicit, "seconds": seconds,
+                                      "safe": !Rules.shared.explicitNow]       // 11-19: see image()
+        if let style { payload["style"] = style }
+        if !loras.isEmpty {
+            payload["loras"] = loras.map { l -> [String: Any] in
+                var d: [String: Any] = ["name": l.name, "strength": l.strength]
+                if let t = l.triggers { d["triggers"] = t }
+                return d
+            }
+        }
+        if let start {
+            guard let jpeg = Self.jpeg(start, longest: 1280) else { throw PCError.bad }
+            payload["image"] = jpeg
+        }
+        for try await f in jobStream("video", payload, slot: slot, link: link, queued: queued) {
+            switch f["t"] as? String {
+            case "progress": progress(f["v"] as? Double ?? 0)
+            case "status": status(f["v"] as? String ?? "")
+            case "video":
+                guard let b64 = f["v"] as? String, let data = Data(base64Encoded: b64) else { throw PCError.bad }
+                return data
+            default: break
+            }
+        }
+        throw PCError.server("No video came back. Try again.")
+    }
+
+    /// 11-20: a song or an album ("song" / "album") on the computer. Every frame is handed over as it comes: status,
+    /// progress, note, album (the tracklist), cover, and one audio frame per song.
+    func music(_ op: String, _ payload: [String: Any], slot: String?,
+               frame: @escaping ([String: Any]) -> Void) async throws {
+        guard let link else { throw PCError.notPaired }
+        var p = payload
+        p["safe"] = !Rules.shared.explicitNow                     // 11-19: 18+ off keeps the written lyrics clean
+        for try await f in jobStream(op, p, slot: slot, link: link) { frame(f) }
+    }
+
+    /// 12-20: "Stop and show me" for a video scan: it stops looking and sends what it found so far.
+    func finishJob(_ id: String) {
+        guard isOn, let link else { return }
+        let frames = call("queue", ["action": "finish", "id": id], link: link)
+        Task.detached(priority: .userInitiated) { do { for try await _ in frames {} } catch {} }
+    }
+
+    enum RemoveResult { case removing, unreachable, failed(String) }
+
+    /// 11-20: "Remove Fixer everywhere": the computer uninstalls Fixer Desktop (it answers, then removes itself).
+    func removeFromComputer() async -> RemoveResult {
+        guard let link else { return .unreachable }
+        do {
+            for try await f in call("uninstall", ["confirm": "remove-everything"], link: link)
+            where f["uninstalling"] as? Bool == true {
+                return .removing
+            }
+            return .failed("It didn't confirm.")
+        } catch let e as PCError where e.isUnreachable {
+            return .unreachable
+        } catch {
+            return .failed((error as? LocalizedError)?.errorDescription ?? "It didn't work.")
+        }
+    }
+
+    /// 11-20: "write the lyrics first": the computer's plan for a song (title, tags, lyrics, length), nothing sung.
+    func songWrite(_ payload: [String: Any]) async throws -> [String: Any] {
+        guard let link else { throw PCError.notPaired }
+        var p = payload
+        p["safe"] = !Rules.shared.explicitNow
+        for try await f in call("song_write", p, link: link) where f["t"] as? String == "song_plan" { return f }
+        throw PCError.server("Nothing was written. Try again.")
+    }
+
+    /// What to keep for a cut-out, as a mask the size of `photo`. `boxes` (0–1) limit it to those things; none =
+    /// the main subject. The computer picks a hair-and-fur model for people and animals, a crisp one otherwise.
+    func cutoutMask(_ photo: CGImage, boxes: [CGRect], labels: [String], slot: String? = nil,
+                    queued: @escaping @Sendable (String) -> Void = { _ in },
+                    status: @escaping @Sendable (String) -> Void) async throws -> CGImage {
+        guard let link else { throw PCError.notPaired }
+        guard let jpeg = Self.jpeg(photo, longest: 2560) else { throw PCError.bad }
+        let payload: [String: Any] = ["image": jpeg, "labels": labels,
+                                      "boxes": boxes.map { [Double($0.minX), Double($0.minY), Double($0.maxX), Double($0.maxY)] }]
+        for try await f in jobStream("cutout", payload, slot: slot, link: link, queued: queued) {
+            switch f["t"] as? String {
+            case "status": status(f["v"] as? String ?? "")
+            case "mask":
+                guard let b64 = f["v"] as? String, let data = Data(base64Encoded: b64),
+                      let m = UIImage(data: data)?.cgImage,
+                      let full = ImageKit.resized(m, to: CGSize(width: photo.width, height: photo.height))
+                else { throw PCError.bad }
+                return full
+            default: break
+            }
+        }
+        throw PCError.server("No cut-out came back. Try again.")
+    }
+
+    /// A 4x larger, sharper photo from the computer's photo upscaler (longest side up to 8192 px).
+    func upscale(_ photo: CGImage, slot: String? = nil,
+                 queued: @escaping @Sendable (String) -> Void = { _ in },
+                 status: @escaping @Sendable (String) -> Void,
+                 progress: @escaping @Sendable (Double) -> Void) async throws -> CGImage {
+        guard let link else { throw PCError.notPaired }
+        guard let jpeg = Self.jpeg(photo, longest: CGFloat(max(photo.width, photo.height)), quality: 0.95)
+        else { throw PCError.bad }
+        for try await f in jobStream("upscale", ["image": jpeg], slot: slot, link: link, queued: queued) {
+            switch f["t"] as? String {
+            case "progress": progress(f["v"] as? Double ?? 0)
+            case "status": status(f["v"] as? String ?? "")
+            case "image":
+                guard let b64 = f["v"] as? String, let data = Data(base64Encoded: b64),
+                      let cg = UIImage(data: data)?.cgImage else { throw PCError.bad }
+                return cg
+            default: break
+            }
+        }
+        throw PCError.server("No upscaled photo came back. Try again.")
+    }
+
+    /// Web search through the PC (works wherever the PC is reachable).
+    func search(_ query: String, count: Int) async throws -> [[String: Any]] {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("search", ["query": query, "count": count], link: link) where f["t"] as? String == "info" {
+            return f["results"] as? [[String: Any]] ?? []
+        }
+        return []
+    }
+
+    /// What the PC said after "forget": what it erased, and anything it found still there afterwards.
+    struct ForgetReport: Sendable { var erased: [String]; var left: [String] }
+
+    /// Tells the PC to erase everything it holds about this phone's conversations (chat model memory, the picture
+    /// and video engine with any photo it was working on, their temporary files). The report once the PC confirms;
+    /// nil after `seconds` (PC off or away: it stays owed and goes first next time).
+    func forget(seconds: Double = 20) async -> ForgetReport? {
+        guard let link else { return nil }
+        let work = Task { () -> ForgetReport? in
+            do {
+                for try await f in self.call("forget", [:], link: link) where f["forgot"] as? Bool == true {
+                    return ForgetReport(erased: f["erased"] as? [String] ?? ["Its memory of your conversations"],
+                                        left: f["left"] as? [String] ?? [])
+                }
+            } catch PCError.refused {
+                self.forgetOwed = false        // the PC doesn't know this phone: nothing of it there to erase
+            } catch {}                         // anything else: stays owed until the PC confirms
+            return nil
+        }
+        let timer = Task {
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            work.cancel()
+        }
+        let report = (try? await work.value) ?? nil
+        timer.cancel()
+        if report != nil { forgetOwed = false }
+        return report
+    }
+
+    /// The models downloaded on the PC, by Hugging Face id, with their size in bytes.
+    func installedModels() async throws -> [String: Double] {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("status", [:], link: link) where f["t"] as? String == "info" {
+            let sizes = f["model_sizes"] as? [String: Any] ?? [:]
+            return sizes.compactMapValues { ($0 as? NSNumber)?.doubleValue }
+        }
+        throw PCError.bad
+    }
+
+    /// Deletes a downloaded model from the PC. Returns a one-line report (space freed, folder now).
+    func removeModel(_ id: String) async throws -> String {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("remove_model", ["model": id], link: link) where f["t"] as? String == "info" {
+            let freed = f["freed_gb"] as? Double ?? 0, now = f["models_gb"] as? Double ?? 0, cap = f["cap_gb"] as? Double ?? 0
+            return "Removed from your computer: \(Int(freed.rounded())) GB freed (\(Int(now.rounded())) of \(Int(cap)) GB used)."
+        }
+        throw PCError.bad
+    }
+
+    /// Every model on the computer the Models screen can remove: one entry per model (picture, video, chat, other).
+    func installedInventory() async throws -> [InstalledModel] {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("installed", [:], link: link) where f["t"] as? String == "info" {
+            return (f["installed"] as? [[String: Any]] ?? []).compactMap(InstalledModel.init)
+        }
+        throw PCError.bad
+    }
+
+    // MARK: Create screen (ComfyUI recipes on the computer)
+
+    /// The recipes the computer can run, with the controls to show for each, and its LoRA library (`library`; an
+    /// older computer sends file names only, which become entries of unknown family).
+    func createRecipes() async throws -> (recipes: [CreateRecipe], loras: [String], library: [LoraEntry], videoFamily: String) {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("comfy_recipes", [:], link: link) where f["t"] as? String == "info" {
+            Self.saveRecipeReply(f)
+            return parseRecipes(f)
+        }
+        throw PCError.bad
+    }
+
+    private func parseRecipes(_ f: [String: Any]) -> (recipes: [CreateRecipe], loras: [String], library: [LoraEntry],
+                                                         videoFamily: String) {
+        let recipes = (f["recipes"] as? [[String: Any]] ?? []).compactMap(CreateRecipe.init)
+        recipeCache = recipes
+        let names = f["loras"] as? [String] ?? []
+        var library = LoraEntry.rows(f["lora_library"])
+        if library.isEmpty, f["lora_library"] == nil { library = names.map { LoraEntry(file: $0) } }
+        return (recipes, names, library, f["video_lora_family"] as? String ?? "wan22")
+    }
+
+    /// 11-19: the last recipe list, kept so Make's form shows at once on open (then refreshed from the computer).
+    /// Model names, controls and add-on names only: no prompts, no pictures. In Caches (never backed up); dropped on
+    /// unpair.
+    private nonisolated static var recipeFile: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("make-recipes.json")
+    }
+
+    private nonisolated static func saveRecipeReply(_ f: [String: Any]) {
+        var keep = f
+        keep.removeValue(forKey: "t")
+        guard let data = try? JSONSerialization.data(withJSONObject: keep) else { return }
+        try? data.write(to: recipeFile, options: [.atomic, .completeFileProtection])
+    }
+
+    func cachedRecipes() -> (recipes: [CreateRecipe], loras: [String], library: [LoraEntry], videoFamily: String)? {
+        guard isPaired, let data = try? Data(contentsOf: Self.recipeFile),
+              let f = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let r = parseRecipes(f)
+        return r.recipes.isEmpty ? nil : r
+    }
+
+    // MARK: LoRA library (add-ons kept on the computer)
+
+    /// Every LoRA on the computer, and whether a Civitai key is saved there (the key itself never comes back).
+    func loraList() async throws -> (loras: [LoraEntry], hasKey: Bool) {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("lora_list", [:], link: link) where f["t"] as? String == "info" {
+            return (LoraEntry.rows(f["library"]), f["civitai_key"] as? Bool ?? false)
+        }
+        throw PCError.bad
+    }
+
+    /// One page of LoRAs for `family` (or the wider `families`), from Civitai or Hugging Face. `cursor` nil = the
+    /// first page. `sort` is "popular"/"rated"/"new"; `period` ("week"/"month"/…) makes a sort "trending";
+    /// `category` browses a Civitai tag (e.g. "character").
+    func loraSearch(source: String, family: String, query: String, cursor: String?,
+                    families: [String]? = nil, sort: String = "popular",
+                    period: String? = nil, category: String? = nil)
+        async throws -> (results: [LoraSearchResult], cursor: String?) {
+        guard let link else { throw PCError.notPaired }
+        var payload: [String: Any] = ["source": source, "family": family, "query": query, "sort": sort,
+                                      "safe": !Rules.shared.explicitNow]    // 11-19: 18+ off -> no NSFW results
+        if let cursor { payload["cursor"] = cursor }
+        if let families, !families.isEmpty { payload["families"] = families }
+        if let period { payload["period"] = period }
+        if let category, !category.isEmpty { payload["category"] = category }
+        for try await f in call("lora_search", payload, link: link) where f["t"] as? String == "info" {
+            let results = (f["loras"] as? [[String: Any]] ?? []).compactMap { LoraSearchResult($0) }
+            var next = f["cursor"] as? String
+            if next == nil, let n = f["cursor"] as? NSNumber { next = n.stringValue }
+            return (results, next)
+        }
+        throw PCError.bad
+    }
+
+    /// A search result's small preview, fetched through the computer (nothing is kept on the phone).
+    func loraThumb(_ thumb: String, max: Int? = nil) async throws -> UIImage? {
+        guard let link else { throw PCError.notPaired }
+        var payload: [String: Any] = ["url": thumb]
+        if let max { payload["max"] = max }
+        for try await f in call("lora_thumb", payload, link: link) where f["t"] as? String == "info" {
+            guard let b64 = f["thumb"] as? String, let data = Data(base64Encoded: b64) else { return nil }
+            return UIImage(data: data)
+        }
+        return nil
+    }
+
+    /// What a pasted link (`link`) or a search result (`ref`) holds: a card to confirm, or several files to choose
+    /// from first. Each choice carries the link that leads to just that file.
+    func loraInspect(link text: String?, ref: String?) async throws -> LoraInspection {
+        guard let link else { throw PCError.notPaired }
+        var payload: [String: Any] = ["safe": !Rules.shared.explicitNow]    // gallery is filtered by the 18+ switch
+        if let text { payload["link"] = text }
+        if let ref { payload["source_id"] = ref }
+        for try await f in call("lora_inspect", payload, link: link) where f["t"] as? String == "info" {
+            let card = (f["card"] as? [String: Any]).flatMap { LoraCard($0) }
+            let names = f["choices"] as? [String] ?? []
+            let links = f["links"] as? [String] ?? []
+            let repo = f["repo"] as? String
+            var choices: [LoraChoice] = []
+            for (i, name) in names.enumerated() {
+                let short = name.split(separator: "/").last.map(String.init) ?? name
+                if i < links.count {
+                    choices.append(LoraChoice(id: links[i], name: short))
+                } else if let repo {
+                    choices.append(LoraChoice(id: "https://huggingface.co/\(repo)/blob/main/\(name)", name: short))
+                }
+            }
+            return LoraInspection(card: card, choices: choices)
+        }
+        throw PCError.bad
+    }
+
+    /// Downloads a LoRA to the computer and adds it to the library, from the same `link` or `ref` its card was
+    /// read from. Cancelling the task drops the connection, and the computer then throws the half-downloaded file
+    /// away.
+    func loraAdd(link text: String?, ref: String?, family: String,
+                 status: @escaping (String) -> Void,
+                 progress: @escaping (Double) -> Void) async throws -> LoraEntry {
+        guard let link else { throw PCError.notPaired }
+        var payload: [String: Any] = [:]
+        if let text { payload["link"] = text }
+        if let ref { payload["source_id"] = ref }
+        if !family.isEmpty { payload["family"] = family }
+        for try await f in call("lora_add", payload, link: link) {
+            switch f["t"] as? String {
+            case "progress": progress((f["v"] as? NSNumber)?.doubleValue ?? 0)
+            case "status": status(f["v"] as? String ?? "")
+            case "info":
+                let files = (f["added"] as? [[String: Any]] ?? []).compactMap { $0["file"] as? String }
+                guard let first = files.first else { break }
+                let rows = LoraEntry.rows(f["library"])
+                return rows.first { files.contains($0.file) } ?? LoraEntry(file: first)
+            default: break
+            }
+        }
+        try Task.checkCancellation()
+        throw PCError.server("The add-on didn't finish downloading. Try again.")
+    }
+
+    /// Changes a LoRA's usual strength, its "always use" switch or the model family it is filed under.
+    func loraSet(file: String, strength: Double? = nil, alwaysOn: Bool? = nil,
+                 family: String? = nil, explicit: Bool? = nil) async throws -> LoraEntry {
+        guard let link else { throw PCError.notPaired }
+        var payload: [String: Any] = ["file": file]
+        if let strength { payload["strength"] = strength }
+        if let alwaysOn { payload["always_on"] = alwaysOn }
+        if let explicit { payload["explicit"] = explicit }
+        if let family { payload["family"] = family }
+        for try await f in call("lora_set", payload, link: link) where f["t"] as? String == "info" {
+            let all = (f["library"] as? [[String: Any]] ?? []).compactMap { LoraEntry($0) }
+            if let entry = all.first(where: { $0.file == file }) { return entry }
+        }
+        throw PCError.bad
+    }
+
+    /// 11-21: a named add-on role (e.g. "realism") and the installed LoRA it points at.
+    struct Role: Identifiable, Hashable {
+        var name: String
+        var file: String
+        var strength: Double
+        var enabled: Bool
+        var id: String { name }
+    }
+
+    /// 11-21: one add-on slot in a macro: either a named role (e.g. "realism") or an installed file at a strength.
+    struct MacroLora: Identifiable, Hashable {
+        var id = UUID()
+        var role: String?
+        var file: String?
+        var strength: Double = 1
+
+        init(role: String? = nil, file: String? = nil, strength: Double = 1) {
+            self.role = role; self.file = file; self.strength = strength
+        }
+        init?(_ d: [String: Any]) {
+            if let r = d["role"] as? String, !r.isEmpty { role = r }
+            else if let f = d["file"] as? String, !f.isEmpty { file = f }
+            else { return nil }
+            strength = (d["strength"] as? NSNumber)?.doubleValue ?? 1
+        }
+        var raw: [String: Any] {
+            if let role { return ["role": role] }
+            return ["file": file ?? "", "strength": strength]
+        }
+
+        /// A readable add-on name: the role, or the file id without its folder or ".safetensors".
+        var shortLabel: String? {
+            if let role, !role.isEmpty { return role }
+            guard let f = file, !f.isEmpty else { return nil }
+            return (f as NSString).lastPathComponent.replacingOccurrences(of: ".safetensors", with: "")
+        }
+
+        /// The add-on with its strength, e.g. "detailer ×0.8" (a role shows just its name).
+        var pickLabel: String? {
+            guard let base = shortLabel else { return nil }
+            if role != nil || strength == 1 { return base }
+            return "\(base) ×\(String(format: "%.2g", strength))"
+        }
+
+        /// Same add-on as `other` by identity (role or file), ignoring id/strength — for dedup when amending a stack.
+        func sameAddon(_ other: MacroLora) -> Bool {
+            if let r = role, let o = other.role { return r == o }
+            if let f = file, let o = other.file { return f == o }
+            return false
+        }
+    }
+
+    /// 11-21: a saved preset: text added to the prompt, the add-on stack, settings and an optional model.
+    struct Macro: Identifiable {
+        var id: String = UUID().uuidString
+        var name = ""
+        var promptAdd = ""
+        var negativeAdd = ""
+        var loras: [MacroLora] = []
+        var cfg: Double?
+        var steps: Double?
+        var model: String?
+        var explicit = false
+        var pinned = false                            // 11-22: shown as a one-tap favorite chip in Make
+        private var extra: [String: Any] = [:]       // keys this version doesn't know are passed back unchanged
+        private var extraSettings: [String: Any] = [:]   // settings keys beyond cfg/steps (e.g. shift), passed back too
+
+        init() {}
+        init(_ d: [String: Any]) {
+            extra = d
+            id = d["id"] as? String ?? UUID().uuidString
+            name = d["name"] as? String ?? ""
+            promptAdd = d["prompt_add"] as? String ?? ""
+            negativeAdd = d["negative_add"] as? String ?? ""
+            loras = (d["loras"] as? [[String: Any]] ?? []).compactMap { MacroLora($0) }
+            let st = d["settings"] as? [String: Any] ?? [:]
+            extraSettings = st
+            cfg = (st["cfg"] as? NSNumber)?.doubleValue
+            steps = (st["steps"] as? NSNumber)?.doubleValue
+            let m = d["model"] as? String
+            model = (m?.isEmpty ?? true) ? nil : m
+            explicit = d["explicit"] as? Bool ?? false
+            pinned = d["pinned"] as? Bool ?? false
+        }
+        var raw: [String: Any] {
+            var d = extra
+            d["id"] = id
+            d["name"] = name
+            d["prompt_add"] = promptAdd
+            d["negative_add"] = negativeAdd
+            d["loras"] = loras.map { $0.raw }
+            var st = extraSettings
+            if let cfg { st["cfg"] = cfg } else { st["cfg"] = nil }
+            if let steps { st["steps"] = steps } else { st["steps"] = nil }
+            d["settings"] = st
+            d["model"] = model ?? NSNull()
+            d["explicit"] = explicit
+            d["pinned"] = pinned
+            return d
+        }
+
+        /// Overwrites only the fields a suggestion's `apply` holds.
+        /// Applies one AI review suggestion as an AMENDMENT, not a replacement: text is APPENDED (skipped if already
+        /// present, so re-applying is safe), add-ons are ADDED to the existing stack (deduped by role/file), and only
+        /// the single-value settings (cfg/steps/model/explicit) are set outright. The owner's original macro is kept.
+        mutating func merge(_ a: [String: Any]) {
+            if let v = (a["prompt_add"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+                promptAdd = Self.appendText(promptAdd, v)
+            }
+            if let v = (a["negative_add"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+                negativeAdd = Self.appendText(negativeAdd, v)
+            }
+            if let v = a["loras"] as? [[String: Any]] {
+                for add in v.compactMap({ MacroLora($0) }) where !loras.contains(where: { $0.sameAddon(add) }) {
+                    loras.append(add)
+                }
+            }
+            if let st = a["settings"] as? [String: Any] {
+                if let v = st["cfg"] as? NSNumber { cfg = v.doubleValue }
+                if let v = st["steps"] as? NSNumber { steps = v.doubleValue }
+                for (k, v) in st where k != "cfg" && k != "steps" && v is NSNumber { extraSettings[k] = v }   // e.g. shift
+            }
+            if let v = a["model"] as? String { model = v.isEmpty ? nil : v }
+            if let v = a["explicit"] as? Bool { explicit = v }
+        }
+
+        /// Append `add` to `base`, deduped: if the addition is already there (case-insensitive substring), leave it.
+        private static func appendText(_ base: String, _ add: String) -> String {
+            let b = base.trimmingCharacters(in: .whitespacesAndNewlines)
+            if b.isEmpty { return add }
+            if b.lowercased().contains(add.lowercased()) { return b }    // already present: don't double it
+            let joiner = b.hasSuffix(",") || b.hasSuffix(".") ? " " : ", "
+            return b + joiner + add
+        }
+
+        /// "prompt snippet · add-on names" for the list — names, not just a count, so what it uses is visible.
+        var summary: String {
+            let t = promptAdd.trimmingCharacters(in: .whitespacesAndNewlines)
+            let snippet = t.count > 40 ? String(t.prefix(40)) + "…" : t
+            let names = loras.compactMap { $0.shortLabel }
+            let adds: String
+            if names.isEmpty { adds = "" }
+            else if names.count <= 2 { adds = names.joined(separator: ", ") }
+            else { adds = names.prefix(2).joined(separator: ", ") + " +\(names.count - 2)" }
+            let parts = [snippet, adds].filter { !$0.isEmpty }
+            return parts.isEmpty ? "No prompt words" : parts.joined(separator: " · ")
+        }
+
+        /// Labelled detail rows for the Suggest screen: what add-ons, model and settings a macro will use.
+        var detailRows: [(key: String, value: String)] {
+            var out: [(String, String)] = []
+            let picks = loras.compactMap { $0.pickLabel }
+            if !picks.isEmpty { out.append(("Add-ons", picks.joined(separator: ", "))) }
+            if let model, !model.isEmpty { out.append(("Model", model)) }
+            var s: [String] = []
+            if let cfg { s.append("CFG \(String(format: "%.1f", cfg))") }
+            if let steps { s.append("\(Int(steps)) steps") }
+            if !s.isEmpty { out.append(("Settings", s.joined(separator: ", "))) }
+            if explicit { out.append(("", "18+")) }
+            return out
+        }
+    }
+
+    /// One improvement the local AI suggests. `apply` (when present) holds the macro fields to overwrite.
+    struct MacroSuggestion: Identifiable {
+        let id: String
+        let title: String
+        let detail: String
+        let apply: [String: Any]?
+    }
+
+    /// 11-22: an add-on TYPE the owner doesn't have installed that would lift the suggested macros — a search phrase,
+    /// the model family it should match (empty = any) and why. Shown as a "worth getting" row that opens the browser.
+    /// One real add-on the computer found in the catalog while verifying a wishlist concept exists (no inventions).
+    struct CatalogHit: Identifiable {
+        var id = UUID()
+        let name: String
+        let base: String            // the catalog's base-model label (e.g. "SDXL 1.0")
+        let family: String          // resolved family it fits
+        let sourceID: String        // "civitai:<id>@<ver>" — opens the add card directly
+        let downloads: Int?
+        let sizeMB: Double?
+        init?(_ d: [String: Any]) {
+            let n = (d["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !n.isEmpty else { return nil }
+            name = n
+            base = d["base"] as? String ?? ""
+            family = d["family"] as? String ?? ""
+            sourceID = d["source_id"] as? String ?? ""
+            downloads = (d["downloads"] as? NSNumber)?.intValue
+            sizeMB = (d["size_mb"] as? NSNumber)?.doubleValue
+        }
+    }
+
+    /// An add-on worth acquiring — VERIFIED against the real catalog by the computer, so it always exists. Carries the
+    /// model it's for, whether a usable model is already installed (else it's an upgrade needing that model), and the
+    /// real candidates found.
+    struct Wish: Identifiable {
+        var id = UUID()
+        let find: String
+        let family: String
+        let why: String
+        let modelLabel: String       // readable name of the model it's for ("" if any)
+        let haveModel: Bool          // true = you already have a model that can use it; false = also needs that model
+        let results: [CatalogHit]
+        init?(_ d: [String: Any]) {
+            let f = (d["find"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !f.isEmpty else { return nil }
+            find = f
+            family = d["family"] as? String ?? ""
+            why = (d["why"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            modelLabel = d["model_label"] as? String ?? ""
+            haveModel = d["have_model"] as? Bool ?? false
+            results = (d["results"] as? [[String: Any]] ?? []).compactMap { CatalogHit($0) }
+        }
+    }
+
+    /// The editable roles, the saved macros and the installed LoRAs.
+    func macrosGet() async throws -> (roles: [Role], macros: [Macro], library: [LoraEntry]) {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("macros_get", [:], link: link) where f["t"] as? String == "info" {
+            return Self.parseMacros(f)
+        }
+        throw PCError.bad
+    }
+
+    /// Saves the whole document and returns what the computer now holds.
+    func macrosSet(roles: [Role], macros: [Macro]) async throws
+        -> (roles: [Role], macros: [Macro], library: [LoraEntry]) {
+        guard let link else { throw PCError.notPaired }
+        var raw: [String: Any] = [:]
+        for r in roles { raw[r.name] = ["file": r.file, "strength": r.strength, "enabled": r.enabled] as [String: Any] }
+        let payload: [String: Any] = ["roles": raw, "macros": macros.map { $0.raw }]
+        for try await f in call("macros_set", payload, link: link) where f["t"] as? String == "info" {
+            return Self.parseMacros(f)
+        }
+        throw PCError.bad
+    }
+
+    /// Adds a macro, or replaces the one with the same id.
+    @discardableResult
+    func saveMacro(_ m: Macro) async throws -> [Macro] {
+        let cur = try await macrosGet()
+        var list = cur.macros
+        if let i = list.firstIndex(where: { $0.id == m.id }) { list[i] = m } else { list.append(m) }
+        return try await macrosSet(roles: cur.roles, macros: list).macros
+    }
+
+    /// Saves the add-on roles with the macros the computer holds right now, so a macro changed elsewhere since this
+    /// screen opened is not overwritten by an old copy.
+    func saveRoles(_ roles: [Role]) async throws -> (roles: [Role], macros: [Macro], library: [LoraEntry]) {
+        let cur = try await macrosGet()
+        return try await macrosSet(roles: roles, macros: cur.macros)
+    }
+
+    @discardableResult
+    func deleteMacro(id: String) async throws -> [Macro] {
+        let cur = try await macrosGet()
+        return try await macrosSet(roles: cur.roles, macros: cur.macros.filter { $0.id != id }).macros
+    }
+
+    func deleteAllMacros() async throws {
+        let cur = try await macrosGet()
+        _ = try await macrosSet(roles: cur.roles, macros: [])
+    }
+
+    /// Asks the local AI to review a macro; each suggestion is one discrete improvement.
+    func analyzeMacro(_ macro: Macro, safe: Bool) async throws -> [MacroSuggestion] {
+        guard let link else { throw PCError.notPaired }
+        let payload: [String: Any] = ["macro": macro.raw, "safe": safe]
+        for try await f in call("analyze_macro", payload, link: link) where f["t"] as? String == "info" {
+            let rows = f["suggestions"] as? [[String: Any]] ?? []
+            return rows.enumerated().map { i, d in
+                MacroSuggestion(id: d["id"] as? String ?? "s\(i)", title: d["title"] as? String ?? "",
+                                detail: d["detail"] as? String ?? "", apply: d["apply"] as? [String: Any])
+            }
+        }
+        throw PCError.bad
+    }
+
+    /// Asks the local AI for a few complete macros to start from. `context` is what the user is going for (optional).
+    /// Also returns a short "wishlist" of add-on types worth acquiring that the owner doesn't have.
+    func recommendMacros(context: String, safe: Bool) async throws -> (macros: [Macro], wishlist: [Wish]) {
+        guard let link else { throw PCError.notPaired }
+        var payload: [String: Any] = ["safe": safe]
+        let c = context.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !c.isEmpty { payload["context"] = c }
+        for try await f in call("recommend_macros", payload, link: link) where f["t"] as? String == "info" {
+            let macros = (f["macros"] as? [[String: Any]] ?? []).map { raw -> Macro in
+                var m = Macro(raw)
+                m.id = UUID().uuidString          // a fresh id: it is added as a new macro
+                return m
+            }
+            let wishlist = (f["wishlist"] as? [[String: Any]] ?? []).compactMap { Wish($0) }
+            return (macros, wishlist)
+        }
+        throw PCError.bad
+    }
+
+    private nonisolated static func parseMacros(_ f: [String: Any])
+        -> (roles: [Role], macros: [Macro], library: [LoraEntry]) {
+        let doc = f["macros"] as? [String: Any] ?? [:]
+        let rawRoles = doc["roles"] as? [String: Any] ?? [:]
+        let roles: [Role] = rawRoles.compactMap { key, value in
+            guard let d = value as? [String: Any] else { return nil }
+            return Role(name: key, file: d["file"] as? String ?? "",
+                        strength: (d["strength"] as? NSNumber)?.doubleValue ?? 1,
+                        enabled: d["enabled"] as? Bool ?? false)
+        }.sorted { $0.name < $1.name }
+        let macros = (doc["macros"] as? [[String: Any]] ?? []).map { Macro($0) }
+        return (roles, macros, LoraEntry.rows(f["library"]))
+    }
+
+    /// Deletes a LoRA (both files of a video pair) from the computer.
+    func loraRemove(_ file: String) async throws {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("lora_remove", ["file": file], link: link) {
+            if f["t"] as? String == "info" { return }
+        }
+        throw PCError.bad
+    }
+
+    /// 12-19: removes many add-ons in one request (Manage add-ons). Returns the library left and the space freed.
+    func loraRemove(files: [String]) async throws -> (loras: [LoraEntry], freedGB: Double) {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("lora_remove", ["files": files], link: link) where f["t"] as? String == "info" {
+            return (LoraEntry.rows(f["library"]), (f["freed_gb"] as? NSNumber)?.doubleValue ?? 0)
+        }
+        throw PCError.bad
+    }
+
+    /// Saves the optional Civitai key on the computer ("" removes it). Returns whether one is saved now.
+    func loraKey(_ key: String) async throws -> Bool {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("lora_key", ["key": key], link: link) where f["t"] as? String == "info" {
+            return f["civitai_key"] as? Bool ?? !key.isEmpty
+        }
+        throw PCError.bad
+    }
+
+    /// The style recipes and quick picks for Make (the computer re-reads its file on every call, so
+    /// edits there show up the next time Make opens). Held in memory only.
+    func makeRecipes() async throws -> MakeCatalog {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("make_recipes", [:], link: link) where f["t"] as? String == "info" {
+            return MakeCatalog(f)
+        }
+        throw PCError.bad
+    }
+
+    /// The recipes as last fetched this session (the chat's model cards use them; no second request per screen).
+    private(set) var recipeCache: [CreateRecipe]?
+
+    /// The picture models the chat can be told to use. Empty when the computer can't be reached.
+    func imageRecipes() async -> [CreateRecipe] {
+        if let recipeCache { return recipeCache.filter { $0.kind != "video" } }
+        guard isPaired, let r = try? await createRecipes() else { return [] }
+        return r.recipes.filter { $0.kind != "video" }
+    }
+
+    /// Runs a recipe: `onEvent` gets status lines, progress, live previews and each finished picture.
+    func create(recipe: String, values: [String: Any], slot: String? = nil,
+                queued: @escaping @Sendable (String) -> Void = { _ in },
+                onEvent: @escaping (CreateEvent) -> Void) async throws {
+        guard let link else { throw PCError.notPaired }
+        var enhanced: String?                       // 11-17: sent once, before drawing; goes with every picture of this run
+        let safe = !Rules.shared.explicitNow                // 11-19: see image()
+        for try await f in jobStream("comfy_run", ["recipe": recipe, "values": values, "safe": safe], slot: slot,
+                                     link: link, queued: queued) {
+            switch f["t"] as? String {
+            case "status": onEvent(.status(f["v"] as? String ?? ""))
+            case "progress": onEvent(.progress(f["v"] as? Double ?? 0))
+            case "enhanced": enhanced = f["v"] as? String
+            case "preview":
+                if let b = f["v"] as? String, let d = Data(base64Encoded: b), let ui = UIImage(data: d) { onEvent(.preview(ui)) }
+            case "image":
+                guard let b = f["v"] as? String, let d = Data(base64Encoded: b), let ui = UIImage(data: d) else { throw PCError.bad }
+                onEvent(.image(ui, seed: (f["seed"] as? NSNumber)?.intValue ?? 0, enhanced: enhanced,
+                               words: f["words"] as? String ?? "", how: f["how"] as? String ?? "",
+                               note: f["note"] as? String ?? ""))
+            default: break
+            }
+        }
+    }
+
+    private var lastWarmUp: Date?
+    private var lastMakeWarmUp: Date?
+
+    /// Opening Fixer wakes the computer: it starts the chat model now (seconds), so the first message doesn't wait,
+    /// and the address race runs now too. At most once a minute. (Until 11-17 this warmed the picture model, which
+    /// held up the first chat for up to two minutes.)
+    func warmUp(force: Bool = false) {
+        guard isOn, let link, force || leaveSent || (lastWarmUp.map { Date().timeIntervalSince($0) > 60 } ?? true)
+        else { return }
+        // 11-19: away longer than the "free after" time: the computer has given its chat model back by now.
+        if let left = leftAt, freeAfterMinutes > 0, Date().timeIntervalSince(left) > Double(freeAfterMinutes * 60) - 30 {
+            brainReadyAt = nil
+        }
+        leftAt = nil
+        lastWarmUp = Date()
+        leaveSent = false                   // 11-18: coming back always tells the computer, cancelling a pending free
+        let frames = call("warm", ["for": "chat", "brain": Rules.shared.pcBrainID, "pick": true,
+                                   "free_after_min": freeAfterMinutes], link: link)
+        Task.detached(priority: .userInitiated) {
+            // 11-19: the first frame says at once whether the chat model is up; the last one comes when it is.
+            // Until "ready" the phone answers on itself, so its own model loads now (only if it is already here).
+            // 11-19: app open is one request: that first frame also carries the config (was its own "config" call)
+            // and how many finished results the computer holds for this phone (the inbox asks only when > 0).
+            var gotConfig = false, held: Int? = nil
+            do {
+                for try await f in frames {
+                    if let c = f["config"] as? [String: Any] {
+                        gotConfig = true
+                        await MainActor.run {
+                            RemoteConfig.save(c)
+                            Rules.shared.refreshDefaultPersonality()
+                        }
+                    }
+                    if let n = f["held"] as? Int { held = n }
+                    if let s = f["brain_state"] as? String {
+                        await MainActor.run { Desktop.shared.noteBrain(ready: s == "ready") }
+                    } else if f["warm"] as? Bool == true {        // a computer from before 11-19: up after the warm
+                        await MainActor.run { Desktop.shared.noteBrain(ready: true) }
+                    }
+                }
+            } catch {
+                await MainActor.run { Desktop.shared.noteBrain(ready: false) }
+                return
+            }
+            if !gotConfig { await Desktop.shared.refreshConfig() }      // a computer from before 11-19
+            if held ?? 1 > 0 { await JobInbox.shared.sweep() }           // unknown (older computer): look anyway
+        }
+    }
+
+    private var leaveSent = false
+    private var leftAt: Date?
+
+    /// 11-19: when the computer last said its chat model is up (or last answered a chat). Chat goes to the computer
+    /// only while this is fresh; otherwise this iPhone answers at once and the computer takes over when it's ready.
+    @Published private var brainReadyAt: Date?      // published: the chat screen's "where it answers" light
+
+    /// True when a chat sent now should go to the computer: its model was up within the last 15 minutes (it unloads
+    /// after 20 idle). False -> answer on this iPhone (see `Chat.think`), unless the iPhone has no model of its own.
+    var pcBrainReady: Bool { brainReadyAt.map { Date().timeIntervalSince($0) < 15 * 60 } ?? false }
+
+    /// 11-19: where the NEXT chat answer comes from — the same rule `Chat.send` uses, so the light never disagrees.
+    enum AnswerSource { case computer, iPhoneWarming, iPhone }
+    var answerSource: AnswerSource {
+        guard isOn else { return .iPhone }
+        if pcBrainReady || !Brain.shared.hasLocalModel { return .computer }
+        return .iPhoneWarming
+    }
+
+    /// Records what the computer said about its chat model. Not ready: the iPhone's own model loads in the
+    /// background (only one already downloaded and loaded before, never a download), so the first answer is quick.
+    func noteBrain(ready: Bool) {
+        brainReadyAt = ready ? Date() : nil
+        // Only while Fixer is on screen: a load during the background window after leaving could get it killed.
+        if !ready, Brain.shared.hasLocalModel, UIApplication.shared.applicationState == .active {
+            Task { try? await Brain.shared.load() }
+        }
+    }
+
+    /// 11-18: the owner changed "free after" in Settings: tells the computer the number and nothing else. ("for":
+    /// "settings" loads no model and does not start a queue job; an older computer ignores the unknown value.)
+    func sendFreeAfter() {
+        guard isOn, let link else { return }
+        let frames = call("warm", ["for": "settings", "free_after_min": freeAfterMinutes], link: link)
+        Task.detached(priority: .userInitiated) { do { for try await _ in frames {} } catch {} }
+    }
+
+    /// 11-18: the owner's "free my computer after I leave" choice (Settings): minutes, 0 = never; 5 until chosen.
+    private var freeAfterMinutes: Int {
+        let d = UserDefaults.standard
+        return d.object(forKey: "pc.freeAfterMinutes") == nil ? 5 : d.integer(forKey: "pc.freeAfterMinutes")
+    }
+
+    /// 11-18: the app went to the background: tells the computer so it can give its memory back early. Fire and
+    /// forget; an older computer answers 404, which is swallowed. A background task keeps the send alive after iOS
+    /// suspends the app. Coming back calls warmUp(), which cancels the pending free on the computer.
+    func leave() {
+        guard isOn, let link else { return }
+        leaveSent = true
+        leftAt = Date()
+        let app = UIApplication.shared
+        let box = BackgroundTaskBox()
+        box.id = app.beginBackgroundTask(withName: "fixer.leave") { Task { @MainActor in box.end() } }
+        let frames = call("leave", ["free_after_min": freeAfterMinutes], link: link)
+        Task.detached(priority: .userInitiated) {
+            do { for try await _ in frames {} } catch {}
+            await MainActor.run { box.end() }
+        }
+    }
+
+    /// Holds one background-task id so the expiry handler and the finished send can each end it, once.
+    final class BackgroundTaskBox: @unchecked Sendable {
+        var id = UIBackgroundTaskIdentifier.invalid
+        @MainActor func end() {
+            guard id != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(id)
+            id = .invalid
+        }
+    }
+
+    /// The Make tab opened (or the chat's picture model changed): load the picture model ahead of the first
+    /// picture. At most every 10 minutes unless forced.
+    /// Stop everything: every picture, video and edit running or waiting on the computer stops now (11-17: abandoned
+    /// requests kept the computer busy). Fire and forget; the Stop buttons call it too.
+    func stopAll() {
+        guard isOn, let link else { return }
+        let frames = call("stop_all", [:], link: link)
+        Task.detached(priority: .userInitiated) { for try await _ in frames {} }
+    }
+
+    // MARK: the computer's line (11-17)
+
+    /// Whether a failure only means the computer is an older Fixer Desktop that doesn't know the line yet.
+    nonisolated static func isOldComputer(_ e: Error) -> Bool {
+        guard let p = e as? PCError, case .server(let s) = p else { return false }
+        return s == "HTTP 404"
+    }
+
+    /// Was this failure a dropped connection (phone in the background, network change) rather than an answer?
+    nonisolated static func isDrop(_ e: Error) -> Bool {
+        if e is CancellationError { return false }
+        if let p = e as? PCError {
+            switch p {
+            case .dropped, .unreachable, .bad: return true
+            default: return false
+            }
+        }
+        if let u = e as? URLError { return u.code != .cancelled }
+        return true                     // CryptoKit / decoding errors from a half-written frame
+    }
+
+    /// Job ids a live task on this phone is still waiting for (the inbox never adopts those).
+    nonisolated static let live = LiveJobs()
+
+    /// A picture/edit/video request that waits in the computer's line. Gets a job id first; if the connection drops
+    /// (the phone was in the background, the network changed) it re-attaches to the same job instead of failing, and
+    /// skips results it already has. Single-result ops acknowledge their result so the computer drops it at once.
+    /// `resume`: follow a job that is already on the computer, from the result after number `after` (12-23).
+    nonisolated func jobStream(_ op: String, _ payload: [String: Any], slot: String?, link: PCLink,
+                               resume: (id: String, after: Int)? = nil,
+                               queued: @escaping @Sendable (String) -> Void = { _ in }) -> AsyncThrowingStream<[String: Any], Error> {
+        var p = payload
+        if let slot { p["slot"] = slot }
+        p["ack"] = true
+        let first = resume.map { call("queue", ["action": "watch", "id": $0.id, "after": $0.after], link: link) }
+            ?? call(op, p, link: link)
+        let single = op != "chat" && op != "hunt" && op != "comfy_run" && op != "album" && op != "song" && op != "video_scan"   // an album sends one song per track; a song may send its artwork after it
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                var jobID: String? = resume?.id
+                var last = resume?.after ?? 0       // the newest result this phone has
+                var seen = Set<Int>()
+                var frames = first
+                var tries = 0
+                defer { if let id = jobID { Task { await Self.live.remove(id) } } }
+                if let id = jobID { await Self.live.add(id) }
+                while true {
+                    do {
+                        for try await f in frames {
+                            let t = f["t"] as? String
+                            if t == "queued" {
+                                if jobID == nil, let id = f["id"] as? String {
+                                    jobID = id
+                                    await Self.live.add(id)
+                                    queued(id)
+                                }
+                                continue
+                            }
+                            if let n = (f["n"] as? NSNumber)?.intValue {
+                                if seen.contains(n) || n <= (resume?.after ?? 0) { continue }
+                                seen.insert(n)
+                                last = max(last, n)
+                                tries = 0                    // it works again: a long job may lose its line many times
+                            }
+                            continuation.yield(f)
+                            if single, t == "image" || t == "video" || t == "mask" || t == "audio" || t == "cover", let id = jobID {
+                                await Self.live.markCollected(id)
+                                // The caller returns on this frame, which cancels this task: send the ack from a task
+                                // of its own so the cancel can't cut it off (markCollected already covers the gap).
+                                Task.detached(priority: .userInitiated) { await self.ackNow(id, link: link) }
+                            }
+                        }
+                        if !single, let id = jobID {
+                            await Self.live.markCollected(id)
+                            await self.ackNow(id, link: link)
+                        }
+                        continuation.finish()
+                        return
+                    } catch let e where Self.isDrop(e) && jobID != nil && !Task.isCancelled && tries < 40 {
+                        tries += 1
+                        try? await Task.sleep(nanoseconds: UInt64(min(10, 1 + tries)) * 1_000_000_000)
+                        frames = self.call("queue", ["action": "watch", "id": jobID ?? "", "after": last], link: link)
+                    } catch {
+                        // 11-17: once a job id is known the computer still has the work; a plain "unreachable" would make
+                        // the caller draw the same thing on this iPhone as well, so report it as a dropped connection.
+                        if jobID != nil, !Task.isCancelled, let pe = error as? PCError, pe.isUnreachable {
+                            continuation.finish(throwing: PCError.dropped)
+                        } else {
+                            continuation.finish(throwing: error)
+                        }
+                        return
+                    }
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Same, but waits for the computer to answer and tries once more if the first try fails (11-17).
+    nonisolated func ackNow(_ id: String, link: PCLink) async {
+        for attempt in 0..<2 {
+            do {
+                for try await _ in call("queue", ["action": "ack", "id": id], link: link) {}
+                return
+            } catch {
+                if attempt == 0 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+            }
+        }
+    }
+
+    /// Tells the computer a result arrived, so it drops its held copy at once (fire and forget).
+    nonisolated func ack(_ id: String, link: PCLink) {
+        let frames = call("queue", ["action": "ack", "id": id], link: link)
+        Task.detached(priority: .utility) { for try await _ in frames {} }
+    }
+
+    /// Re-attach to a job: its results so far, then live frames (used by the inbox for finished work).
+    nonisolated func watch(_ id: String, link: PCLink) -> AsyncThrowingStream<[String: Any], Error> {
+        call("queue", ["action": "watch", "id": id], link: link)
+    }
+
+    /// Every text the computer's models are given, for the page in Settings.
+    func instructionTexts() async throws -> [InstructionText] {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("instructions", [:], link: link) where f["t"] as? String == "info" {
+            if let list = f["instructions"] as? [[String: Any]] {
+                return list.map { InstructionText(group: $0["group"] as? String ?? "", title: $0["title"] as? String ?? "",
+                                                  note: $0["note"] as? String ?? "", text: $0["text"] as? String ?? "") }
+            }
+        }
+        throw PCError.bad
+    }
+
+    /// What the computer is making, what waits, what is held, and how full its memory is.
+    func queueList() async throws -> PCQueue {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("queue", ["action": "list"], link: link) where f["t"] as? String == "info" {
+            if let q = f["queue"] as? [String: Any] { return PCQueue(q) }
+        }
+        throw PCError.bad
+    }
+
+    /// Stops these jobs (running or waiting) or drops finished ones. How many it found.
+    func cancelJobs(_ ids: [String]) async throws -> Int {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("queue", ["action": "cancel", "ids": ids], link: link) where f["t"] as? String == "info" {
+            return (f["cancelled"] as? NSNumber)?.intValue ?? 0
+        }
+        return 0
+    }
+
+    /// Stops what one place (a chat, a Make card) has unfinished on the computer. Fire and forget; an older computer
+    /// without the line gets "stop everything" instead.
+    func cancel(slot: String) {
+        guard isOn, let link else { return }
+        let frames = call("queue", ["action": "cancel", "slot": slot], link: link)
+        Task.detached(priority: .userInitiated) {
+            do { for try await _ in frames {} }
+            catch { if Desktop.isOldComputer(error) { await MainActor.run { Desktop.shared.stopAll() } } }
+        }
+    }
+
+    /// Moves a waiting job to that place in line (1 = next). The place it ended up in.
+    func moveJob(_ id: String, to: Int) async throws -> Int {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("queue", ["action": "move", "id": id, "to": to], link: link) where f["t"] as? String == "info" {
+            return (f["position"] as? NSNumber)?.intValue ?? to
+        }
+        return to
+    }
+
+    /// Stop everything, and wait for the computer to say how many things it stopped.
+    func stopAllNow() async throws -> Int {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("stop_all", [:], link: link) where f["t"] as? String == "info" {
+            return (f["stopped"] as? NSNumber)?.intValue ?? 0
+        }
+        return 0
+    }
+
+    /// Stops everything and unloads every model from the computer's graphics card and memory. Nil on an older
+    /// computer that doesn't know how.
+    func freeMemory() async throws -> PCQueue? {
+        guard let link else { throw PCError.notPaired }
+        do {
+            var out = PCQueue()
+            for try await f in call("free_memory", [:], link: link) where f["t"] as? String == "info" {
+                out = PCQueue(f)
+            }
+            return out
+        } catch {
+            if Desktop.isOldComputer(error) { return nil }
+            throw error
+        }
+    }
+
+    func warmUpMake(force: Bool = false) {
+        guard isOn, let link, force || (lastMakeWarmUp.map { Date().timeIntervalSince($0) > 600 } ?? true) else { return }
+        lastMakeWarmUp = Date()
+        let frames = call("warm", ["for": "make", "model": Rules.shared.pcImageID,
+                                   "model_choice": Rules.shared.chatModelChoice,
+                                   "safe": !Rules.shared.explicitNow], link: link)   // 11-19: never preload 18+ when off
+        Task.detached(priority: .background) { for try await _ in frames {} }
+    }
+
+    /// Texts, word lists and defaults the computer can change without an app update; the last copy is kept.
+    func refreshConfig() async {
+        guard let link else { return }
+        do {
+            for try await f in call("config", [:], link: link) where f["t"] as? String == "info" {
+                if let c = f["config"] as? [String: Any] {
+                    RemoteConfig.save(c)
+                    Rules.shared.refreshDefaultPersonality()
+                }
+            }
+        } catch {}
+    }
+
+    /// Asks the PC what it has loaded and how full the model folder is.
+    func status() async throws -> String {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("status", [:], link: link) where f["t"] as? String == "info" {
+            let gpu = f["gpu"] as? String ?? "graphics card"
+            let used = f["models_gb"] as? Double ?? 0, cap = f["cap_gb"] as? Double ?? 0
+            return "Connected · \(gpu) · \(Int(used)) of \(Int(cap)) GB used by models"
+        }
+        throw PCError.bad
+    }
+
+    nonisolated static func jpeg(_ cg: CGImage, longest: CGFloat, quality: CGFloat = 0.88) -> String? {
+        let s = min(1, longest / CGFloat(max(cg.width, cg.height)))
+        let img = s < 1 ? ImageKit.resized(cg, to: CGSize(width: CGFloat(cg.width) * s, height: CGFloat(cg.height) * s)) ?? cg : cg
+        return UIImage(cgImage: img).jpegData(compressionQuality: quality)?.base64EncodedString()
+    }
+
+    nonisolated static func png(_ cg: CGImage) -> String? { UIImage(cgImage: cg).pngData()?.base64EncodedString() }
+}
+
+/// Web search via SearXNG: through the PC when it's on, otherwise straight to the NAS.
+@MainActor
+enum WebSearch {
+    static func run(_ query: String) async throws -> String {
+        let count = Rules.shared.searchResults
+        let results: [[String: Any]]
+        if Desktop.shared.isOn {
+            results = try await Desktop.shared.search(query, count: count)
+        } else {
+            results = try await direct(query, count: count)
+        }
+        if results.isEmpty { return "(no results)" }
+        return results.enumerated().map { i, r in
+            let title = r["title"] as? String ?? ""
+            let url = r["url"] as? String ?? ""
+            let text = (r["content"] as? String ?? "").prefix(500)
+            return "\(i + 1). \(title) — \(url)\n\(text)"
+        }.joined(separator: "\n\n")
+    }
+
+    private static func direct(_ query: String, count: Int) async throws -> [[String: Any]] {
+        let typed = Rules.shared.searchURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        var c = URLComponents(string: typed.isEmpty ? (RemoteConfig.string("search_url") ?? "") : typed)
+        c?.path = "/search"
+        c?.queryItems = [URLQueryItem(name: "q", value: query), URLQueryItem(name: "format", value: "json")]
+        guard let url = c?.url else { throw PCError.unreachable("bad web search address (Settings → Web search)") }
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        do {
+            let (data, _) = try await URLSession(configuration: config).data(from: url)
+            let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            return Array((obj?["results"] as? [[String: Any]] ?? []).prefix(count))
+        } catch {
+            throw PCError.unreachable("web search: \(error.localizedDescription)")
+        }
+    }
+}
+
+/// The address that answered last (home or away), for 30 s.
+actor RouteMemory {
+    private var best: String?
+    private var when = Date.distantPast
+    func current() -> String? { Date().timeIntervalSince(when) < 30 ? best : nil }
+    func set(_ base: String) { best = base; when = Date() }
+    func clear() { best = nil }
+}
+
+/// Job ids that a live task on this phone is still following.
+/// The computer's id for a running reply, set from the stream and read when it is stopped.
+final class JobIDBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+    var id: String? {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
+}
+
+actor LiveJobs {
+    private var ids: Set<String> = []
+    /// 11-17: ids this phone already took the result of, kept ~35 min (the computer holds a result at most 30 min).
+    /// The computer keeps a job as "ready" until the acknowledgement lands, so without this the inbox could file a
+    /// result a second time in that gap, or after an acknowledgement that never went out.
+    private var collected: [String: Date] = [:]
+    func add(_ id: String) { ids.insert(id) }
+    func remove(_ id: String) { ids.remove(id) }
+    func markCollected(_ id: String) {
+        let now = Date()
+        collected = collected.filter { now.timeIntervalSince($0.value) < 35 * 60 }
+        collected[id] = now
+    }
+    func contains(_ id: String) -> Bool {
+        if ids.contains(id) { return true }
+        if let d = collected[id], Date().timeIntervalSince(d) < 35 * 60 { return true }
+        return false
+    }
+}
+
+/// What the computer reported with one finished picture: its seed, the recipe it used, the prompt it wrote.
+struct PCImageInfo: Sendable {
+    var seed: Int?
+    var recipe: String?
+    var enhanced: String?
+    var words: String? = nil        // 12-17: exactly what it was drawn from (the picture's running description)
+    var how: String? = nil          // how a change was made: edit, camera, redraw or fresh
+}
+
+/// 12-17: a change to the picture in the chat. The computer merges the change into `words` (the picture's description)
+/// and edits it in place, turns the camera, or draws it again. `fromPhoto`: it began as one of the owner's own photos.
+struct PCChange: Sendable {
+    var words: String
+    var fromPhoto: Bool
+}
+
+/// One entry of the computer's line, as the computer reports it (11-17).
+struct PCJob: Identifiable, Equatable {
+    let id: String
+    let kind: String
+    let label: String
+    let state: String            // running | waiting | ready | failed
+    let position: Int?
+    let progress: Double?
+    let status: String
+    let slot: String?
+    let mine: Bool
+    let etaSeconds: Int?
+    let keepSeconds: Int?
+    let error: String?
+
+    init?(_ d: [String: Any]) {
+        guard let id = d["id"] as? String, let state = d["state"] as? String else { return nil }
+        self.id = id
+        self.state = state
+        kind = d["kind"] as? String ?? ""
+        label = d["label"] as? String ?? ""
+        position = (d["position"] as? NSNumber)?.intValue
+        progress = (d["progress"] as? NSNumber)?.doubleValue
+        status = d["status"] as? String ?? ""
+        slot = d["slot"] as? String
+        mine = d["mine"] as? Bool ?? false
+        etaSeconds = (d["eta_s"] as? NSNumber)?.intValue
+        keepSeconds = (d["keep_s"] as? NSNumber)?.intValue
+        error = d["error"] as? String
+    }
+}
+
+/// One finished job's real timings, as the computer measured them while it ran (11-17). No prompt text.
+struct PCTiming: Equatable, Identifiable {
+    let kind: String             // picture | pictures | edit | change | video | cutout | upscale
+    let model: String
+    let editor: String?
+    let explicit: Bool
+    let enhance: Bool
+    let mp: Double?
+    let steps: Int?
+    let totalS: Double
+    let drawS: Double
+    let loadS: Double
+    let enhanceS: Double
+    let loaded: Bool             // the computer had to load a model for this job
+    let ok: Bool
+    let ageS: Int
+    /// Derived from the fields: a random id would make every refresh look like a change.
+    var id: String { "\(kind)|\(model)|\(ageS)|\(totalS)" }
+
+    init?(_ d: [String: Any]) {
+        guard let total = (d["total_s"] as? NSNumber)?.doubleValue else { return nil }
+        kind = d["kind"] as? String ?? ""
+        model = d["model"] as? String ?? ""
+        editor = d["editor"] as? String
+        explicit = d["explicit"] as? Bool ?? false
+        enhance = d["enhance"] as? Bool ?? false
+        mp = (d["mp"] as? NSNumber)?.doubleValue
+        steps = (d["steps"] as? NSNumber)?.intValue
+        totalS = total
+        drawS = (d["draw_s"] as? NSNumber)?.doubleValue ?? 0
+        loadS = (d["load_s"] as? NSNumber)?.doubleValue ?? 0
+        enhanceS = (d["enhance_s"] as? NSNumber)?.doubleValue ?? 0
+        loaded = d["loaded"] as? Bool ?? false
+        ok = d["ok"] as? Bool ?? true
+        ageS = (d["age_s"] as? NSNumber)?.intValue ?? 0
+    }
+}
+
+/// What a kind of job usually takes on this computer since it started, per model.
+struct PCTimingAverage: Equatable, Identifiable {
+    let model: String
+    let kind: String             // "new picture", "edit", "video"...
+    let explicit: Bool
+    let n: Int
+    let totalS: Double
+    let drawS: Double
+    let warmTotalS: Double?      // when the model was already loaded
+    let coldTotalS: Double?      // when it had to load
+    var id: String { "\(model)|\(kind)|\(explicit)" }
+
+    init?(_ d: [String: Any]) {
+        guard let model = d["model"] as? String, let total = (d["total_s"] as? NSNumber)?.doubleValue else { return nil }
+        self.model = model
+        kind = d["kind"] as? String ?? ""
+        explicit = d["explicit"] as? Bool ?? false
+        n = (d["n"] as? NSNumber)?.intValue ?? 1
+        totalS = total
+        drawS = (d["draw_s"] as? NSNumber)?.doubleValue ?? 0
+        warmTotalS = (d["warm_total_s"] as? NSNumber)?.doubleValue
+        coldTotalS = (d["cold_total_s"] as? NSNumber)?.doubleValue
+    }
+}
+
+/// The line plus how full the computer is.
+struct PCQueue: Equatable {
+    var jobs: [PCJob] = []
+    var recent: [PCTiming] = []              // newest first, from an updated computer only
+    var averages: [PCTimingAverage] = []
+    var cardName = "", cardUsed = 0.0, cardTotal = 0.0, memUsed = 0.0, memTotal = 0.0
+    var brainState = "off", brainWhy: String? = nil, brainModel = "", brainCard = 0.0, keepMinutes = 30
+
+    init() {}
+
+    init(_ d: [String: Any]) {
+        jobs = (d["jobs"] as? [[String: Any]] ?? []).compactMap(PCJob.init)
+        recent = (d["recent"] as? [[String: Any]] ?? []).compactMap(PCTiming.init)
+        averages = (d["averages"] as? [[String: Any]] ?? []).compactMap(PCTimingAverage.init)
+        if let c = d["card"] as? [String: Any] {
+            cardName = c["name"] as? String ?? ""
+            cardUsed = (c["used_gb"] as? NSNumber)?.doubleValue ?? 0
+            cardTotal = (c["total_gb"] as? NSNumber)?.doubleValue ?? 0
+        }
+        if let m = d["memory"] as? [String: Any] {
+            memUsed = (m["used_gb"] as? NSNumber)?.doubleValue ?? 0
+            memTotal = (m["total_gb"] as? NSNumber)?.doubleValue ?? 0
+        }
+        if let b = d["brain"] as? [String: Any] {
+            brainState = b["state"] as? String ?? "off"
+            brainWhy = b["why"] as? String
+            brainModel = b["model"] as? String ?? ""
+            brainCard = (b["card_gb"] as? NSNumber)?.doubleValue ?? 0
+        }
+        keepMinutes = (d["keep_minutes"] as? NSNumber)?.intValue ?? 30
+    }
+}

@@ -1,0 +1,1722 @@
+"""fixer_update: Fixer changes its own code, and always finds its way back (12-23).
+
+The owner: "it does itself and makes all these updates and reloads, and if it fails, it knows to go back immediately and
+never gets locked out."  In two sentences: it keeps the last good copy; unless the new one answers a real message the way
+the phone sends it, the old one returns.
+
+    python fixer_update.py status            which generation runs, what is on the workbench, the last outcome
+    python fixer_update.py history           the generations, newest first
+    python fixer_update.py check             put the workbench through the gates (prints JSON; installs nothing)
+    python fixer_update.py apply <candidate> install a checked candidate, prove it, or go back (runs detached)
+    python fixer_update.py back [generation] undo Fixer's last update (or go to a named generation)
+    python fixer_update.py launch            what Windows starts at login: undo an update that was cut short, then the tray
+    python fixer_update.py recover           only undo an update that was cut short
+    --home / --port / --mutex before the command pick another install (the tests use them)
+
+WHAT IS HERE
+  generations    self/gens/<id>/: a full copy of the install's own code (see managed()) with a sha256 of each file. One
+                 is saved before anything changes, so there is always a known-good set to put back.
+  the workbench  self/work/: the copies the chat changes (change_code). Nothing in it runs.
+  check          builds a candidate (the install with the workbench laid over it) and puts it through the gates: only
+                 files Fixer may change, made from the code that is running now, everything parses, the owner-only parts
+                 (STATIC) are untouched, the server boots in a scratch folder (--selfcheck), the test suites pass. The
+                 suites in PINNED come from the frozen kernel, which the chat cannot change. What failed goes back to
+                 the chat, so it can fix its own change. A workbench that was written after the chat read anything from
+                 outside (the web, a file, a picture) is only parsed: it is run and installed once the OWNER has said
+                 yes to exactly that workbench (work_approve; his plain "approve" in the chat, fixer_self.owner_said).
+  apply          a separate process, outside the tray's job object: proves the running version first (if that already
+                 fails, nothing is touched), waits until nothing is being made, saves the current state, stops Fixer,
+                 swaps the files, starts it and proves it: /local/state from a new process, its own /local/health, and
+                 fixer_probe: a real sealed chat sent the way the phone sends it. If anything fails it puts the previous
+                 generation back, with the pairing files as they were, and starts that; if that does not come up either,
+                 the last one the owner deployed. It never tries more than those two.
+  the journal    self/journal.json says how far an update got. launch (what Windows starts at login) and guard (a second
+                 process watching the first) read it: an update cut short by a power cut or a killed process is undone
+                 before anything else happens.
+
+  packages       (12-23, the owner: "all has to come through from me, and I have to approve it") Fixer may add Python
+                 packages to itself. ask_packages works out exactly what would be added (uv, against what is installed:
+                 additions only, ready-built wheels only, each with its fingerprint) and saves that list as a request;
+                 the owner approves it in the chat; approve() then fetches exactly those into a bundle folder
+                 (self/site/<id>). Nothing in the venv is ever changed. A generation lists its bundles, and one file in
+                 the venv (fixer_bundles.pth) names the bundles of the generation that runs: going back drops them too.
+  services       the same way, a generation lists the programs of Fixer's own that may run beside the server (a script
+                 of its own code and a port on this PC only), each approved by the owner's code. self/services.json is
+                 the list of the generation that runs; the server starts those and nothing else (fixer_self.Services).
+
+THE RULES THAT MAKE IT SAFE
+  1. All of this runs from self/kernels/<hash>/, a copy made when the OWNER refreshes it (fixerctl deploy --kernel),
+     never by an update Fixer made itself.
+  2. The files in PROTECTED (this one, fixerctl, the probe, the pairing and sealing code, the host guard, what decides
+     which chat may install) and the parts named in STATIC (the door, the filter, the owner's word) are not changed by a
+     self-update at all. Everything else Fixer runs, it may rewrite.
+  3. Nothing here writes outside the install folder. The repo takes Fixer's changes in when it next deploys (pending(),
+     fixerctl deploy); Fixer never pushes them out.
+  The gates catch mistakes and anything that comes through the chat's tools. They are not a cage: code that is already
+  installed runs as the owner's Windows user. That is what the clean room is for, later.
+
+Standard library only.
+"""
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_HOME = r"C:\FixerDesktop"
+DEFAULT_PORT, DEFAULT_MUTEX = "8765", r"Global\FixerDesktopTray"
+NO_WINDOW, BELOW_NORMAL = 0x08000000, 0x00004000
+
+SUITES = "checks"                # the test suites, beside the code in the install
+# only the owner changes these: what goes back, what proves, what holds the door, what decides which chat may install
+PROTECTED = {"fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_self.py", "fixer_secure.py", "pair.py",
+             "comfy_guard.py", "uninstall.ps1", "run_tests.py"}
+KERNEL_FILES = ("fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_secure.py", "pair.py")
+# suites the chat cannot change: the safety behaviour and the going-back itself (run from the frozen kernel's copies)
+PINNED = {"explicit_safe_test.py", "guard_test.py", "session_test.py", "lookup_test.py", "tray_test.py", "uninstall_test.py",
+          "update_test.py", "self_test.py", "probe_test.py", "song_test.py", "browser_test.py"}
+NOT_SUITES = {"client_test.py", "trace_test.py", "video_scan_e2e.py"}      # tools that need the live server
+# parts of otherwise changeable files that stay exactly as the owner left them (compared without running anything)
+STATIC = {"brain_agent.py": ("MANAGE", "_blocked"),
+          "fixer_desktop.py": ("handle", "_deny", "seal", "unseal", "Keys", "ReplayGuard", "confirm_pairing", "_from_this_pc",
+                               "_local_host_ok", "_url_host_local", "local_quit", "_safe_payload", "_words_explicit",
+                               "_song_host_public", "_SongNetGuard", "_install_song_net_guard", "_seal_configs_at_rest",
+                               "_ip_not_public", "_checked_peer", "_PrivatePeer")}
+SEALED = ("keys.json", "macros.json", ".fixer-private/library.json", "civitai_token", "hf_token")
+NOT_OURS = re.compile(r"(token|secret|credential|[.]bak|[.]new$|[.]old$)", re.I)
+IN_FLIGHT = {"swapping", "probing", "reverting"}
+KEEP = 12
+PTH = "fixer_bundles.pth"        # in the venv's site-packages: one line per package bundle of the generation that runs
+ASK_S = 1800                     # how long a list of packages waits for the owner's approval
+START_STUB = '''# Fixer's start (written by fixer_update; not edited by hand). The newest recovery code, else the one before, else the tray.
+import json, os, subprocess, sys
+here = os.path.dirname(os.path.abspath(__file__))
+root = os.path.dirname(here)
+try:
+    k = json.load(open(os.path.join(here, "kernel.json"), encoding="utf-8"))
+except Exception:
+    k = {}
+args = sys.argv[1:] or ["launch"]
+for d in (k.get("now"), k.get("before")):
+    p = os.path.join(here, "kernels", str(d), "fixer_update.py")
+    if d and os.path.isfile(p):
+        try:
+            rc = subprocess.call([sys.executable, "-I", p, *args], cwd=root)
+            if rc in (0, 3):                             # done, or decided not to: only a kernel that broke is passed over
+                sys.exit(rc)
+        except Exception:
+            pass
+if args[0] == "launch":                                  # no recovery code could run: the tray as it is, and no handing back here
+    subprocess.Popen([sys.executable, os.path.join(root, "tray.py"), "--no-handover", *args[1:]], cwd=root)
+'''
+
+
+def _knob(name: str, default: float) -> float:
+    """Seconds. The tests shorten them (FIXER_UPDATE_BOOT_S and so on)."""
+    try:
+        return float(os.environ.get("FIXER_UPDATE_" + name, default))
+    except ValueError:
+        return default
+
+
+class Trouble(Exception):
+    """Something that stops an update, said in plain words."""
+
+
+def configure(home=None, port=None, mutex=None) -> None:
+    """Which install. A frozen kernel always works on the install it sits in, whatever the environment says; that is
+    what keeps a test install's kernel away from the real one. Set before fixerctl is first used."""
+    global ROOT, PORT, SELF, GENS, WORK, CANDS, SOURCE, OWN, SITE, JOURNAL, OUTCOME, CURRENT, LOCK, LOG, _FX
+    frozen = HERE.parent.name == "kernels" and HERE.parent.parent.name == "self"
+    if frozen:
+        home = HERE.parents[2]
+    if home:
+        os.environ["FIXER_HOME"] = str(home)
+    if port:
+        os.environ["FIXER_PORT"] = str(port)
+    if mutex:
+        os.environ["FIXER_TRAY_MUTEX"] = str(mutex)
+    ROOT = Path(os.environ.get("FIXER_HOME", DEFAULT_HOME))
+    PORT = int(os.environ.get("FIXER_PORT", DEFAULT_PORT))
+    SELF = ROOT / "self"
+    GENS, WORK, CANDS, SOURCE, OWN, SITE = (SELF / n for n in ("gens", "work", "candidates", "source", "own", "site"))
+    JOURNAL, OUTCOME, CURRENT, LOCK, LOG = (SELF / n for n in ("journal.json", "outcome.json", "current.json", "update.lock",
+                                                                "update.log"))
+    _FX = None
+
+
+_FX = None
+configure()
+
+
+def _fx():
+    """fixerctl, from beside this file: the one stop routine, the tray's mutex, the detached start."""
+    global _FX
+    if _FX is None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import fixerctl
+        fixerctl.ROOT, fixerctl.PORT, fixerctl.TRAY_MUTEX = ROOT, PORT, _mutex()   # however it was first imported
+        _FX = fixerctl
+    return _FX
+
+
+def _mutex() -> str:
+    return os.environ.get("FIXER_TRAY_MUTEX", DEFAULT_MUTEX)
+
+
+def _plain() -> bool:
+    """The real install, on its usual port. Only then is anything started through CIM, which passes no environment on."""
+    return str(ROOT).lower() == DEFAULT_HOME.lower() and str(PORT) == DEFAULT_PORT and _mutex() == DEFAULT_MUTEX \
+        and not os.environ.get("FIXER_UPDATE_POPEN")
+
+
+def _log(msg: str) -> None:
+    """One line per step, never request data. Never raises."""
+    try:
+        SELF.mkdir(parents=True, exist_ok=True)
+        if LOG.exists() and LOG.stat().st_size > 300_000:
+            LOG.write_text("", encoding="utf-8")
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except Exception:                                    # noqa: BLE001
+        pass
+
+
+# ------------------------------------------------------------------ files
+
+def _sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def _replace(tmp: Path, dst: Path) -> None:
+    for i in range(240):                                 # a scanner or an editor can hold a file: up to a minute
+        try:
+            os.replace(tmp, dst)
+            return
+        except PermissionError:
+            if i == 239:
+                raise
+            time.sleep(0.25)
+
+
+def _write(dst: Path, data: bytes) -> None:
+    """Whole or not at all: a temp file beside it, flushed to disk, then swapped in."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".new")
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    _replace(tmp, dst)
+
+
+def _load(p: Path, default=None):
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:                                    # noqa: BLE001
+        return default
+
+
+def _save(p: Path, obj) -> None:
+    _write(p, json.dumps(obj, indent=1, ensure_ascii=False).encode("utf-8"))
+
+
+def _ours(name: str) -> bool:
+    low = name.lower()
+    return (low.endswith(".py") or low == "uninstall.ps1") and not NOT_OURS.search(low)
+
+
+def managed(root: Path | None = None) -> list[str]:
+    """The install's own code, as relative names with forward slashes: the scripts at the top level and the test suites
+    in checks/. Never wording or settings files (a going-back must not undo those), keys, tokens, logs, or self/."""
+    root = ROOT if root is None else Path(root)
+    out: list[str] = []
+    if root.is_dir():
+        out += [p.name for p in sorted(root.iterdir()) if p.is_file() and _ours(p.name)]
+        if (root / SUITES).is_dir():
+            out += [f"{SUITES}/{p.name}" for p in sorted((root / SUITES).iterdir()) if p.is_file() and p.suffix == ".py"]
+    return out
+
+
+def _taken(stem: str) -> bool:
+    """Would a new module of this name hide one of Python's own or an installed package?"""
+    if stem in getattr(sys, "stdlib_module_names", ()):
+        return True
+    site = ROOT / "venv" / "Lib" / "site-packages"
+    return (site / stem).exists() or (site / (stem + ".py")).exists()
+
+
+def usable(rel: str) -> str | None:
+    """Why the chat may not change (or make) this file; None when it may."""
+    rel = rel.replace("\\", "/")
+    name = rel.rsplit("/", 1)[-1]
+    if name.lower() in PROTECTED:
+        return f"{name} is one of the few files only the owner changes (what installs, goes back, proves and holds the door)"
+    if name in PINNED:
+        return f"{name} is one of the checks only the owner changes"
+    if rel in managed():
+        return None
+    if not re.fullmatch(rf"({SUITES}/)?[a-z][a-z0-9_]{{0,40}}[.]py", rel) or NOT_OURS.search(name):
+        return "a new file of mine is a short lowercase name ending in .py"
+    if "/" not in rel and _taken(name[:-3]):
+        return f"the name {name} would hide a module Python or an installed package already has; pick another"
+    return None
+
+
+def _digest(folder: Path) -> str:
+    """One hash for a folder's managed files: their names and contents."""
+    h = hashlib.sha256()
+    for rel in managed(folder):
+        h.update(rel.encode() + b"\0" + _sha(folder / rel).encode() + b"\n")
+    return h.hexdigest()
+
+
+def _forget_bytecode() -> None:
+    """Python trusts a cached .pyc when the source's time and size match the ones it wrote down. A file put back can
+    match by accident, so the caches go, every time."""
+    for d in (ROOT / "__pycache__", ROOT / SUITES / "__pycache__"):
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _lf(data: bytes | None) -> bytes | None:
+    return None if data is None else data.replace(b"\r\n", b"\n")
+
+
+# ------------------------------------------------------------------ generations
+
+def new_id() -> str:
+    return time.strftime("%Y%m%d-%H%M%S-") + os.urandom(2).hex()
+
+
+def manifest(gen: str | None) -> dict | None:
+    m = _load(GENS / gen / "manifest.json") if gen else None
+    return m if isinstance(m, dict) and isinstance(m.get("files"), dict) else None
+
+
+def generations() -> list[dict]:
+    """Newest first."""
+    out = [m for m in (manifest(d.name) for d in GENS.iterdir() if d.is_dir()) if m] if GENS.is_dir() else []
+    return sorted(out, key=lambda m: m.get("at", 0), reverse=True)
+
+
+def gen_ok(gen: str | None) -> bool:
+    """Is every file of this generation there and unchanged?"""
+    m = manifest(gen)
+    if not m:
+        return False
+    try:
+        return all(_sha(GENS / gen / "files" / rel) == sha for rel, sha in m["files"].items())
+    except OSError:
+        return False
+
+
+def snapshot(by: str, ask: str = "", parent: str | None = None, state: str = "good", source: Path | None = None,
+             bundles: list[str] | None = None, services: list[dict] | None = None) -> str:
+    """Saves the managed files of `source` (the install by default) as a new generation, with the package bundles it
+    runs with (those in use now, unless given). The manifest is written last: a generation without one does not exist."""
+    bundles = installed_bundles() if bundles is None else list(bundles)
+    services = running_services() if services is None else list(services)
+    source = ROOT if source is None else Path(source)
+    gen, files = new_id(), {}
+    for rel in managed(source):
+        data = (source / rel).read_bytes()
+        _write(GENS / gen / "files" / rel, data)
+        files[rel] = hashlib.sha256(data).hexdigest()
+    _save(GENS / gen / "manifest.json", {"id": gen, "parent": parent, "at": time.time(), "by": by, "ask": ask[:2000],
+                                         "state": state, "files": files, "bundles": bundles, "services": services})
+    return gen
+
+
+def _mark(gen: str | None, state: str, why: str = "") -> None:
+    m = manifest(gen)
+    if m:
+        m.update(state=state, why=why[:500])
+        _save(GENS / gen / "manifest.json", m)
+
+
+def current() -> str | None:
+    c = _load(CURRENT, {})
+    return c.get("gen") if isinstance(c, dict) else None
+
+
+def _set_current(gen: str) -> None:
+    _save(CURRENT, {"gen": gen, "at": time.time()})
+
+
+def owner_gen() -> str | None:
+    """The newest generation the owner deployed that was seen working and is still whole: the last resort."""
+    return next((m["id"] for m in generations() if m.get("by") == "owner" and m.get("state") == "good" and gen_ok(m["id"])),
+                None)
+
+
+def differs(gen: str | None) -> list[str]:
+    """Managed names where the install is not this generation (changed, missing, or extra)."""
+    m = manifest(gen)
+    if not m:
+        return managed()
+    out = [rel for rel, sha in m["files"].items() if not (ROOT / rel).is_file() or _sha(ROOT / rel) != sha]
+    return out + [rel for rel in managed() if rel not in m["files"]] + (
+        ["(packages)"] if installed_bundles() != list(m.get("bundles") or []) else []) + (
+        ["(services)"] if running_services() != list(m.get("services") or []) else [])
+
+
+def changed_between(a: str | None, b: str | None) -> list[str]:
+    fa, fb = (manifest(a) or {}).get("files", {}), (manifest(b) or {}).get("files", {})
+    return sorted(rel for rel in {*fa, *fb} if fa.get(rel) != fb.get(rel))
+
+
+def put(gen: str) -> None:
+    """This generation's files into the install, checked before and after. A managed file the generation does not have
+    (a module a later generation added) goes, so it cannot be imported by the older code."""
+    m = manifest(gen)
+    if not m or not gen_ok(gen):
+        raise Trouble(f"generation {gen} is not whole")
+    for rel, sha in m["files"].items():
+        dst = ROOT / rel
+        if not dst.is_file() or _sha(dst) != sha:
+            _write(dst, (GENS / gen / "files" / rel).read_bytes())
+    for rel in managed():
+        if rel not in m["files"]:
+            (ROOT / rel).unlink(missing_ok=True)
+    _use_bundles(list(m.get("bundles") or []))
+    if running_services() != list(m.get("services") or []):
+        _save(SELF / "services.json", list(m.get("services") or []))
+    _forget_bytecode()
+    left = differs(gen)
+    if left:
+        raise Trouble("these files did not take: " + ", ".join(left[:8]))
+
+
+def prune() -> None:
+    j = journal()
+    keep = {current(), owner_gen(), j.get("gen"), j.get("prev")}
+    for m in generations()[KEEP:]:
+        if m["id"] not in keep:
+            shutil.rmtree(GENS / m["id"], ignore_errors=True)
+    for d in sorted(CANDS.iterdir(), reverse=True)[3:] if CANDS.is_dir() else []:
+        shutil.rmtree(d, ignore_errors=True)
+    used = {b for m in generations() for b in m.get("bundles") or []} | set(work_meta().get("bundles") or []) | set(installed_bundles())
+    for d in SITE.iterdir() if SITE.is_dir() else []:    # a bundle no kept generation runs with, and nothing waits for
+        if d.is_dir() and d.name not in used and time.time() - d.stat().st_mtime > 3600:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ packages Fixer added to itself
+
+def _site_packages() -> Path:
+    return ROOT / "venv" / "Lib" / "site-packages"       # always this install's own, whatever python runs this
+
+
+def installed_bundles() -> list[str]:
+    """The package bundles the running generation uses: what the one file in the venv names."""
+    try:
+        return [Path(x.strip()).name for x in (_site_packages() / PTH).read_text(encoding="utf-8").splitlines() if x.strip()]
+    except OSError:
+        return []
+
+
+def _use_bundles(ids: list[str]) -> None:
+    """Points Python at exactly these bundles (they come after everything in the venv, so they can add modules but
+    never replace one). No bundles: the file goes."""
+    if installed_bundles() == ids:
+        return
+    for b in ids:
+        if not (SITE / b / "bundle.json").is_file():
+            raise Trouble(f"the package bundle {b} is no longer there")
+    if ids:
+        _write(_site_packages() / PTH, ("\n".join(str(SITE / b) for b in ids) + "\n").encode("utf-8"))
+    else:
+        (_site_packages() / PTH).unlink(missing_ok=True)
+
+
+def running_services() -> list[dict]:
+    """The services of the generation that runs: what the server may start. [{"name", "script", "port"}]"""
+    got = _load(SELF / "services.json", [])
+    return got if isinstance(got, list) else []
+
+
+def ask_service(name: str, script: str, port, slot: str = "") -> dict:
+    """Saves a request to run one of Fixer's own scripts as a service, for the owner to approve by code. The script is
+    code of its own (installed, or on the workbench and installed with it); the port is on this PC only.
+    {"ok", "code", "service", "why"}"""
+    name, script = str(name or "").strip().lower(), str(script or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        port = 0
+    if not re.fullmatch(r"[a-z][a-z0-9_]{1,30}", name):
+        return {"ok": False, "why": "a service has a short lowercase name"}
+    if usable(script) or not (script in managed() or script in work_files()):
+        return {"ok": False, "why": "its script must be a file of my own code that I may change: write it with change_code first"}
+    taken = {int(s.get("port") or 0) for s in [*running_services(), *(work_meta().get("services") or [])] if s.get("name") != name}
+    if not 3001 <= port <= 3999 or port in taken:
+        return {"ok": False, "why": "its port is a free one between 3001 and 3999"}
+    service = {"name": name, "script": script, "port": port}
+    _save(SELF / "ask.json", {"kind": "service", "service": service, "at": time.time(), "slot": slot})
+    _log(f"asked for the service {name} ({script}, port {port})")
+    return {"ok": True, "service": service}
+
+
+def ask_owner(kind: str, slot: str = "", why: str = "") -> dict:
+    """A request to install what is on the workbench (kind "install") or to take the last update back ("undo") that
+    waits for the owner's yes. An install request is for the workbench exactly as it is now."""
+    if kind not in ("install", "undo"):
+        return {"ok": False, "why": "no such request"}
+    _save(SELF / "ask.json", {"kind": kind, "digest": work_digest(), "at": time.time(), "slot": slot, "why": why[:300]})
+    _log(f"asked the owner: {kind}")
+    return {"ok": True, "kind": kind}
+
+
+def waiting() -> dict | None:
+    """The request that is waiting for the owner's yes, if one is (it waits for half an hour)."""
+    a = _load(SELF / "ask.json")
+    if not isinstance(a, dict) or time.time() - float(a.get("at") or 0) > ASK_S:
+        return None
+    return a
+
+
+def drop_request() -> None:
+    (SELF / "ask.json").unlink(missing_ok=True)
+
+
+def bundle_packages(ids) -> list[str]:
+    return [p for b in ids or [] for p in (_load(SITE / b / "bundle.json", {}) or {}).get("packages", [])]
+
+
+def _uv(args: list[str], limit: float = 300, index: bool = False) -> tuple[int, str]:
+    """uv, the package tool. `index`: a call that looks packages up (the tests point those at a folder of wheels)."""
+    exe = os.environ.get("FIXER_UV") or shutil.which("uv")
+    if not exe:
+        raise Trouble("uv, the package tool, is not on this computer")
+    more = os.environ.get("FIXER_UV_ARGS", "").split() if index else []
+    r = subprocess.run([exe, *args, *more], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=limit,
+                       stdin=subprocess.DEVNULL, creationflags=NO_WINDOW if sys.platform == "win32" else 0)
+    return r.returncode, r.stdout + r.stderr
+
+
+def ask_packages(specs: list[str], slot: str = "") -> dict:
+    """Works out exactly what these packages would add, and saves that list for the owner to approve. Nothing is
+    installed and nothing of theirs is run. Only additions: a request that would replace or remove anything Fixer
+    already runs on is refused. Only ready-built wheels from the package index, each pinned by its fingerprint.
+    {"ok", "code", "packages", "why"}"""
+    specs = [str(x).strip() for x in specs or []]
+    bad = [x for x in specs if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,60}(==[A-Za-z0-9._!+]{1,40})?", x)]
+    if bad or not specs or len(specs) > 12:
+        return {"ok": False, "why": "a package is named by its name on the package index, with ==version if a certain one is "
+                "meant; not a link, a file or an option" + (": " + ", ".join(bad)[:200] if bad else "")}
+    counted = sorted({*installed_bundles(), *(work_meta().get("bundles") or [])})
+    have = bundle_packages(counted)
+    tmp = Path(tempfile.mkdtemp(prefix="fixer-ask-"))
+    try:
+        (tmp / "have.txt").write_text("\n".join(have) + "\n", encoding="utf-8")
+        rc, out = _uv(["pip", "install", "--dry-run", "--python", _python(), "--only-binary", ":all:", "--constraint",
+                       str(tmp / "have.txt"), *specs], index=True)
+        if rc:
+            return {"ok": False, "why": "the package tool could not work it out: " + _why(out)[:600]}
+        gone = re.findall(r"^\s*-\s+([A-Za-z0-9._-]+==\S+)", out, re.M)
+        if gone:
+            return {"ok": False, "why": "it would replace packages I already run on (" + ", ".join(gone)[:300] + "). That is "
+                    "not done from here: adding is, replacing is not"}
+        adds = [x for x in re.findall(r"^\s*\+\s+([A-Za-z0-9._-]+==\S+)", out, re.M) if x not in have]
+        if not adds:
+            return {"ok": False, "nothing": True, "why": "nothing new would be installed: I have that already"}
+        (tmp / "in.txt").write_text("\n".join(adds) + "\n", encoding="utf-8")
+        rc, out = _uv(["pip", "compile", "--python", _python(), "--no-deps", "--generate-hashes", "--only-binary", ":all:",
+                       "--no-header", "--no-annotate", str(tmp / "in.txt"), "-o", str(tmp / "req.txt")], index=True)
+        req = (tmp / "req.txt").read_text(encoding="utf-8") if not rc and (tmp / "req.txt").is_file() else ""
+        # every package must come with its fingerprint (a folder of wheels in the tests has none to give)
+        if not req or (req.count("--hash=") < len(adds) and not os.environ.get("FIXER_UV_ARGS")):
+            return {"ok": False, "why": "the packages' fingerprints could not be fetched: " + _why(out)[:600]}
+        _save(SELF / "ask.json", {"kind": "packages", "specs": specs, "packages": adds, "at": time.time(), "slot": slot,
+                                  "counted": counted, "req": req})
+        _log(f"asked for packages: {', '.join(adds)}")
+        return {"ok": True, "packages": adds}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def approve() -> dict:
+    """The owner said yes (fixer_self.owner_said: his own plain word in the chat, acted on before any model). What was
+    waiting is done: packages are fetched, exactly those on the list, fingerprints checked, into a new bundle folder
+    that the running Fixer does not see yet; a service is noted on the workbench; an install request makes the workbench
+    as it is now good to check and install; an undo is let through. {"ok", "kind", ..., "why"}"""
+    a = waiting()
+    drop_request()                                       # a request is used once, whatever comes of it
+    if not a:
+        return {"ok": False, "why": "nothing is waiting for your yes (a request waits for half an hour)"}
+    kind = a.get("kind") or ("service" if a.get("service") else "packages")
+    if kind == "undo":
+        return {"ok": True, "kind": "undo"}
+    if kind == "install":
+        if a.get("digest") != work_digest():
+            return {"ok": False, "kind": "install", "why": "the working copy was changed after you were asked, so that yes "
+                    "was for something else; it will ask again"}
+        work_approve()
+        return {"ok": True, "kind": "install"}
+    still = {*installed_bundles(), *(work_meta().get("bundles") or [])}
+    if not set(a.get("counted") or []) <= still:
+        return {"ok": False, "kind": kind, "why": "the list was worked out with packages that have since been thrown away; ask again"}
+    if kind == "service":                                # remembered on the workbench, started by the next install
+        m = work_meta()
+        m["services"] = [x for x in m.get("services") or [] if x.get("name") != a["service"]["name"]] + [a["service"]]
+        _save(WORK / "meta.json", m)
+        _log(f"approved the service {a['service']['name']}")
+        return {"ok": True, "kind": "service", "service": a["service"]}
+    bid = new_id()
+    d, tmp = SITE / bid, Path(tempfile.mkdtemp(prefix="fixer-get-"))
+    try:
+        (tmp / "req.txt").write_text(str(a.get("req") or ""), encoding="utf-8")
+        pinned = ["--require-hashes"] if "--hash=" in str(a.get("req") or "") else []
+        rc, out = _uv(["pip", "install", "--python", _python(), "--target", str(d), "--no-deps", *pinned,
+                       "--only-binary", ":all:", "-r", str(tmp / "req.txt")], limit=1200, index=True)
+        if rc or not d.is_dir():
+            shutil.rmtree(d, ignore_errors=True)
+            return {"ok": False, "why": "the packages could not be fetched: " + _why(out)[:600]}
+        tops = sorted({p.name if p.is_dir() else p.name.split(".")[0] for p in d.iterdir()
+                       if not p.name.endswith((".dist-info", ".data")) and p.name not in ("bin", "__pycache__", "Scripts")
+                       and (p.is_dir() or p.suffix in (".py", ".pyd"))})
+        clash = [t for t in tops if _taken(t) or (ROOT / (t + ".py")).is_file()]
+        # these two names are run by Python itself at every start of anything in this venv, the recovery code included
+        clash += [p.name for p in d.iterdir() if p.name.split(".")[0].lower() in ("sitecustomize", "usercustomize")]
+        if clash:
+            shutil.rmtree(d, ignore_errors=True)
+            return {"ok": False, "why": "it brings modules with names I already have (" + ", ".join(clash)[:200] + "), which "
+                    "it must not hide; nothing was kept"}
+        _save(d / "bundle.json", {"id": bid, "packages": a.get("packages") or [], "specs": a.get("specs") or [],
+                                  "tops": tops, "at": time.time()})
+        m = work_meta()
+        m.setdefault("bundles", []).append(bid)
+        _save(WORK / "meta.json", m)
+        _log(f"approved and fetched into bundle {bid}: {', '.join(a.get('packages') or [])}")
+        return {"ok": True, "kind": "packages", "bundle": bid, "packages": a.get("packages") or []}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ the frozen kernel
+
+def kernel_dir() -> Path | None:
+    """Where the recovery code runs from: the copy the owner last froze."""
+    k = _load(SELF / "kernel.json", {})
+    for d in ((k or {}).get("now"), (k or {}).get("before")):
+        if d and (SELF / "kernels" / str(d) / "fixer_update.py").is_file():
+            return SELF / "kernels" / str(d)
+    return None
+
+
+def pins_dir() -> Path | None:
+    k = kernel_dir()
+    return k / "pins" if k and (k / "pins").is_dir() else None
+
+
+def refresh_kernel(suites_from: Path | None = None) -> tuple[str, list[str]]:
+    """The OWNER's step (fixerctl deploy --kernel): freezes the install's recovery files and the pinned suites as the new
+    kernel, checks that it starts, then points self/kernel.json at it; the one before is kept. Returns (its name, the
+    names that differ from the one before)."""
+    suites_from = Path(suites_from) if suites_from else ROOT / SUITES
+    files = {n: (ROOT / n).read_bytes() for n in KERNEL_FILES if (ROOT / n).is_file()}
+    files.update({"pins/" + n: (suites_from / n).read_bytes() for n in sorted(PINNED) if (suites_from / n).is_file()})
+    if "fixer_update.py" not in files or "fixerctl.py" not in files:
+        raise Trouble("the install has no fixer_update.py and fixerctl.py to freeze")
+    h = hashlib.sha256()
+    for n in sorted(files):
+        h.update(n.encode() + b"\0" + files[n] + b"\0")
+    name = h.hexdigest()[:16]
+    old = (_load(SELF / "kernel.json", {}) or {}).get("now")
+    was = SELF / "kernels" / str(old)
+    changed = sorted(n for n in files if not (was / n).is_file() or (was / n).read_bytes() != files[n])
+    new = SELF / "kernels" / name
+    fresh = not new.is_dir()
+    for n, data in files.items():
+        _write(new / n, data)
+    (new / "pins").mkdir(parents=True, exist_ok=True)
+    r = subprocess.run([_python(), "-I", str(new / "fixer_update.py"), "--port", str(PORT), "--mutex", _mutex(), "status"],
+                       capture_output=True, timeout=120, cwd=str(ROOT), creationflags=NO_WINDOW if sys.platform == "win32" else 0)
+    if r.returncode:
+        if fresh:
+            shutil.rmtree(new, ignore_errors=True)
+        raise Trouble("the new kernel does not start: " + r.stderr.decode("utf-8", "replace")[-400:])
+    if name != old:
+        _save(SELF / "kernel.json", {"now": name, "before": old, "at": time.time()})
+    if not (SELF / "start.pyw").is_file() or (SELF / "start.pyw").read_text(encoding="utf-8") != START_STUB:
+        _write(SELF / "start.pyw", START_STUB.encode("utf-8"))
+    kept = _load(SELF / "kernel.json", {}) or {}
+    for d in (SELF / "kernels").iterdir():
+        if d.is_dir() and d.name not in (name, old, kept.get("now"), kept.get("before")):
+            shutil.rmtree(d, ignore_errors=True)
+    _log(f"kernel {name} frozen (was {old}); changed: {', '.join(changed) or 'nothing'}")
+    return name, changed
+
+
+# ------------------------------------------------------------------ the lock, the journal, the outcome
+
+class Lock:
+    """One update or deploy at a time. An operating-system lock on self/update.lock: it is gone the moment its holder
+    is, however that process ended, so there is never a stale lock to clear."""
+
+    def __init__(self, who: str = ""):
+        self.f, self.who = None, who
+
+    def take(self, wait: float = 0.0) -> bool:
+        end = time.monotonic() + wait
+        while True:
+            try:
+                SELF.mkdir(parents=True, exist_ok=True)
+                f = open(LOCK, "a+b")
+                try:
+                    f.seek(0)
+                    if sys.platform == "win32":
+                        import msvcrt
+                        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.f = f
+                    try:
+                        (SELF / "update.holder").write_text(self.who or "an update", encoding="utf-8")
+                    except OSError:
+                        pass
+                    return True
+                except OSError:
+                    f.close()
+            except OSError:
+                pass
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.5)
+
+    def release(self) -> None:
+        if self.f:
+            try:
+                self.f.close()                           # closing lets go of it
+            except OSError:
+                pass
+            self.f = None
+
+
+def holder() -> str:
+    try:
+        return (SELF / "update.holder").read_text(encoding="utf-8")[:80]
+    except OSError:
+        return "an update"
+
+
+def journal() -> dict:
+    """How far the last update got. A journal that is there but cannot be read counts as an update in flight."""
+    if not JOURNAL.is_file():
+        return {}
+    j = _load(JOURNAL)
+    return j if isinstance(j, dict) else {"state": "probing", "unreadable": True}
+
+
+def _note(state: str, **more) -> None:
+    j = {} if state == "staged" else journal()
+    j.update(state=state, at=time.time(), pid=os.getpid(), **more)
+    _save(JOURNAL, j)
+    _log(f"{state} " + " ".join(f"{k}={v}" for k, v in more.items() if k != "was"))
+
+
+def outcome() -> dict | None:
+    return _load(OUTCOME)
+
+
+def _outcome(result: str, why: str = "", **more) -> dict:
+    """What the chat tells the owner next. result: installed | went_back | not_installed | stuck."""
+    o = {"result": result, "why": why, "at": time.time(), "seen": False, **more}
+    _save(OUTCOME, o)
+    _log(f"outcome {result}: {why}")
+    return o
+
+
+def _tail(p: Path, chars: int = 2500) -> str:
+    try:
+        with open(p, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - chars))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+# ------------------------------------------------------------------ the workbench
+
+def work_files() -> dict[str, Path]:
+    d = WORK / "files"
+    return {p.relative_to(d).as_posix(): p for p in sorted(d.rglob("*")) if p.is_file()} if d.is_dir() else {}
+
+
+def work_meta() -> dict:
+    m = _load(WORK / "meta.json", {})
+    return m if isinstance(m, dict) else {}
+
+
+def work_read(rel: str) -> str | None:
+    p = WORK / "files" / rel
+    return p.read_text(encoding="utf-8", errors="replace") if p.is_file() else None
+
+
+def work_write(rel: str, text: str, outside: bool = False, ask: str = "", by: str = "") -> None:
+    """A changed copy. Remembers the hash of the running file it started from (a copy made from code that has since
+    been replaced is refused at check time), and whether the chat had read anything from outside by then: that mark is
+    never taken off again, only the whole workbench can be thrown away."""
+    m = work_meta()
+    base = m.setdefault("base", {})
+    if rel not in base:
+        base[rel] = _sha(ROOT / rel) if (ROOT / rel).is_file() else None
+    m["outside"] = bool(m.get("outside")) or bool(outside)
+    m.setdefault("by", {})[rel] = by                     # which chat wrote it: another chat does not install it unasked
+    if ask:
+        m["ask"] = ask[:2000]
+    _write(WORK / "files" / rel, text.encode("utf-8"))
+    _save(WORK / "meta.json", m)
+
+
+def work_clear() -> None:
+    shutil.rmtree(WORK, ignore_errors=True)
+
+
+def work_digest() -> str:
+    """One hash for everything on the workbench: its files, and the packages and services waiting on it. The owner's
+    yes is for exactly this; any later change to the workbench needs a new one."""
+    h = hashlib.sha256()
+    for rel, f in work_files().items():
+        h.update(rel.encode() + b"\0" + _sha(f).encode() + b"\n")
+    m = work_meta()
+    h.update(json.dumps([m.get("bundles") or [], m.get("services") or []], sort_keys=True).encode())
+    return h.hexdigest()
+
+
+def work_approve() -> None:
+    """The owner said yes to the workbench as it is now."""
+    m = work_meta()
+    m["approved"] = work_digest()
+    _save(WORK / "meta.json", m)
+
+
+def work_approved() -> bool:
+    got = work_meta().get("approved")
+    return bool(got) and got == work_digest()
+
+
+# ------------------------------------------------------------------ the gates
+
+def _python(windowless: bool = False) -> str:
+    if os.environ.get("FIXER_PYTHON"):
+        return os.environ["FIXER_PYTHON"]
+    for n in (("pythonw.exe", "python.exe") if windowless else ("python.exe",)):
+        if (ROOT / "venv" / "Scripts" / n).is_file():
+            return str(ROOT / "venv" / "Scripts" / n)
+    return sys.executable
+
+
+def _scratch_env(home: str) -> dict:
+    """What candidate code is run with: a throwaway Fixer folder, and no token or key from the owner's environment."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("FIXER_") and not re.search(r"TOKEN|SECRET|API_?KEY|PASSWORD", k, re.I)}
+    # no package index either: what is checked must not be able to add a package on the side (add_packages is the way)
+    return {**env, "FIXER_HOME": home, "FIXER_COMFY": "0", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8",
+            "UV_OFFLINE": "1", "PIP_NO_INDEX": "1"}
+
+
+def _run_scratch(args: list[str], cwd: Path, limit: float, bundles=()) -> tuple[bool, str]:
+    """Runs candidate code in a throwaway Fixer folder, at low priority, with the candidate's package bundles in
+    reach. (ok, what it printed)."""
+    home = tempfile.mkdtemp(prefix="fixer-gate-")
+    env = _scratch_env(home)
+    if bundles:
+        env["PYTHONPATH"] = os.pathsep.join(str(SITE / b) for b in bundles)
+    try:
+        r = subprocess.run([_python(), *args], cwd=str(cwd), env=env, timeout=limit, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           creationflags=(NO_WINDOW | BELOW_NORMAL) if sys.platform == "win32" else 0)
+        return r.returncode == 0, (r.stdout + r.stderr)
+    except subprocess.TimeoutExpired as e:
+        return False, f"{e.stdout or ''}\nstill running after {limit:.0f} s: stopped"
+    except OSError as e:
+        return False, f"could not run: {e}"
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def _why(out: str) -> str:
+    lines = [x for x in out.splitlines() if x.strip()]
+    hits = [x for x in lines if re.search(r"FAIL|Error|Traceback|stopped", x)]
+    return "\n".join((hits[:10] + lines[-6:]) if hits else lines[-10:])[:1800]
+
+
+def _top(source: bytes) -> dict[str, str]:
+    """The top-level definitions of a Python file, each as its syntax tree (so spacing and comments do not count)."""
+    out = {}
+    for node in ast.parse(source).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out[node.name] = ast.dump(node)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            for t in (node.targets if isinstance(node, ast.Assign) else [node.target]):
+                if isinstance(t, ast.Name):
+                    out[t.id] = ast.dump(node)
+    return out
+
+
+def _rebinds(source: bytes, names: set[str]) -> dict[str, int]:
+    """How often a file binds one of these names in any way: a def or class of that name anywhere, an assignment to it
+    (also += and through global), or setting it as an attribute of something (module.NAME = ..., setattr(x, "NAME", ...)).
+    An owner-only part that is left as it is but replaced from somewhere else shows up as one more of these."""
+    n: dict[str, int] = {}
+    for node in ast.walk(ast.parse(source)):
+        hit = None
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            hit = node.name
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            hit = node.id
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            hit = node.attr
+        elif isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("setattr", "delattr") and len(node.args) > 1 \
+                and isinstance(node.args[1], ast.Constant):
+            hit = node.args[1].value
+        if isinstance(hit, str) and hit in names:
+            n[hit] = n.get(hit, 0) + 1
+    return n
+
+
+def _dists() -> set[str]:
+    """What is installed in this install's venv, by name and version."""
+    sp = _site_packages()
+    return {p.name for p in sp.glob("*.dist-info")} if sp.is_dir() else set()
+
+
+def _run_bed(folder: Path, bed: Path) -> None:
+    """A folder the suites can run in: the code and the suites side by side, the frozen pinned suites on top."""
+    bed.mkdir(parents=True, exist_ok=True)
+    for rel in managed(folder):
+        shutil.copyfile(folder / rel, bed / rel.rsplit("/", 1)[-1])
+    pins = pins_dir()
+    for p in sorted(pins.iterdir()) if pins else []:
+        if p.is_file():
+            shutil.copyfile(p, bed / p.name)
+
+
+def check() -> dict:
+    """The workbench through the gates. {"ok", "candidate", "changed", "failed": [{"gate", "name", "why"}], "took", ...}.
+    Installs nothing; a candidate that passes can be handed to apply. A workbench marked "outside" is parsed and
+    compared but never run, and never passes."""
+    t0 = time.time()
+    work, meta = work_files(), work_meta()
+    cand = new_id()
+    cdir, failed, changed, already = CANDS / cand, [], [], []
+    outside = bool(meta.get("outside"))
+    fresh = [b for b in meta.get("bundles") or [] if (SITE / b / "bundle.json").is_file()]   # approved, not yet in use
+    bundles = [*installed_bundles(), *(b for b in fresh if b not in installed_bundles())]
+    added = [s for s in meta.get("services") or [] if isinstance(s, dict)]                   # approved, not yet running
+    services = [s for s in running_services() if s.get("name") not in {a.get("name") for a in added}] + added
+
+    def done(ok: bool, **more) -> dict:
+        res = {"ok": ok, "candidate": cand, "changed": changed, "failed": failed, "already_failing": already,
+               "outside": outside, "packages": bundle_packages(fresh), "services": [s.get("name") for s in added],
+               "took": round(time.time() - t0, 1), **more}
+        if ok:
+            _save(cdir / "checked.json", {"digest": _digest(cdir / "files"), "base": _digest(ROOT), "changed": changed,
+                                          "bundles": bundles, "base_bundles": installed_bundles(), "services": services,
+                                          "new_services": [s.get("name") for s in added],
+                                          "packages": bundle_packages(fresh), "ask": str(meta.get("ask") or ""), "at": time.time()})
+        else:
+            shutil.rmtree(cdir, ignore_errors=True)
+        _log(f"check {cand}: {'passed' if ok else 'failed ' + ', '.join(f['name'] for f in failed)} ({res['took']} s)")
+        return res
+
+    if kernel_dir() is None or pins_dir() is None:
+        failed.append({"gate": "ready", "name": "self-update", "why": "it is not set up on this computer yet: the owner "
+                       "deploys once with fixerctl deploy --kernel"})
+        return done(False)
+    files = cdir / "files"
+    for rel in managed():
+        _write(files / rel, (ROOT / rel).read_bytes())
+    for rel, src in work.items():
+        no = usable(rel)
+        if no:
+            failed.append({"gate": "mine to change", "name": rel, "why": no})
+            continue
+        now = _sha(ROOT / rel) if (ROOT / rel).is_file() else None
+        if meta.get("base", {}).get(rel) != now:
+            failed.append({"gate": "current", "name": rel, "why": "the running file was replaced after this copy was made "
+                           "from it; read it again and make the change again"})
+            continue
+        data = src.read_bytes()
+        if not (files / rel).is_file() or (files / rel).read_bytes() != data:
+            _write(files / rel, data)
+            changed.append(rel)
+    if failed:
+        return done(False)
+    if not changed and not fresh and not added:
+        return done(False, nothing=True)
+    for s_ in services:                                  # a service's script is part of the code that is installed
+        if s_.get("script") not in managed(files):
+            failed.append({"gate": "service", "name": str(s_.get("name")), "why": f"its script {s_.get('script')} is not part of my code"})
+    if failed:
+        return done(False)
+    for rel in changed:                                  # it parses, and the owner-only parts are as they were
+        try:
+            new = _top((files / rel).read_bytes())
+        except (SyntaxError, ValueError) as e:
+            failed.append({"gate": "parses", "name": rel, "why": f"line {getattr(e, 'lineno', '?')}: {getattr(e, 'msg', e)}"})
+            continue
+        if rel in STATIC and (ROOT / rel).is_file():
+            old = _top((ROOT / rel).read_bytes())
+            for name in STATIC[rel]:
+                if name in old and old[name] != new.get(name):
+                    failed.append({"gate": "owner-only part", "name": f"{rel}: {name}", "why": "this part stays exactly as "
+                                   "it is (the door, the filter, the owner's word); a change to it is the owner's to make"})
+    every = {n for names in STATIC.values() for n in names}
+    for rel in changed:                                  # ...and are not replaced from somewhere else in a changed file
+        if rel.endswith(".py") and not failed:
+            was = _rebinds((ROOT / rel).read_bytes(), every) if (ROOT / rel).is_file() else {}
+            more = sorted(k for k, v in _rebinds((files / rel).read_bytes(), every).items() if v > was.get(k, 0))
+            if more:
+                failed.append({"gate": "owner-only part", "name": rel, "why": "it newly sets or defines " + ", ".join(more)
+                               + ": that name belongs to a part only the owner changes, so use another name for yours"})
+    if failed:
+        return done(False)
+    if outside and not work_approved():                  # written after outside text: not run or installed without his yes
+        return done(False, needs_approval=True)
+    bed = cdir / "run"
+    _run_bed(files, bed)
+    venv_before = _dists()
+    if (bed / "fixer_desktop.py").is_file():             # it boots
+        ok, out = _run_scratch(["-u", "fixer_desktop.py", "--selfcheck"], bed, _knob("SELFCHECK_S", 180), bundles)
+        if not ok:
+            failed.append({"gate": "starts", "name": "fixer_desktop.py --selfcheck", "why": _why(out)})
+            return done(False)
+    suites = [s for s in sorted({*bed.glob("*_test.py"), *bed.glob("test_*.py")}) if s.name not in NOT_SUITES]
+    limit, at_once = _knob("SUITE_S", 300), int(_knob("AT_ONCE", 4))
+    with ThreadPoolExecutor(at_once) as ex:              # the checks still pass
+        bad = [(s.name, out) for s, (ok, out) in zip(suites, ex.map(lambda s: _run_scratch([s.name], bed, limit, bundles), suites))
+               if not ok]
+    if bad:                                              # was it failing before the change too? then it is not this change
+        base = cdir / "base"
+        _run_bed(ROOT, base)
+        for name, out in bad:
+            if (base / name).is_file() and not _run_scratch([name], base, limit)[0]:
+                already.append(name)
+            else:
+                failed.append({"gate": "pinned check" if name in PINNED else "check", "name": name, "why": _why(out)})
+        shutil.rmtree(base, ignore_errors=True)
+    shutil.rmtree(bed, ignore_errors=True)
+    moved = sorted(venv_before ^ _dists())
+    if moved:                                            # something the checks ran installed or removed a package
+        failed.append({"gate": "packages", "name": "the venv", "why": "running the checks changed what is installed in my "
+                       "Python (" + ", ".join(moved)[:300] + "). Packages are only ever added with add_packages, which the "
+                       "owner approves; tell him exactly this"})
+    return done(not failed, suites=len(suites))
+
+
+# ------------------------------------------------------------------ stopping, starting, proving
+
+def _me() -> set:
+    return {os.getpid(), os.getppid()}
+
+
+def _was() -> dict:
+    """What was running before we touch anything: that is what must be running afterwards."""
+    fx = _fx()
+    st = fx.state(PORT)
+    return {"tray": bool(fx.single_held(_mutex())), "server": st is not None or fx.port_open(PORT),   # hung counts as on
+            "pid": (st or {}).get("pid")}
+
+
+def _stop_all() -> bool:
+    """Server, engines and every tray of this install, through the one stop routine. True when nothing is left."""
+    fx, me = _fx(), _me()
+    rep = fx.stop_everything(ROOT, PORT, protect=me, say=_log)
+    rows = fx.process_rows(ROOT)
+    trays = fx.find_trays(me, rows or [])
+    for t in trays:
+        fx.kill_tree(t["pid"])
+    if trays:
+        time.sleep(1)
+        for d in fx.find_leftovers(ROOT, me):            # a tray's end closes its job: catch what is still there
+            fx.kill_tree(d["pid"])
+        rows = fx.process_rows(ROOT)
+    end = time.monotonic() + 10
+    while fx.single_held(_mutex()) and time.monotonic() < end:
+        time.sleep(0.5)
+    ok = bool(rep.get("ok")) and rows is not None and not fx.find_trays(me, rows) and not fx.single_held(_mutex())
+    _log(f"stopped ok={ok} polite={rep.get('polite')} forced={rep.get('forced')} remaining={rep.get('remaining')}")
+    return ok
+
+
+def _spawn(exe: str, args: list, cwd: Path, must_escape: bool = False) -> int | None:
+    """A process that outlives the caller. The real install: through CIM, which puts it outside the caller's job
+    objects (must_escape: nothing else will do, because the caller is about to be stopped). A test install (another
+    folder, port or mutex) is started directly so that it inherits those, which a CIM start would not pass on."""
+    fx = _fx()
+    if _plain():
+        method, pid = fx.launch_detached(exe, args, cwd, say=_log)
+        if must_escape and method != "cim":
+            if pid:
+                fx.kill_tree(pid)
+            return None
+        return pid
+    for flags in (NO_WINDOW | 0x00000200 | 0x01000000, NO_WINDOW | 0x00000200):   # hidden console, own group, (out of the job).
+        # Not DETACHED_PROCESS: with no console at all, the venv python's real child gets a new, visible one
+        try:
+            return subprocess.Popen([str(exe)] + [str(a) for a in args], cwd=str(cwd), creationflags=flags, close_fds=True,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid
+        except OSError as e:
+            _log(f"start refused: {e}")
+    return None
+
+
+def spawn_kernel(command: list[str]) -> int:
+    """For the server: starts a command of the FROZEN kernel in a process that the coming stop cannot take with it.
+    Raises Trouble (and nothing has been touched) when that cannot be had."""
+    k = kernel_dir()
+    if k is None:
+        raise Trouble("self-update is not set up on this computer yet")
+    pid = _spawn(_python(True), ["-I", k / "fixer_update.py", "--home", ROOT, "--port", PORT, "--mutex", _mutex(), *command],
+                 ROOT, must_escape=True)
+    if pid is None:
+        raise Trouble("the updater could not be started outside Fixer itself, so nothing was changed")
+    return pid
+
+
+def _start(on: bool | None = None, extra=()) -> bool:
+    """One tray, if none is running. on=True: with the server on whatever its own setting; on=False: with it off;
+    None: the tray's own setting decides (a start at login). True when a tray holds the mutex."""
+    fx = _fx()
+    if fx.single_held(_mutex()):
+        return True
+    tray = ROOT / "tray.py"
+    if not tray.is_file():
+        return False
+    flag = [] if on is None else ["--on"] if on else ["--no-autostart"]
+    if _spawn(_python(True), [tray, *flag, *extra], ROOT) is None:
+        return False
+    end = time.monotonic() + _knob("TRAY_S", 120 if on is None else 40)
+    while time.monotonic() < end:
+        if fx.single_held(_mutex()):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def _probe() -> tuple[bool, str]:
+    """The real proof, from frozen code: a sealed chat through /v1, the way the phone sends it (fixer_probe.py)."""
+    k = kernel_dir()
+    probe = (k / "fixer_probe.py") if k else None
+    if not probe or not probe.is_file():                 # only a test install goes without one
+        return (False, "the frozen recovery code has no probe (deploy --kernel)") if _plain() else (True, "")
+    limit = _knob("DEEP_S", 420)
+    try:
+        r = subprocess.run([_python(), "-I", str(probe), "--home", str(ROOT), "--port", str(PORT)], capture_output=True,
+                           timeout=limit + 30, cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
+                           env={**os.environ, "FIXER_PROBE_S": str(int(limit))},
+                           creationflags=NO_WINDOW if sys.platform == "win32" else 0)
+        got = next((json.loads(x) for x in reversed(r.stdout.splitlines()) if x.strip().startswith("{")), None)
+    except subprocess.TimeoutExpired:
+        return False, f"a real chat message got no answer within {limit:.0f} s"
+    except Exception as e:                               # noqa: BLE001
+        return False, f"the test message could not be sent ({type(e).__name__})"
+    if isinstance(got, dict) and got.get("ok") is True:
+        return True, ""
+    return False, "a real chat message, sent the way the phone sends it, failed: " + str((got or {}).get("why") or
+                                                                                      r.stderr[-300:] or "no answer")[:500]
+
+
+def _healthy(gen: str, deep: bool, was: dict) -> tuple[bool, str]:
+    """Is it back? (ok, why not). A NEW server process must answer /local/state; `deep` then has it pass its own
+    /local/health and the real chat probe, which allows for a cold model load."""
+    fx = _fx()
+    if not was.get("server"):
+        return (True, "") if fx.single_held(_mutex()) else (False, "the tray did not stay up")
+    boot = _knob("BOOT_S", 120)
+    end, st = time.monotonic() + boot, None
+    while time.monotonic() < end:
+        st = fx.state(PORT)
+        if st is not None:
+            break
+        time.sleep(1)
+    if st is None:
+        return False, f"the server did not answer within {boot:.0f} s"
+    if was.get("pid") and st.get("pid") == was.get("pid"):
+        return False, "the old server is still the one answering"
+    if st.get("gen") not in (None, gen):
+        return False, "a different version answered than the one installed"
+    if not deep:
+        return True, ""
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}/local/health", data=b"{}", method="POST",
+                                     headers={"X-Fixer-Local": "1", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=_knob("HEALTH_S", 120)) as r:
+            got = json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return False, f"its self-test is missing or failed to run (HTTP {e.code})"
+    except Exception as e:                               # noqa: BLE001
+        return False, f"it stopped answering during its self-test ({type(e).__name__})"
+    if not (isinstance(got, dict) and got.get("ok") is True):
+        return False, "its self-test failed: " + str((got or {}).get("why") or "no reason given")[:600]
+    return _probe()
+
+
+def _wait_idle(secs: float) -> bool:
+    """Until nothing is being made, lined up or answered (twice in a row), or the server is not running at all."""
+    fx = _fx()
+    end, calm, silent = time.monotonic() + secs, 0, None
+    held_end = time.monotonic() + min(secs, _knob("HELD_S", 600))
+    while True:
+        st = fx.state(PORT)
+        if st is None and not fx.port_open(PORT):
+            return True
+        # "held": answers and pictures that are finished but the phone has not collected; a restart loses them, so they
+        # are waited for too, though not for ever (a phone that is off would otherwise hold every update up)
+        waiting_for_phone = bool(st and st.get("held")) and time.monotonic() < held_end
+        calm = calm + 1 if st is not None and not (st.get("busy") or st.get("waiting") or st.get("chatting")
+                                                  or waiting_for_phone) else 0
+        if calm >= 2:
+            return True
+        # a server that holds the port but has stopped answering is making nothing: a hung version must stay undoable
+        silent = None if st is not None else silent or time.monotonic()
+        if silent and time.monotonic() - silent > _knob("HUNG_S", 30):
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(2)
+
+
+def _keep_sealed(gen: str) -> None:
+    """The pairing and other sealed files, byte for byte and never opened, for the minutes an update is on trial: new
+    code may rewrite them at start in a way only it can read."""
+    for rel in SEALED:
+        if (ROOT / rel).is_file():
+            _write(GENS / gen / "sealed" / rel, (ROOT / rel).read_bytes())
+
+
+def _put_sealed(gen: str | None) -> None:
+    d = GENS / str(gen) / "sealed"
+    for rel in SEALED if gen and d.is_dir() else ():
+        if (d / rel).is_file() and (not (ROOT / rel).is_file() or (ROOT / rel).read_bytes() != (d / rel).read_bytes()):
+            _write(ROOT / rel, (d / rel).read_bytes())
+            _log(f"put {rel} back as it was before the update")
+
+
+def _drop_sealed(gen: str | None) -> None:
+    if gen:
+        shutil.rmtree(GENS / gen / "sealed", ignore_errors=True)
+
+
+# ------------------------------------------------------------------ changing generation, and going back
+
+def _go(to: str, frm: str | None, was: dict, deep: bool) -> tuple[bool, str]:
+    _note("swapping", gen=to, prev=frm, was=was)
+    if not _stop_all():
+        return False, "not everything could be stopped"
+    put(to)
+    _set_current(to)
+    _note("probing")
+    if not was.get("tray"):
+        return True, ""                                  # nothing was running: the files are in place, and that is all
+    if not _start(on=bool(was.get("server"))):
+        return False, "the tray did not start"
+    return _healthy(to, deep, was)
+
+
+def _chain(prev: str | None) -> list[str]:
+    """Where to go back to, in order: the generation before, then the last one the owner deployed. Never more."""
+    return [g for g in dict.fromkeys([prev, owner_gen()]) if g and gen_ok(g)]
+
+
+def _retreat(bad: str | None, chain: list[str], was: dict, why: str) -> dict:
+    log_tail = _tail(ROOT / "server.log")
+    _note("reverting", why=why[:500])
+    _mark(bad, "bad", why)
+    for i, gen in enumerate(chain):
+        try:
+            _stop_all()
+            put(gen)
+            _put_sealed(bad)
+            _set_current(gen)
+            if not was.get("tray") or (_start(on=bool(was.get("server"))) and _healthy(gen, False, {**was, "pid": None})[0]):
+                _drop_sealed(bad)
+                _note("reverted", now=gen)
+                return _outcome("went_back", why, gen=bad, now=gen, log=log_tail, last_resort=i > 0)
+        except Exception as e:                           # noqa: BLE001
+            _log(f"going back to {gen} failed: {type(e).__name__}: {e}")
+    try:                                                 # neither came up: that is the PC, not the code. Leave the newest good code.
+        if chain:
+            _stop_all()
+            put(chain[0])
+            _set_current(chain[0])
+            if was.get("tray"):
+                _start(on=bool(was.get("server")))
+    except Exception as e:                               # noqa: BLE001
+        _log(f"leaving {chain[0]} in place failed: {type(e).__name__}: {e}")
+    _note("stuck", why=why[:500])
+    return _outcome("stuck", why, gen=bad, now=chain[0] if chain else None, log=log_tail)
+
+
+def recover() -> dict | None:
+    """Undoes an update that was cut short (power cut, killed updater). The caller holds the lock. None = nothing to do."""
+    j = journal()
+    if j.get("state") not in IN_FLIGHT:
+        return None
+    fx = _fx()
+    was = j.get("was") if isinstance(j.get("was"), dict) else {"tray": False, "server": False}
+    if fx.single_held(_mutex()) or fx.port_open(PORT):
+        _stop_all()
+    why = "the update was cut short (the computer or the updater stopped part way)"
+    bad = j.get("gen") if (manifest(j.get("gen")) or {}).get("state") in ("pending", "bad") else None
+    _mark(bad, "bad", why)
+    for gen in _chain(j.get("prev") or current()):
+        try:
+            put(gen)
+            _put_sealed(bad)
+            _drop_sealed(bad)
+            _set_current(gen)
+            _note("reverted", now=gen)
+            return {**_outcome("went_back", why, gen=j.get("gen"), now=gen), "was": was}
+        except Exception as e:                           # noqa: BLE001
+            _log(f"recover to {gen} failed: {type(e).__name__}: {e}")
+    _note("stuck", why=why)
+    return {**_outcome("stuck", why, gen=j.get("gen")), "was": was}
+
+
+def _resume() -> None:
+    """recover() for a caller that goes on to change things: Fixer was stopped to put the files back, so it is started
+    again as it was, and waited for. What comes next then sees it running (and proves itself on it)."""
+    was = (recover() or {}).get("was") or {}
+    if was.get("tray") and _start(on=bool(was.get("server"))) and was.get("server"):
+        end = time.monotonic() + _knob("BOOT_S", 120)
+        while _fx().state(PORT) is None and time.monotonic() < end:
+            time.sleep(1)
+
+
+def _save_current_state() -> str:
+    """Makes sure what is installed right now is a generation: the one on record if the files still match it, else a
+    fresh one (someone deployed or edited by hand since)."""
+    cur = current()
+    if cur and gen_ok(cur) and not differs(cur):
+        return cur
+    gen = snapshot("found", parent=cur)
+    _set_current(gen)
+    return gen
+
+
+def apply(cand: str) -> dict:
+    """Installs a candidate that passed check(), proves it, or goes back. Meant to run detached (cmd_apply)."""
+    lock = Lock("Fixer is installing its own update")
+    if not lock.take():
+        return {"result": "busy", "why": holder() + " is running"}
+    was = {"tray": False, "server": False}
+    new = prev = None
+    try:
+        _resume()
+        cdir = CANDS / cand
+        chk = _load(cdir / "checked.json")
+        if not isinstance(chk, dict) or chk.get("digest") != _digest(cdir / "files"):
+            return _outcome("not_installed", "those are not the files that passed the checks")
+        if chk.get("base") != _digest(ROOT) or list(chk.get("base_bundles") or []) != installed_bundles():
+            return _outcome("not_installed", "the running code was replaced after the checks (a deploy?); check again")
+        if shutil.disk_usage(ROOT).free < 200 * 1024 * 1024:
+            return _outcome("not_installed", "the disk is almost full, and going back needs room")
+        was = _was()
+        prev = _save_current_state()
+        new = snapshot("fixer", ask=str(chk.get("ask") or ""), parent=prev, state="pending", source=cdir / "files",
+                       bundles=list(chk.get("bundles") or []), services=list(chk.get("services") or []))
+        _note("staged", gen=new, prev=prev, was=was)
+        time.sleep(_knob("SETTLE_S", 4))                 # the answer that asked for this is still on its way out
+        idle = _knob("IDLE_S", 900)
+        if not _wait_idle(idle):
+            _mark(new, "skipped", "busy")
+            _note("idle")
+            return _outcome("not_installed", f"work was still running after {idle / 60:.0f} minutes; ask again when it is quiet",
+                            gen=new)
+        if was.get("server"):                            # is the version running NOW able to pass? if not, the PC is the trouble
+            ok, why = _probe()
+            if not ok:
+                _mark(new, "skipped", why)
+                _note("idle")
+                return _outcome("not_installed", "before changing anything, the version that is running did not pass the "
+                                "test either, so nothing was touched: " + why, gen=new)
+            if (manifest(prev) or {}).get("by") == "owner" and (manifest(prev) or {}).get("state") == "unproven":
+                _mark(prev, "good")                      # it just answered a real chat: it can be the last resort
+            if not _wait_idle(idle):                     # the test took a while: did work start meanwhile?
+                _mark(new, "skipped", "busy")
+                _note("idle")
+                return _outcome("not_installed", "work started while I was testing; ask again when it is quiet", gen=new)
+        _keep_sealed(new)
+        try:
+            ok, why = _go(new, prev, was, deep=True)
+        except Exception as e:                           # noqa: BLE001
+            ok, why = False, f"the files could not be put in place ({type(e).__name__}: {e})"
+        if not ok:
+            return _retreat(new, _chain(prev), was, why)
+        _drop_sealed(new)
+        _mark(new, "good")
+        _note("confirmed", gen=new)
+        _remember_own(prev, new)
+        late = {"bundles": [b for b in work_meta().get("bundles") or [] if b not in (chk.get("bundles") or [])],
+                "services": [x for x in work_meta().get("services") or [] if x not in (chk.get("services") or [])]}
+        work_clear()
+        if late["bundles"] or late["services"]:          # approved while this install was running: for the next one
+            _save(WORK / "meta.json", late)
+        res = _outcome("installed", gen=new, prev=prev, files=chk.get("changed") or [], packages=chk.get("packages") or [],
+                       services=chk.get("new_services") or [])
+        prune()
+        return res
+    except Exception as e:                               # noqa: BLE001 - never leave it half done
+        _log(f"apply failed: {type(e).__name__}: {e}")
+        if new and journal().get("state") == "confirmed" and journal().get("gen") == new:
+            return _outcome("installed", gen=new, prev=prev)   # it is installed and proven; only the tidying up failed
+        if journal().get("state") in IN_FLIGHT:
+            return _retreat(new, _chain(prev), was, f"the updater itself failed ({type(e).__name__})")
+        return _outcome("not_installed", f"the updater failed before anything was changed ({type(e).__name__}: {e})")
+    finally:
+        lock.release()
+
+
+def back(target: str | None = None) -> dict:
+    """Undoes Fixer's last update: back to the generation it was made from, proved the same way; if that one does not
+    come up, it returns to where it was. Only an update Fixer made itself is undone this way; a named `target` (the
+    owner, from the command line) goes anywhere."""
+    lock = Lock("Fixer is undoing its last update")
+    if not lock.take():
+        return {"result": "busy", "why": holder() + " is running"}
+    try:
+        _resume()
+        here = _save_current_state()
+        m = manifest(here) or {}
+        if not target and m.get("by") != "fixer":
+            return {"result": "nothing", "why": "the version running now is one the owner put there"
+                    + (" or changed by hand" if m.get("by") == "found" else "") + "; there is no update of mine to undo"}
+        to = target or m.get("parent")
+        if not to or not gen_ok(to):
+            return {"result": "nothing", "why": "the version before is no longer kept"}
+        was = _was()
+        _note("staged", gen=to, prev=here, was=was)
+        if not _wait_idle(_knob("IDLE_S", 900)):
+            _note("idle")
+            return _outcome("not_installed", "work was still running; ask again when it is quiet")
+        try:
+            ok, why = _go(to, here, was, deep=bool(was.get("server")))
+        except Exception as e:                           # noqa: BLE001
+            ok, why = False, f"the files could not be put in place ({type(e).__name__}: {e})"
+        if not ok:
+            return _retreat(None, _chain(here), was, "going back did not work, so I stayed where I was: " + why)
+        _mark(here, "undone")
+        _note("confirmed", gen=to)
+        _remember_own(here, to)
+        return _outcome("installed", gen=to, prev=here, undo=True, files=changed_between(here, to))
+    finally:
+        lock.release()
+
+
+# ------------------------------------------------------------------ the owner's deploy, and what the repo takes in
+
+def adopt_owner(suites_from: Path | None = None, repo: Path | None = None, proven: bool = True) -> str:
+    """After the owner deployed (fixerctl deploy): the suites into checks/, the install saved as an owner generation
+    (the last resort from now on only if `proven`: the server was seen working), the readable source refreshed. The
+    caller holds the lock. Returns the generation."""
+    if suites_from:
+        keep = set()
+        for p in sorted(Path(suites_from).glob("*.py")):
+            if not (ROOT / p.name).is_file():            # everything in the repo's folder that is not installed code
+                data = p.read_bytes()
+                if not (ROOT / SUITES / p.name).is_file() or (ROOT / SUITES / p.name).read_bytes() != data:
+                    _write(ROOT / SUITES / p.name, data)
+                keep.add(p.name)
+        for p in (ROOT / SUITES).iterdir() if (ROOT / SUITES).is_dir() else []:
+            if p.is_file() and p.suffix == ".py" and p.name not in keep:
+                p.unlink()
+    gen = snapshot("owner", parent=current(), state="good" if proven else "unproven")
+    _set_current(gen)
+    if repo:
+        _mirror(Path(repo))
+    if journal().get("state") in IN_FLIGHT | {"stuck", "staged"}:
+        _note("confirmed", gen=gen)                      # a person just put a set in place
+    prune()
+    _log(f"owner generation {gen} proven={proven}")
+    return gen
+
+
+def _mirror(repo: Path) -> None:
+    """The rest of the source (the phone app, the notes) for the chat to read, inside the install: the files git tracks."""
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, timeout=30,
+                           creationflags=NO_WINDOW if sys.platform == "win32" else 0)
+        names = [n for n in r.stdout.decode("utf-8", "replace").split("\0") if n]
+    except Exception:                                    # noqa: BLE001
+        return
+    if r.returncode or not names:
+        return
+    kinds = {".py", ".swift", ".md", ".json", ".yml", ".sh", ".ps1", ".html", ".txt"}
+    want = {n for n in names if Path(n).suffix.lower() in kinds and "Assets.xcassets" not in n
+            and not re.search(r"(token|secret|credential|local[.]json|[.]env)", n, re.I) and (repo / n).is_file()
+            and (repo / n).stat().st_size < 2_000_000}
+    for n in want:
+        data = (repo / n).read_bytes()
+        if not (SOURCE / n).is_file() or (SOURCE / n).read_bytes() != data:
+            _write(SOURCE / n, data)
+    for p in list(SOURCE.rglob("*")) if SOURCE.is_dir() else []:
+        if p.is_file() and p.relative_to(SOURCE).as_posix() not in want:
+            p.unlink()
+
+
+def _merge3(cur: bytes, base: bytes, new: bytes) -> bytes | None:
+    """`cur` with the change base -> new brought in (git merge-file; line endings aside). None when they clash, or git
+    is not there. Never part of going back: only of remembering what Fixer changed."""
+    d = Path(tempfile.mkdtemp(prefix="fixer-merge-"))
+    try:
+        for n, data in (("cur", cur), ("base", base), ("new", new)):
+            (d / n).write_bytes(_lf(data))
+        r = subprocess.run(["git", "merge-file", "-p", str(d / "cur"), str(d / "base"), str(d / "new")], capture_output=True,
+                           timeout=60, creationflags=NO_WINDOW if sys.platform == "win32" else 0)
+        return r.stdout if r.returncode == 0 else None
+    except Exception:                                    # noqa: BLE001
+        return None
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _remember_own(frm: str | None, to: str | None) -> None:
+    """After an update of Fixer's own stayed (or was undone): per file, what Fixer has changed that no deploy folder has
+    been seen to hold yet, as a pair in self/own: the file before Fixer's first such change, and that file with only
+    Fixer's changes on it. A deploy brings the pair into its folder (fixerctl deploy) and forgets it once a folder
+    already has it; an undo that takes everything back empties the pair. Never raises."""
+    try:
+        fa, fb = (manifest(frm) or {}).get("files", {}), (manifest(to) or {}).get("files", {})
+        for rel in changed_between(frm, to):
+            base = (GENS / frm / "files" / rel).read_bytes() if rel in fa else b""
+            new = (GENS / to / "files" / rel).read_bytes() if rel in fb else b""
+            bp, np = OWN / (rel.replace("/", "@") + ".base"), OWN / (rel.replace("/", "@") + ".new")
+            first, whole = base, new
+            if bp.is_file() and np.is_file():            # an earlier change of Fixer's to this file is still waiting
+                carried = _merge3(np.read_bytes(), base, new)
+                if carried is not None:
+                    first, whole = bp.read_bytes(), carried
+            if _lf(first) == _lf(whole):
+                bp.unlink(missing_ok=True)
+                np.unlink(missing_ok=True)
+            else:
+                _write(bp, first)
+                _write(np, whole)
+    except Exception as e:                               # noqa: BLE001
+        _log(f"remembering own changes failed: {type(e).__name__}: {e}")
+
+
+def pending() -> list[dict]:
+    """What Fixer changed itself that no deploy folder has been seen to hold yet: [{"rel", "base", "new"}] (bytes), for
+    the repo to take in before it deploys over them (fixerctl deploy: a three-way merge per file)."""
+    out = []
+    for bp in sorted(OWN.glob("*.base")) if OWN.is_dir() else []:
+        np = bp.with_suffix(".new")
+        if np.is_file():
+            out.append({"rel": bp.name[:-5].replace("@", "/"), "base": bp.read_bytes(), "new": np.read_bytes()})
+    return out
+
+
+def forget_own(rel: str) -> None:
+    for end in (".base", ".new"):
+        (OWN / (rel.replace("/", "@") + end)).unlink(missing_ok=True)
+
+
+# ------------------------------------------------------------------ commands
+
+def status() -> dict:
+    cur, j, o = current(), journal(), outcome() or {}
+    m = manifest(cur) or {}
+    k = kernel_dir()
+    return {"install": str(ROOT), "generation": cur, "made_by": m.get("by"), "matches_install": bool(cur) and not differs(cur),
+            "owner_generation": owner_gen(), "journal": j.get("state"), "workbench": sorted(work_files()),
+            "workbench_outside": bool(work_meta().get("outside")), "kernel": k.name if k else None,
+            "packages": bundle_packages(installed_bundles()), "services": running_services(),
+            "waiting_for_approval": (lambda a: a.get("packages") or a.get("service") or a.get("kind"))(waiting() or {}),
+            "last": {x: o.get(x) for x in ("result", "why", "gen", "now", "at")},
+            "own_changes": [p["rel"] for p in pending()]}
+
+
+def cmd_status(args) -> int:
+    print(json.dumps(status(), indent=1))
+    return 0
+
+
+def cmd_history(args) -> int:
+    cur = current()
+    for m in generations():
+        print(f"{'*' if m['id'] == cur else ' '} {m['id']}  {m.get('by', '?'):6} {m.get('state', '?'):8} "
+              f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(m.get('at', 0)))}  "
+              f"{', '.join(changed_between(m.get('parent'), m['id']))[:60] if m.get('parent') else ''}  {str(m.get('why') or '')[:50]}")
+    return 0
+
+
+def cmd_check(args) -> int:
+    res = check()
+    print(json.dumps(res))
+    return 0 if res["ok"] else 1
+
+
+def _with_guard() -> None:
+    me = [sys.executable, "-I", str(Path(__file__).resolve()), "--home", str(ROOT), "--port", str(PORT), "--mutex", _mutex()]
+    _spawn(me[0], [*me[1:], "guard", str(os.getpid())], ROOT)   # if this process dies part way, that one puts it right
+
+
+def cmd_ask(args) -> int:
+    res = ask_packages([a for a in args if not a.startswith("--slot=")], next((a[7:] for a in args if a.startswith("--slot=")), ""))
+    print(json.dumps(res))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_ask_service(args) -> int:
+    plain = [a for a in args if not a.startswith("--slot=")]
+    res = ask_service(*(plain + ["", "", ""])[:3], slot=next((a[7:] for a in args if a.startswith("--slot=")), ""))
+    print(json.dumps(res))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_ask_owner(args) -> int:
+    plain = [a for a in args if not a.startswith("--")]
+    res = ask_owner(plain[0] if plain else "", next((a[7:] for a in args if a.startswith("--slot=")), ""),
+                    next((a[6:] for a in args if a.startswith("--why=")), ""))
+    print(json.dumps(res))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_approve(args) -> int:
+    res = approve()
+    print(json.dumps(res))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_apply(args) -> int:
+    if not args:
+        print("apply needs a candidate")
+        return 2
+    _with_guard()
+    res = apply(args[0])
+    print(json.dumps(res))
+    return 0 if res.get("result") == "installed" else 1
+
+
+def cmd_back(args) -> int:
+    _with_guard()
+    res = back(args[0] if args else None)
+    print(json.dumps(res))
+    return 0 if res.get("result") == "installed" else 3     # 3: it ran and decided; the start stub must not try again
+
+
+def cmd_recover(args) -> int:
+    lock = Lock("recovery")
+    if not lock.take():
+        print(holder() + " is running")
+        return 1
+    try:
+        res = recover()
+    finally:
+        lock.release()
+    print(json.dumps(res))
+    return 0
+
+
+def cmd_prove(args) -> int:
+    """After an owner's deploy (fixerctl starts this in the background): has the server that is running answer its own
+    health check and a real sealed chat. Only then does that generation count as the last resort; until then the one
+    before it stays that. Changes no file of the install."""
+    gen = args[0] if args else current()
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}/local/health", data=b"{}", method="POST",
+                                     headers={"X-Fixer-Local": "1", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=_knob("HEALTH_S", 120)) as r:
+            got = json.loads(r.read() or b"{}")
+        ok, why = (got.get("ok") is True, str(got.get("why") or "")) if isinstance(got, dict) else (False, "no answer")
+    except Exception as e:                               # noqa: BLE001
+        ok, why = False, f"its health check did not answer ({type(e).__name__})"
+    if ok:
+        ok, why = _probe()
+    if current() == gen and not differs(gen):            # still what is installed: a later deploy or update has its own
+        _mark(gen, "good" if ok else "unproven", why)
+    _log(f"prove {gen}: {'good' if ok else 'not proven: ' + why}")
+    print(json.dumps({"ok": ok, "why": why, "gen": gen}))
+    return 0 if ok else 1
+
+
+def cmd_guard(args) -> int:
+    """Watches the updater. If it is gone while the journal says an update was in flight, puts things right and starts
+    Fixer again as it was."""
+    fx = _fx()
+    pid = int(args[0])
+    while fx.pid_alive(pid):
+        time.sleep(1)
+    lock = Lock("recovery")
+    if journal().get("state") not in IN_FLIGHT or not lock.take(wait=15):
+        return 0
+    try:
+        res = recover()
+        was = (res or {}).get("was") or {}
+        if res and was.get("tray"):
+            _start(on=bool(was.get("server")))
+    finally:
+        lock.release()
+    return 0
+
+
+def cmd_launch(args) -> int:
+    """What starts Fixer at login (and fixerctl start): first undo an update that was cut short, then the tray. If the
+    tray does not come up on files Fixer changed itself, the last ones the owner deployed are put back, once."""
+    fx = _fx()
+    lock = Lock("starting Fixer")
+    if not lock.take(wait=_knob("LAUNCH_WAIT_S", 5)):
+        return 0                                         # an update is running: it starts the tray itself when it is done
+    try:
+        recover()
+        if fx.single_held(_mutex()):
+            return 0
+        if _start(None, args):
+            return 0
+        own = owner_gen()
+        if own and differs(own):
+            _log("the tray did not start; putting the owner's last deploy back")
+            _stop_all()
+            put(own)
+            _set_current(own)
+            _outcome("went_back", "Fixer did not start on its own changes", now=own, last_resort=True)
+            return 0 if _start(None, args) else 1
+        return 1
+    finally:
+        lock.release()
+
+
+COMMANDS = {"status": cmd_status, "history": cmd_history, "check": cmd_check, "apply": cmd_apply, "back": cmd_back,
+            "recover": cmd_recover, "guard": cmd_guard, "launch": cmd_launch, "prove": cmd_prove, "ask": cmd_ask,
+            "approve": cmd_approve, "ask-service": cmd_ask_service, "ask-owner": cmd_ask_owner}
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    opts = {}
+    while len(argv) >= 2 and argv[0] in ("--home", "--port", "--mutex"):
+        opts[argv[0][2:]] = argv[1]
+        argv = argv[2:]
+    if opts:
+        configure(**opts)
+    if not argv or argv[0] not in COMMANDS:
+        print(__doc__.split("\n\n")[2])
+        return 2
+    try:
+        return COMMANDS[argv[0]](argv[1:])
+    except Trouble as e:
+        print(str(e))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

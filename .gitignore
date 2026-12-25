@@ -62,3 +62,7 @@ away-pair-link.txt
 *.mp3
 !Fixer/Assets.xcassets/AppIcon.appiconset/icon-1024.png
 desktop/server.log
+
+# reports and research notes are never published (25 Dec: the repository is public)
+reports/
+research_notes/

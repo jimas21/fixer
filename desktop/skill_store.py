@@ -430,9 +430,13 @@ _SAYS = {"clear": "No warning signs found", "caution": "Warning signs found", "d
 _FENCE = re.compile(r"^(`{3,})skill\n.*?^\1$", re.M | re.S)
 
 
+# The app opens or closes a code block at any line that starts with ``` (after blanks), whatever its length. So no line of
+# a stranger's text may start so: a mark goes in front, or the rest is drawn as Markdown, hidden links and all.
+_TICKS = re.compile(rf"^((?:[^\S\n]|[{_INVISIBLE}])*)(?=```)", re.M)
+
+
 def _fenced(text: str) -> str:
-    fence = "`" * max(3, 1 + max((len(x) for x in re.findall(r"`+", text)), default=0))
-    return f"{fence}skill\n{text.rstrip()}\n{fence}"
+    return "```skill\n" + _TICKS.sub(r"\1| ", text.rstrip()) + "\n```"
 
 
 def fold(text: str) -> str:
@@ -1133,7 +1137,7 @@ class Store:
         fu.ask_skill(slot, ident, folder, card["commit"], card["digest"])
         shown = card["text"][:MESSAGE_TEXT]
         flagged = [f"{f['file']} line {f['line']}: {f['kind']}\n    {f['text']}" for f in card["findings"] if f["level"] in ("critical", "high")]
-        parts = [f'**Add the skill "{folder}"?** From {card["source"]} on GitHub ({card["trust"]}), licence {_clean(card["licence"], 40)}.',
+        parts = [f'**Add the skill "{folder}"?** From {card["source"]} on GitHub ({card["trust"]}), licence {_clean(re.sub(r"[^\w .,+()-]", "", card["licence"]), 40)}.',
                  "What its author says it does:", _fenced(card["description"][:600]),
                  f"Check: {card['says']}." + (" The lines it flagged:" if flagged else " That is not a promise it is harmless.")]
         if flagged:
@@ -1142,7 +1146,8 @@ class Store:
             parts += ["Needs things Fixer doesn't have:", _fenced("\n".join(card["needs"]))]
         if card["sites"]:
             parts.append("Web addresses it names: " + ", ".join(card["sites"][:10]) + ".")
-        parts += ["Its instructions, as written:", _fenced(shown)]
+        marked = " (a | was put before each ``` that starts a line, so it shows here)" if _TICKS.search(shown) else ""
+        parts += [f"Its instructions, as written{marked}:", _fenced(shown)]
         if len(card["text"]) > len(shown):
             parts.append(f"{len(card['text']) - len(shown)} more characters are not shown here.")
         parts.append("Reply **yes** to add it, or **no**.")

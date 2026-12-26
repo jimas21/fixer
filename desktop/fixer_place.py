@@ -586,6 +586,13 @@ def _find(kind: str, want: str, ctx, copies: list) -> tuple[dict | None, list | 
     if kind not in (*LIBRARIES, "pc_folder") or not ctx.work:
         card = ff._mine(ctx, want)
         if kind == "project" and ctx.work and card.get("made", "").partition("/")[0] == ctx.work.turn.pid:
+            if want != card["id"]:                       # a name: the project's own file of that name comes before an older copy's
+                try:
+                    ctx.work.take_out(want)
+                except fixer_work.Trouble:
+                    pass
+                else:
+                    return _from_project(kind, want, ctx, copies), None, ""
             return _anew(kind, card, ctx, copies, want)
         return card, None, ""
     here = [c for c in reversed(ff.cards(ctx.slot)) if want and (c["id"] == want or c["name"].casefold() == want.casefold())]

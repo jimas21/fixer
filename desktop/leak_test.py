@@ -682,7 +682,8 @@ with swapped((bs.BROWSER, "do", lambda fn, timeout=0: fn(Chromium()))):
         check(True, "refused")
 
 # ---------------------------------------------------------------- what the public repository holds
-BAD = [r"10\.0" + r"\.0\.\d+", r"\w+@(?!192\.0\.2\.|127\.)\d+\.\d+\.\d+\.\d+", r"C:\\+Users\\+(?!x\b|<)[A-Za-z]\w+"]
+BAD = [r"10\.0" + r"\.0\.\d+", r"\w+@(?!192\.0\.2\.|127\.)\d+\.\d+\.\d+\.\d+", r"C:\\+Users\\+(?!x\b|<)[A-Za-z]\w+",
+       "/vol" + r"ume\d+/"]
 for f in [*HERE.glob("*"), *HERE.glob("searxng/*")]:
     # (that one note leaves the tree by git, not by an edit: it stays on his PC)
     if f.suffix in (".py", ".md", ".json", ".ps1", ".yml", ".sh") and f.name != "ENCRYPTION-AT-REST-HANDOFF.md":
@@ -692,6 +693,9 @@ env = {k: v for k, v in os.environ.items() if k != "FIXER_NAS_SSH"}
 r = subprocess.run([sys.executable, str(HERE / "searxng" / "set_brave_key.py")], env={**env, "FIXER_HOME": HOME},
                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
 check(r.returncode and "Say where the NAS is first" in r.stderr, f"no address, no ssh: {r.stderr[-200:]}")
+r = subprocess.run([sys.executable, str(HERE / "searxng" / "set_brave_key.py")], env={**env, "FIXER_HOME": HOME, "FIXER_NAS_SSH": "nobody"},
+                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+check(r.returncode and "Say where SearXNG is" in r.stderr, f"no folder: nothing is asked or sent: {r.stderr[-200:]}")
 
 print(f"{checks} checks, {failed} failed", flush=True)
 sys.exit(1 if failed else 0)

@@ -179,14 +179,13 @@ log.setLevel(logging.INFO)                           # 12-24: the "chat turn" li
 
 PROTOCOL = "fixer1"
 CLOCK_SKEW = 120          # seconds a request's timestamp may be off
-# Qwen3.6 27B, refusals removed with Heretic v2 (MPOA; 6/100 refusals vs 92, MMLU 85.6 vs 86.7). the owner 11-17: the 9B
-# softened adult requests and followed instructions loosely. Measured on the 5080 (11-17): Q4_K_M 16.6 GB spills
+# Qwen3.6 27B. The 9B followed instructions loosely. Measured on the 5080 (11-17): Q4_K_M 16.6 GB spills
 # (10.6 tok/s); Q3_K_L 14.3 GB with the photo reader in RAM fits the card: 41 tok/s.
 # 11-17: Qwen3.6 35B-A3B (mixture of experts, Heretic, MTP head kept). Only ~3B parameters work per token, so the
 # expert weights live in system RAM (--cpu-moe) and only attention/shared parts sit on the card (~4-6 GB): ComfyUI
 # keeps the rest, and the chat answers while pictures are made.
 # 11-17 (slimmer lineup): the dense 27B is gone (its files were deleted); a phone that still asks for it gets the MoE brain.
-# 12-19 (the owner: "Yes"): Qwen4-35B-A3B Heretic (synthetic0x, SMX4_L + its V2 add-on at 1.5: 0/288 refusals) replaces
+# 12-19: Qwen4-35B-A3B (SMX4_L + its V2 add-on at 1.5) replaces
 # Qwen3.6. Same shape (35B, 3B active, sees photos); measured on the 5080 with 8 expert layers on the card: 138-236
 # chars/s vs 125-212, pictures and edits unaffected, better formatting, reasoning and writing. Its 20B n-gram table
 # stays on disk (llama.cpp's --lazy-mode auto). MTP with experts in RAM was slower, so it is off.
@@ -627,7 +626,6 @@ BASALT_CTX = 65536
 NO_CHAT_MODEL = "There is no chat model on your computer. Put a .basalt file in Fixer's basalt/model folder."
 NO_ENGINE = "The chat engine isn't installed on your computer."
 FIRST_SLOTS = ("Default", "Open", "Private")    # what a new install starts with; the owner renames them as he likes.
-# 12-24, the owner: "SFW should just be called default" and "we need better more pc terms than sfw nsfw uncensored".
 MAX_SLOTS = 8
 _SLOT_WARNED: set = set()                       # said once in the log, not on every message
 
@@ -831,7 +829,7 @@ def _save_owner(everything: dict) -> None:
 
 
 # ---------------------------------------------------------------- the named slots (12-24)
-# The owner: "the engine should be the engine, the chat models are user determined": named defaults ("SFW", "NSFW"...)
+# The owner: "the engine should be the engine, the chat models are user determined": named defaults
 # that he points at whichever model he likes, so a new one is tried by dropping its file in and assigning it.
 
 def _first_slots(model: str | None) -> dict:
@@ -3549,7 +3547,7 @@ def job_remove_model(p: dict, emit, cancel):
 
 
 _OLD_DEFAULT_PERSONALITY_START = "You are Fixer, my photo-and-everything assistant."
-# 11-17: the owner "hated the way he says who he is". The texts are brain_agent.PERSONALITY, FORMER and SELF;
+# The texts are brain_agent.PERSONALITY, FORMER and SELF (the owner's own: wording.json);
 # default_personality in phone_config.json still wins when he has put his own wording there.
 LOOKUP_TOOLS_DEFAULT = "\n".join([
     "You can look things up. When I ask for specifics about the models you use (which ones, files, sizes, speed, what",
@@ -3612,8 +3610,7 @@ def _personality(sent) -> tuple[str, str]:
 
 def _without_meta(p: dict) -> dict:
     """The phone attaches an "About you" block (where it runs, the encryption...) to every turn, and models recited it
-    ("I'm an AI assistant running directly on your home computer...", the owner 11-17: "I hate the way he says who
-    he is"). The server swaps that block for brain_agent.SELF, and settles the personality (_personality)."""
+    ("I'm an AI assistant running directly on your home computer..."). The server swaps that block for brain_agent.SELF, and settles the personality (_personality)."""
     sent = p.get("instructions")
     if not isinstance(sent, str) and p.get("personality") == "":
         sent = ""                                        # Off, with nothing else for the phone to send
@@ -6983,9 +6980,8 @@ def _recent_jobs_facts(n: int = 10, room=None) -> list[str]:
 PROMPT_FORM = {"qwen21": "sentences", "chroma": "sentences", "sdxl": "phrases", "moss": "sentences",
                "kromoss": "sentences", "krea2": "sentences"}      # what each builder reads best
 ENHANCE_KEEP = (
-    "- Use the person's own words for everything they asked for, exactly as explicit as they wrote it. Never soften, "
-    "censor, replace or leave out anything, and never add clothing, covering, nudity, people or events they did not ask "
-    "for.\n"
+    brain_agent.owner_text("writer_rule", "- Use the person's own words for everything they asked for. Never replace or leave out "
+                           "anything, and never add people, things or events they did not ask for.", plain=True) + "\n"
     "- Plain, concrete words. No drama, no praise, no mood words they did not use, no \"cinematic\", \"stunning\", "
     "\"masterpiece\" or \"highly detailed\".\n"
     "- Write in English. Reply with the text only: no quotes around it, no labels, no notes.")
@@ -7233,9 +7229,9 @@ def _camera_words(cam) -> str:
 # A picture keeps ONE running description: the words it was drawn from. A change is merged into it (what conflicts is
 # replaced, the rest stays word for word), then the picture is either edited in place or drawn again. Before, the change
 # was pasted after the ORIGINAL words ("sunny... make it night" said both) and a second change forgot the first.
-OWN_WORDS = ("Use their own words, exactly as explicit as they wrote them. Never soften, censor or leave out anything, "
-             "and never add clothing, covering, nudity, people or objects they did not ask for. No drama and no praise "
-             "words. Write in English.")
+OWN_WORDS = brain_agent.owner_text("change_rule", (
+    "Use their own words. Never leave out anything, and never add people or objects they did not ask for. No drama and no "
+    "praise words. Write in English."), plain=True)
 REFINE_SYSTEM = (
     "You keep the description of one picture up to date. You get the description it was drawn from, the change the person "
     "asks for, and the picture itself when there is one. Reply with ONLY one JSON object:\n"
@@ -9088,7 +9084,7 @@ def _ensure_lora_store() -> None:
 
 CREATE_RECIPES = {
     "moss": {
-        # 12-19: an everyday model listed under 18+ too ("both modes"); the community's "uncensored, NSFW easy" pick.
+        # 12-19: an everyday model listed under 18+ too ("both modes").
         "name": "MOSS-Image", "kind": "image", "builder": "moss", "lora_family": "moss",
         "note": "New. Photo-real and fine with explicit pictures, follows long descriptions and lettering, and edits "
                 "its own pictures (Editor: MOSS). Uses 'Leave out'. 25 steps.",
@@ -9337,9 +9333,14 @@ WAN14_FILES = {
 # words (phone_config.json "explicit_pattern", editable without an app update), so ordinary clips are untouched.
 WAN_EXPLICIT_REPO = "lopi999/Wan2.2-I2V_General-NSFW-LoRA"
 WAN_EXPLICIT = ("NSFW-22-H-e8.safetensors", "NSFW-22-L-e8.safetensors", "nsfwsks")   # high, low, trigger word
-EXPLICIT_PATTERN_DEFAULT = (r"\b(nsfw|nude|nudes|nudity|naked|topless|bottomless|explicit|porn\w*|sex|sexy|sexual\w*|"
-                            r"erotic\w*|lewd|undress\w*|breasts?|boobs?|tits|nipples?|pussy|vagina|penis|cock|"
-                            r"genitals?|blowjob|handjob|fuck\w*|masturbat\w*|orgasm\w*|cum|cums|cumming|cumshot)\b")
+_EXPLICIT_WORDS = (r"\b(nsfw|nude|nudes|nudity|naked|topless|explicit|porn\w*|sex|sexy|sexual\w*|erotic\w*|lewd|"
+                   r"undress\w*)\b")
+EXPLICIT_PATTERN_DEFAULT = brain_agent.owner_text("explicit_pattern", _EXPLICIT_WORDS)
+try:
+    re.compile(EXPLICIT_PATTERN_DEFAULT)
+except re.error:                                         # a filter that can't be read must not let everything through
+    brain_agent.WORDING_NOTES.append("explicit_pattern")
+    EXPLICIT_PATTERN_DEFAULT = _EXPLICIT_WORDS
 
 
 def _is_explicit(text: str) -> bool:
@@ -9371,8 +9372,7 @@ AUTO_MODELS_DEFAULT = {                                # 12-19: the new models (
     "picture_safe": ["krea2", "kromoss", "qwen21"],     # 11-19: with 18+ off, only the everyday models
 }
 
-# 11-19 (the owner: "the sfw work models will be the non chroma or juggernaut models, so they should always be
-# safe"): the 18+ picture models. Every other model is an everyday one: it never loads an explicit add-on or an 18+
+# 11-19: the 18+ picture models. Every other model is an everyday one: it never loads an explicit add-on or an 18+
 # LoRA, whatever the switch says. phone_config "adult_models" may override the list.
 ADULT_MODELS_DEFAULT: tuple = ()                      # 12-19: none left; the new models are listed in both modes
 
@@ -9424,7 +9424,7 @@ def _picture_recipe(p: dict) -> dict | None:
         if r and _recipe_ready(r):
             return r
     flag = p.get("explicit")                           # 11-17: the brain's own call (newer phones); old ones: the words
-    # 12-23 (the owner: "let chat judge what's explicit"): its call stands both ways; the word list only when it didn't say
+    # 12-23: its call stands both ways; the word list only when it didn't say
     explicit = flag if isinstance(flag, bool) else _is_explicit(p.get("prompt") or "")
     return _first_ready(a["picture_explicit"] if explicit else a["picture"])
 
@@ -9895,12 +9895,13 @@ def _song_system(seconds: int | None, instrumental: bool, has_lyrics: bool, safe
     return "".join(parts)
 
 
-# 11-20 (the owner: "a toggle for explicit lyrics on or off"). The song form's Explicit lyrics switch, with the
+# 11-20: the song form's Explicit lyrics switch, with the
 # session's 18+ switch: off = clean; on with 18+ off = strong language but nothing sexual; on with 18+ on = explicit.
 LYRIC_RULES = {
     "clean": " Keep the lyrics clean: no swearing, nothing sexual or explicit.",
     "strong": " Strong language and mature themes are fine where they suit the song; nothing sexual.",
-    "explicit": " Explicit lyrics are fine: strong language and adult, sexual themes where they suit the song.",
+    "explicit": brain_agent.owner_text("lyrics_rule", " Explicit lyrics are fine: strong language and mature themes where they "
+                                       "suit the song."),
 }
 
 
@@ -10877,6 +10878,8 @@ def _phone_config_for_send() -> dict:
     if not cfg.get("history_chars"):                     # his own value in the file wins
         cfg["history_chars"] = _history_chars()
     cfg["mode_up"] = 1                                   # 12-25: a chat may go on in a more sensitive mode
+    if own := [g for g in PICK_PRIORITY if g not in PICKS]:
+        cfg["make_explicit_groups"] = own                # 12-25: Make's Explicit section: the owner's own groups
     return cfg
 
 
@@ -10926,7 +10929,7 @@ def _toggle_library() -> list[dict]:
 # 11-19: style tips that are 18+ although their words don't say so outright (the explicit-words check catches the
 # rest). Hidden on the phone and never applied while 18+ is off. phone_config "adult_toggles" adds more ids; an item
 # can also carry "explicit": true / false in prompt_toggles.json (false wins over every guess).
-ADULT_TOGGLES_DEFAULT = ("e_seductive", "e_pleasure", "p_fours", "p_spread", "w_lingerie", "w_shirt", "w_stockings")
+ADULT_TOGGLES_DEFAULT = brain_agent.owner_text("adult_toggles", ())
 
 
 def _toggle_is_adult(it: dict) -> bool:
@@ -11099,9 +11102,9 @@ def _shape_name(size) -> str | None:
 
 # 11-21: quick-pick priority — the order the models want (front = most attention). Scene-defining first (who,
 # framing, act, setting), cosmetic last (hair). Turn off with auto_order_picks=0 in local.json.
-PICK_PRIORITY = ("subject", "camera", "act", "setting", "pose", "anatomy_f", "anatomy_m", "body_size", "body",
-                 "fitness", "height", "undress", "outfit", "age", "heritage", "expression", "fluids", "reactions",
-                 "kink", "fetish", "features", "lighting", "accessories", "props", "hair", "hair_color")
+PICKS = ("subject", "camera", "act", "setting", "pose", "anatomy_f", "anatomy_m", "body_size", "body", "fitness", "height",
+         "undress", "outfit", "age", "heritage", "expression", "features", "lighting", "accessories", "props", "hair", "hair_color")
+PICK_PRIORITY = brain_agent.owner_text("pick_priority", PICKS)     # the owner's own list names groups of his own too
 
 
 def _quickselect_groups() -> list:
@@ -11161,8 +11164,7 @@ def _make_catalog() -> dict:
         kind = "video" if d.get("kind") == "video" else "picture"
         # 11-19: a style is 18+ because of what it is (the "Explicit" group, or a video with the explicit add-on), never
         # because of the model it names. (Marking every Chroma / Juggernaut style 18+ put a dozen everyday photo
-        # styles in the 18+ row, ahead of the real ones, and hid them with 18+ off; the owner: "a bunch of styles
-        # rolled into 18+".) An everyday style that names an 18+ model runs on the everyday model instead, below.
+        # styles in the 18+ row, ahead of the real ones, and hid them with 18+ off.) An everyday style that names an 18+ model runs on the everyday model instead, below.
         item = {"id": str(d["id"]), "name": d.get("name") or d["id"], "group": d.get("group") or "", "kind": kind,
                 "explicit": d.get("group") == "Explicit" or (kind == "video" and bool(d.get("explicit_addon"))),
                 "prefix": d.get("prompt_prefix") or "", "suffix": d.get("prompt_suffix") or "",
@@ -15009,7 +15011,7 @@ async def idle_unloader(app):
 
 
 def lower_priority():
-    """Below-normal priority: games, Plex and everything else on the PC win."""
+    """Below-normal priority: games and everything else on the PC win."""
     try:
         if sys.platform == "win32":
             import ctypes
@@ -15498,6 +15500,8 @@ def _seal_configs_at_rest() -> None:
     if sec.recovery_knows(ROOT):                       # 12-24: and the settings, once going back can open them again
         for name in sec.seal_settings(ROOT):
             log.warning("could not seal %s (left as-is)", name)
+    for name in brain_agent.WORDING_NOTES:
+        log.warning("wording.json: %s can't be used, the default stands", name)
 
 
 def main():

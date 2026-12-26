@@ -680,7 +680,7 @@ def case_enhance_run():
             check(text == words + ". " + reply["text"] and note == "", f"{b}: a short prompt is kept word for word, additions after it")
         p = asked[-1]
         check(p["think"] is False and p["messages"][0]["text"] == words and "image" not in p["messages"][0]
-              and "Never soften" in p["instructions"] and "never add clothing" in p["instructions"],
+              and fd.ENHANCE_KEEP in p["instructions"] and "did not ask for" in fd.ENHANCE_KEEP,
               "Think off, the owner's words as they are, and the rules")
         reply["text"] = "wet street, shop lights behind"
         text, _ = fd.enhance_prompt(words, False, None, cancel, "sdxl")

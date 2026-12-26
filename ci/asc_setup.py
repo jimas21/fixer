@@ -1,4 +1,4 @@
-"""(Ported from jimas21/pokerogue-ios.) Gets the Apple side ready before a build, using the App Store Connect API key. Safe to run every time.
+"""Gets the Apple side ready before a build, using the App Store Connect API key. Safe to run every time.
 
 1. Registers the bundle ID (Certificates, Identifiers & Profiles) if it is not there yet.
 2. Checks that the App Store Connect app record exists. Apple's API cannot create one, so if it is missing this
@@ -145,7 +145,7 @@ def main() -> int:
         print("::error::There is no App Store Connect app for this bundle ID yet. Apple's API cannot create one.")
         print("Make it once (about a minute), then run this workflow again:")
         print("  1. appstoreconnect.apple.com > Apps > + > New App")
-        print("  2. Platform iOS. Name: anything not taken on the App Store, e.g. 'Fixer by the owner'.")
+        print("  2. Platform iOS. Name: anything not taken on the App Store, e.g. 'Fixer Photo'.")
         print("  3. Bundle ID: pick the Fixer one this step just registered. SKU: fixer. Full Access.")
         return 3
     print("App record: present.")

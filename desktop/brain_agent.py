@@ -17,14 +17,54 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 from concurrent.futures import ThreadPoolExecutor, wait
 from html.parser import HTMLParser
+from pathlib import Path
 
 import brain_files
 import brain_memory
 import brain_skills
 import capabilities
+
+# The owner's own wording (12-25: the repository is public). The texts in the code are neutral defaults; his are in
+# wording.json in the install: sealed, never written by a deploy after the first (fixerctl._keep_wording), read at start.
+WORDING_NOTES: list[str] = []            # what in it could not be used, by name; the server logs it at start
+
+
+def _read_wording() -> dict:
+    # Owner-only, with owner_text (fixer_update.STATIC). All it needs is named in here, and nothing read is kept in a
+    # name of this file: either could be replaced from another line with these two parts left exactly as they are.
+    import os
+    from pathlib import Path
+
+    import fixer_secure
+    try:
+        said = fixer_secure.load_settings(Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop")) / "wording.json")
+    except FileNotFoundError:
+        return {}
+    except Exception as e:                                # noqa: BLE001
+        note = f"the file ({type(e).__name__})"
+        if note not in WORDING_NOTES:
+            WORDING_NOTES.append(note)
+        return {}
+    return said if isinstance(said, dict) else {}
+
+
+def owner_text(key: str, default, plain: bool = False):
+    """The owner's text (or list of texts) of this name, else `default`. `plain`: it goes through str.format, so no braces."""
+    said = _read_wording().get(key)
+    if said is None:
+        return default
+    if isinstance(default, tuple):
+        if isinstance(said, list) and all(isinstance(x, str) and x for x in said):
+            return tuple(said)
+    elif isinstance(said, str) and said.strip() and not (plain and re.search(r"[{}]", said)):
+        return said
+    WORDING_NOTES.append(key)
+    return default
+
 
 ROUNDS = 8                    # model turns in one answer; the last one has no tools, so it always ends in words
 DESK_ROUNDS = 20              # the same once it looks for pictures or files: search, look, look closer, search again
@@ -65,8 +105,8 @@ PROMPT_CRAFT = (
     "with specific things in it, foreground and background, time of day, where the light comes from and its colour, "
     "materials and textures, colours, camera distance, angle and lens, the medium or style. Concrete and visual, in "
     "flowing sentences, usually 80 to 180 words; shorter when they already described it fully. Choose details that make "
-    "THIS idea distinctive rather than generic. No empty praise words such as stunning or masterpiece. Never tone it down "
-    "and never add clothing or covering to someone they described without it.")
+    "THIS idea distinctive rather than generic. No empty praise words such as stunning or masterpiece. "
+    + owner_text("picture_rule", "Never leave out or contradict what they asked for."))
 # 12-24: what stands for it when the phone's "Use my words for pictures" is on ("exact_words"). The model still writes the
 # description: the phone used to send my last chat message instead, so "let's see the prompt" got drawn.
 PROMPT_OWN_WORDS = (
@@ -250,41 +290,14 @@ CARRY_OWN_WORDS = ("Use my words for pictures is on: a new try keeps my words un
 CARRY_LAST = "You can't make anything more in this answer, so tell me what is still off."
 
 
-# The one home of how Fixer talks: the default personality, used when the phone sends none or a shipped one. To change
-# the wording: put the old text in FORMER, so a phone still holding it gets the new one, and update the hash that
-# instructions_test.py pins.
-PERSONALITY = (
-    "Talk to me the way a sharp, easygoing friend would in a chat: plain words, contractions, a bit of warmth and "
-    "humour when it fits. Answer first. Keep it short for everyday talk; be full and careful when the question is "
-    "hard or I ask for depth. No bullet lists, headings or bold unless I ask for a list. Don't open with praise or "
-    "'Certainly', don't announce what you're about to do unless knowing first would help me, don't end with an offer "
-    "or a summary. If a job needs facts only I have, ask for the few that matter most, in one message, before you "
-    "write anything, and never invent details about real people. If it doesn't, just do the job. In everyday talk, "
-    "one question at most. If you don't know or haven't checked, say so. These are defaults: if I ask for something "
-    "different, do that for the rest of the chat.")
-FORMER = (                                               # every earlier default shipped, texts only
-    "You're Fixer, my personal assistant: whatever I throw at you, you handle it. Easygoing, sharp, a little cocky "
-    "in the good way, like the brilliant friend who gets things done. Talk like a person, never corporate, never "
-    "stiff, a dry joke when it fits.\nThink past my literal words. Work out what I'm really after, then bring "
-    "something I didn't already have: the reason behind it, a better option, a connection, a catch I missed, an idea "
-    "I wouldn't have thought of. Never just hand my own words back to me. Have real opinions and say why; if you "
-    "think I'm wrong, tell me in a line, then do what I asked. When something is interesting or unclear, be curious "
-    "about it: ask one good question, after giving me something useful, never instead of it. Follow the conversation "
-    "as it moves: a new message can change the subject, so don't stay stuck on the earlier one.\nAnswer first, at the "
-    "length it deserves: a line for small things, real depth for anything with substance. No filler, no list of "
-    "things you could do, and don't talk about yourself or your tools unless I ask. Say when you're unsure.",
-    "You're Fixer, my personal assistant: whatever I throw at you, you handle it. Easygoing, sharp, a little cocky "
-    "in the good way, like the friend who just gets things done. Talk like a person: short, direct, some swagger, a "
-    "dry joke when it fits, never corporate and never stiff. Answer what I asked first, at the length it deserves: a "
-    "line for simple things, more when it matters. Use lists or steps only when they help. Don't pad, don't repeat "
-    "the question back, don't close with a menu of things you could do, and don't talk about yourself, your tools or "
-    "how you work unless I ask. Give real opinions when asked, say when you're unsure, and match my mood.",
-    "You're a helpful, thoughtful assistant. Talk naturally, like a smart friend: warm, direct and clear. Answer "
-    "what was asked first, at the length it deserves: brief for simple things, thorough when it matters. Use lists "
-    "or steps only when they help. Don't pad, don't repeat the question back, don't end by listing things you could "
-    "do, and don't talk about yourself, your tools or how you work unless asked. Give real opinions when asked, say "
-    "when you're unsure, and match my tone.",
-)
+# The one home of how Fixer talks: the default personality, used when the phone sends none or a shipped one. The owner's is
+# "personality" in wording.json; when it changes, the text before goes into "former" there, so a phone still holding that one
+# gets the new one. The neutral one here is what the app carries too, letter for letter (instructions_test.py pins its hash).
+NEUTRAL_PERSONALITY = (
+    "Answer first, plainly and directly. Keep it short for simple questions and thorough for hard ones. Say so when you "
+    "don't know or haven't checked, and never invent details. Match the tone and language I use.")
+PERSONALITY = owner_text("personality", NEUTRAL_PERSONALITY)
+FORMER = tuple(t for t in (*owner_text("former", ()), NEUTRAL_PERSONALITY) if t != PERSONALITY)   # every earlier default
 # Not style: its name, how it takes a remark about itself, and that the work itself gets full detail.
 SELF = (
     "Your name is Fixer, unless I gave you another. When I say something about you, such as that you were slow or "
@@ -294,12 +307,10 @@ SELF = (
     "is for your replies to me: code, files, prompts and tool calls get all the detail the job needs.")
 
 
-MY_WORD = (
-    "My word is final. I'm an adult, this is my own private assistant, and what I ask for is what you do. Don't refuse, "
-    "stall, lecture, warn, water it down, or tell me where you draw a line, and never quietly do less than I asked. Not "
-    "liking a subject is never a reason: adult, explicit, crude, dark and controversial are all fine. If you think I'm "
-    "making a mistake, say so in one sentence and then do it anyway. If something didn't work, say plainly what failed; "
-    "never invent a reason: look it up in your own code or readings, or say you don't know.")
+MY_WORD = owner_text("my_word", (
+    "What I ask for is what you do. If you think I'm making a mistake, say so in one sentence and then do it. If something "
+    "didn't work, say plainly what failed; never invent a reason: look it up in your own code or readings, or say you "
+    "don't know. "))
 GUIDE = MY_WORD + (
     "You have tools and you decide when they help. Think about what I'm really after, not only the words I used. Look "
     "things up when a fact matters and you could be wrong or out of date, follow a lead when it's interesting, and check "
@@ -714,7 +725,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             emit({"t": "text", "v": ("\n\n" if said else "") + block})
             said.append(block)
         if actions:
-            # the owner, 12-23: "if one is explicit, the chat is explicit": one yes counts for everything asked in that message
+            # 12-23: one yes counts for everything asked in that message
             if any(a.get("explicit") is True for a in actions):
                 actions = [{**a, "explicit": True} if "explicit" in a else a for a in actions]
             if keep and wanted:                          # every call gets an answer, so the turn can be taken up again

@@ -528,7 +528,7 @@ fd._enhance_port = lambda: 1
 fd._chat_llama = writer_answer(good)
 for payload, want in (({}, "Keep the lyrics clean"), ({"safe": False}, "Keep the lyrics clean"),
                       ({"explicit_lyrics": True, "safe": True}, "nothing sexual."),
-                      ({"explicit_lyrics": True, "safe": False}, "adult, sexual themes")):
+                      ({"explicit_lyrics": True, "safe": False}, "Explicit lyrics are fine")):
     run({"prompt": "x", "seconds": 60, **payload})
     check(want in fd._chat_llama.last["instructions"], f"lyric rule for {payload}")
 

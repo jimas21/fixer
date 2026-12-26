@@ -47,6 +47,8 @@ __pycache__/
 desktop/local.json
 local.json
 away-pair-link.txt
+# The owner's own wording
+wording.json
 # Never commit pictures, videos or audio: anything made or used in Fixer stays out of git (the app icon is the
 # one exception)
 *.png

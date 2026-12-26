@@ -17,14 +17,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import fixer_secure as sec  # noqa: E402
 
 
+def setting(env: str, key: str):
+    """From the environment, or the sealed local.json. Never in this file: the repository is public."""
+    if said := os.environ.get(env):
+        return said
+    try:
+        return sec.load_settings(Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop")) / "local.json").get(key)
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
 def ssh() -> list[str]:
-    """Where the NAS is: FIXER_NAS_SSH, or "nas_ssh" in the sealed local.json. Never in this file: the repository is public."""
-    said = os.environ.get("FIXER_NAS_SSH")
-    if not said:
-        try:
-            said = sec.load_settings(Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop")) / "local.json").get("nas_ssh")
-        except Exception:                                # noqa: BLE001
-            said = None
+    said = setting("FIXER_NAS_SSH", "nas_ssh")
     words = said if isinstance(said, list) else [w.strip('"') for w in shlex.split(str(said or ""), posix=False)]
     if not words:
         sys.exit('Say where the NAS is first: "nas_ssh": ["-i", "<key file>", "<user>@<address>"] in local.json, or FIXER_NAS_SSH.')
@@ -32,7 +36,10 @@ def ssh() -> list[str]:
 
 
 SSH = ssh()
-CONF = "/volume2/docker/searxng/settings.yml"
+FOLDER = setting("FIXER_SEARXNG_DIR", "searxng_dir")
+if not FOLDER:
+    sys.exit('Say where SearXNG is on the NAS first: "searxng_dir": "<folder>" in local.json, or FIXER_SEARXNG_DIR.')
+CONF = shlex.quote(str(FOLDER).rstrip("/") + "/settings.yml")
 
 
 def nas(cmd: str, data: str | None = None) -> str:

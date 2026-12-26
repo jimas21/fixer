@@ -899,7 +899,7 @@ def big(lines: int = LINES, **tune):
     fixer_self.forget_reading()
     real = fd._tune
     try:
-        with swapped((fd, "_chat_ctx", lambda repo=None: 22_000), (fd, "_tune", lambda k, d: tune.get(k, real(k, d)))):
+        with swapped((fd, "_chat_ctx", lambda repo=None: 21_700), (fd, "_tune", lambda k, d: tune.get(k, real(k, d)))):
             yield path
     finally:
         path.unlink(missing_ok=True)

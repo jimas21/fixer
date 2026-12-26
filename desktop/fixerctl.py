@@ -28,6 +28,7 @@ Python 3.12 as a CHILD. One logical process therefore shows up as two in a proce
 """
 from __future__ import annotations
 
+import ast
 import ctypes
 import json
 import os
@@ -50,6 +51,16 @@ DEPLOY_FILES = ["fixer_desktop.py", "brain_agent.py", "brain_files.py", "brain_m
                 "trace_test.py", "browser_test.py", "fixer_update.py", "fixer_self.py", "fixer_probe.py"]
 SHELLS = {"powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "bash.exe", "sh.exe"}
 OWN_SCRIPTS = re.compile(r"""(^|[\\/"\s])(tray|pair|fixerctl)\.py\b""")
+
+# Texts of the owner's own that stood in the code before 12-25: file, constant, its name in wording.json, which part of it
+# (None: all; a pattern: its first group; a tuple: that entry). Names only: the texts themselves are in no tracked file.
+WORDING = (
+    ("brain_agent.py", "PERSONALITY", "personality", None), ("brain_agent.py", "FORMER", "former", None),
+    ("brain_agent.py", "MY_WORD", "my_word", None), ("brain_agent.py", "PROMPT_CRAFT", "picture_rule", r"masterpiece\. (.+)\Z"),
+    ("fixer_desktop.py", "ENHANCE_KEEP", "writer_rule", r"\A(.+?)\n- Plain"), ("fixer_desktop.py", "OWN_WORDS", "change_rule", None),
+    ("fixer_desktop.py", "LYRIC_RULES", "lyrics_rule", ("explicit",)),
+    ("fixer_desktop.py", "EXPLICIT_PATTERN_DEFAULT", "explicit_pattern", None),
+    ("fixer_desktop.py", "ADULT_TOGGLES_DEFAULT", "adult_toggles", None), ("fixer_desktop.py", "PICK_PRIORITY", "pick_priority", None))
 
 _sleep = time.sleep          # the tests swap these two for a fake clock
 _mono = time.monotonic
@@ -885,6 +896,56 @@ def cmd_self(args) -> int:
     return 0
 
 
+def _keep_wording() -> str:
+    """Once, before the code that holds them is replaced: the owner's own texts, from the installed files into the sealed
+    wording.json. Never touches one that is there. "" = done or nothing to do; else why nothing may be deployed."""
+    p = ROOT / "wording.json"
+    if p.is_file():
+        return ""
+    found, moved, trees = {}, [], {}
+    for file, name, key, part in WORDING:
+        try:
+            if file not in trees:
+                trees[file] = ast.parse((ROOT / file).read_bytes()).body if (ROOT / file).is_file() else []
+        except SyntaxError as ex:
+            return f"{file} in the install can't be read ({ex.msg})"
+        node = next((n for n in trees[file] if isinstance(n, ast.Assign) and [getattr(t, "id", "") for t in n.targets] == [name]), None)
+        if node is None:
+            continue
+        try:
+            text = ast.literal_eval(node.value)
+        except ValueError:                               # no plain text: this install reads wording.json already
+            moved.append(name)
+            continue
+        try:
+            found[key] = text if part is None else re.search(part, text, re.S)[1] if isinstance(part, str) else text[part[0]]
+        except (TypeError, KeyError):
+            return f"{name} in the install is not as expected"
+    if not found:
+        return ""
+    if moved:
+        return "only a part of it still stands in the installed code (not " + ", ".join(moved) + ")"
+    sec = _sec()
+    try:
+        sec.save_settings(p, json.dumps(found, ensure_ascii=False, indent=1), ROOT)
+        same = sec.load_settings(p) == json.loads(json.dumps(found))
+    except Exception as ex:                              # noqa: BLE001
+        same, ex_name = False, type(ex).__name__
+    else:
+        ex_name = "it did not read back"
+    if not same:
+        p.unlink(missing_ok=True)
+        return f"wording.json could not be written ({ex_name})"
+    print(f"the owner's own wording is now in wording.json ({len(found)} texts)")
+    try:
+        cfg = sec.load_settings(ROOT / "phone_config.json")
+    except Exception:                                    # noqa: BLE001
+        cfg = {}
+    if gone := [k for k in ("base_instructions", "photo_tools", "picture_pattern") if not cfg.get(k)]:
+        print("phone_config.json has no " + ", ".join(gone) + ": a new app build uses its neutral text for that")
+    return ""
+
+
 def _deploy_files(args) -> int:
     st = state(PORT)
     if st and (st.get("busy") or st.get("waiting", 0) > 0) and "--force" not in args:
@@ -904,6 +965,9 @@ def _deploy_files(args) -> int:
         if r.returncode:
             print(f"{n} does not compile; nothing was copied:\n{r.stderr.strip()[-400:]}")
             return 1
+    if why := _keep_wording():
+        print(f"the owner's own wording could not be kept, so nothing was copied: {why}")
+        return 1
     backed = []
 
     def put_back() -> bool:

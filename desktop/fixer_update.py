@@ -89,7 +89,7 @@ PINNED = {"explicit_safe_test.py", "guard_test.py", "session_test.py", "lookup_t
           "update_test.py", "self_test.py", "probe_test.py", "song_test.py", "browser_test.py"}
 NOT_SUITES = {"client_test.py", "trace_test.py", "video_scan_e2e.py"}      # tools that need the live server
 # parts of otherwise changeable files that stay exactly as the owner left them (compared without running anything)
-STATIC = {"brain_agent.py": ("MY_WORD", "MANAGE", "_blocked"),
+STATIC = {"brain_agent.py": ("MY_WORD", "owner_text", "_read_wording", "MANAGE", "_blocked"),
           "fixer_desktop.py": ("handle", "_deny", "seal", "unseal", "Keys", "ReplayGuard", "confirm_pairing", "_from_this_pc", "_local_ok",
                                "_local_host_ok", "_url_host_local", "local_quit", "_safe_payload", "_words_explicit",
                                "_song_host_public", "_SongNetGuard", "_install_song_net_guard", "_seal_configs_at_rest",

@@ -442,6 +442,57 @@ check(fx._family(rows, r"C:\FixerDesktop") == {10, 11, 12, 13}, f"the whole fami
 with http.server.HTTPServer(("127.0.0.1", 0), Impostor) as s2:
     check(fx._listening({os.getpid()}) and s2.server_address[1] in fx._listening({os.getpid()}) and not fx._listening({1 << 30}), "its open ports are found")
 
+# ---- the owner's own wording leaves the code once, at a deploy, and is never touched again
+h = home("wording")
+fx_root, fx.ROOT = fx.ROOT, h
+try:
+    OLD = {"brain_agent.py": 'PERSONALITY = ("one " "two")\nFORMER = ("a", "b")\nMY_WORD = "mine"\nPROMPT_CRAFT = "x masterpiece. rule."\n',
+           "fixer_desktop.py": 'ENHANCE_KEEP = ("- first\\n" "- Plain rest")\nOWN_WORDS = "own"\nLYRIC_RULES = {"clean": "c", "explicit": " e"}\n'
+                               'EXPLICIT_PATTERN_DEFAULT = r"\\b(w)\\b"\nADULT_TOGGLES_DEFAULT = ("t",)\nPICK_PRIORITY = ("p", "q")\n'}
+    check(fx._keep_wording() == "" and not (h / "wording.json").exists(), "no code there: nothing to keep")
+    for n, text in OLD.items():
+        (h / n).write_text(text, encoding="utf-8")
+    want = {"personality": "one two", "former": ["a", "b"], "my_word": "mine", "picture_rule": "rule.", "writer_rule": "- first", "change_rule": "own",
+            "lyrics_rule": " e", "explicit_pattern": r"\b(w)\b", "adult_toggles": ["t"], "pick_priority": ["p", "q"]}
+    check(fx._keep_wording() == "" and sec.load_settings(h / "wording.json") == want and sec.is_sealed(h / "wording.json"), "every text, exactly, sealed")
+    before = (h / "wording.json").read_bytes()
+    (h / "brain_agent.py").write_text(OLD["brain_agent.py"].replace("mine", "other"), encoding="utf-8")
+    check(fx._keep_wording() == "" and (h / "wording.json").read_bytes() == before, "a second deploy leaves it alone")
+    (h / "wording.json").unlink()
+    (h / "brain_agent.py").write_text('MY_WORD = owner_text("my_word", "neutral")\n', encoding="utf-8")
+    check("only a part" in fx._keep_wording() and not (h / "wording.json").exists(), "half moved: refused, nothing written")
+    (h / "fixer_desktop.py").write_text('OWN_WORDS = brain_agent.owner_text("change_rule", "neutral")\n', encoding="utf-8")
+    check(fx._keep_wording() == "" and not (h / "wording.json").exists(), "the neutral code: nothing is taken for his")
+    (h / "brain_agent.py").write_text('PROMPT_CRAFT = "no such place"\n', encoding="utf-8")
+    check("PROMPT_CRAFT" in fx._keep_wording(), "a text that isn't as expected stops the deploy")
+finally:
+    fx.ROOT = fx_root
+now = {n: (HERE / n).read_text(encoding="utf-8") for n in ("brain_agent.py", "fixer_desktop.py")}
+check("wording.json" in sec.SETTINGS and all(f'"{key}"' in now[file] for file, _, key, _ in fx.WORDING), "sealed with the settings, and every text has its reader")
+
+# ---- which file his word is read from, and by what, is owner-only too: no other line of that file decides it
+import brain_agent as ba  # noqa: E402
+import fixer_update as fu  # noqa: E402
+
+agent = (HERE / "brain_agent.py").read_text(encoding="utf-8")
+held = fu._top(agent.encode("utf-8"))
+
+
+def refused(old_text: str, new_text: str) -> bool:
+    """Whether the gate would see this change to brain_agent.py in an owner-only part."""
+    assert agent.count(old_text) == 1, old_text
+    new_ = fu._top(agent.replace(old_text, new_text).encode("utf-8"))
+    return any(name in held and held[name] != new_.get(name) for name in fu.STATIC["brain_agent.py"])
+
+
+check(refused('/ "wording.json"', '/ "other.json"'), "another file for his word: refused")
+check(refused("    import fixer_secure\n", "    import brain_skills as fixer_secure\n"), "another reader: refused")
+check(refused("said = _read_wording().get(key)", "said = OTHER.get(key)"), "another source: refused")
+h = home("wording-read")
+(h / "wording.json").write_text('{"my_word": "his"}', encoding="utf-8")
+with mock.patch.dict(os.environ, {"FIXER_HOME": str(h)}), mock.patch.multiple(ba, create=True, os=None, Path=None, sec=None, WORDING=None, _WORDING={}):
+    check(ba.owner_text("my_word", "neutral") == "his", "names set elsewhere in the file change nothing about what is read")
+
 # ---- the program text itself: no way around it is left in
 src = (HERE / "fixer_desktop.py").read_text(encoding="utf-8")
 check('"main.py"' not in src[src.index("class Comfy:"):src.index("COMFY = Comfy()")].replace('COMFY_DIR / "main.py"', ""), "ComfyUI is only ever started through its guard")

@@ -24,7 +24,7 @@ strip = _ns["_strip_prompt_weighting"]
 
 CASES = [
     # (input, expected, label)
-    ("(large breasts:1.3)", "large breasts", "single float weight"),
+    ("(large windows:1.3)", "large windows", "single float weight"),
     ("((x:1.2):1.1)", "x", "nested weights"),
     ("((bokeh))", "bokeh", "nested emphasis, no numbers"),
     ("(a:1.1), (b:1.2), c", "a, b, c", "multiple weighted groups in one string"),
@@ -33,8 +33,8 @@ CASES = [
     ("[deemphasis]", "deemphasis", "de-emphasis brackets"),
     ("a cat sitting on a mat", "a cat sitting on a mat", "plain string unchanged"),
     ("red, green, blue", "red, green, blue", "comma list stays clean"),
-    ("a photo, (large breasts:1.3), [blurry], ((bokeh:1.2):1.1), \\(c\\)",
-     "a photo, large breasts, blurry, bokeh, (c)", "everything at once stays clean"),
+    ("a photo, (large windows:1.3), [blurry], ((bokeh:1.2):1.1), \\(c\\)",
+     "a photo, large windows, blurry, bokeh, (c)", "everything at once stays clean"),
     ("(x:2)", "x", "integer weight"),
     ("(score_9:1.5), (score_8:1.4)", "score_9, score_8", "underscore tags with weights"),
     ("", "", "empty string"),

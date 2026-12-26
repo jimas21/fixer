@@ -137,23 +137,6 @@
      }
     },
     {
-     "id": "s_boudoir",
-     "label": "Boudoir",
-     "zimage": {
-      "p": "intimate boudoir photograph",
-      "n": ""
-     },
-     "chroma": {
-      "p": "intimate boudoir photography",
-      "n": ""
-     },
-     "sdxl": {
-      "p": "boudoir photography, sensual",
-      "n": ""
-     },
-     "explicit": true
-    },
-    {
      "id": "s_bw",
      "label": "Black and white",
      "zimage": {

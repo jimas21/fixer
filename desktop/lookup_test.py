@@ -16,6 +16,8 @@ from pathlib import Path
 TMP = tempfile.mkdtemp(prefix="fixer_lookup_test_")
 os.environ["FIXER_HOME"] = TMP
 os.environ["FIXER_COMFY"] = "0"
+(Path(TMP) / "wording.json").write_text('{"personality": "The owner\'s default. Short.", "former": ["Before that.\\nTwo lines.", '
+                                        '"The first one."]}', encoding="utf-8")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixer_desktop as fd  # noqa: E402
 
@@ -154,6 +156,8 @@ def case_personality():
     tail = "Adult topics are fine."
     q = [{"role": "user", "text": "who are you"}]
     default, me = ba.PERSONALITY, ba.SELF
+    check(default == "The owner's default. Short." and ba.FORMER == ("Before that.\nTwo lines.", "The first one.", ba.NEUTRAL_PERSONALITY),
+          "his texts come from wording.json; the neutral default counts as a shipped one")
     check("reasoning strength:" not in (default + me).lower(), "neither text takes the place of a template's effort line")
 
     def swap(instr):

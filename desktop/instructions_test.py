@@ -5,8 +5,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -49,13 +52,44 @@ check(all(n in shown and d in shown for n, d in tools.items()), "every tool with
 check("{model}" not in shown, "nothing half filled in")
 check(ba.PROMPT_OWN_WORDS in shown, "what replaces the prompt advice with my own words is on the page")
 
-# ---- the personality: one constant. Its wording is pinned so a change can't leave phones holding the old one behind:
-# put the old text in brain_agent.FORMER, then update this hash.
-check(hashlib.sha256(ba.PERSONALITY.encode("utf-8")).hexdigest()
-      == "a9c23e91f476735e8fdc42237bf54301e0dadf713483eae56866c411bda0d232",
-      "PERSONALITY changed: put the old text in FORMER, then update the hash here")
-check(ba.PERSONALITY not in ba.FORMER and all(ba.FORMER), "FORMER holds only earlier texts")
-check(fd._phone_config_for_send()["default_personality"] == ba.PERSONALITY, "the served key is the constant")
+# ---- the owner's own wording: neutral defaults in the code (the app carries the same personality, so its letters are pinned)...
+check(hashlib.sha256(ba.NEUTRAL_PERSONALITY.encode("utf-8")).hexdigest()
+      == "8d42558f41253d01e6da8f759f3658afa7854a764a5a4adc6a75e052a3d04eb0", "the neutral personality changed: change the app's too")
+check(ba.PERSONALITY == ba.NEUTRAL_PERSONALITY and ba.FORMER == () and not ba.WORDING_NOTES, "no wording.json: the defaults")
+check(fd._phone_config_for_send()["default_personality"] == ba.PERSONALITY, "the served key is the text used")
+check("make_explicit_groups" not in fd._phone_config_for_send(), "no groups of his own: none named")
+shipped = json.loads((HERE / "phone_config.json").read_text(encoding="utf-8")) if (HERE / "phone_config.json").is_file() else {}
+check(not {"covering_words", "explicit_pattern", "default_personality"} & set(shipped), "none in the shipped phone_config.json")
+
+
+def with_wording(text: str) -> dict:
+    """What a fresh server makes of a wording.json."""
+    home = Path(tempfile.mkdtemp(prefix="fixer-wording-"))
+    (home / "wording.json").write_text(text, encoding="utf-8")
+    code = ("import json, brain_agent as b, fixer_desktop as f; print('@' + json.dumps({'p': b.PERSONALITY, 'f': b.FORMER, 'w': b.MY_WORD, "
+            "'g': b.GUIDE, 'c': b.PROMPT_CRAFT, 'k': f.ENHANCE_KEEP, 'o': f.REFINE_SYSTEM.format(form=''), 'l': f.LYRIC_RULES, "
+            "'x': f.EXPLICIT_PATTERN_DEFAULT, 'a': f.ADULT_TOGGLES_DEFAULT, 'n': b.WORDING_NOTES, 's': f._phone_config_for_send(), "
+            "'i': f.instruction_sections()}))")
+    r = subprocess.run([sys.executable, "-c", code], cwd=HERE, env={**os.environ, "FIXER_HOME": str(home), "FIXER_COMFY": "0"},
+                       capture_output=True, text=True, encoding="utf-8", timeout=120, stdin=subprocess.DEVNULL)
+    shutil.rmtree(home, ignore_errors=True)
+    return json.loads(next((x[1:] for x in r.stdout.splitlines() if x.startswith("@")), "{}"))
+
+
+got = with_wording(json.dumps({"personality": "PPP", "former": ["FFF"], "my_word": "WWW", "picture_rule": "CCC", "writer_rule": "KKK",
+                               "change_rule": "OOO", "lyrics_rule": " LLL", "explicit_pattern": "xxx", "adult_toggles": ["t1"],
+                               "pick_priority": ["subject", "own_a", "hair", "own_b"]}))
+check(got.get("p") == "PPP" and got["f"] == ["FFF", ba.NEUTRAL_PERSONALITY] and got["w"] == "WWW" and got["g"].startswith("WWW")
+      and got["c"].endswith("masterpiece. CCC") and got["k"].startswith("KKK\n- Plain") and got["o"].endswith("OOO")
+      and got["l"]["explicit"] == " LLL" and got["x"] == "xxx" and got["a"] == ["t1"] and not got["n"], f"...and his in their place: {got.keys()}")
+check(got.get("s", {}).get("default_personality") == "PPP" and got["s"]["make_explicit_groups"] == ["own_a", "own_b"], "the phone is sent his")
+check(all(any(x in s["text"] for s in got.get("i", [])) for x in ("PPP", "WWW", "CCC", "KKK", "OOO", "xxx")), "and the page shows what is used")
+got = with_wording(json.dumps({"personality": 5, "former": "one", "my_word": " ", "writer_rule": "a {b}", "explicit_pattern": "(", "other": 1}))
+check(got.get("p") == ba.NEUTRAL_PERSONALITY and got["f"] == [] and got["w"] == ba.MY_WORD and got["k"] == fd.ENHANCE_KEEP
+      and got["x"] == fd._EXPLICIT_WORDS and sorted(got["n"]) == ["explicit_pattern", "former", "my_word", "personality", "writer_rule"],
+      f"a wrong one: the default, and it is named: {got.get('n')}")
+got = with_wording("{half")
+check(got.get("p") == ba.NEUTRAL_PERSONALITY and len(got["n"]) == 1, "a damaged file: the defaults, and it is said")
 check(any(s["title"] == "Personality" and s["text"] == ba.PERSONALITY for s in sections), "and it is on the page")
 
 # ---- chat's own call on explicit

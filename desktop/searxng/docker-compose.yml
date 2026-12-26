@@ -1,11 +1,10 @@
-# SearXNG for Fixer's web search. Deployed to /volume2/docker/searxng on the NAS (LAN only, port 8888).
-# Pinned tag + Watchtower off (the owner's rule: Watchtower broke romm on an unpinned upgrade).
+# SearXNG for Fixer's web search (LAN only, port 8888). Pinned tag, no automatic updates.
 services:
   searxng:
     image: searxng/searxng:2026.11.14-a7128d5d1
     container_name: searxng
     restart: unless-stopped
-    network_mode: bridge    # the NAS's Docker has no free address pools for a new network
+    network_mode: bridge
     ports:
       - "8888:8080"
     volumes:

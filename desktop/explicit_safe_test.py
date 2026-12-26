@@ -14,6 +14,7 @@ from pathlib import Path
 TMP = tempfile.mkdtemp(prefix="fixer_explicit_safe_test_")
 os.environ["FIXER_HOME"] = TMP
 os.environ["FIXER_COMFY"] = "0"
+(Path(TMP) / "wording.json").write_text('{"adult_toggles": ["w_listed"]}', encoding="utf-8")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixer_desktop as fd  # noqa: E402
 
@@ -110,7 +111,7 @@ try:
         fd._lora_entries = orig_entries
     # Style tips: 18+ ones are marked, and a safe job never applies them.
     check(fd._toggle_is_adult({"id": "w_nude", "label": "Nude", "chroma": {"p": "completely nude"}}), "tip: Nude is 18+")
-    check(fd._toggle_is_adult({"id": "w_lingerie", "label": "Lingerie"}), "tip: Lingerie is 18+ (the list)")
+    check(fd._toggle_is_adult({"id": "w_listed", "label": "Listed"}), "tip: one on the owner's list is 18+")
     check(not fd._toggle_is_adult({"id": "w_casual", "label": "Casual", "chroma": {"p": "a t-shirt and jeans"}}),
           "tip: Casual is everyday")
     check(not fd._toggle_is_adult({"id": "w_nude", "label": "Nude", "explicit": False}), "tip: own mark wins")

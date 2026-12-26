@@ -114,7 +114,7 @@ def new_pairing(name: str, url: str | None = None, remote: str | None = None) ->
         local = {}
     remote = remote or os.environ.get("FIXER_AWAY_URL") or local.get("away_url")
     if remote:
-        q["r"] = remote                                # away from home: Cloudflare tunnel via the NAS
+        q["r"] = remote                                # away from home
     return pid, "fixer://pair?" + urllib.parse.urlencode(q), q
 
 

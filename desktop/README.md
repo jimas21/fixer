@@ -171,6 +171,11 @@ Environment variables: `FIXER_HOME` (`C:\FixerDesktop`), `FIXER_PORT` (8765), `F
 `glimmer_share_gb`, `chat_agent`, `leave_free_minutes`, `comfy_cache_active_gb`, `comfy_cache_inactive_gb`,
 `qwen_edit`, `aio_version`, `video_max_seconds`.
 
+`wording.json` holds the owner's own texts, each in place of a neutral default in the code: `personality`, `former` (earlier
+defaults), `my_word`, `picture_rule`, `writer_rule`, `change_rule`, `lyrics_rule`, `explicit_pattern`, `adult_toggles`,
+`pick_priority`. All optional, read at start. The first deploy over an older install makes it from that install's code; no
+deploy or install changes it after that.
+
 Settings files are sealed. Edit one with `fixerctl.py settings <name> --export FILE`, then `--import FILE`, then delete
 the copy. A plain file put in its place also works.
 

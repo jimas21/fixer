@@ -89,7 +89,7 @@ KERNEL_FILES = ("fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_secur
 # suites the chat cannot change: the safety behaviour and the going-back itself (run from the frozen kernel's copies)
 PINNED = {"explicit_safe_test.py", "guard_test.py", "session_test.py", "lookup_test.py", "tray_test.py", "uninstall_test.py",
           "update_test.py", "self_test.py", "probe_test.py", "song_test.py", "browser_test.py",
-          "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py"}     # 12-25: alone in testing _blocked and MANAGE
+          "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py", "work_session_test.py"}     # 12-25: alone in testing _blocked and MANAGE
 NOT_SUITES = {"client_test.py", "trace_test.py", "video_scan_e2e.py"}      # tools that need the live server
 # parts of otherwise changeable files that stay exactly as the owner left them (compared without running anything)
 STATIC = {"brain_agent.py": ("MY_WORD", "owner_text", "_read_wording", "MANAGE", "_blocked"),

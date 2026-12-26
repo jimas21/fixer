@@ -1740,7 +1740,7 @@ final class Desktop: ObservableObject {
         let first = resume.map { call("queue", ["action": "watch", "id": $0.id, "after": $0.after], link: link) }
             ?? call(op, p, link: link)
         let mark = payload["mode"] as? String
-        let single = op != "chat" && op != "hunt" && op != "voice" && op != "comfy_run" && op != "album" && op != "song" && op != "video_scan"   // an album sends one song per track; a song may send its artwork after it
+        let single = op != "chat" && op != "hunt" && op != "voice" && op != "work" && op != "comfy_run" && op != "album" && op != "song" && op != "video_scan"   // an album sends one song per track; a song may send its artwork after it
         return AsyncThrowingStream { continuation in
             let task = Task {
                 var jobID: String? = resume?.id

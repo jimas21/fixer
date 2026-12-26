@@ -1621,7 +1621,8 @@ final class Desktop: ObservableObject {
             }
             if !gotConfig { await Desktop.shared.refreshConfig() }      // a computer from before 11-19
             await Desktop.shared.settleChats()                          // chats deleted while it was away
-            if held ?? 1 > 0 { await JobInbox.shared.sweep() }           // unknown (older computer): look anyway
+            // unknown (older computer): look anyway. A failed reply isn't counted: a reply still owed is looked for too.
+            if held ?? 1 > 0 || JobInbox.owed { await JobInbox.shared.sweep() }
         }
     }
 
@@ -1760,6 +1761,7 @@ final class Desktop: ObservableObject {
                         for try await f in frames {
                             let t = f["t"] as? String
                             if t == "queued" {
+                                if resume != nil, let state = f["state"] as? String { continuation.yield(["t": "state", "v": state]) }
                                 if lost {
                                     lost = false
                                     continuation.yield(["t": "status", "v": said.isEmpty ? "Working…" : said])

@@ -124,7 +124,8 @@ struct RunningWork: Equatable {
 }
 
 /// "Worked for 42 sec · 4 steps" over an answer, and the steps under it. While work goes on it counts, and the steps
-/// are open until the answer's first words arrive (unless he opened or closed them himself).
+/// are open until the answer's first words arrive (unless he opened or closed them himself). Folded, the one going on now
+/// still shows until the answer is finished.
 struct WorkLine: View {
     var steps: [WorkStep] = []
     var thought: String? = nil
@@ -158,10 +159,21 @@ struct WorkLine: View {
                 }
             }
             if let progress { FxProgressBar(progress).frame(width: 160) }
-            if open { tree.transition(.opacity) }
+            if open {
+                tree.transition(.opacity)
+            } else if let now = goingOn {
+                runningRow(now).padding(.leading, Space.compact)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .fxAnimation(Motion.base, value: open)
+    }
+
+    /// What runs this moment, for the folded list.
+    private var goingOn: RunningWork? {
+        guard working else { return nil }
+        if let running { return running }
+        return steps.last(where: \.isOpen).map { RunningWork(title: $0.title, detail: $0.detail, since: $0.began ?? Date()) }
     }
 
     private var header: some View {

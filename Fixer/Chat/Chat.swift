@@ -308,7 +308,17 @@ enum History {
         for url in files {
             guard let data = SealedFiles.read(url),
                   let arrived = try? JSONDecoder().decode([Message].self, from: data) else { continue }
-            for m in arrived where known.insert(m.id).inserted {
+            for m in arrived {
+                if !known.insert(m.id).inserted {           // the end of an answer whose bubble was waiting for it
+                    guard let i = out.messages.firstIndex(where: { $0.id == m.id }) else { continue }
+                    var now = m
+                    now.date = out.messages[i].date
+                    if now.text.isEmpty { now.text = out.messages[i].text }
+                    now.steps = now.steps ?? out.messages[i].steps
+                    now.workSeconds = now.workSeconds ?? out.messages[i].workSeconds
+                    out.messages[i] = now
+                    continue
+                }
                 let at = out.messages.firstIndex { $0.date > m.date } ?? out.messages.count
                 out.messages.insert(m, at: at)
             }
@@ -692,6 +702,8 @@ final class Chat: ObservableObject {
     private var photoLibraryID: UUID?      // the Library copy of the photo being worked on (the parent of what comes next)
     private var task: Task<Void, Never>?
     private var computerReply: ReplyHold?  // the reply being heard from the computer now
+    private var following: [Following] = []      // replies being collected after this phone had stopped listening
+    private var followed: Following?       // the one of them the open chat shows as it comes
     private var sendGen = 0                // which send() is the latest (a stopped one must not touch busy)
     private let working = "Working…"       // until the computer says what it is doing
 
@@ -891,6 +903,7 @@ final class Chat: ObservableObject {
     /// this chat; Stop, New Chat and opening another chat still stop it.
     private func closeOpen(keepReply: Bool = false) {
         holdLine(conversation.id)
+        letGo()                                       // a reply being collected goes on into its chat
         if keepReply, let hold = computerReply {
             hold.leave()                              // before the task is cancelled, which is what stops the reply
             computerReply = nil
@@ -1037,6 +1050,7 @@ final class Chat: ObservableObject {
         }
         photoLibraryID = c.messages.last(where: { $0.image != nil })?.libraryID
         rememberOpen()
+        for r in following { showFollowed(r) }
     }
 
     /// Clear everything, step 1: stops any running job and drops the conversation, photo, mask and undo history held
@@ -1077,6 +1091,14 @@ final class Chat: ObservableObject {
         }
         History.save(conversation)
         rememberOpen()
+    }
+
+    /// Fixer leaves the screen, and iOS may close it at any time: the open chat is saved as it stands.
+    func keep() {
+        guard !conversation.messages.isEmpty else { return }
+        History.save(conversation)
+        rememberOpen()
+        if AppLock.shared.hiddenChat == conversation.id { SealedFiles.forgetKept(under: History.folder(conversation.id)) }
     }
 
     @discardableResult
@@ -1153,7 +1175,16 @@ final class Chat: ObservableObject {
     func stopHere() {
         let here = conversation.id
         holdLine(here)
-        if busy != nil {
+        if let r = followed {
+            r.stopped = true
+            r.paint?.finish()
+            finishWork(stopped: true)
+            stop()
+            if let place = r.place { dropIfEmpty(place) }
+            save()
+            let id = r.id
+            Task { _ = try? await Desktop.shared.cancelJobs([id]) }
+        } else if busy != nil {
             finishWork(stopped: true)
             stop()
         } else if jobs.contains(where: { $0.conversation == here }) {
@@ -1937,50 +1968,197 @@ final class Chat: ObservableObject {
         UserDefaults.standard.set(Array(all.suffix(20)), forKey: "jobs.carry")
     }
 
+    /// A reply being collected after this phone had stopped listening to it, and what of it has come so far.
+    @MainActor
+    private final class Following {
+        let id: String
+        let conv: UUID
+        var place: UUID?                // its bubble
+        var full = ""
+        var isAgent = false
+        var tells = false               // the computer sends the steps itself
+        var steps: [WorkStep] = []
+        var status: String?
+        var running: Bool?              // the computer is still writing it; nil = not said yet
+        var stopped = false             // Stop was pressed on it here
+        var paint: PacedText?
+
+        init(id: String, conv: UUID, place: UUID?) {
+            self.id = id
+            self.conv = conv
+            self.place = place
+        }
+    }
+
+    /// What a collected reply leaves in its bubble.
+    private struct Collected {
+        var words: String
+        var steps: [WorkStep]
+        var ask: SkillAsk?
+        var writer: String?
+        var read: String?
+        var cut: Bool                   // stopped before its end
+
+        var isEmpty: Bool { words.isEmpty && steps.isEmpty && ask == nil }
+
+        func put(into m: inout Message) {
+            if !words.isEmpty || m.text == "…" { m.text = words }
+            if !steps.isEmpty { m.steps = steps }
+            if let ask { m.skill = ask }
+            if let writer { m.writer = writer }
+            if let read { m.read = read }
+            if cut { m.stopped = true }
+        }
+    }
+
+    /// A bubble with nothing to show in it.
+    private static func isBare(_ m: Message) -> Bool {
+        m.text.isEmpty && (m.steps ?? []).isEmpty && (m.thought ?? "").isEmpty && m.skill == nil
+            && !(m.stopped == true && m.workSeconds != nil)
+    }
+
+    /// A collected reply into its bubble. False: there was nothing to show, and the bubble is gone.
+    private func settle(_ got: Collected, at place: UUID, whole: Bool, carried: Bool, in all: inout [Message]) -> Bool {
+        guard let i = all.firstIndex(where: { $0.id == place }) else { return false }
+        got.put(into: &all[i])
+        if Self.isBare(all[i]) || (carried && all[i].text.isEmpty) {
+            all.remove(at: i)
+            return false
+        }
+        if whole { keepFinished(place, in: &all) }
+        return true
+    }
+
+    /// The open chat shows a reply the computer is still writing as it comes, like one it was asked for just now.
+    private func showFollowed(_ r: Following) {
+        guard followed == nil, r.running == true, !r.stopped, canSend, r.conv == conversation.id else { return }
+        if !conversation.messages.contains(where: { $0.id == r.place }) {
+            let id = append(Message(role: .fixer, text: ""))
+            r.place = id
+            setReplyPlace(r.id, id)
+        }
+        guard let place = r.place, let m = conversation.messages.first(where: { $0.id == place }) else { return }
+        followed = r
+        sendGen += 1                            // the end of an older turn must not clear `busy`
+        live = LiveWork(message: place, started: m.date, told: r.tells)
+        busy = r.status ?? working
+        drawFollowed()
+    }
+
+    private func drawFollowed() {
+        guard let r = followed, let i = conversation.messages.firstIndex(where: { $0.id == r.place }) else { return }
+        if !r.steps.isEmpty, conversation.messages[i].steps != r.steps { conversation.messages[i].steps = r.steps }
+        let text = Self.visible(r.full, agent: r.isAgent)
+        if !text.isEmpty, conversation.messages[i].text != text { conversation.messages[i].text = text }
+    }
+
+    /// Ends the showing only: the reply is collected on, into its chat.
+    private func letGo() {
+        guard let r = followed else { return }
+        r.paint?.finish()
+        followed = nil
+        live = nil
+        progress = nil
+        busy = nil
+    }
+
+    /// The line was lost and the reply is still on the computer: what has come stays, and the inbox tries again later.
+    private func leaveFollowed(_ r: Following) {
+        following.removeAll { $0 === r }
+        guard followed === r else { return }
+        holdLine(r.conv)                        // the next message would take the place of the reply
+        WorkStep.close(&r.steps)
+        drawFollowed()
+        letGo()
+        save()
+    }
+
+    /// Whether the reply itself is over. An error of the line is not its end: only the computer's list says that.
+    private func replyEnded(_ id: String, _ error: Error) async -> Bool {
+        if let e = error as? PCError, case .gone = e { return true }
+        if error is CancellationError || Desktop.isDrop(error) { return false }
+        guard let line = try? await Desktop.shared.queueList() else { return false }
+        guard let job = line.jobs.first(where: { $0.id == id }) else { return true }
+        return job.state == "failed"
+    }
+
+    /// A failure is shown once, however often the computer is asked about it. False: it was shown already.
+    @discardableResult
+    private func tellFailed(_ id: String) -> Bool {
+        let told = UserDefaults.standard.stringArray(forKey: "jobs.failed") ?? []
+        if told.contains(id) { return false }
+        UserDefaults.standard.set(Array((told + [id]).suffix(20)), forKey: "jobs.failed")
+        return true
+    }
+
     /// A reply the computer finished (or is still writing) after Fixer was closed: the words go into the bubble that was
-    /// waiting for them, its files below. Picture work it wanted to start is offered with one tap, not started unasked.
+    /// waiting for them, its files below. While its chat is the open one it is shown as it comes, and Fixer is busy with
+    /// it. Picture work it wanted to start is offered with one tap, not started unasked.
     private func finishReply(_ id: String, in conv: UUID, said: String? = nil) {
-        guard let link = Desktop.shared.link else { return }
+        guard let link = Desktop.shared.link, !following.contains(where: { $0.id == id }) else { return }
+        let r = Following(id: id, conv: conv, place: replyPlace(id))
+        r.paint = PacedText { [weak self] _ in self?.drawFollowed() }
+        following.append(r)
         Task {
-            var full = "", isAgent = false
             var writer: String?
             var read: String?
             var ask: SkillAsk?
-            var steps: [WorkStep] = []
-            var needsAll = false          // the computer asked for the whole chat when nobody here was listening
+            var gave = false              // a file, a memory or work of its own: not an empty answer
+            var cut = false
+            var trouble: Error?
             let carried = isCarry(id)
             do {
                 for try await f in Desktop.shared.jobStream("chat", [:], slot: nil, link: link, resume: (id: id, after: 0)) {
                     let n = (f["n"] as? NSNumber)?.intValue ?? 0
                     switch f["t"] as? String {
-                    case "agent": isAgent = true
+                    case "state":
+                        let state = f["v"] as? String
+                        r.running = state == "running" || state == "waiting"
+                    case "status":
+                        guard let v = f["v"] as? String else { break }
+                        r.status = v
+                        r.running = r.running ?? true
+                        if followed === r, let place = r.place {
+                            busy = v
+                            noteStatus(v, into: place)
+                        }
+                    case "agent":
+                        r.isAgent = true
+                        if f["steps"] as? Bool == true { r.tells = true }
                     case "info":
                         if let v = f["model_name"] as? String { writer = v }
-                        if (f["record"] as? [String: Any])?["need"] as? String == "all" { needsAll = true }
-                    case "text": full += f["v"] as? String ?? ""
-                    case "step": WorkStep.take(f["v"], into: &steps)
+                    case "text":
+                        let v = f["v"] as? String ?? ""
+                        r.full += v
+                        if followed === r, live?.step != nil, !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { closeStep() }
+                    case "step":
+                        r.tells = true
+                        WorkStep.take(f["v"], into: &r.steps)
                     case "thought":
-                        if let i = steps.indices.last, steps[i].kind == .think, steps[i].isOpen {
-                            steps[i].text = (steps[i].text ?? "") + (f["v"] as? String ?? "")
+                        if let i = r.steps.indices.last, r.steps[i].kind == .think, r.steps[i].isOpen {
+                            r.steps[i].text = (r.steps[i].text ?? "") + (f["v"] as? String ?? "")
                         }
                     case "read":
                         if let v = f["v"] as? String, !v.isEmpty { read = v }
                     case "skill_request": ask = SkillAsk(frame: f)
                     case "plan":
                         if let v = f["v"] as? [String: Any], let d = try? JSONSerialization.data(withJSONObject: v),
-                           let s = String(data: d, encoding: .utf8) { full += Plan.mark + s }
+                           let s = String(data: d, encoding: .utf8) { r.full += Plan.mark + s }
                     case "started":
+                        gave = true
                         if let hunt = f["id"] as? String {
                             followHunt(hunt, kind: f["kind"] as? String ?? "hunt", label: f["label"] as? String ?? "",
                                        in: conv, said: said)
                         }
                     case "memory":
+                        gave = true
                         if n > Got.number(id) {
                             await MemoryStore.shared.ready()
                             remember(f, in: conv, job: id, said: said)
                             Got.set(id, n)
                         }
                     case "file":
+                        gave = true
                         if n > Got.number(id), let v = f["v"] as? String, let d = Data(base64Encoded: v) {
                             receive(Handed(name: f["name"] as? String ?? "file.zip", data: d, kind: f["kind"] as? String ?? "file",
                                            place: f["place"] as? String ?? "none", title: f["title"] as? String ?? "",
@@ -1989,73 +2167,91 @@ final class Chat: ObservableObject {
                         }
                     default: break
                     }
+                    if followed === r {
+                        if r.tells { live?.told = true }
+                        r.paint?.add("")
+                    } else {
+                        showFollowed(r)
+                    }
                 }
-            } catch PCError.dropped { return                 // the inbox tries again later
-            } catch { if full.isEmpty, !carried { return } }
-            WorkStep.close(&steps)
-            let plan = isAgent ? Plan.parseAgent(full) : Plan.parse(full)
-            let wants = !plan.actions.isEmpty || plan.original || plan.videoScan != nil
+            } catch PCError.stopped(_) {
+                cut = true
+            } catch {
+                guard await replyEnded(id, error) else { leaveFollowed(r); return }
+                trouble = error
+            }
+            if r.stopped {                                   // its bubble was closed when Stop was pressed
+                following.removeAll { $0 === r }
+                setReplyPlace(id, nil)
+                Got.set(id, nil)
+                return
+            }
+            WorkStep.close(&r.steps)
+            let plan = r.isAgent ? Plan.parseAgent(r.full) : Plan.parse(r.full)
+            let wants = trouble == nil && !cut && (!plan.actions.isEmpty || plan.original || plan.videoScan != nil)
             let nothing = carried || !wants
-            let words = plan.say.isEmpty ? (nothing ? "" : "On it.") : plan.say
+            let got = Collected(words: plan.say.isEmpty ? (nothing ? "" : "On it.") : plan.say, steps: r.steps, ask: ask,
+                                writer: writer, read: read, cut: cut)
+            let failed = trouble != nil
+            if !failed, !cut, !wants, !carried, !gave, ask == nil, got.words.isEmpty {
+                trouble = PCError.server("No answer came back.")
+            }
+            if trouble != nil {
+                // Retry needs my message, which a locked chat can't give: it is told once the chat can be read.
+                while conv != conversation.id, History.isLocked(conv) { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+            }
+            if failed {                                      // the computer keeps a failed one until it is collected
+                if !tellFailed(id) { trouble = nil }
+                await Desktop.live.markCollected(id)
+                Desktop.shared.ack(id, link: link)
+            }
+            if followed === r {
+                r.paint?.finish()
+                finishWork(r.place)
+            }
+            let whole = trouble == nil && !failed && !cut && !got.words.isEmpty
             let open = conv == conversation.id
             let messages = open ? conversation.messages : History.load(conv)?.messages ?? []
-            if !words.isEmpty {
-                if let place = replyPlace(id), messages.contains(where: { $0.id == place }) {
-                    if open {
-                        update(place, text: words)
-                        if let ask, let i = conversation.messages.firstIndex(where: { $0.id == place }) {
-                            conversation.messages[i].skill = ask
-                        }
-                        if let writer { setWriter(place, writer) }
-                        if let read { setRead(place, read) }
-                        if !steps.isEmpty, let i = conversation.messages.firstIndex(where: { $0.id == place }) {
-                            conversation.messages[i].steps = steps
-                        }
-                        keepFinished(place, in: &conversation.messages)
-                        save()
-                    } else if var c = History.load(conv), let i = c.messages.firstIndex(where: { $0.id == place }) {
-                        c.messages[i].text = words
-                        if let ask { c.messages[i].skill = ask }
-                        if let writer { c.messages[i].writer = writer }
-                        if let read { c.messages[i].read = read }
-                        if !steps.isEmpty { c.messages[i].steps = steps }
-                        keepFinished(place, in: &c.messages)
-                        c.unread = true
-                        History.save(c)
-                    }
-                } else {
-                    var m = Message(role: .fixer, text: words)
-                    m.writer = writer
-                    m.read = read
-                    m.skill = ask
-                    m.steps = steps.isEmpty ? nil : steps
-                    post(m, to: conv)
-                }
-            } else if carried, let place = replyPlace(id) {          // it had nothing to add: no empty bubble
+            let at = messages.firstIndex(where: { $0.id == r.place })
+            let mine = messages.prefix(at ?? messages.count).last(where: { $0.role == .me })?.text ?? ""
+            var left = r.place                               // the bubble, while there is something in it
+            if let place = r.place, at != nil {
                 if open {
-                    dropIfEmpty(place)
+                    var all = conversation.messages
+                    if !settle(got, at: place, whole: whole, carried: carried, in: &all) { left = nil }
+                    conversation.messages = all
                     save()
-                } else if var c = History.load(conv), let i = c.messages.firstIndex(where: { $0.id == place }),
-                          c.messages[i].text.isEmpty {
-                    c.messages.remove(at: i)
+                } else if var c = History.load(conv) {
+                    if !settle(got, at: place, whole: whole, carried: carried, in: &c.messages) { left = nil }
+                    if !got.words.isEmpty { c.unread = true }
                     History.save(c)
                 }
-            }
-            if needsAll, full.isEmpty, let mine = messages.last(where: { $0.role == .me })?.text, !mine.isEmpty {
-                var m = Message(role: .fixer, text: "No answer came back.")
-                m.error = true
-                m.retry = mine
-                m.partial = replyPlace(id)
+            } else if !got.isEmpty, !(carried && got.words.isEmpty) {
+                var m = Message(role: .fixer, text: "")
+                if let place = r.place { m.id = place }      // in a locked chat it still finds its bubble (`History.merged`)
+                got.put(into: &m)
+                left = m.id
                 post(m, to: conv)
+            } else {
+                left = nil
             }
-            if !carried, wants, let mine = messages.last(where: { $0.role == .me })?.text, !mine.isEmpty {
+            if let e = trouble as? PCError, case .gone = e, let at, messages[at...].contains(where: { $0.role == .me }) {
+                trouble = nil                                // a later message took its place
+            }
+            if let trouble, !carried, exists(conv) {
+                fail(trouble, retry: mine.isEmpty ? nil : mine, in: conv, partial: left)
+                if open { save() }
+            }
+            if !carried, wants, !mine.isEmpty {
                 var m = Message(role: .fixer, text: "Not started.")
                 m.error = true
                 m.retry = mine
                 post(m, to: conv)
             }
+            following.removeAll { $0 === r }
             setReplyPlace(id, nil)
             Got.set(id, nil)
+            if followed === r { letGo() }
         }
     }
 
@@ -2107,6 +2303,7 @@ final class Chat: ObservableObject {
     func stop() {
         Speaker.shared.stop()
         finishWork()
+        followed = nil
         scanChoice = nil
         task?.cancel()
         task = nil
@@ -2162,6 +2359,7 @@ final class Chat: ObservableObject {
         let firstReplyID = append(Message(role: .fixer, text: ""))
         busy = working
         beginWork(firstReplyID)
+        save()                          // iOS may close Fixer during a long answer: the message and its bubble are kept
         sendGen += 1
         let gen = sendGen
         let words = text
@@ -2819,17 +3017,24 @@ final class Chat: ObservableObject {
                                              if let id = running.id { Got.set(id, handed.n) }
                                          },
                                          skill: { [weak self] f in self?.setSkill(replyID, f) })
-        for try await chunk in stream {
-            // An older computer's "Searching…" line stays until its next words arrive; a newer one says "Writing…" itself.
-            if !ear.told, busy != working, busy != "Writing…",
-               !agentTurn || !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                busy = working
+        do {
+            for try await chunk in stream {
+                // An older computer's "Searching…" line stays until its next words arrive; a newer one says "Writing…" itself.
+                if !ear.told, busy != working, busy != "Writing…",
+                   !agentTurn || !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    busy = working
+                }
+                if live?.step != nil, live?.message == replyID, !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    closeStep()                            // the answer's words have started
+                }
+                answer.add(chunk)
             }
-            if live?.step != nil, live?.message == replyID, !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                closeStep()                            // the answer's words have started
-            }
-            answer.add(chunk)
+        } catch {
+            // its failure is shown now: the inbox must not show it again
+            if let id = running.id, !(error is CancellationError), !Desktop.isDrop(error) { tellFailed(id) }
+            throw error
         }
+        if let id = running.id, !Task.isCancelled { setReplyPlace(id, nil) }       // heard to its end: nothing to collect
         return answer.text
     }
 

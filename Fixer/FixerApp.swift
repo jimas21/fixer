@@ -50,6 +50,7 @@ struct FixerApp: App {
             Privacy.coverScreen(now != .active || AppLock.shared.asking)
             // Settings are rewritten as a new file (which drops the mark), so it's set again on leaving the app.
             if now == .background {
+                AppLock.shared.keepChat()                // before the lock takes the keys: iOS may close Fixer any time now
                 Speaker.shared.stop()                    // nothing is spoken with Fixer off the screen
                 Modes.shared.noteLeft()
                 Privacy.excludeFromBackup()

@@ -16,11 +16,26 @@ final class JobInbox {
 
     private init() {}
 
+    private nonisolated static let placesKey = "jobs.reply"          // a reply's job -> the bubble it is written into
+    /// Some reply was not heard to its end.
+    nonisolated static var owed: Bool { !(UserDefaults.standard.dictionary(forKey: placesKey) ?? [:]).isEmpty }
+
+    /// Replies the computer no longer has are not looked for again.
+    private func forgetPlaces(but listed: Set<String>) async {
+        for id in (UserDefaults.standard.dictionary(forKey: Self.placesKey) ?? [:]).keys where !listed.contains(id) {
+            if await Desktop.live.contains(id) { continue }
+            var now = UserDefaults.standard.dictionary(forKey: Self.placesKey) ?? [:]
+            now[id] = nil
+            UserDefaults.standard.set(now, forKey: Self.placesKey)
+        }
+    }
+
     func sweep() async {
         guard !sweeping, Desktop.shared.isOn, let link = Desktop.shared.link else { return }
         sweeping = true
         defer { sweeping = false }
         guard let q = try? await Desktop.shared.queueList() else { return }
+        await forgetPlaces(but: Set(q.jobs.map(\.id)))
         for job in q.jobs where job.mine && Self.followed.contains(job.kind) {
             guard let follow, !(await Desktop.live.contains(job.id)), let slot = job.slot, slot.hasPrefix("chat:"),
                   let conv = UUID(uuidString: String(slot.dropFirst(5).prefix(36))) else { continue }

@@ -93,6 +93,7 @@ struct RootTabs: View {
                 guard let now = open?.conversation, !now.messages.isEmpty else { return nil }
                 return now.id
             }
+            AppLock.shared.keepChat = { [weak open = self.chat] in open?.keep() }
         }
     }
 }

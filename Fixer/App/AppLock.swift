@@ -29,6 +29,8 @@ final class AppLock: ObservableObject {
     @Published private(set) var sessionHidden = false
     /// Set by RootTabs: the open conversation when it has messages.
     var openChat: @MainActor () -> UUID? = { nil }
+    /// Set by RootTabs: saves the open conversation as it stands.
+    var keepChat: @MainActor () -> Void = {}
 
     /// Face ID is being asked: the cover stays on until it is answered.
     private(set) var asking = false

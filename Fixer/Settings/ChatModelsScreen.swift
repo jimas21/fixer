@@ -124,7 +124,7 @@ struct ChatModelPage: View {
             let now = draft[path] ?? value(s.current, block, knob.key)
             let developers = value(s.developer, block, knob.key).map { show($0, knob.key) } ?? "not set"
             let moved = Binding<Double>(get: { clamp(now ?? knob.start, range) },
-                                        set: { move(path, clamp($0, range), from: now) })
+                                        set: { move(path, stepped(clamp($0, range), range, knob.step), from: now) })
             let undo: (() -> Void)? = s.changed.contains(path) ? { restore(block, knob.key) } : nil
             FxNumberRow(knob.label, value: moved, in: range, step: knob.step,
                         show: { now == nil ? "Not Set" : show($0, knob.key) }, onReset: undo)
@@ -142,6 +142,11 @@ struct ChatModelPage: View {
 
     private func clamp(_ v: Double, _ range: ClosedRange<Double>) -> Double {
         Swift.min(Swift.max(v, range.lowerBound), range.upperBound)
+    }
+
+    /// The last step ends at the top of the range, also when the steps don't meet it.
+    private func stepped(_ v: Double, _ range: ClosedRange<Double>, _ step: Double) -> Double {
+        range.upperBound - v < step * 0.99 ? range.upperBound : v
     }
 
     private func show(_ v: Double, _ key: String) -> String {

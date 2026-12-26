@@ -74,3 +74,16 @@ enum JobRooms {
             .map { String($0.dropFirst(id.count + 1)) }
     }
 }
+
+/// Chats that went up into a higher mode, and its key: their pictures in the Library and their jobs go by it. Ids and keys
+/// only. An entry outlives its chat, as the chat's Library pictures do.
+enum RaisedChats {
+    private static let key = "chats.raised"
+    static var all: [String: String] { SecretPrefs.value(key) as? [String: String] ?? [:] }
+    static func room(_ chat: UUID) -> String? { all[chat.uuidString] }
+    static func set(_ chat: UUID, _ room: String) {
+        var now = all
+        now[chat.uuidString] = room
+        SecretPrefs.set(now, forKey: key)
+    }
+}

@@ -10,6 +10,8 @@ struct AppMode: Identifiable, Equatable {
     let room: String                 // what belongs to it is kept under this key; a rename keeps it
     var id: String { name }
     var title: String { Modes.oldTitles[name.lowercased()] ?? name }
+    /// How sensitive it is: 0 the ordinary mode, 1 any other, 2 one marked 18+.
+    var level: Int { room == Modes.defaultRoom ? 0 : adult ? 2 : 1 }
 }
 
 /// The app's one mode. Chat, Make and Settings show the same one; no screen keeps its own.
@@ -66,6 +68,9 @@ final class Modes: ObservableObject {
     private var watch: AnyCancellable?
     private var leftAt: Date?
     private var carry: String?                   // an 18+ mode the computer's list has just been entered with (`rebuild`)
+    /// A mode is being picked, by him or by Fixer for something 18+: the open chat may go up with it. False when only the
+    /// computer's list changed.
+    private(set) var picking = false
 
     private init() {
         let kept = SecretPrefs.strings("modes.adult")
@@ -128,6 +133,8 @@ final class Modes: ObservableObject {
 
     private func go(_ name: String) {
         guard let to = list.first(where: { $0.name == name }) else { return }
+        picking = true
+        defer { picking = false }
         carry = nil
         if isLocal {
             Self.d.set(name, forKey: "modes.local")

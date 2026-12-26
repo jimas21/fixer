@@ -76,6 +76,8 @@ struct ChatScreen: View {
     @State private var drafts: [String: Draft] = [:]         // what is typed in the other modes stays there
     @State private var draftRoom = Modes.shared.room          // the mode the words in the bar belong to
     @State private var shutDraft: (room: String, draft: Draft)?     // what was typed when Fixer locked
+    /// The bar of a chat shown in a higher mode, as it was when it went up, and its mode.
+    @State private var below: (room: String, draft: Draft, movedUp: Int)?
 
     /// This chat was open when Fixer locked: its messages wait for Face ID.
     private var hidden: Bool { lock.hiddenChat == chat.conversation.id }
@@ -162,7 +164,7 @@ struct ChatScreen: View {
         pickers
             .onChange(of: router.clearedCount) { _, _ in
                 input = ""; attachments = []; files = []; picks = []; viewer = nil; plusOpen = false; cleared += 1
-                drafts = [:]; shutDraft = nil
+                drafts = [:]; shutDraft = nil; below = nil
             }
             .onChange(of: hidden) { _, now in
                 if now { viewer = nil; plusOpen = false; showOptions = false; typing = false }
@@ -193,33 +195,72 @@ struct ChatScreen: View {
     private var walled: some View {
         watched
             .onChange(of: modes.room) { _, now in
-                drafts[draftRoom] = Draft(input: input, attachments: attachments, files: files)
-                let mine = drafts.removeValue(forKey: now) ?? Draft()
-                input = mine.input
-                attachments = mine.attachments
-                files = mine.files
+                if below?.movedUp != chat.movedUp { below = nil }   // it moved up with a send: the bar is the higher mode's
+                // Up with the open chat: the bar stays the chat's own. This mode's stored draft waits for it.
+                if chat.wentUp, modes.mode(in: now).level > modes.mode(in: draftRoom).level {
+                    if below == nil { below = (room: draftRoom, draft: bar, movedUp: chat.movedUp) }
+                } else {
+                    giveBack()
+                    drafts[draftRoom] = bar
+                    fill(drafts.removeValue(forKey: now) ?? Draft())
+                    picks = []
+                    cleared += 1                               // photos still loading were for the other mode
+                }
                 draftRoom = now
-                picks = []
                 viewer = nil
                 plusOpen = false
                 showOptions = false
-                cleared += 1                                   // photos still loading were for the other mode
             }
+            .onChange(of: chat.sentBack) { _, _ in giveBack() }        // the shown chat was left without a mode change
             .onChange(of: lock.sessionHidden) { _, shut in
                 if shut {
-                    shutDraft = (room: draftRoom, draft: Draft(input: input, attachments: attachments, files: files))
-                    input = ""
-                    attachments = []
-                    files = []
+                    shutDraft = (room: draftRoom, draft: bar)
+                    fill(Draft())
                     showMemory = false
                 } else if let kept = shutDraft {
                     shutDraft = nil
-                    guard kept.room == draftRoom else { drafts[kept.room] = kept.draft; return }
+                    guard kept.room == draftRoom else {
+                        drafts[kept.room] = merged(drafts[kept.room] ?? Draft(), kept.draft)
+                        return
+                    }
                     input = [kept.draft.input, input].filter { !$0.isEmpty }.joined(separator: "\n")
                     attachments = Array((kept.draft.attachments + attachments).prefix(QuietComposer.maxPhotos))
                     files = kept.draft.files + files
                 }
             }
+    }
+
+    private var bar: Draft { Draft(input: input, attachments: attachments, files: files) }
+
+    private func fill(_ draft: Draft) {
+        input = draft.input
+        attachments = draft.attachments
+        files = draft.files
+    }
+
+    private func merged(_ first: Draft, _ then: Draft) -> Draft {
+        Draft(input: [first.input, then.input].filter { !$0.isEmpty }.joined(separator: "\n"),
+              attachments: Array((first.attachments + then.attachments).prefix(QuietComposer.maxPhotos)),
+              files: first.files + then.files)
+    }
+
+    /// A chat shown higher is left with nothing sent: its mode gets its bar back exactly. A bar changed up there stays up
+    /// there, after that mode's own draft (in the chat's mode, should that have become the more sensitive one).
+    private func giveBack() {
+        guard let kept = below else { return }
+        below = nil
+        guard kept.movedUp == chat.movedUp else { return }
+        let now = bar
+        var own = kept.draft
+        if now.input != own.input || now.files != own.files
+            || !now.attachments.elementsEqual(own.attachments, by: { $0 === $1 }) {
+            if modes.mode(in: kept.room).level > modes.mode(in: draftRoom).level { own = now }
+            else { drafts[draftRoom] = merged(drafts[draftRoom] ?? Draft(), now) }
+        }
+        drafts[kept.room] = own
+        fill(drafts.removeValue(forKey: draftRoom) ?? Draft())
+        picks = []
+        cleared += 1
     }
 
     private func openAfterOptions() {
@@ -406,7 +447,7 @@ struct ChatScreen: View {
     }
 
     private func makeVideo() {
-        guard let plan = chat.pendingPlan else { return }
+        guard let plan = chat.pendingPlan, chat.maySend() else { return }
         let answer = chat.pendingPlanAnswer
         chat.pendingPlan = nil
         chat.run(plan, answer: answer)
@@ -583,6 +624,8 @@ struct ChatScreen: View {
     }
 
     private func send() {
+        guard chat.maySend() else { return }        // the bar is untouched: `giveBack` sorts it out
+        below = nil                                 // its words are sent from here
         let text = input
         let photos = attachments
         let along = files
@@ -595,6 +638,7 @@ struct ChatScreen: View {
 
     /// Words made somewhere else (Scan Video): sent now, or in line while Fixer is busy.
     private func deliver(_ words: String) {
+        guard chat.maySend() else { return }
         if chat.goesNow { chat.send(words, attachments: []) }
         else { chat.enqueue(words, photos: [], files: []) }
     }

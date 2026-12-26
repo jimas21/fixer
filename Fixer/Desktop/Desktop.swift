@@ -157,11 +157,23 @@ final class Desktop: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: "pc.modes") }
     }
 
+    /// A chat may go on in a higher mode (info.config.mode_up). A computer that knows modes but not this would refuse the
+    /// chat; one that knows no modes doesn't mind.
+    nonisolated static var takesModeUp: Bool {
+        get { UserDefaults.standard.bool(forKey: "pc.modeUp") }
+        set { UserDefaults.standard.set(newValue, forKey: "pc.modeUp") }
+    }
+    nonisolated static func noteModes(_ config: [String: Any]) {
+        knowsModes = (config["modes"] as? NSNumber)?.intValue == 1
+        takesModeUp = !knowsModes || (config["mode_up"] as? NSNumber)?.intValue == 1
+    }
+
     /// 11-19: contacts the computer at once: a new pairing code works only if it is used within 60 s, and this first
     /// request is what confirms it (the computer then keeps the pairing for good).
     func pair(_ l: PCLink) {
         l.save(); link = l; Rules.shared.usePC = true
         Self.knowsModes = false                                     // until this computer says so
+        Self.takesModeUp = false
         brainReadyAt = nil
         Task {
             await Self.routeMemory.clear()             // the new addresses race fresh
@@ -171,6 +183,7 @@ final class Desktop: ObservableObject {
     func unpair() {
         PCLink.forget(); link = nil; Rules.shared.usePC = false
         Self.knowsModes = false
+        Self.takesModeUp = false
         try? FileManager.default.removeItem(at: Self.recipeFile)      // 11-19: that computer's recipe list
     }
 
@@ -348,7 +361,7 @@ final class Desktop: ObservableObject {
     // MARK: jobs
 
     /// A chat turn on the PC's brain. The PC keeps no memory, so the conversation so far travels with it.
-    func chat(history: [(role: String, text: String)], text: String, image: CGImage?, mode: AppMode,
+    func chat(history: [(role: String, text: String)], text: String, image: CGImage?, mode home: () -> AppMode,
               slot: String? = nil, plain: String? = nil, scanning: Bool = false, attached: Bool = false,
               files: [(name: String, data: Data)] = [], others: [CGImage] = [],
               carry: [String: Any]? = nil,
@@ -376,7 +389,9 @@ final class Desktop: ObservableObject {
              datas.map { $0.base64EncodedString() })
         }
         try Task.checkCancellation()                // Stop was pressed meanwhile: nothing is sent
-        guard mode.room == Modes.shared.room else { throw CancellationError() }   // never another mode's model
+        let mode = home()                   // read now: the chat may have gone up while the pictures were packed
+        // Never another mode's model. It ends like any failed send, so the chat says so and offers Retry.
+        guard mode.room == Modes.shared.room else { throw PCError.server("Not started.") }
         if let jpeg = packed.image { turn["image"] = jpeg }
         if attached, !others.isEmpty { turn["images"] = packed.more }
         if !files.isEmpty { turn["files"] = zip(files, packed.files).map { ["name": $0.0.name, "v": $0.1] } }
@@ -404,6 +419,7 @@ final class Desktop: ObservableObject {
         payload["caps"] = ["queue", "agent", "files", "pick"] + (rules.lookAtResults ? ["carry"] : [])
         if let carry { payload["carry"] = carry }
         payload["mode"] = mode.room
+        payload["mode_level"] = mode.level
         payload["safe"] = !mode.adult                   // picture searches keep to the 18+ switch
         payload["exact_words"] = rules.useMyWords       // the computer's model builds the prompt from my own wording
         if plain != nil, let notes = MemoryStore.shared.payload(for: mode.room) { payload["memory"] = notes }
@@ -527,6 +543,7 @@ final class Desktop: ObservableObject {
         if let explicit { payload["explicit"] = explicit }
         // 11-19: Explicit off this session -> the computer uses no explicit model, editor or add-on, whatever the words.
         payload["mode"] = mode.room
+        payload["mode_level"] = mode.level
         payload["safe"] = !mode.adult
         if enhance { payload["enhance"] = true }
         if start == nil {
@@ -606,7 +623,7 @@ final class Desktop: ObservableObject {
         guard let link else { throw PCError.notPaired }
         var payload: [String: Any] = ["prompt": prompt, "model": Rules.shared.pcVideoID,
                                       "explicit": explicit, "seconds": seconds,
-                                      "mode": mode.room, "safe": !mode.adult]  // 11-19: see image()
+                                      "mode": mode.room, "mode_level": mode.level, "safe": !mode.adult]  // 11-19: see image()
         if let style { payload["style"] = style }
         if !loras.isEmpty {
             payload["loras"] = loras.map { l -> [String: Any] in
@@ -640,6 +657,7 @@ final class Desktop: ObservableObject {
         guard let link else { throw PCError.notPaired }
         var p = payload
         p["mode"] = mode.room
+        p["mode_level"] = mode.level
         p["safe"] = !mode.adult                                   // 11-19: 18+ off keeps the written lyrics clean
         for try await f in jobStream(op, p, slot: slot, link: link) { frame(f) }
     }
@@ -686,7 +704,7 @@ final class Desktop: ObservableObject {
         guard let link else { throw PCError.notPaired }
         guard let jpeg = await Self.away({ Desktop.jpeg(photo, longest: 2560) }) else { throw PCError.bad }
         try Task.checkCancellation()
-        let payload: [String: Any] = ["image": jpeg, "labels": labels, "mode": mode.room,
+        let payload: [String: Any] = ["image": jpeg, "labels": labels, "mode": mode.room, "mode_level": mode.level,
                                       "boxes": boxes.map { [Double($0.minX), Double($0.minY), Double($0.maxX), Double($0.maxY)] }]
         for try await f in jobStream("cutout", payload, slot: slot, link: link, queued: queued) {
             switch f["t"] as? String {
@@ -707,18 +725,18 @@ final class Desktop: ObservableObject {
     func upscale(_ photo: CGImage, mode: AppMode, slot: String? = nil,
                  queued: @escaping @Sendable (String) -> Void = { _ in },
                  status: @escaping @Sendable (String) -> Void,
-                 progress: @escaping @Sendable (Double) -> Void) async throws -> CGImage {
+                 progress: @escaping @Sendable (Double) -> Void) async throws -> (image: CGImage, note: String) {
         guard let link else { throw PCError.notPaired }
         let side = CGFloat(max(photo.width, photo.height))
         guard let jpeg = await Self.away({ Desktop.jpeg(photo, longest: side, quality: 0.95) }) else { throw PCError.bad }
         try Task.checkCancellation()
-        for try await f in jobStream("upscale", ["image": jpeg, "mode": mode.room], slot: slot, link: link, queued: queued) {
+        for try await f in jobStream("upscale", ["image": jpeg, "mode": mode.room, "mode_level": mode.level], slot: slot, link: link, queued: queued) {
             switch f["t"] as? String {
             case "progress": progress(f["v"] as? Double ?? 0)
             case "status": status(f["v"] as? String ?? "")
             case "image":
                 guard let b64 = f["v"] as? String, let cg = await Self.away({ Desktop.picture(b64) }) else { throw PCError.bad }
-                return cg
+                return (image: cg, note: f["note"] as? String ?? "")
             default: break
             }
         }
@@ -1392,7 +1410,7 @@ final class Desktop: ObservableObject {
                 onEvent: @escaping (CreateEvent) -> Void) async throws {
         guard let link else { throw PCError.notPaired }
         var enhanced: String?                       // 11-17: sent once, before drawing; goes with every picture of this run
-        let payload: [String: Any] = ["recipe": recipe, "values": values, "mode": mode.room,
+        let payload: [String: Any] = ["recipe": recipe, "values": values, "mode": mode.room, "mode_level": mode.level,
                                       "safe": !mode.adult]          // 11-19: see image()
         for try await f in jobStream("comfy_run", payload, slot: slot, link: link, queued: queued) {
             switch f["t"] as? String {
@@ -1441,7 +1459,7 @@ final class Desktop: ObservableObject {
                     if let c = f["config"] as? [String: Any] {
                         gotConfig = true
                         await MainActor.run {
-                            Desktop.knowsModes = (c["modes"] as? NSNumber)?.intValue == 1
+                            Desktop.noteModes(c)
                             RemoteConfig.save(c)
                             Rules.shared.refreshDefaultPersonality()
                         }
@@ -1693,7 +1711,8 @@ final class Desktop: ObservableObject {
     /// What the computer is making, what waits, what is held, and how full its memory is.
     func queueList() async throws -> PCQueue {
         guard let link else { throw PCError.notPaired }
-        let ask: [String: Any] = ["action": "list", "mode": Modes.shared.room]
+        let ask: [String: Any] = ["action": "list", "mode": Modes.shared.room,
+                                  "mode_level": Modes.shared.current.level]
         for try await f in call("queue", ask, link: link) where f["t"] as? String == "info" {
             if let q = f["queue"] as? [String: Any] { return PCQueue(q) }
         }
@@ -1769,7 +1788,7 @@ final class Desktop: ObservableObject {
         do {
             for try await f in call("config", [:], link: link) where f["t"] as? String == "info" {
                 if let c = f["config"] as? [String: Any] {
-                    Desktop.knowsModes = (c["modes"] as? NSNumber)?.intValue == 1
+                    Desktop.noteModes(c)
                     RemoteConfig.save(c)
                     Rules.shared.refreshDefaultPersonality()
                 }
@@ -1929,6 +1948,12 @@ struct PCJob: Identifiable, Equatable {
     let etaSeconds: Int?
     let keepSeconds: Int?
     let error: String?
+
+    /// The mode it belongs to here: its chat's, if that went up; else what the computer says, or what this phone noted.
+    var room: String? {
+        let chat = slot.flatMap { $0.hasPrefix("chat:") ? UUID(uuidString: String($0.dropFirst(5).prefix(36))) : nil }
+        return chat.flatMap { RaisedChats.room($0) } ?? mode ?? JobRooms.room(id)
+    }
 
     init?(_ d: [String: Any]) {
         guard let id = d["id"] as? String, let state = d["state"] as? String else { return nil }

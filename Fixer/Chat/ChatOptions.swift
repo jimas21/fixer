@@ -214,6 +214,7 @@ struct ChatOptionsSheet: View {
                     tile("Rename", "pencil")
                 }
                 .buttonStyle(FxPressStyle())
+                .disabled(chat.shownOnly)          // a name typed here would be written into a lower mode's chat
                 ShareLink(item: transcript) { tile("Share", "square.and.arrow.up") }
                     .buttonStyle(FxPressStyle())
                 Button { archive() } label: { tile("Archive", "archivebox") }
@@ -251,7 +252,7 @@ struct ChatOptionsSheet: View {
 
     private func rename() {
         let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
+        guard !name.isEmpty, !chat.shownOnly else { return }
         chat.change(chat.conversation.id) {
             $0.title = name
             $0.named = true

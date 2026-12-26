@@ -269,7 +269,7 @@ struct QueueScreen: View {
 
     /// Another mode's work, another phone's, or everything while Fixer is locked: what kind it is, never its words.
     private func sealed(_ job: PCJob) -> Bool {
-        lock.sessionHidden || !job.mine || !Modes.belongs(job.mode ?? JobRooms.room(job.id), to: modes.room)
+        lock.sessionHidden || !job.mine || !Modes.belongs(job.room, to: modes.room)
     }
 
     private func title(_ job: PCJob) -> String {

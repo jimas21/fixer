@@ -81,6 +81,7 @@ struct Conversation: Identifiable, Codable, Equatable {
 struct WaitingMessage: Identifiable, Equatable {
     let id: UUID
     let conversation: UUID
+    let room: String                    // the mode it was typed in: never shown, edited or sent in a lower one
     var text: String
     var photos: [UIImage]
     var files: [FileToSend]
@@ -670,7 +671,7 @@ final class Chat: ObservableObject {
         let id = UUID()
         let conversation: UUID
         let slot: String
-        let mode: String                    // the chat's mode: its result is filed there whatever is picked by then
+        var mode: String                    // the chat's mode, also after it went up: its result is filed there
         var title: String
         var status = "Starting…"
         var progress: Double?
@@ -716,11 +717,21 @@ final class Chat: ObservableObject {
     private static let lastOpenKey = "chat.lastOpen"
     private static let openKey = "chat.lastOpenBy"                  // a mode's key -> its open chat
 
-    /// The mode on screen. The open chat always belongs to it.
+    /// The mode on screen. The open chat belongs to it, or to a lower one and is only shown here (`onlyShown`).
     private var room = Modes.defaultRoom
     private var roomWatch: AnyCancellable?
     private var reopenOwed = true                                   // this mode's open chat still has to come back
     private var heldChoice: (room: String, choice: ScanChoice)?     // a checklist that came while another mode was shown
+    /// The last change of mode left the open chat on screen (the words in the bar go with it).
+    private(set) var wentUp = false
+    /// How often the open chat has moved up with a send (the bar's words went with it).
+    private(set) var movedUp = 0
+    /// Counts sends refused because the mode on screen is no longer higher than the shown chat's (`maySend`).
+    @Published private(set) var sentBack = 0
+    /// The open chat is a lower mode's, shown here until something is sent from it. Nothing of it has moved.
+    private var onlyShown: Bool { (conversation.mode ?? Modes.defaultRoom) != room }
+    /// Nothing typed now may be written into the open chat without a send (Rename).
+    var shownOnly: Bool { onlyShown }
 
     private func fresh() -> Conversation {
         var c = Conversation()
@@ -728,10 +739,20 @@ final class Chat: ObservableObject {
         return c
     }
 
-    /// The app's mode changed: the open chat stays in the mode it belongs to, and this mode's own open chat takes its place.
+    /// The app's mode changed. To a more sensitive one the open chat stays on screen, still its own mode's: it moves up only
+    /// when something is sent from it (`moveUp`). Otherwise it stays in the mode it belongs to, and this mode's own open chat
+    /// takes its place.
     private func enter(_ next: String) {
         guard next != room else { return }
-        if let choice = scanChoice { heldChoice = (room: room, choice: choice) }
+        wentUp = staysOpen(for: next)
+        if wentUp { keepShowing(in: next) } else { park(in: next) }
+    }
+
+    private func park(in next: String) {
+        if let choice = scanChoice {
+            let at = choice.conversation == conversation.id ? conversation.mode ?? Modes.defaultRoom : room
+            heldChoice = (room: at, choice: choice)
+        }
         leave(keepReply: true)
         notice = nil
         room = next
@@ -739,17 +760,88 @@ final class Chat: ObservableObject {
         reopenOwed = true
         reopenLast()
         Task { await JobInbox.shared.sweep() }        // a reply left running is followed again, into its own chat
-        if let held = heldChoice, held.room == next {
-            heldChoice = nil
-            scanChoice = held.choice
+        showHeldChoice()
+    }
+
+    /// Something of the mode on screen is about to be put into the chat with nothing sent: a lower chat only shown here is
+    /// left in its own mode, and this mode's chat takes its place.
+    func leaveShown() {
+        if onlyShown { park(in: room) }
+    }
+
+    private func showHeldChoice() {
+        guard scanChoice == nil, let held = heldChoice, held.room == room else { return }
+        heldChoice = nil
+        scanChoice = held.choice
+    }
+
+    /// The open chat stays on screen: back in its own mode, or a pick that goes up. Not one that is empty or locked. Up is
+    /// never down or sideways, not when only the list of modes changed, and not when the computer couldn't follow.
+    private func staysOpen(for next: String) -> Bool {
+        let modes = Modes.shared
+        guard !conversation.messages.isEmpty, AppLock.shared.hiddenChat != conversation.id else { return false }
+        let own = conversation.mode ?? Modes.defaultRoom
+        if next == own { return true }
+        guard modes.picking, Desktop.shared.link == nil || Desktop.takesModeUp else { return false }
+        let to = modes.mode(in: next)
+        return Self.higher(to, than: modes.mode(in: room)) && Self.higher(to, than: modes.mode(in: own))
+    }
+
+    private static func higher(_ to: AppMode, than from: AppMode) -> Bool {
+        to.level > from.level && (to.adult || !from.adult)      // a Default marked 18+ never goes into a plain mode
+    }
+
+    private func keepShowing(in next: String) {
+        if let choice = scanChoice, let asked = choice.conversation, asked != conversation.id {      // another chat's: it stays there
+            heldChoice = (room: room, choice: choice)
+            scanChoice = nil
         }
+        holdLine(conversation.id)          // what waits doesn't go by itself after a change of mode
+        room = next
+        reopenOwed = false
+        showHeldChoice()
+    }
+
+    /// Asked just before anything is sent. A mode's 18+ mark can change while a lower chat is shown: if the mode on screen
+    /// is no longer higher, the chat is left in its own mode, this mode's chat takes its place and nothing is sent.
+    func maySend() -> Bool {
+        guard onlyShown else { return true }
+        let modes = Modes.shared
+        if Self.higher(modes.mode(in: room), than: modes.mode(in: conversation.mode ?? Modes.defaultRoom)) { return true }
+        park(in: room)
+        sentBack += 1
+        return false
+    }
+
+    /// Something is sent from the open chat: a lower one shown here belongs to this mode from here on, with everything of it.
+    /// False: nothing may be sent (`maySend`).
+    private func moveUp() -> Bool {
+        guard maySend() else { return false }
+        guard onlyShown else { return true }
+        movedUp += 1
+        let id = conversation.id
+        let next = room
+        if heldChoice?.choice.conversation == id { heldChoice?.room = next }
+        conversation.mode = next
+        RaisedChats.set(id, next)
+        save()
+        for i in jobs.indices where jobs[i].conversation == id { jobs[i].mode = next }
+        if scanLive?.conversation == id { scanLive?.mode = next }
+        LibraryStore.shared.show()
+        showHeldChoice()
+        return true
+    }
+
+    /// The mode a job asks in: its chat's, which may have gone up since the job began.
+    func home(of job: JobContext) -> AppMode {
+        Modes.shared.mode(in: jobs.first { $0.id == job.id }?.mode ?? job.mode.room)
     }
 
     /// The mode a chat belongs to. One that can't be read now is known from its running job, or from what the computer said.
     private func roomOf(_ conv: UUID, said: String? = nil, job: String? = nil) -> String {
         if conv == conversation.id { return conversation.mode ?? Modes.defaultRoom }
         if let c = History.peek(conv) { return c.mode ?? Modes.defaultRoom }
-        return jobs.first { $0.conversation == conv }?.mode ?? said ?? job.flatMap { JobRooms.room($0) } ?? Modes.defaultRoom
+        return RaisedChats.room(conv) ?? jobs.first { $0.conversation == conv }?.mode ?? said ?? job.flatMap { JobRooms.room($0) } ?? Modes.defaultRoom
     }
 
     /// The chat is still there: a result for a deleted one must not make its folder again.
@@ -788,13 +880,13 @@ final class Chat: ObservableObject {
     /// Which thread to come back to in this mode: the open one when it has something in it, none after New Chat.
     private func rememberOpen() {
         let d = UserDefaults.standard
-        var all = d.dictionary(forKey: Self.openKey) as? [String: String] ?? [:]
+        let all = d.dictionary(forKey: Self.openKey) as? [String: String] ?? [:]
         let now = conversation.messages.isEmpty ? nil : conversation.id.uuidString
-        if all[room] != now {
-            all[room] = now
-            d.set(all, forKey: Self.openKey)
-        }
-        if room == Modes.defaultRoom { d.removeObject(forKey: Self.lastOpenKey) }        // an older build's
+        let own = now == nil ? room : conversation.mode ?? Modes.defaultRoom      // a chat only shown here stays its own mode's
+        var next = all.filter { $0.value != now }          // a chat that went up is no longer the lower mode's
+        next[own] = now
+        if next != all { d.set(next, forKey: Self.openKey) }
+        if own == Modes.defaultRoom { d.removeObject(forKey: Self.lastOpenKey) }        // an older build's
     }
 
     private static func lastOpen(in room: String) -> UUID? {
@@ -832,8 +924,10 @@ final class Chat: ObservableObject {
     // MARK: conversations
 
     func newChat() {
-        leave()
+        let away = onlyShown              // its reply was not stopped by looking from a higher mode, and isn't now
+        leave(keepReply: away)
         rememberOpen()
+        if away { Task { await JobInbox.shared.sweep() } }
     }
 
     /// Deletes a saved conversation, here and on the computer. If it is the open one, the in-memory copy goes too (without
@@ -864,8 +958,11 @@ final class Chat: ObservableObject {
 
     func open(_ c: Conversation) {
         History.keepOpen(c.id)        // keeps every key in its folder, so it stays readable after the Library re-locks
-        closeOpen()
+        let away = onlyShown
+        closeOpen(keepReply: away)
+        if away { Task { await JobInbox.shared.sweep() } }
         conversation = c
+        holdLine(c.id)          // Send All in a lower mode doesn't free what was typed in a higher one
         if c.unread == true {
             conversation.unread = nil
             History.save(conversation)         // without touching `updated`
@@ -960,14 +1057,28 @@ final class Chat: ObservableObject {
 
     // MARK: waiting messages
 
-    var waitingHere: [WaitingMessage] { waiting.filter { $0.conversation == conversation.id } }
+    var waitingHere: [WaitingMessage] { waiting.filter { inLine($0) } }
     var isHeld: Bool { held.contains(conversation.id) }
     /// A message sent now would be answered now.
     var goesNow: Bool { canSend && (waitingHere.isEmpty || isHeld) }
 
+    /// The open chat's, and typed in the mode on screen or a lower one.
+    private func inLine(_ message: WaitingMessage) -> Bool {
+        guard message.conversation == conversation.id else { return false }
+        if message.room == room { return true }
+        let modes = Modes.shared
+        return Self.higher(modes.mode(in: room), than: modes.mode(in: message.room))
+    }
+
+    /// Lets the open chat's line go, unless some of it is out of sight here: that stays held.
+    private func freeLine() {
+        if !waiting.contains(where: { $0.conversation == conversation.id }) { held.remove(conversation.id) }
+    }
+
     func enqueue(_ text: String, photos: [UIImage], files: [FileToSend], at index: Int? = nil) {
-        let message = WaitingMessage(id: UUID(), conversation: conversation.id, text: text, photos: photos, files: files)
-        let here = waiting.indices.filter { waiting[$0].conversation == conversation.id }
+        let message = WaitingMessage(id: UUID(), conversation: conversation.id, room: room, text: text,
+                                     photos: photos, files: files)
+        let here = waiting.indices.filter { inLine(waiting[$0]) }
         if let index, index >= 0, index < here.count { waiting.insert(message, at: here[index]) }
         else { waiting.append(message) }
         scheduleNext()
@@ -978,13 +1089,13 @@ final class Chat: ObservableObject {
         guard let i = waiting.firstIndex(where: { $0.id == id }) else { return nil }
         let index = waitingHere.firstIndex(where: { $0.id == id }) ?? 0
         let message = waiting.remove(at: i)
-        if waitingHere.isEmpty { held.remove(conversation.id) }
+        freeLine()
         return (message: message, index: index)
     }
 
     func removeWaiting(_ id: UUID) {
         waiting.removeAll { $0.id == id }
-        if waitingHere.isEmpty { held.remove(conversation.id) }
+        freeLine()
     }
 
     /// The line goes on, one after another, in order.
@@ -1023,7 +1134,7 @@ final class Chat: ObservableObject {
     private func sendNextWaiting() {
         guard canSend, !isHeld, carryPending == 0, pendingPlan == nil || pendingPlanChat != conversation.id,
               !jobs.contains(where: { $0.slot == "chat:\(conversation.id.uuidString)" }),
-              let i = waiting.firstIndex(where: { $0.conversation == conversation.id }) else { return }
+              let i = waiting.firstIndex(where: { inLine($0) }), maySend() else { return }
         let next = waiting.remove(at: i)
         send(next.text, attachments: next.photos, files: next.files)
         if busy == nil { scheduleNext() }          // it needed no answer ("undo"): the one after it goes
@@ -1134,7 +1245,7 @@ final class Chat: ObservableObject {
     /// Sends a failed message again without repeating it in the conversation.
     func retry(_ id: UUID) {
         guard canSend, let i = conversation.messages.firstIndex(where: { $0.id == id }),
-              let text = conversation.messages[i].retry else { return }
+              let text = conversation.messages[i].retry, maySend() else { return }
         let partial = conversation.messages[i].partial
         let mine = conversation.messages[..<i].last(where: { $0.role == .me && $0.text == text })?.id
         conversation.messages.remove(at: i)
@@ -1581,7 +1692,7 @@ final class Chat: ObservableObject {
     /// My tap on a skill the computer asked about: a plain yes or no, sent like any message of mine.
     func answerSkill(_ id: UUID, yes: Bool) {
         guard canSend, Desktop.shared.isOn, let i = conversation.messages.firstIndex(where: { $0.id == id }),
-              conversation.messages[i].skill != nil else { return }
+              conversation.messages[i].skill != nil, maySend() else { return }
         conversation.messages[i].skill?.answered = yes
         send(yes ? "yes" : "no", attachments: [], toComputer: true)
     }
@@ -1809,6 +1920,7 @@ final class Chat: ObservableObject {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty, !files.isEmpty { text = files.count == 1 ? "Have a look at this file." : "Have a look at these files." }
         guard (!text.isEmpty || attachment != nil), canSend else { return }
+        guard moveUp() else { return }  // before anything of this message is filed or sent
         sendCount += 1
         var msg = Message(role: .me, text: text)
         if let attachment {
@@ -2056,6 +2168,7 @@ final class Chat: ObservableObject {
         if req["survey_s"] == nil, (1...3).contains(every) { req["survey_s"] = every }
         let home = roomOf(conv)
         req["mode"] = home
+        req["mode_level"] = Modes.shared.mode(in: home).level
         var live = ScanLive()
         live.mode = home
         live.conversation = conv
@@ -2140,7 +2253,7 @@ final class Chat: ObservableObject {
                 if !choice.candidates.isEmpty {
                     chose = true
                     let home = roomOf(conv)
-                    if home == room { scanChoice = choice } else { heldChoice = (room: home, choice: choice) }
+                    if home == room || conv == conversation.id { scanChoice = choice } else { heldChoice = (room: home, choice: choice) }
                     if mine { scanLive = nil }          // the listing is done: the checklist takes over from the card
                 }
             case "info":
@@ -2171,7 +2284,7 @@ final class Chat: ObservableObject {
             try? await Task.sleep(nanoseconds: 300_000_000)
             if Task.isCancelled { return }
         }
-        guard conversation.id == conv else {
+        guard conversation.id == conv, !onlyShown else {       // no model of a higher mode answers into a chat only shown
             post(Message(role: .fixer, text: "Your video scan finished. What it found:\n\n" + findings), to: conv)
             doneCount += 1
             return
@@ -2222,6 +2335,7 @@ final class Chat: ObservableObject {
 
     /// The checklist's "Watch N": the same scan, on exactly those videos, in the chat that asked.
     func watchChosen(_ urls: [String]) {
+        guard maySend() else { return }           // the checklist is kept for its own mode
         guard let choice = scanChoice, !urls.isEmpty else { scanChoice = nil; return }
         scanChoice = nil
         var req = choice.request
@@ -2233,6 +2347,7 @@ final class Chat: ObservableObject {
         Task {
             _ = await listing?.value
             guard scanLive == nil else { notice = "A video scan is already running."; return }
+            if conv == conversation.id, !moveUp() { return }
             let m = Message(role: .fixer, text: "Watching \(urls.count) video\(urls.count == 1 ? "" : "s")…")
             post(m, to: conv)
             do { try startScan(req, asked: choice.asked, anchor: m.id, in: conv) }
@@ -2444,7 +2559,7 @@ final class Chat: ObservableObject {
             let conv = conversation.id
             let running = JobIDBox()
             stream = try await Desktop.shared.chat(history: history, text: prompt, image: image,
-                                             mode: Modes.shared.mode(in: conversation.mode ?? Modes.defaultRoom),
+                                             mode: { Modes.shared.mode(in: roomOf(conv)) },
                                              slot: "chat:\(conversation.id.uuidString)",
                                              plain: carry == nil ? plainPrompt : nil, scanning: scanHere != nil,
                                              attached: photoAdded,
@@ -2506,8 +2621,11 @@ final class Chat: ObservableObject {
 
     /// Runs a plan directly (quick buttons, or after "ask before changing" is confirmed).
     func run(_ plan: Plan, answer: UUID? = nil) {
-        if Desktop.shared.isOn { startJob(plan, answer: answer); return }       // 11-17: the computer works, the chat stays free
-        guard busy == nil else { return }
+        if Desktop.shared.isOn {                  // 11-17: the computer works, the chat stays free
+            if moveUp() { startJob(plan, answer: answer) }
+            return
+        }
+        guard busy == nil, moveUp() else { return }
         busy = "Working…"
         task = Task {
             do { try await Agent.run(plan, chat: self) }

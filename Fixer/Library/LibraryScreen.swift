@@ -207,6 +207,7 @@ private struct LibraryMediaViewer: View {
         a.toChat = { [chat, router] item in
             Task {
                 guard let ui = await LibraryStore.shared.image(item.id), let cg = ui.cgImage else { return }
+                chat.leaveShown()                  // this mode's picture never goes into a lower chat
                 chat.commit(cg, caption: "From your Library.", libraryID: item.id)
                 router.tab = .chat
             }

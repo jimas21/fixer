@@ -139,7 +139,8 @@ enum Agent {
         let rules = Rules.shared
         let pc = Desktop.shared.isOn
         let r = report(chat, job)
-        let home = job?.mode ?? Modes.shared.current
+        // Asked for at each step: the chat may go up while the job runs.
+        func homeNow() -> AppMode { job.map { chat.home(of: $0) } ?? Modes.shared.current }
         // 11-17: the photo and the painted area as they were when this started; the owner may add another photo
         // or paint again while the computer works.
         var photoNow = chat.cgImage
@@ -151,6 +152,7 @@ enum Agent {
         // `creative`: a make or redraw the owner asked for (the chat model's explicit call applies, and the prompt may be
         // enhanced); removing an object is neither. `enhance` only reaches the computer: the phone never rewrites.
         let settings = { (prompt: String, remote: Bool, creative: Bool, enhance: Bool) -> Generator.Settings in
+            let home = homeNow()
             var s = Generator.Settings(prompt: prompt, steps: rules.steps, guidance: rules.guidance, strength: rules.editStrength)
             s.status = { msg in Task { @MainActor in r.status(msg) } }
             s.remote = remote
@@ -215,7 +217,7 @@ enum Agent {
                 if pc, paintedNow == nil || !boxes.isEmpty {
                     do {
                         picked = try await Desktop.shared.cutoutMask(photo, boxes: boxes, labels: targets.map(\.label),
-                                                                     mode: home, slot: r.slot, queued: r.queued,
+                                                                     mode: homeNow(), slot: r.slot, queued: r.queued,
                                                                      status: { msg in Task { @MainActor in r.status(msg) } })
                     } catch let e as PCError where e.isUnreachable {
                         r.status("Your computer isn't reachable. Using this iPhone…")
@@ -235,12 +237,15 @@ enum Agent {
             case .upscale:
                 guard let photo = photoNow else { throw noPhoto() }
                 var out: CGImage?
+                var note = ""
                 if pc {
                     r.status("Upscaling…")
                     do {
-                        out = try await Desktop.shared.upscale(photo, mode: home, slot: r.slot, queued: r.queued,
+                        let got = try await Desktop.shared.upscale(photo, mode: homeNow(), slot: r.slot, queued: r.queued,
                                                                status: { msg in Task { @MainActor in r.status(msg) } },
                                                                progress: r.progress)
+                        out = got.image
+                        note = got.note
                     } catch let e as PCError where e.isUnreachable {
                         r.status("Your computer isn't reachable. Using this iPhone…")
                     }
@@ -255,7 +260,8 @@ enum Agent {
                 var bigger = made("upscale", words: nil, pc: false, rules: rules)
                 bigger.enhanced = infoNow.words.isEmpty ? nil : infoNow.words
                 bigger.fromPhoto = infoNow.fromPhoto
-                chat.commit(done, caption: "Upscaled to \(done.width)×\(done.height).", made: bigger, into: job?.conversation)
+                chat.commit(done, caption: "Upscaled to \(done.width)×\(done.height)." + (note.isEmpty ? "" : " " + note),
+                            made: bigger, into: job?.conversation)
                 shown.pictures.append((image: done, fresh: false))
                 photoNow = done
 
@@ -331,6 +337,7 @@ enum Agent {
                 r.status("Creating video…")
                 // The chat model's own call when it made one; otherwise the computer decides from the words.
                 // 11-19: always "off" while Explicit is off this session.
+                let home = homeNow()
                 let explicitWord = !home.adult ? "off" : (plan.explicit.map { $0 ? "on" : "off" } ?? "auto")
                 let data = try await Desktop.shared.video(prompt: prompt.isEmpty ? "natural, gentle motion" : prompt,
                                                           start: start, explicit: explicitWord, mode: home, slot: r.slot, queued: r.queued,

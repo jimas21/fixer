@@ -34,7 +34,14 @@ final class LibraryStore: ObservableObject {
 
     private init() { moves = Modes.shared.moved.sink { [weak self] _ in self?.show() } }
 
-    private func show() { entries = every.filter { Modes.belongs($0.meta.mode, to: Modes.shared.room) } }
+    /// A chat that went up took its pictures along.
+    func show() {
+        let up = RaisedChats.all
+        entries = every.filter { e in
+            let raised = e.meta.conversation.flatMap { up[$0.uuidString] }
+            return Modes.belongs(raised ?? e.meta.mode, to: Modes.shared.room)
+        }
+    }
 
     // MARK: adding (works while locked)
 

@@ -39,6 +39,11 @@ def check(ok, what: str) -> None:
         print("FAIL:", what)
 
 
+def counted(port, body, cancel=None, written=None):
+    """The engine's count, faked: a made-up port would be waited for."""
+    return len(json.dumps({k: body.get(k) for k in ("messages", "tools")})) // 3, True
+
+
 def talk(script: list, text: str = "hi", history=(), search=None, read=None, **payload):
     """One chat turn through the real server code. `script`: what the model does each round: a string (its words) or a
     list of (tool, arguments). Returns (frames, the messages the model saw each round, the tools offered each round)."""
@@ -58,15 +63,16 @@ def talk(script: list, text: str = "hi", history=(), search=None, read=None, **p
             emit({"t": "text", "v": said})
         return said, [{"id": f"c{len(saw)}_{i}", "name": n, "arguments": a if isinstance(a, str) else json.dumps(a)}
                       for i, (n, a) in enumerate(step)]
-    real = fd._chat_llama_once, fd._web_results, fd._read_page, fd.LLAMA.vision
+    real = fd._chat_llama_once, fd._web_results, fd._read_page, fd.LLAMA.vision, fd._prompt_tokens
     fd._chat_llama_once, fd.LLAMA.vision = model, True
+    fd._prompt_tokens = counted
     fd._web_results = search or (lambda q, n: [{"title": "T", "url": "https://good.example/a", "content": "text"}])
     fd._read_page = read or (lambda u, cancel=None: "page words")
     try:
         fd._chat_agent({"instructions": "me", "messages": [*history, {"role": "user", "text": text, **payload.pop("last", {})}],
                         **payload}, frames.append, payload.pop("cancel", threading.Event()), 1)
     finally:
-        fd._chat_llama_once, fd._web_results, fd._read_page, fd.LLAMA.vision = real
+        fd._chat_llama_once, fd._web_results, fd._read_page, fd.LLAMA.vision, fd._prompt_tokens = real
     return frames, saw, offered
 
 
@@ -849,7 +855,7 @@ def case_carry_holds_the_rules():
         check("Not done" in results(saw) and plan(frames) is None, "after the web, the computer's work still isn't the model's to stop")
         import fixer_self
         check(fixer_self.is_outside("chat"), "and a chat it looked at a picture in installs nothing")
-        with swapped((fd, "_chat_ctx", lambda: 16384)):
+        with swapped((fd, "_chat_ctx", lambda repo=None: 16384)):
             fd.CARRY.clear()
             frames = talk([[("web_search", {"query": "a"})], [make()]], "a fox", caps=CAN, _phone="p1",
                           search=lambda q, n: [{"title": "T", "url": "https://good.example/a", "content": "x" * 5000}])[0]

@@ -186,7 +186,7 @@ def case_in_the_agent():
     said = "\n".join(m["content"] for m in saw[n - 1] if m["role"] == "tool")
     check("Not opened" in said, "a link of its own after reading the web isn't opened")
     act = next(f["v"] for f in frames if f["t"] == "plan")["actions"]
-    check(act[0]["tool"] == "redraw" and "edit_photo" not in offered[0], "what it found can be edited in the same answer")
+    check(act[0]["tool"] == "redraw" and "edit_photo" in offered[0], "what it found can be edited in the same answer (the tool is there from the start)")
     past = [m for m in saw[0] if m.get("tool_calls")]
     check(len(past) == 1 and past[0]["tool_calls"][0]["function"]["name"] == "send_to_me" and "Old two" in json.dumps(saw[0]), "earlier finds read as handed over")
     check(not (bf.NAMES & offered[n]), "an app that can't show files isn't offered them")

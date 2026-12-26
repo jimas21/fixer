@@ -361,7 +361,10 @@ class Desk:
         self.sent = 0
         self.lock = threading.Lock()
 
-    def tools(self) -> list[dict]:
+    def tools(self, every: bool = False) -> list[dict]:
+        """`every`: all of them, in one order (a chat with a record: what can't work yet says so)."""
+        if every:
+            return list(TOOLS)
         c = self.shelf.chat(self.slot)
         return [FIND, HUNT, SEND, VIDEO, MAKE] + ([LOOK, OPEN] if c["items"] else []) + ([SCANNED] if c["scan"] else []) + ([READ] if c["files"] else [])
 

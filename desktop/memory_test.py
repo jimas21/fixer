@@ -19,6 +19,8 @@ os.environ.setdefault("FIXER_COMFY", "0")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import brain_memory as bm  # noqa: E402
 import fixer_desktop as fd  # noqa: E402
+fd._prompt_tokens = lambda port, body, cancel=None, written=None: (  # the engine's count, faked: none is there
+    len(json.dumps([body.get("messages"), body.get("tools")])) // 3, True)
 
 checks = failed = 0
 SECRET_WORDS = "zanzibar-ferret"
@@ -66,7 +68,8 @@ def talk(steps, text="hi", memory=None, web="page", before=(), **last):
     return saw[0][0]["content"], tools[0], [f for f in frames if f["t"] == "memory"], told
 
 
-two = {"auto": True, "notes": [{"id": "A", "text": f"Runs marathons, {SECRET_WORDS}"}, {"id": "B", "text": "Has a dog called Bo"}]}
+# (as the phone sends them: the newest first; a chat's list is numbered oldest first)
+two = {"auto": True, "notes": [{"id": "B", "text": "Has a dog called Bo"}, {"id": "A", "text": f"Runs marathons, {SECRET_WORDS}"}]}
 system, tools, out, _ = talk(["ok"], memory=two)
 check("1. Runs marathons" in system and "2. Has a dog" in system and {"remember", "forget"} <= tools, "the notes and both tools are there")
 system, tools, _, _ = talk(["ok"])

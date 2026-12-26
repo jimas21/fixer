@@ -202,6 +202,24 @@ QUEUE = [
     _fn("stop_everything", "Stop all work on the computer."),
     _fn("free_memory", "Stop all work and unload every model from the computer's memory."),
 ]
+LOOK_BACK = "look_back"
+RECORD = [_fn(LOOK_BACK, "The earlier part of this chat, word for word: what I said, what you answered, what your tools returned. "
+              "Use it when I refer to something that is no longer in front of you, or when the record of it is not exact enough.", {
+                  "message": {"type": "integer", "description": "one message, by its number"},
+                  "result": {"type": "integer", "description": "what one of your calls returned, by its number"},
+                  "text": _s("words to look for"),
+                  "from": {"type": "integer", "description": "go on from this character"}})]
+# Always offered in a chat with a record, so the list never changes: one that can't work now says so.
+CANT_PHOTO = "There is no photo open in this chat."
+CANT_LINE = "Nothing is running or waiting."
+CANT_NO_SCAN = "No video scan is running."
+CANT_SCANNING = "A video scan is already running: change it with scan_control."
+CANT_PICTURES = "This chat holds no pictures yet."
+CANT_FOUND = "No scan has found anything in this chat."
+CANT_FILE = "No file was attached in this chat."
+# What a result brings into the chat from outside (for the record's own mark).
+FROM_OUTSIDE = frozenset(("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video",
+                          "read_file", "look_again", "scan_pictures", "work_on_picture"))
 # tool -> the phone's name for it. (`edit_photo` also turns "change" into the phone's "prompt".)
 PLAN = {"make_image": "make", "make_video": "video", "edit_photo": "redraw", "remove_from_photo": "remove",
         "cut_out": "cutout", "upscale_photo": "upscale", "another_take": "more", "watch_video": "watch_video",
@@ -327,15 +345,20 @@ def with_photo(tools: list[dict], exact: bool = False) -> list[dict]:
     return tools + _with_back(add, said)
 
 
-def toolbox(photo: bool, scan: bool, jobs: bool, unseen: bool = False, exact: bool = False, back: str = "") -> list[dict]:
+def toolbox(photo: bool, scan: bool, jobs: bool, unseen: bool = False, exact: bool = False, back: str = "",
+            every: bool = False) -> list[dict]:
     """Only what can work right now is offered: photo tools with a photo, line tools with work in the line. `exact`: prompts
-    are to be in my own words. `back`: what the model is told about coming back to see a result (empty = it can't)."""
+    are to be in my own words. `back`: what the model is told about coming back to see a result (empty = it can't).
+    `every`: all of them, always, in one order (a chat with a record: the list in front of it then never changes, and
+    run()'s `rest` says why a tool can't work)."""
     make, edit = MAKE, PHOTO
     if exact:
         make, edit = copy.deepcopy(MAKE), copy.deepcopy(PHOTO)
         for t in make:
             t["function"]["parameters"]["properties"]["prompt"]["description"] = PROMPT_OWN_WORDS
         edit[0]["function"]["parameters"]["properties"]["change"]["description"] = EDIT_OWN_WORDS
+    if every:
+        return _with_back(RESEARCH + make + LOOK + edit + WATCH + SCAN + QUEUE, back)
     return _with_back(RESEARCH + make + (LOOK if unseen else []) + (edit if photo else []) + (SCAN if scan else WATCH)
                       + (QUEUE if jobs else []), back)
 
@@ -448,14 +471,17 @@ def _blocked(name: str, args: dict, read_web: bool, known: str, web_readers: fro
 def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emit, cancel, room: int = 24000,
         photo: dict | None = None, own=None, several: int = 0, desk=None,
         caps=None, cap_names: frozenset = frozenset(), cap_web: frozenset = frozenset(), used=None, notes=None,
-        skills=None, keep=None, resume: dict | None = None, job=None) -> dict | None:
+        skills=None, keep=None, resume: dict | None = None, job=None, record=None, rest=None, hidden: str = "") -> dict | None:
     """One answer. `turn(messages, tools, closed)` streams the model's words to the phone itself and returns (text, tool calls),
     each call {"id", "name", "arguments"}, and after those, if it has it, the thinking behind them. The rest are the helpers behind the research tools (text in, text out).
     `photo`: the open picture as a message part, shown only when the model asks to look. `room`: characters all tool results together may take in the model's memory.
     `several`: how many photos came with this message, when more than one. `desk`: the tools that find and hand over real
     pictures, frames and files (brain_files.py). `keep(state)`: parks the turn when a making call wants to come back, and
     returns its id. `resume`: the state of a parked turn that now goes on. `job`: the answer's fixer_self.Turn; when its
-    memory for reading its own code is full and there is work left, the state for a fresh part is returned (else None)."""
+    memory for reading its own code is full and there is work left, the state for a fresh part is returned (else None).
+    `record`: this answer's place in the chat record: `look_back(args)` and `kept(tool, args, result, outside)`.
+    `rest(name)`: "" or why that tool can't work right now. `hidden`: words added to my message that are not mine, so no
+    link in them counts as one I gave."""
     msgs = list(messages)
     names = {t["function"]["name"] for t in tools}
     needed = {t["function"]["name"]: t["function"]["parameters"]["required"] for t in tools}
@@ -472,6 +498,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     # which is how something could be carried out inside a link. (Earlier answers still count, so "open the fourth one
     # too" works; once the thread memory keeps where each link came from, only links that came from outside should.)
     known = json.dumps([m["content"] for m in msgs if m["role"] != "system"], ensure_ascii=False) if msgs else ""
+    if hidden:
+        known = known.replace(json.dumps(hidden, ensure_ascii=False)[1:-1], "")
     closed_making = False                                # the last look: judged in words, nothing more is made
     part = bool(resume and resume.get("part"))           # a fresh part of the same answer (nothing came back from outside)
     carried = bool(resume) and (not part or bool(resume.get("carried")))     # the phone brought a picture back
@@ -557,6 +585,9 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         if thought and len(thought) <= room - spent - 6000:
             msgs[-1]["reasoning_content"] = thought
             spent += len(thought)
+        # A tool that can't work now is refused before anything else: nothing was read, so it marks nothing.
+        refused = {c["id"]: why for c in calls if rest and c["name"] in names and (why := rest(c["name"]))}
+        ran: set[str] = set()                            # calls that did something: they go into the record
         if used:                                         # before any of them runs: what an answer takes in decides what it may install
             for c in calls:
                 # a note or a shown prompt brings nothing in
@@ -565,7 +596,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 # page. What a skill has you fetch from the web counts by that tool's own call.
                 if (parsed[c["id"]] is not None and c["name"] in names and c["name"] not in brain_memory.NAMES
                         and (c["name"] not in brain_skills.NAMES or (skills and skills.outside(parsed[c["id"]])))
-                        and c["name"] != SHOW):
+                        and c["name"] != SHOW and c["name"] != LOOK_BACK and c["id"] not in refused):
                     used(c["name"])
         for c in calls:
             name, args = c["name"], parsed[c["id"]]
@@ -574,6 +605,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 continue
             if name not in names:
                 results[c["id"]] = f"There is no tool called {name} right now."
+            elif c["id"] in refused:
+                results[c["id"]] = refused[c["id"]]
             elif missing := [k for k in needed[name] if args.get(k) in (None, "", []) and (name, k) != ("change_code", "replace")
                               and k != "explicit"]:
                 results[c["id"]] = f"Missing: {', '.join(missing)}. Send the call again with it."
@@ -586,14 +619,23 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 results[c["id"]] = no
             elif notes and name in brain_memory.NAMES:
                 results[c["id"]] = notes.handle(name, args, read_web or seen_outside)
+            elif record and name == LOOK_BACK:
+                rounds = max(rounds, DESK_ROUNDS)
+                results[c["id"]], outside = record.look_back(args)
+                if outside:                              # old web text brought back counts as a fresh page does
+                    read_web = seen_outside = True
+                    if used:
+                        used(name)
             elif skills and name == brain_skills.OPEN:
                 rounds = max(rounds, DESK_ROUNDS)
                 seen_outside = seen_outside or skills.outside(args)
                 results[c["id"]] = skills.open(args, room - spent - sum(map(len, results.values())))
+                ran.add(c["id"])
             elif skills and skills.shop and name in skills.shop.tool_names:
                 rounds = max(rounds, DESK_ROUNDS)
                 seen_outside = True                      # what strangers wrote about their skills
                 results[c["id"]] = skills.shop.handle(name, args, skills.slot, emit)
+                ran.add(c["id"])
             elif name == "look_at_photo":
                 results[c["id"]] = "It follows below." if photo else "You have already seen it."
                 shown, photo = photo or shown, None
@@ -631,11 +673,13 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             elif name == "update_myself":                # the server decides (fixer_self): only my own words become code
                 rounds = CODE_ROUNDS
                 results[c["id"]] = own({**args, "tool": "update_myself"})
+                ran.add(c["id"])
                 seen = {k: v for k, v in seen.items() if not k.startswith("my_code")}
             elif name == "change_code":                  # one after another, in the order asked
                 rounds = CODE_ROUNDS
                 emit({"t": "status", "v": "Changing a copy of my code"})
                 results[c["id"]] = own({**args, "action": "change"})
+                ran.add(c["id"])
                 seen = {k: v for k, v in seen.items() if not k.startswith("my_code")}      # what it read may differ now
             elif name == "my_code" and args.get("action") in ("job", "note", "drop"):   # one after another, always run
                 rounds = CODE_ROUNDS if args["action"] == "job" else max(rounds, 20)
@@ -653,6 +697,14 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 else:
                     seen[key] = ""
                     work.append((c["id"], name, args))
+
+        def record_them(ids):
+            for c in calls:
+                if record and c["id"] in ids:
+                    record.kept(c["name"], parsed[c["id"]], results[c["id"]],
+                                c["name"] in FROM_OUTSIDE or c["name"] in cap_web
+                                or bool(c["name"] in brain_skills.NAMES and skills and skills.outside(parsed[c["id"]])))
+        record_them(ran)
         for prompt in drafts:                            # word for word; before the plan, whose "say" replaces the bubble
             block = DRAFT + "\n\n" + prompt
             emit({"t": "text", "v": ("\n\n" if said else "") + block})
@@ -709,9 +761,14 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 if isinstance(got, tuple):
                     got, pictures = got
                     looks += pictures
-                results[w[0]] = got[:share]
+                if len(got) > share:                     # said, never cut without a word
+                    tail = "\n(Cut here: {:,} more characters.)"
+                    kept = max(0, share - len(tail.format(len(got))))
+                    got = got[:kept] + tail.format(len(got) - kept)
+                results[w[0]] = got
                 seen_outside = seen_outside or w[1] in ("read_file", "look_again", "scan_pictures", "work_on_picture")
                 read_web = read_web or w[1] in ("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video") or w[1] in cap_web
+            record_them({w[0] for w in work})
             if desk and desk.fresh and "edit_photo" not in names:       # it just gave me a picture: that one can be edited now
                 tools = with_photo(tools)
                 names |= {t["function"]["name"] for t in PHOTO}

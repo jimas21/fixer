@@ -12,14 +12,26 @@ detail off this computer is stopped unless the owner's own words in the chat hol
 
 Every note carries the mode it was saved in (12-25). Default is the ordinary mode; every other one is a sealed room: a chat is
 shown the notes of its own mode and no other.
+
+The chat record (12-25, RECORDS) is this computer's copy of a chat: what the phone sent, and what look-ups returned. In memory
+only: nothing of it is ever written or logged. A memory's words are never in it.
 """
 from __future__ import annotations
 
+import collections
+import copy
 import datetime
+import difflib
+import hashlib
+import json
+import os
 import re
+import threading
+import time
 import urllib.parse
 
 MOST = 24_000                   # characters of notes in one prompt
+FRESH = 22_000                  # of those, when a chat's list is placed: new notes have room after it
 DEFAULT = "default"             # the ordinary mode; every other one is a sealed room
 
 HOW = (
@@ -116,6 +128,20 @@ def numbers_of(text) -> set[str]:
     return set(re.findall(r"\d{3,}", t)) | set(re.findall(r"\d{3,}", re.sub(r"(?<=\d)[ ,./()-]{1,2}(?=\d)", "", t)))
 
 
+ADDED_NOTES = "(Added automatically: notes saved since the list above was made, numbered on:\n{notes})"
+NEW_DAY = "(Added automatically: today is now {day}.)"
+HIDDEN_NOTES = "({count} older notes did not fit and are not listed.)"
+_PRINT_KEY = os.urandom(32)                             # prints mean nothing outside this run
+
+
+def print_of(*parts) -> str:
+    """A keyed print of some words: tells "the same or not" without keeping them."""
+    h = hashlib.blake2b(key=_PRINT_KEY, digest_size=12)
+    for x in parts:
+        h.update(str(x).encode("utf-8", "replace") + b"\x00")
+    return h.hexdigest()
+
+
 def _said_in(x) -> list[str]:
     """Every text and number in a tool's arguments."""
     if isinstance(x, dict):
@@ -142,9 +168,12 @@ def my_words(history: list) -> str:
 class Notes:
     """The memory for one answer. `sent`: what the phone sent: {"notes": [{"id", "text", "mode"}], "auto": bool, "locked": bool}.
     `said`: the owner's message; `mine`: everything they wrote in this chat; `before`: the answer before it; `outside`: the chat
-    holds things that aren't their words; `mode`: the chat's mode. A note of another mode is dropped here, before anything reads it."""
+    holds things that aren't their words; `mode`: the chat's mode. A note of another mode is dropped here, before anything reads it.
+    `front`: what the chat's record remembers of the list (ids and keyed prints, no words), so the list keeps its order from
+    message to message; None: listed as the phone sent them."""
 
-    def __init__(self, sent, said: str, outside: bool, emit, mine: str = "", before: str = "", mode: str = DEFAULT):
+    def __init__(self, sent, said: str, outside: bool, emit, mine: str = "", before: str = "", mode: str = DEFAULT,
+                 front: dict | None = None):
         sent = sent if isinstance(sent, dict) else None
         self.on, self.emit, self.mode = sent is not None, emit, mode
         self.locked = bool(sent and sent.get("locked"))
@@ -159,14 +188,58 @@ class Notes:
         year = datetime.date.today().year
         self.numbers = numbers_of(mine) | numbers_of(said) | {str(y) for y in (year - 1, year, year + 1)}
         self.outside = outside
+        every = [{"id": str(x.get("id") or ""), "text": " ".join(x["text"].split())[:1000]}
+                 for x in (sent or {}).get("notes") or []
+                 if isinstance(x, dict) and isinstance(x.get("text"), str) and x["text"].strip() and mode_key(x.get("mode")) == mode]
+        self.ordered, self.gone, self.placed, self.hidden = front is not None, False, 0, 0
+        self.full = False                                # no room left after the list: it was placed anew
+        self.keep: dict | None = None                    # what the record remembers for the next message
         self.notes: list[dict] = []
-        room = MOST
-        for x in (sent or {}).get("notes") or []:
-            if isinstance(x, dict) and isinstance(x.get("text"), str) and x["text"].strip() and room > 0 \
-                    and mode_key(x.get("mode")) == mode:
-                text = " ".join(x["text"].split())[:1000]
-                room -= len(text)
-                self.notes.append({"id": str(x.get("id") or ""), "text": text})
+        if not self.ordered:
+            room = MOST
+            for n in every:
+                if room <= 0:
+                    break
+                room -= len(n["text"])
+                self.notes.append(n)
+        elif self.on and not self.locked:
+            self._place(every, front)
+
+    def _place(self, every: list[dict], front: dict) -> None:
+        """The list in the order it was first shown in this chat; what is newer stands after it, oldest first. A note that was
+        shown and is now gone or worded differently: `gone`, and the list is made anew (its old words must not stay).
+        A newer note that no longer fits after it: `full`, and the list is made anew, so the newest are never the ones left out."""
+        by = {n["id"]: n for n in every}
+        order, shown = front.get("order"), front.get("shown") or {}
+        self.gone = any(i not in by or print_of(by[i]["text"]) != x for i, x in shown.items())
+        anew = order is None or self.gone or front.get("anew")
+        if not anew:
+            listed = [by[i] for i in order if i in by]
+            hidden = front.get("hidden") or {}
+            have = set(order)
+            later = [n for n in reversed(every) if n["id"] not in have and hidden.get(n["id"]) != print_of(n["text"])]
+            # oldest first: each needs room to be left before it
+            self.full = bool(later) and sum(len(n["text"]) for n in listed + later[:-1]) >= MOST
+        if anew or self.full:
+            room, listed = FRESH, []
+            for n in every:                              # the phone sends the newest first
+                if room <= 0:
+                    break
+                room -= len(n["text"])
+                listed.append(n)
+            listed.reverse()
+            later, hidden = [], {n["id"]: print_of(n["text"]) for n in every[len(listed):]}
+        self.placed, self.hidden = len(listed), len(hidden)
+        self.notes = [dict(n) for n in listed + later]
+        self.keep = {"order": [n["id"] for n in listed], "shown": {n["id"]: print_of(n["text"]) for n in listed + later},
+                     "hidden": hidden}
+
+    def added(self) -> str:
+        """For the end of my newest message: the notes saved since this chat's list was made."""
+        if not self.ordered or not self.on or self.locked or len(self.notes) <= self.placed:
+            return ""
+        return ADDED_NOTES.format(notes="\n".join(f"{i}. {n['text']}" for i, n in
+                                                   enumerate(self.notes[self.placed:], self.placed + 1)))
 
     def prompt(self) -> str:
         if not self.on:
@@ -174,12 +247,18 @@ class Notes:
         head = HOW + (AUTO if self.auto else ASKED_ONLY) + NEVER
         if self.locked:
             return head + "\nThe notes are locked on my phone right now, so you can't see them; say so if I ask about them."
-        if not self.notes:
+        listed = self.notes[:self.placed] if self.ordered else self.notes
+        if not listed:
             return head + "\nThere are no notes yet."
-        return head + "\nThe notes:\n" + "\n".join(f"{i}. {n['text']}" for i, n in enumerate(self.notes, 1))
+        return (head + "\nThe notes:\n" + "\n".join(f"{i}. {n['text']}" for i, n in enumerate(listed, 1))
+                + ("\n" + HIDDEN_NOTES.format(count=self.hidden) if self.hidden else ""))
 
     def tools(self) -> list[dict]:
-        return (TOOLS[:1] if self.locked or not self.notes else TOOLS) if self.on else []
+        if not self.on:
+            return []
+        if self.locked or not (self.notes or self.ordered):  # with a record both are always there: the list stays the same
+            return TOOLS[:1]
+        return TOOLS
 
     # ---- keeping them in
     def leaks(self, args, kept: bool = False) -> set[str]:
@@ -256,3 +335,347 @@ class Notes:
         self.emit({"t": "memory", "action": "add", "text": text, "mode": self.mode})
         self.notes.append({"id": "", "text": text})
         return "Saved. My phone shows me the note, so there is no need to repeat it."
+
+
+# ---------------------------------------------------------------- the chat record (12-25)
+# This computer's copy of a chat: the messages the phone sent (its words win) and what the look-ups of each answer returned,
+# so that nothing looked up is lost between messages and older words can be read again (look_back). In memory only. It never
+# holds pictures or a memory's words, and nothing here writes or logs.
+SENT_CHARS = 36_000             # what every app version had room to send: a message missing that would have fitted was deleted
+ARG_CHARS = 300                 # of one argument of a call
+PAGE = 6000                     # of the record per look_back
+HITS = 20                       # places a search in it shows
+STUBS = 10                      # earlier calls of one answer that are shown
+KILLED_S = 60                   # how long a deleted chat makes no new record
+CALL_ONLY = frozenset(("my_code", "change_code", "update_myself", "look_up", "open_skill", "find_skills", "suggest_skill"))
+NOT_RECORDED_CALLS = frozenset(("remember", "forget", "look_back"))
+
+STUB = "(Answered then. It is no longer in front of you: look_back with result {r} shows it.)"
+STUB_CODE = "(Answered then. Read it again if you need it.)"
+LEFT_NOTE = ("The first {count} messages of this chat are not in front of you. look_back gives them word for word; never guess "
+             "what they say.")
+LEFT_LINE = "**Left out:** the oldest {what}. This chat is longer than the model can hold."
+GONE_LINE = "**Gone:** what earlier look-ups in this chat returned."
+_ADDED = re.compile(r"\s*\*\*Still waiting for your yes:\*\*.*?Reply \*\*approve\*\*, or \*\*no\*\* to drop it\.", re.S)
+_LINES = re.compile(r"\s*^\*\*(?:Left out|Gone):\*\* [^\n]*", re.M)
+_UNDER = re.compile(r"\n\s*\((?:I painted|This is the current photo|With files:|Added automatically|"
+                    r"A video scan is running on my computer)")           # the app's scanNote (Chat.swift)
+_LINK = re.compile(r"https?://|www\.", re.I)
+
+
+def bare(text) -> str:
+    """An answer without what this computer added under it, so none of it returns to the model as its own words."""
+    text = str(text or "")
+    if "**" not in text:
+        return text.strip()
+    return _LINES.sub("", _ADDED.sub("", text)).strip()
+
+
+def _key(role: str, text) -> tuple[str, str]:
+    """What tells a message apart from one history to the next: who, and its words without what is added around them."""
+    if role == "assistant":
+        return role, bare(text)
+    text = str(text or "").strip()
+    text = re.sub(r"^\((?:a photo|a picture)\)\s*", "", text)
+    return "user", _UNDER.split(text, 1)[0].strip()
+
+
+def newest(messages, chars: int = SENT_CHARS) -> list:
+    """The newest messages that fit in `chars` characters; the newest is always kept."""
+    out, room = [], chars
+    for m in reversed(list(messages or [])):
+        room -= len(str(m.get("text") or "")) if isinstance(m, dict) else 0
+        if out and room < 0:
+            break
+        out.append(m)
+    return out[::-1]
+
+
+class ChatRecord:
+    def __init__(self, chat: str, room: str, phone: str):
+        self.chat, self.room, self.phone = chat, room, phone
+        self.msgs: list[dict] = []          # {"n", "role", "text", "sent"}
+        self.work: dict[int, list] = {}     # my message's number -> [{"r", "tool", "args", "result", "out"}]
+        self.front: dict = {}               # what keeps the front still: ids, prints, numbers. Never words.
+        self.frozen: dict[int, tuple] = {}  # my message's number -> (stamp, the messages the model was given)
+        self.next_n, self.next_r, self.since = 1, 1, 1
+        self.outside = self.dead = self.say_gone = False
+        self.at = time.time()
+
+    def size(self) -> int:
+        return (sum(len(m["text"]) for m in self.msgs)
+                + sum(len(e["result"] or "") + len(e["args"]) for w in self.work.values() for e in w)
+                + sum(size for _, _, size in self.frozen.values()))
+
+
+class Records:
+    """Every chat record. One lock; a record that was deleted takes nothing."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.chats: collections.OrderedDict[str, ChatRecord] = collections.OrderedDict()   # unused longest first
+        self.lost: set[str] = set()         # chats whose record a cap dropped: said once
+        self.gone_at: dict[str, float] = {} # chats deleted just now
+        self.most_chats, self.chat_chars, self.total_chars = 40, 4_000_000, 60_000_000
+
+    def limits(self, chats: float, chat_million: float, total_million: float) -> None:
+        self.most_chats = max(1, int(chats))
+        self.chat_chars, self.total_chars = int(chat_million * 1_000_000), int(total_million * 1_000_000)
+
+    def _ours(self, rec) -> bool:
+        return rec is not None and not rec.dead and self.chats.get(rec.chat) is rec
+
+    def deleted(self, chat: str) -> bool:
+        with self.lock:
+            return time.monotonic() - self.gone_at.get(chat, -KILLED_S * 10) < KILLED_S
+
+    def enter(self, chat: str, room: str, phone: str = "", sealed: bool = False) -> ChatRecord | None:
+        """This chat's record, made when there is none. None: deleted just now, or it belongs to another room (or, in a
+        sealed room, to another phone)."""
+        with self.lock:
+            if self.deleted(chat):
+                return None
+            rec = self.chats.get(chat)
+            if rec is None:
+                rec = self.chats[chat] = ChatRecord(chat, room, phone)
+                if chat in self.lost:
+                    self.lost.discard(chat)
+                    rec.say_gone = True
+            if rec.room != room or (sealed and rec.phone and phone and rec.phone != phone):
+                return None
+            rec.phone = rec.phone or phone
+            rec.at = time.time()
+            self.chats.move_to_end(chat)
+            self._fit(rec)
+            return rec
+
+    def sync(self, rec: ChatRecord, sent: list) -> list[int]:
+        """Takes in what the phone sent; its words win. Returns the number of each message of `sent`."""
+        with self.lock:
+            now = [("assistant" if m.get("role") == "assistant" else "user", str(m.get("text") or "")) for m in sent]
+            if not self._ours(rec):
+                return list(range(1, len(now) + 1))
+            old = rec.msgs
+            match = difflib.SequenceMatcher(None, [_key(m["role"], m["text"]) for m in old],
+                                            [_key(r, t) for r, t in now], autojunk=False)
+            same = {}                                    # place in `sent` -> the record's message
+            for a, b, size in match.get_matching_blocks():
+                for k in range(size):
+                    same[b + k] = old[a + k]
+            fresh = not old
+            first = min((old.index(m) for m in same.values()), default=len(old)) if same else len(old)
+            # Older than the first one sent: deleted if the phone had room for it, else "not sent" and kept.
+            kept_before, room = [], SENT_CHARS - sum(len(t) for _, t in now)
+            for i in range(first - 1, -1, -1):
+                if len(old[i]["text"]) <= room:
+                    room -= len(old[i]["text"])
+                    continue
+                kept_before = [{**m, "sent": False} for m in old[:i + 1]]
+                break
+            out, numbers = [], []
+            for i, (role, text) in enumerate(now):
+                m = same.get(i)
+                if m is None:
+                    m = {"n": rec.next_n, "role": role}
+                    rec.next_n += 1
+                out.append({"n": m["n"], "role": role, "text": text, "sent": True})
+                numbers.append(m["n"])
+            rec.msgs = kept_before + out
+            have = {m["n"] for m in rec.msgs}
+            for d in (rec.work, rec.frozen):
+                for n in [n for n in d if n not in have]:
+                    del d[n]
+            if fresh and len(now) > 1 and numbers:       # what was looked up before this record began is not in it
+                rec.since = numbers[-1]
+            self._fit(rec)
+            return numbers
+
+    def retry(self, rec: ChatRecord, n: int) -> None:
+        with self.lock:
+            if self._ours(rec):
+                rec.work.pop(n, None)
+
+    def kept(self, rec: ChatRecord, n: int, tool: str, args: dict, result: str, out: bool) -> int:
+        """A call of the answer to message `n`, and what came back. Returns its number (0: not recorded)."""
+        with self.lock:
+            if not self._ours(rec) or tool in NOT_RECORDED_CALLS:
+                return 0
+            args = {k: (v[:ARG_CHARS] if isinstance(v, str) else v) for k, v in (args or {}).items()
+                    if not (tool == "change_code" and k in ("find", "replace"))}
+            said = json.dumps(args, ensure_ascii=False)
+            if len(said) > ARG_CHARS * 4:
+                said = json.dumps({k: str(v)[:ARG_CHARS] for k, v in list(args.items())[:4]}, ensure_ascii=False)
+            r = rec.next_r
+            rec.next_r += 1
+            rec.work.setdefault(n, []).append({"r": r, "tool": tool, "args": said, "out": bool(out),
+                                               "result": "" if tool in CALL_ONLY else str(result)})
+            rec.outside = rec.outside or bool(out)
+            self._fit(rec)
+            return r
+
+    def stubs(self, rec: ChatRecord, n: int) -> list[dict]:
+        """The calls of an earlier answer, as the model is shown them: what was asked, not what came back."""
+        with self.lock:
+            out = []
+            for e in (rec.work.get(n) or [])[-STUBS:]:
+                call = f"r{e['r']}"
+                out += [{"role": "assistant", "content": "", "tool_calls": [{"id": call, "type": "function", "function": {
+                            "name": e["tool"], "arguments": e["args"]}}]},
+                        {"role": "tool", "tool_call_id": call, "name": e["tool"],
+                         "content": STUB_CODE if e["tool"] in CALL_ONLY else STUB.format(r=e["r"])}]
+            return out
+
+    def freeze(self, rec: ChatRecord, n: int, stamp: str, msgs: list) -> None:
+        """The exact messages the model was given for an earlier exchange (words only)."""
+        with self.lock:
+            if self._ours(rec) and all(isinstance(m.get("content"), str) for m in msgs):
+                size = sum(len(m["content"]) + len(str(m.get("reasoning_content") or "")) for m in msgs)
+                rec.frozen[n] = (stamp, copy.deepcopy(msgs), size)
+                self._fit(rec)
+
+    def frozen(self, rec: ChatRecord, n: int, stamp: str) -> list | None:
+        with self.lock:
+            got = rec.frozen.get(n)
+            return copy.deepcopy(got[1]) if got and got[0] == stamp else None
+
+    def strip_thinking(self, rec: ChatRecord) -> None:
+        """A memory went: thinking kept from earlier answers may quote it."""
+        with self.lock:
+            for _, msgs, _ in rec.frozen.values():
+                for m in msgs:
+                    m.pop("reasoning_content", None)
+
+    def set_front(self, rec: ChatRecord, front: dict) -> None:
+        with self.lock:
+            if self._ours(rec):
+                rec.front = front
+
+    def look_back(self, rec: ChatRecord, args: dict) -> tuple[str, bool]:
+        """(words of the record, whether any of them came from outside)."""
+        with self.lock:
+            if not self._ours(rec):
+                return "There is nothing earlier to read.", False
+
+            def number(x) -> int:
+                try:
+                    return max(0, int(x))
+                except (TypeError, ValueError, OverflowError):
+                    return 0
+            who = lambda m: ("you" if m["role"] == "assistant" else "me") + ("" if m["sent"] else ", not sent this time")  # noqa: E731
+            results = [(n, e) for n in sorted(rec.work) for e in rec.work[n]]
+
+            def result_text(e) -> str:
+                if e["tool"] in CALL_ONLY:
+                    return "What it returned is not kept. Read it again if you need it."
+                return e["result"] if e["result"] is not None else "That result is no longer kept: this chat's record was full."
+            find = " ".join(str(args.get("text") or "").split()).casefold()
+            start = max(0, number(args.get("from")) - 1)
+            if number(args.get("result")):
+                r = number(args["result"])
+                hit = next((e for _, e in results if e["r"] == r), None)
+                if hit is None:
+                    missing = f" Results from before message {rec.since} are not kept." if rec.since > 1 else ""
+                    return f"There is no result {r}.{missing}", False
+                whole, out = f"Result {r}, {hit['tool']} {hit['args']}:\n{result_text(hit)}", hit["out"]
+            elif number(args.get("message")):
+                n = number(args["message"])
+                m = next((m for m in rec.msgs if m["n"] == n), None)
+                if m is None:
+                    return f"There is no message {n}.", False
+                under = "".join(f"\nResult {e['r']}: {e['tool']} {e['args']}" for e in rec.work.get(n) or [])
+                whole = f"Message {n} ({who(m)}):\n{bare(m['text'])}" + under
+                out = m["role"] == "assistant" and bool(_LINK.search(m["text"]))
+            elif find:
+                places = [(f"message {m['n']} ({who(m)})", bare(m["text"]),
+                           m["role"] == "assistant" and bool(_LINK.search(m["text"]))) for m in rec.msgs]
+                places += [(f"result {e['r']} ({e['tool']})", e["result"] or "", e["out"]) for _, e in results]
+                hits, out = [], False
+                for label, text, outside in places:
+                    at = 0
+                    low = text.casefold()
+                    while len(hits) < HITS and (at := low.find(find, at)) >= 0:
+                        piece = " ".join(text[max(0, at - 80):at + len(find) + 80].split())
+                        hits.append(f"{label}: ...{piece}...")
+                        out = out or outside
+                        at += len(find)
+                if not hits:
+                    return "Those words are not in the record of this chat.", False
+                whole = "\n".join(hits)
+            else:
+                parts, out = [], False
+                for m in rec.msgs:
+                    parts.append(f"{m['n']} ({who(m)}): {bare(m['text'])}")
+                    out = out or (m["role"] == "assistant" and bool(_LINK.search(m["text"])))
+                    parts += [f"  result {e['r']}: {e['tool']} {e['args']}" for e in rec.work.get(m["n"]) or []]
+                whole = "\n".join(parts) or "There is nothing earlier to read."
+            page = whole[start:start + PAGE]
+            if start + PAGE < len(whole):
+                page += f"\n(More: the same with from {start + PAGE + 1}.)"
+            return page or "There is nothing more.", out
+
+    def _fit(self, rec: ChatRecord) -> None:
+        """The caps. In a full chat: the copies of earlier exchanges, then the oldest results, then the oldest words the phone no
+        longer sends. Too many chats, or too much together: the one unused longest goes, and that is remembered."""
+        if rec.size() > self.chat_chars:
+            rec.frozen.clear()
+        over = rec.size() - self.chat_chars
+        for n in sorted(rec.work):
+            for e in rec.work[n]:
+                if over <= 0:
+                    break
+                if e["result"]:
+                    over -= len(e["result"])
+                    e["result"] = None
+        while over > 0 and rec.msgs and not rec.msgs[0]["sent"]:
+            gone = rec.msgs.pop(0)
+            over -= len(gone["text"])
+            rec.work.pop(gone["n"], None)
+        while len(self.chats) > 1 and (len(self.chats) > self.most_chats
+                                       or sum(c.size() for c in self.chats.values()) > self.total_chars):
+            oldest = next(k for k, c in self.chats.items() if c is not rec)
+            self.chats.pop(oldest).dead = True
+            self.lost.add(oldest)
+
+    def kill(self, chat: str) -> None:
+        """A deleted chat: its record is gone, and none is made for it for a minute."""
+        with self.lock:
+            self.gone_at[chat] = time.monotonic()
+            self.lost.discard(chat)
+            if rec := self.chats.pop(chat, None):
+                rec.dead = True
+
+    def drop(self, chat: str) -> None:
+        """Recording was switched off."""
+        with self.lock:
+            if rec := self.chats.pop(chat, None):
+                rec.dead = True
+
+    def clear(self) -> None:
+        with self.lock:
+            for chat in list(self.chats):
+                self.kill(chat)
+            self.lost.clear()
+
+    def prune(self, keep_s: float) -> None:
+        with self.lock:
+            old = time.time() - keep_s
+            for chat in [k for k, c in self.chats.items() if c.at < old]:
+                self.chats.pop(chat).dead = True
+            for chat in [k for k, t in self.gone_at.items() if time.monotonic() - t > KILLED_S]:
+                del self.gone_at[chat]
+
+
+class Answer:
+    """One answer's place in the record: it reads this chat only, and writes under the message it answers."""
+
+    def __init__(self, records: Records, record: ChatRecord, n: int):
+        self.records, self.record, self.n = records, record, n
+
+    def look_back(self, args: dict) -> tuple[str, bool]:
+        return self.records.look_back(self.record, args)
+
+    def kept(self, tool: str, args: dict, result: str, out: bool) -> None:
+        self.records.kept(self.record, self.n, tool, args, result, out)
+
+
+RECORDS = Records()

@@ -2635,10 +2635,9 @@ def _fit_request(body: dict, ctx: int, count, comfortable: int) -> int:
     return gone
 
 
-def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
-    """One streamed reply. Returns its words and the tool calls it asked for (12-23: "_raw" = messages already in the
-    engine's own shape, "_tools" = the tools offered; both come from the chat agent, see brain_agent.py)."""
-    import http.client
+def _chat_body(p: dict, port: int, cancel=None) -> tuple[dict, dict, bool, bool]:
+    """The exact request the engine gets for this turn: messages, tools, effort level, thinking switch and date. One
+    function for counting it and for sending it. Returns (body, the model's settings, thinking off, thinking shown)."""
     msgs: list[dict] = list(p.get("_raw") or [])
     if msgs:
         pass
@@ -2672,8 +2671,6 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
         body["reasoning_effort"] = level
     if "off" in cfg["efforts"]:
         body["chat_template_kwargs"] = {"enable_thinking": not off}
-    thought = p.get("_thought")                      # for the log line: how much it thought, shown or not
-    had = len(thought) if thought is not None else 0
     if p.get("_tools"):
         body["tools"] = p["_tools"]
         if p.get("_closed"):
@@ -2681,6 +2678,16 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
     body["model"] = "fixer"
     if p.get("_day") and cfg.get("family") in DATED:
         _date_the_template(port, body, cancel, cfg["family"], p["_day"])
+    return body, cfg, off, show
+
+
+def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
+    """One streamed reply. Returns its words and the tool calls it asked for (12-23: "_raw" = messages already in the
+    engine's own shape, "_tools" = the tools offered; both come from the chat agent, see brain_agent.py)."""
+    import http.client
+    body, cfg, off, show = _chat_body(p, port, cancel)
+    thought = p.get("_thought")                      # for the log line: how much it thought, shown or not
+    had = len(thought) if thought is not None else 0
     asked_room, ctx = body["max_tokens"], int(cfg["start"]["context"])
     how: list[tuple[int, bool]] = []
 
@@ -2689,6 +2696,8 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
         return how[-1]
 
     gone = _fit_request(body, ctx, count, 3000 if off else 6000)
+    if gone and isinstance(p.get("_dropped"), list):
+        p["_dropped"].append(gone)                   # the chat agent says so under its answer
     # Sizes only, never words: what the engine is about to read, and the room the reply gets.
     log.info("chat size: %d tokens (%s) of %d, reply room %d of %d asked, %d oldest messages left out",
              how[-1][0] if how else -1, "counted by the engine" if how and all(e for _, e in how) else "size guessed",
@@ -2698,6 +2707,7 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
     said = False
     words: list[str] = []
     calls: dict[int, dict] = {}
+    took: dict = {}                                  # how much the engine read anew, and how much it still held
     held: list = []
     done = threading.Event()
 
@@ -2749,6 +2759,9 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
             if obj.get("error"):
                 said_ = obj["error"].get("message") if isinstance(obj["error"], dict) else obj["error"]
                 raise _gave_up(str(said_))
+            if isinstance(obj.get("timings"), dict):
+                took.update({k: round(v) for k, v in obj["timings"].items()
+                             if k in ("prompt_n", "cache_n", "prompt_ms") and isinstance(v, (int, float))})
             if isinstance(obj.get("timings"), dict) and obj["timings"].get("predicted_per_second"):
                 LAST_SPEED["tok_s"] = round(float(obj["timings"]["predicted_per_second"]), 1)   # for the "models" look-up
             d = ((obj.get("choices") or [{}])[0] or {}).get("delta", {})
@@ -2789,6 +2802,8 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
                 said = True
                 words.append(out)
                 emit({"t": "text", "v": out})
+        if took:                                     # numbers only
+            log.info("chat read: %s", " ".join(f"{k}={v}" for k, v in sorted(took.items())))
         if not finished and not said and not calls and not show and not cancel.is_set():
             raise UserFacing("The model stopped before it answered. Try again.")   # the stream ended with nothing
     except (ConnectionError, http.client.HTTPException, OSError) as e:
@@ -4055,10 +4070,60 @@ def lookup_facts(topics: list[str], p: dict) -> str:
     return "\n\n".join(parts)
 
 
+# 12-25: every answer that is running, by chat, so deleting a chat stops the one being written in it.
+ANSWERS: dict[str, list[dict]] = {}                      # chat -> [{"cancel", "done", "phone"}]
+ANSWERS_LOCK = threading.Lock()
+
+
+def _answer_begins(chat: str, cancel, phone: str) -> dict:
+    with ANSWERS_LOCK:
+        if brain_memory.RECORDS.deleted(chat):           # a request that arrives late makes no new record
+            raise UserFacing("This chat was deleted.")
+        entry = {"cancel": cancel, "done": threading.Event(), "phone": phone}
+        ANSWERS.setdefault(chat, []).append(entry)
+    return entry
+
+
+def _answer_ends(chat: str, entry: dict) -> None:
+    with ANSWERS_LOCK:
+        running = ANSWERS.get(chat, [])
+        if entry in running:
+            running.remove(entry)
+        if not running:
+            ANSWERS.pop(chat, None)
+    entry["done"].set()
+
+
+def _stop_answers(chats=None, phone: str = "") -> list[tuple[str, dict]]:
+    """Deleted chats (None: all): their records take nothing more and their running answers are told to stop."""
+    out = []
+    with ANSWERS_LOCK:
+        if chats is None:
+            brain_memory.RECORDS.clear()
+        for chat in list(ANSWERS) if chats is None else chats:
+            brain_memory.RECORDS.kill(chat)
+            for e in ANSWERS.get(chat, []):
+                if not phone or not e["phone"] or e["phone"] == phone:
+                    e["cancel"].set()
+                    out.append((chat, e))
+    return out
+
+
 def job_chat(p: dict, emit, cancel):
-    global LAST_BRAIN
     _enter_room(p)                                       # 12-25: before anything reads the chat
-    p["_queue"] = _jobs_for(p)                           # and the line is cut down to what this room may know
+    chat = _chat_of(p.get("slot")).casefold()
+    if not chat.startswith("chat:"):
+        return _chat_turn(p, emit, cancel)
+    entry = _answer_begins(chat, cancel, _phone_of(p))
+    try:
+        return _chat_turn(p, emit, cancel)
+    finally:
+        _answer_ends(chat, entry)
+
+
+def _chat_turn(p: dict, emit, cancel):
+    global LAST_BRAIN
+    p["_queue"] = _jobs_for(p)                           # the line is cut down to what this room may know
     # First, before any words are looked at: a carry has none of mine, so it can never be an old "approve" or "undo" again.
     if isinstance(p.get("carry"), dict):
         return _chat_carry(p, emit, cancel)
@@ -4118,6 +4183,8 @@ def job_chat(p: dict, emit, cancel):
             emit({"t": "agent"})
             try:
                 port = LLAMA.ensure(repo, choice, status)
+                if cancel.is_set():
+                    return None                          # stopped or deleted while the model loaded: nothing is read
                 _served(own.get("slot"))
                 return _chat_agent(own, emit, cancel, port)
             except BaseException:                        # it never reached the model's loop: still the latest answer
@@ -4126,9 +4193,13 @@ def job_chat(p: dict, emit, cancel):
                 raise
         tools = _phone_cfg().get("lookup_tools") or LOOKUP_TOOLS_DEFAULT
         p = {**p, "instructions": ((p.get("instructions") or "") + "\n\n" + tools).strip()}
+        p["messages"] = brain_memory.newest(p.get("messages"))   # without tools there is no record: the newest only
         port = LLAMA.ensure(repo, choice, status)
+        if cancel.is_set():
+            return None
         _served(p.get("slot"))
         return _chat_llama({**p, "_slot": CHAT_SLOT}, emit, cancel, port)
+    p["messages"] = brain_memory.newest(p.get("messages"))
     with TRANSFORMERS_CHAT:                            # the fallback shares the card with image jobs
         _chat_transformers(repo, p, emit, cancel, status)
 
@@ -4145,7 +4216,8 @@ def _chat_carry(p: dict, emit, cancel) -> None:
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
     gone = lambda: emit({"t": "info", "carry": "gone"})  # noqa: E731
     entry = _carry_find(slot, got.get("turn"), phone, repo)
-    if entry is None or _tune("chat_agent", 1) < 1:
+    held = entry["ctx"].get("record") if entry else None
+    if entry is None or _tune("chat_agent", 1) < 1 or (held and held.record.dead):   # (a deleted chat takes nothing)
         return gone()                                    # before any model is loaded for it
     # The picture arrives while its job is still ending, and a video's pause is lifted only after the phone has the clip:
     # wait for both, and only then take the turn out.
@@ -4254,6 +4326,7 @@ def _chat_carry(p: dict, emit, cancel) -> None:
     ctx["notes"].emit = ctx["skills"].emit = timed
     tools = state["tools"]
     if outcome == "shown" and not video:
+        ctx["has_photo"] = True                          # what arrived can be worked on
         tools = brain_agent.with_photo(tools, exact)
     ctx.update(p=new, msgs=msgs, tools=tools, open_photo=None, several=0, legs=legs,
                # room to still do something: a turn that looked a lot up would otherwise get only a closing round
@@ -4342,7 +4415,7 @@ def _past_words(history: list) -> list[str]:
         if m.get("role") == "assistant":
             text = skill_store.fold(text)              # nor a stranger's skill text, as if it were the model's own words
             if not MEDIA_LINE.match(text):
-                text = WAITING.sub("", text).strip()
+                text = brain_memory.bare(text)          # nor what the computer put under it
                 text = "" if text == ON_IT else text
         out.append(text)
     kept: list[str] = []
@@ -4350,7 +4423,7 @@ def _past_words(history: list) -> list[str]:
         t = out[i]
         if history[i].get("role") != "assistant" or MEDIA_LINE.match(t) or brain_agent.DRAFT in t or len(t.split()) < 8:
             continue
-        if any(_alike(t, k) >= 0.85 for k in kept):
+        if any(_alike(t, k) >= 0.85 for k in kept[-10:]):   # the next ten answers: a long chat stays quick
             out[i] = SAID_LATER
         else:
             kept.append(t)
@@ -4384,12 +4457,78 @@ def _skills(emit, slot=None) -> brain_skills.Skills:
     return got
 
 
+# 12-25: the whole chat goes to the model. What a request may be, in the engine's own tokens.
+ROOM_FOR_LOOKUPS = 2700                                  # about 8,000 characters of results
+PHOTO_TOOLS = frozenset(t["function"]["name"] for t in brain_agent.LOOK + brain_agent.PHOTO)
+LINE_TOOLS = frozenset(t["function"]["name"] for t in brain_agent.QUEUE)
+
+
+def _reply_room(window: int) -> int:
+    return min(16_000, window // 4)
+
+
+def _text_size(msgs: list, tools: list | None = None) -> int:
+    """Characters the engine reads in these messages (pictures not counted)."""
+    total = len(json.dumps(tools, ensure_ascii=False)) if tools else 0
+    for m in msgs:
+        c = m.get("content")
+        total += (sum(len(str(x.get("text") or "")) for x in c if isinstance(x, dict)) if isinstance(c, list)
+                  else len(str(c or "")))
+        total += len(str(m.get("reasoning_content") or "")) + (len(json.dumps(m["tool_calls"])) if m.get("tool_calls") else 0)
+    return total
+
+
+def _fit_chat(p: dict, port: int, cancel, window: int, msgs: list, marks: list, system_for, tools: list, start: int):
+    """What of the chat is sent. Everything, while it fits. Else the oldest exchanges go whole, enough at once that the
+    start then stays put for many messages. `marks`: where each message of mine begins ({"at", "i", "n"}); `system_for(k)`:
+    the system text when the k-th exchange is the first one sent; `start`: the number it began at last time. Returns
+    (messages, k, tokens counted)."""
+    most = int(_tune("chat_most_tokens", 0)) or window - _reply_room(window) - ROOM_FOR_LOOKUPS - 256
+    free = min(int(_tune("chat_step_tokens", 12_000)), window // 8)
+
+    def cut(k):
+        return msgs if not k else [{"role": "system", "content": system_for(k)}, *msgs[marks[k]["at"]:]]
+
+    def count(m):
+        body = _chat_body({**p, "_raw": m, "_tools": tools, "_slot": CHAT_SLOT}, port, cancel)[0]
+        n, exact = _prompt_tokens(port, body, cancel)
+        return n, exact
+
+    k = next((i for i, x in enumerate(marks) if x["n"] >= start), 0) if start else 0
+    got = cut(k)
+    n, exact = count(got)
+    if n > most and not exact:                           # asked once more before anything is left out
+        n, exact = count(got)
+    while n > most and k < len(marks) - 1:               # never the newest message
+        per, left = n / max(1, _text_size(got, tools)), n
+        while k < len(marks) - 1 and left > most - free:
+            left -= _text_size(msgs[marks[k]["at"] if k else 1:marks[k + 1]["at"]]) * per
+            k += 1
+        got = cut(k)
+        n, exact = count(got)
+    return got, k, n
+
+
 def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     """12-23: a chat turn where the model has real tools and decides for itself (brain_agent.py). Phones that can take
     a "plan" frame say "agent" in their caps and send the personality alone; the rest of the prompt is written here."""
     import datetime
     p["_ready"] = time.monotonic()                       # the model is loaded: getting ready ends here
     history = [m for m in p.get("messages") or [] if m.get("text") or m.get("image")]
+    # 12-25: the computer's record of this chat (memory only), from what the phone sent, before anything is added to it
+    slot = str(p.get("slot") or "chat")
+    chatrec, numbers, numbered = None, [], slot.startswith("chat:") and slot.count(":") == 1
+    if numbered and _tune("chat_record", 1) >= 1:
+        brain_memory.RECORDS.limits(_tune("record_chats", 40), _tune("record_mb", 4), _tune("record_total_mb", 60))
+        chatrec = brain_memory.RECORDS.enter(slot.casefold(), _mode_of(p), _phone_of(p), _mode_of(p) != brain_memory.DEFAULT)
+    elif numbered:
+        brain_memory.RECORDS.drop(slot.casefold())
+        history = brain_memory.newest(history)
+    if chatrec and not history:
+        chatrec = None
+    if chatrec:
+        numbers = brain_memory.RECORDS.sync(chatrec, history)
+        brain_memory.RECORDS.retry(chatrec, numbers[-1])  # sent again: what that message looked up before goes
     jobs = p.get("_queue") or []
     note = _queue_note(jobs, p.get("slot"), None, None)  # no card or memory figures pushed into my message
     note = "\n\n".join(x for x in (note, fixer_self.outcome_note(p.get("slot"))) if x)   # what became of an update to its own code
@@ -4404,24 +4543,60 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     # Has this chat seen anything that isn't the owner's words: now, earlier (as far as the phone's history shows), or on the shelf?
     held = SHELF.chat(str(p.get("slot") or "chat"))
     foreign = bool(turn_.get("files") or p.get("scan") or (turn_.get("image") and p.get("attached") is not False)
-                   or held["items"] or held["files"] or held["scan"] or fixer_self.is_outside(p.get("slot"))) or any(
+                   or held["items"] or held["files"] or held["scan"] or fixer_self.is_outside(p.get("slot"))
+                   or (chatrec and chatrec.outside)) or any(
         m.get("role") == "assistant" and re.search(
             r"https?://|www\.|What it found:|^\((a found picture|a found clip|a file|video frames)\)", m.get("text") or "", re.I | re.M)
         for m in history)
     memory = p.pop("memory", None)
     if _mode_of(p) != brain_memory.DEFAULT and not _says_mode(p):
         memory = None                                    # an older app would file a new note without its mark, as Default's
-    notes = brain_memory.Notes(memory, turn_.get("text") or "", foreign, emit, mine=brain_memory.my_words(history),
-                               before=next((m.get("text") or "" for m in reversed(history[:-1]) if m.get("role") == "assistant"), ""),
-                               mode=_mode_of(p))
     skills = _skills(emit, p.get("slot"))
     listed = skills.prompt()
-    p["_day"] = today.isoformat()                        # one date for the whole answer, carried turns too
     repo = _chat_model(p.get("model"))
-    family = _model_settings(repo).get("family")
-    system = "\n\n".join([(p.get("instructions") or "").strip(), brain_agent.GUIDE, *([brain_files.HOW] if hands else []),
-                          *([listed] if listed else []), *([notes.prompt()] if notes.on else []),
-                          _day_line(family, p["_day"])])                  # last: _full_day may swap it
+    cfg = _model_settings(repo)
+    family = cfg.get("family")
+    # 12-25: the front (everything before my newest message) stays byte for byte the same from message to message, so the
+    # engine does not read a long chat again. It is placed anew only for the reasons below. Only ids, prints and numbers
+    # are remembered of it.
+    front, why = dict(chatrec.front) if chatrec else {}, ""
+    if chatrec:
+        engine = getattr(LLAMA, "key", None)
+        settings = brain_memory.print_of(p.get("instructions"), memory is not None, bool(memory and memory.get("locked")),
+                                         bool(memory and memory.get("auto")), p.get("exact_words") is True, listed,
+                                         [t["function"]["name"] for t in skills.tools()], _effort(_turn_asks(p), cfg),
+                                         _mode_of(p), hands, "carry" in (p.get("caps") or []))
+        why = ("new" if not front else "engine" if front.get("engine") != engine
+               else "new" if front.get("settings") != settings else "")
+    notes = brain_memory.Notes(memory, turn_.get("text") or "", foreign, emit, mine=brain_memory.my_words(history),
+                               before=next((m.get("text") or "" for m in reversed(history[:-1]) if m.get("role") == "assistant"), ""),
+                               mode=_mode_of(p), front={**front, "anew": bool(why)} if chatrec else None)
+    if chatrec:
+        unreadable = bool(front.get("shown")) and (not notes.on or notes.locked)     # memory just switched off or locked
+        if notes.gone or unreadable:
+            why = "memory"
+            brain_memory.RECORDS.strip_thinking(chatrec)  # thinking kept from earlier answers may quote what went
+            for k in [k for k in list(THOUGHTS) if k.startswith(slot + ":")]:
+                THOUGHTS.pop(k, None)
+        elif notes.full:
+            why = why or "new"                            # new memories no longer fit after the list
+        if why:
+            front = {"said": front.get("said", 0)}
+        front.update(engine=engine, settings=settings, **(notes.keep or {"order": None, "shown": {}, "hidden": {}}))
+        front.setdefault("day", today.isoformat())
+    p["_day"] = front.get("day") or today.isoformat()    # one date for the whole answer, carried turns too
+    newer = notes.added()
+    tail = newer
+    if chatrec and front["day"] != today.isoformat():     # the day in front stays; today's is said at the end
+        tail = "\n\n".join(x for x in (tail, brain_memory.NEW_DAY.format(day=f"{today:%A} {today.day} {today:%B %Y}")) if x)
+
+    def system_with(left: int) -> str:
+        """The system text; `left`: how many of the oldest messages are not sent."""
+        return "\n\n".join([(p.get("instructions") or "").strip(), brain_agent.GUIDE, *([brain_files.HOW] if hands else []),
+                            *([listed] if listed else []), *([notes.prompt()] if notes.on else []),
+                            *([brain_memory.LEFT_NOTE.format(count=left)] if left else []),
+                            _day_line(family, p["_day"])])      # last: _full_day may swap it
+    system = system_with(0)
     msgs: list[dict] = [{"role": "system", "content": system}]
     # 12-23 (the owner: a picture the chat made "attaches to future chats… breaks things"): the phone sends the open
     # picture with every message. It is shown to the model only when it was added with this message; otherwise the model
@@ -4450,8 +4625,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         if history:
             came = [f for f in (last.get("files") or []) if isinstance(f, dict)]
             history[-1] = {**history[-1], "text": (history[-1].get("text") or "") + (desk.take(came) if came else "") + desk.note()}
-    slot = str(p.get("slot") or "chat")
     words = _past_words(history)
+    marks: list[dict] = []                               # where each message of mine begins
     asked, before_it = "", ""                            # the latest message of mine; what came just before this one
     late: list[str] = []                                 # pictures that arrived after other talk: told with my next message
     owed = False                                         # an earlier answer started a picture that hasn't turned up
@@ -4557,8 +4732,10 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
             asked = _asked(text)
             if late:
                 text, late = "\n".join(late) + "\n\n" + text, []
-        if i == len(history) - 1 and note:
-            text += "\n\n" + note                      # at the very end, so the cached conversation stays usable
+        if i == len(history) - 1:                        # at the very end, so the cached conversation stays usable
+            text += "".join("\n\n" + x for x in (tail, note) if x)   # (nothing after the note: _with_reading cuts there)
+        if role == "user":
+            marks.append({"at": len(msgs), "i": i, "n": numbers[i] if chatrec else 0})
         if m.get("image") and role == "user" and LLAMA.vision:
             shots = [m["image"], *(x for x in (m.get("images") or [])[:9] if isinstance(x, str) and x)]
             parts: list[dict] = []
@@ -4572,16 +4749,41 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
             msgs.append({"role": role, "content": [*parts, {"type": "text", "text": text}]})
         else:
             msgs.append({"role": role, "content": text, **({"reasoning_content": mind} if mind else {})})
+        if chatrec and role == "user" and i < len(history) - 1:
+            msgs += brain_memory.RECORDS.stubs(chatrec, numbers[i])   # what that answer looked up: named, not repeated
+    if chatrec and len(marks) > 2:
+        # An exchange with two newer ones after it is kept in the exact form the model was given, so that nothing this
+        # computer forgets meanwhile can change the middle of the chat.
+        built = msgs[:marks[0]["at"]]
+        ends = [x["at"] for x in marks[1:]] + [len(msgs)]
+        for k, (mark, end) in enumerate(zip(marks, ends)):
+            part = msgs[mark["at"]:end]
+            if k <= len(marks) - 3:
+                stamp = brain_memory.print_of(*[(m.get("role") == "assistant", m.get("text"))
+                                                for m in history[mark["i"]:marks[k + 1]["i"]]])
+                if (kept := brain_memory.RECORDS.frozen(chatrec, mark["n"], stamp)) is not None:
+                    part = kept
+                else:
+                    brain_memory.RECORDS.freeze(chatrec, mark["n"], stamp, part)
+            mark["at"] = len(built)
+            built += part
+        msgs = built
     # 12-24: with an app that can bring a finished picture back ("carry"), the making tools may ask for that
     back = ""
     if "carry" in (p.get("caps") or []) and _tune("look_legs", 3) >= 1:
         back = brain_agent.COME_BACK if LLAMA.vision else brain_agent.COME_BACK_BLIND
-        if _dense(repo) and not _shares_card(repo) and not LLAMA.quick(repo):   # it has to load again after a picture
-            back += brain_agent.COME_BACK_SLOW
+        if _dense(repo) and not _shares_card(repo):      # it may have to load again after a picture
+            quick = front.get("quick")
+            if quick is None:                            # decided once per engine start and chat: it is in the tools
+                quick = front["quick"] = bool(LLAMA.quick(repo))
+            if not quick:
+                back += brain_agent.COME_BACK_SLOW
     tools = brain_agent.toolbox(photo=bool(last.get("image")), unseen=open_photo is not None, scan=bool(p.get("scan")), jobs=bool(jobs),
-                                exact=p.get("exact_words") is True, back=back)
+                                exact=p.get("exact_words") is True, back=back, every=chatrec is not None)
     if desk:
-        tools = tools + desk.tools()
+        tools = tools + desk.tools(every=chatrec is not None)
+    if chatrec:
+        tools = tools + brain_agent.RECORD
     cap_on = {"browser"} if BROWSER.available() else set()      # extra capabilities (capabilities.py); browser when installed
     tools = tools + capabilities.extra_tools(cap_on) + notes.tools() + skills.tools()
 
@@ -4590,8 +4792,31 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     # What tool results may take: the context less the reply, the thinking, the tools and guide, and the conversation.
     used = sum(len(m.get("text") or "") + (4000 * (1 + len((m.get("images") or [])[:9])) if m.get("image") else 0) for m in history)
     room = min(120_000, max(8000, (_chat_ctx() - int(p.get("max_tokens", 1500)) - 8000 - 4000) * 3 - used - len(listed) - len(reading)))
-    skills.room = min(brain_skills.SHARE, room // 2)                  # what is opened leaves room for the looking up
     p["max_tokens"] = max(int(p.get("max_tokens", 1500)), 8000)       # a ceiling, not a goal: code can be long
+    left_line, start = "", 0
+    if chatrec:
+        window = _chat_ctx(repo)
+        msgs, first, counted = _fit_chat(p, port, cancel, window, msgs, marks, lambda k: system_with(
+            sum(m["n"] < marks[k]["n"] for m in chatrec.msgs)), tools, front.get("start", 0))
+        start = marks[first]["n"] if first else 0
+        dropped = sum(m["n"] < start for m in chatrec.msgs)
+        if start and start != front.get("said"):
+            left_line = brain_memory.LEFT_LINE.format(what=f"{dropped} messages")
+        room = min(120_000, max(8000, (window - 256 - _reply_room(window) - counted) * 3))   # from the count
+        # For the log: did the front come out as before? One word, and prints that never leave memory.
+        before = [brain_memory.print_of(json.dumps(m, ensure_ascii=False, sort_keys=True)) for m in msgs]
+        shape = brain_memory.print_of(msgs[0]["content"], json.dumps(tools, sort_keys=True))
+        if not why:
+            was = front.get("prefix") or []
+            why = ("left out" if start != front.get("start", 0) else
+                   "same" if front.get("shape") == shape and before[:len(was)] == was else "changed")
+        theirs = [i for i, m in enumerate(msgs) if m.get("role") == "user"]
+        front.update(start=start, shape=shape, prefix=before[:theirs[-2]] if len(theirs) > 1 else before[:1])
+        brain_memory.RECORDS.set_front(chatrec, front)
+        log.info("front: %s", why)
+        log.info("record: %d messages, %d results, %d characters", len(chatrec.msgs),
+                 sum(map(len, chatrec.work.values())), chatrec.size())
+    skills.room = min(brain_skills.SHARE, room // 2)                  # what is opened leaves room for the looking up
     # 12-23: its own code (fixer_self.py). A conversation that carries pictures, files or found things is not one whose
     # changes are installed: only the owner's words become code.
     sent = [m for m in p.get("messages") or [] if isinstance(m, dict)]
@@ -4606,7 +4831,9 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     ctx = {"p": p, "msgs": msgs, "tools": tools, "slot": slot, "now": now, "open_photo": open_photo, "desk": desk,
            "several": 1 + len((last.get("images") or [])[:9]) if last.get("image") and open_photo is None else 0,
            "notes": notes, "skills": skills, "cap_on": cap_on, "room": room, "me": me, "repo": repo, "legs": 1, "noted": set(),
-           "base": list(msgs), "reading": len(reading)}
+           "base": list(msgs), "reading": len(reading), "hidden": newer, "has_photo": bool(last.get("image")),
+           "record": brain_memory.Answer(brain_memory.RECORDS, chatrec, numbers[-1]) if chatrec else None,
+           "left_line": left_line, "start": start, "window": _chat_ctx(repo)}
     _agent_run(ctx, emit, cancel, port)
 
 
@@ -4643,6 +4870,38 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             first[0] = time.monotonic()
         to_phone(frame)
     ctx["made"], parked = [], []                                 # this leg's MADE entries, and the id it was parked under
+    answer, dropped = ctx.get("record"), []                      # this answer's place in the chat record
+    record = answer.record if answer else None
+
+    def under() -> str:
+        """What is said under this answer, once: what of the chat it could not be given."""
+        out = []
+        if line := ctx.pop("left_line", "") or (brain_memory.LEFT_LINE.format(what="messages")
+                                                if dropped and not ctx.get("left_said") else ""):
+            out.append(line)
+            ctx["left_said"] = True
+            if record:
+                record.front["said"] = ctx.get("start", 0)
+        if record and record.say_gone:
+            out.append(brain_memory.GONE_LINE)
+            record.say_gone = False
+        return "\n\n".join(out)
+
+    def rest(name: str) -> str:
+        """Why a tool can't work right now ("" = it can). With a record every tool is always offered."""
+        if not record:
+            return ""
+        if name in PHOTO_TOOLS:
+            return "" if ctx["has_photo"] or (desk and (desk.photos or desk.fresh)) else brain_agent.CANT_PHOTO
+        if name in ("scan_control", "watch_video"):
+            if name == "scan_control":
+                return "" if p.get("scan") else brain_agent.CANT_NO_SCAN
+            return brain_agent.CANT_SCANNING if p.get("scan") else ""
+        if name in LINE_TOOLS:
+            return "" if p.get("_queue") else brain_agent.CANT_LINE
+        need = {"look_again": ("items", brain_agent.CANT_PICTURES), "work_on_picture": ("items", brain_agent.CANT_PICTURES),
+                "scan_pictures": ("scan", brain_agent.CANT_FOUND), "read_file": ("files", brain_agent.CANT_FILE)}.get(name)
+        return need[1] if need and not SHELF.chat(slot)[need[0]] else ""
     keep = None
     if "carry" in (p.get("caps") or []) and ctx["legs"] <= _tune("look_legs", 3):    # looks left for this message
         def keep(state):
@@ -4659,7 +4918,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         began = time.monotonic()
         try:
             text, calls = _chat_llama_once({**p, "_raw": messages, "_tools": offered, "_closed": closed, "_slot": CHAT_SLOT,
-                                            "_thought": mind}, out, cancel, port)
+                                            "_thought": mind, "_dropped": dropped}, out, cancel, port)
         finally:
             in_model[0] += time.monotonic() - began
         thought.extend(mind)
@@ -4671,6 +4930,9 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         return text, calls, "".join(mind)
 
     def told(frame):                                     # what brain_agent itself says to the phone
+        if frame.get("t") == "plan" and (line := under()):   # the phone shows only the plan's words
+            said = str(frame["v"].get("say") or "")
+            frame = {**frame, "v": {**frame["v"], "say": (said + "\n\n" if said else "") + line}}
         if frame.get("t") == "plan":
             for a in frame["v"]["actions"]:
                 # an edit comes back as "(a picture)" too, and in my words it must not be enhanced either
@@ -4695,17 +4957,20 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                    caps=lambda name, args: capabilities.handle(name, args, BROWSER),
                                    cap_names=frozenset(capabilities.tool_names(cap_on)),
                                    cap_web=frozenset(capabilities.web_names(cap_on)), used=me.used, notes=notes, skills=skills,
-                                   keep=keep, resume=resume, job=me)
+                                   keep=keep, resume=resume, job=me, record=answer, rest=rest, hidden=ctx.get("hidden", ""))
             if not more or cancel.is_set():
                 break
             note = me.next_part()
             log.info("own code: %s", me.sizes())             # numbers only
             msgs, tools, open_photo, resume = _with_reading(ctx["base"], note, ctx["reading"] > 0), more["tools"], more["photo"], more
-            room = max(16_000, ctx["room"] + ctx["reading"] - len(note))
+            least = min(16_000, ctx.get("window", 65_536) // 8 * 3)
+            room = max(least, ctx["room"] + ctx["reading"] - len(note))
         if parked and cancel.is_set():                       # stopped: it doesn't come back
             entry = CARRY.get(slot)
             if entry and entry["turn"] == parked[-1]:
                 _carry_drop(slot, entry)
+        if not cancel.is_set() and (line := under()):
+            emit({"t": "text", "v": "\n\n" + line})
         _log_turn({**p, "_thought": thought}, "".join(replies), used_tools, rounds[0], skills.opened)
         _keep_thought(slot, "".join(replies), "".join(thought))
         finished = True
@@ -6925,7 +7190,7 @@ THOUGHTS: collections.OrderedDict = collections.OrderedDict()
 
 
 def _answer_key(slot: str, text: str) -> str:
-    return slot + ":" + hashlib.sha1("".join(WAITING.sub("", text or "").split()).encode()).hexdigest()
+    return slot + ":" + hashlib.sha1("".join(brain_memory.bare(text).split()).encode()).hexdigest()
 
 
 def _keep_thought(slot: str, reply: str, thought: str) -> None:
@@ -9717,7 +9982,24 @@ def _phone_config_for_send() -> dict:
         cfg["search_url"] = SEARCH_URL                 # the phone's own search when the computer is off
     cfg["default_personality"] = _default_personality()      # what Custom Instructions and Reset show is what is used
     cfg["modes"] = 1                                     # 12-25: this computer keeps the modes apart (and knows forget_chat)
+    if not cfg.get("history_chars"):                     # his own value in the file wins
+        cfg["history_chars"] = _history_chars()
     return cfg
+
+
+def _history_chars() -> str:
+    """How many characters of a chat the phone sends along (text: the app keeps only text). By the largest window
+    installed, so the phone is never the one that cuts; "36000" without a record, since the app keeps its last value."""
+    if _tune("chat_record", 1) < 1:
+        return "36000"
+    if (said := int(_tune("chat_history_chars", 0))) > 0:
+        return str(said)
+    try:
+        window = max((int(_model_settings(pack=x)["start"]["context"]) for x in _chat_packs().values()), default=0)
+    except Exception as e:                               # noqa: BLE001
+        log.warning("history size: %s", e.__class__.__name__)
+        window = 0
+    return str(max(36_000, window * 4))
 
 
 def job_config(p: dict, emit, cancel):
@@ -10879,7 +11161,11 @@ def job_forget(p: dict, emit, cancel):
     conversation in its prompt cache for as long as it runs, and the helper holds the last photo's job; stopping
     both releases it. What was written to disk (sealed records of code work, marks, the log) goes too. Runs at once, even
     mid-job (ending that job is the point)."""
+    answers = _stop_answers()                          # 12-25: every record is dead, every answer told to stop
     LLAMA.stop()
+    end = time.monotonic() + 20                        # their threads end before the erasing: none writes again after it
+    for _, e in answers:
+        e["done"].wait(max(0.0, end - time.monotonic()))
     MEMORY.empty("stopped")
     ENGINE.unload()                                    # also ends the helper process
     COMFY.stop()                                       # and ComfyUI, with its private folder; it restarts on next use
@@ -10902,6 +11188,7 @@ def job_forget(p: dict, emit, cancel):
         except OSError:
             pass
     erased = ["the chat model's memory of your conversations",
+              "the computer's record of your chats",
               "what video scans learned from your corrections",
               "pictures, frames and files the chat was holding for you",
               "the picture and video engine, with any photo, prompt or result it held",
@@ -10914,6 +11201,8 @@ def job_forget(p: dict, emit, cancel):
     erased += [x for x in (held, marks) if x not in records and not (x == held and "the request text in update records" in records)]
     # Then check, rather than assume: nothing running that could hold a conversation, the private folder gone.
     left = ([reading] if unread_kept else []) + records
+    if any(not e["done"].is_set() for _, e in answers):
+        left.append("an answer that is still stopping")
     if LLAMA.running():
         left.append("the chat model is still running")
     if _worker_alive():
@@ -12924,7 +13213,7 @@ def instruction_sections() -> list[dict]:
     cfg = _phone_cfg()
     every: dict[str, dict] = {}
     for t in (brain_agent.toolbox(True, False, True, True) + brain_agent.toolbox(True, True, True, True) + brain_files.TOOLS + brain_memory.TOOLS
-              + brain_skills.TOOLS + skill_store.TOOLS + capabilities.extra_tools({"browser"})):
+              + brain_agent.RECORD + brain_skills.TOOLS + skill_store.TOOLS + capabilities.extra_tools({"browser"})):
         every.setdefault(t["function"]["name"], t)
     S = lambda group, title, note, text: {"group": group, "title": title, "note": note, "text": str(text)}  # noqa: E731
     out = [
@@ -12951,8 +13240,14 @@ def instruction_sections() -> list[dict]:
         S("Chat", "Added by itself", "Not instructions, but the model sees them.",
           "Today's date. What the computer is working on right now. Files and pictures this chat already holds. A note when an "
           "earlier photo is still open, or when several photos came with a message. Each starts with \"Added automatically\" or "
-          "\"Live status\". What it read of its own code in this chat, and its notes about it."),
-        S("Chat", f"Its tools ({len(every)})", "What it may use, and what it is told about each. Some appear only when they apply.",
+          "\"Live status\". What it read of its own code in this chat, and its notes about it.\n\n" + "\n\n".join((
+              brain_memory.ADDED_NOTES.format(notes="(the notes)"), brain_memory.NEW_DAY.format(day="(the day)"),
+              "In a long chat: " + brain_memory.LEFT_NOTE.format(count="(number)"), "In place of an earlier result: "
+              + brain_memory.STUB.format(r="(number)") + " or " + brain_memory.STUB_CODE,
+              "A tool that can't work right now answers: " + " ".join((brain_agent.CANT_PHOTO, brain_agent.CANT_LINE,
+              brain_agent.CANT_NO_SCAN, brain_agent.CANT_SCANNING, brain_agent.CANT_PICTURES, brain_agent.CANT_FOUND,
+              brain_agent.CANT_FILE))))),
+        S("Chat", f"Its tools ({len(every)})", "What it may use, and what it is told about each. Some only work when they apply.",
           _tool_words(list(every.values()))),
         S("Pictures", "Judging pictures it finds", "Used by the deep search on every picture.",
           brain_files.JUDGE + brain_files.JUDGE_SAFE.join(["\n\nWith 18+ off:", ""]) + "\n\nWith your likes and dislikes:"
@@ -13629,13 +13924,16 @@ async def _op_forget_chat(payload: dict, send, phone: str) -> bool:
     for j in mine:
         QUEUE.cancel(j, "cancelled", _announce=False)
     QUEUE._announce()
+    answers = _stop_answers(set(chats), phone)           # and the answer being written over an open connection
     end = time.monotonic() + 20                          # their threads end first: one still running would write again
-    while time.monotonic() < end and any(j in QUEUE.all() for j in mine):
+    while time.monotonic() < end and (any(j in QUEUE.all() for j in mine) or any(not e["done"].is_set() for _, e in answers)):
         await asyncio.sleep(0.2)
     busy = {chats[_chat_of(j.slot).casefold()] for j in mine if j in QUEUE.all()}
     left = await asyncio.get_running_loop().run_in_executor(None, _forget_chats, chats)
     for i in sorted(busy):
         left.setdefault(i, []).append("work that is still stopping")
+    for i in sorted({chats[c] for c, e in answers if not e["done"].is_set()}):
+        left.setdefault(i, []).append("an answer that is still stopping")
     await send({"t": "info", "forgot_chats": [i for i in ids if i not in left], "left": left})
     return False
 
@@ -13646,6 +13944,8 @@ def _forget_chats(chats: dict[str, str]) -> dict[str, list[str]]:
         return _chat_of(slot).casefold() in chats
 
     left: dict[str, list[str]] = {}
+    for k in chats:
+        brain_memory.RECORDS.kill(k)                     # first: nothing can be written into it from here on
     SHELF.drop(gone)
     with CARRY_LOCK:
         for s in [s for s in CARRY if gone(s)]:
@@ -13700,6 +14000,7 @@ def _sweep() -> None:
             for k in [k for k, r in ROOMS.items() if r.get("at", 0) < old]:
                 del ROOMS[k]
         SHELF.prune()
+        brain_memory.RECORDS.prune(KEEP_S)
         fixer_self.tidy()
     except Exception as e:                               # noqa: BLE001
         log.warning("sweep: %s", e.__class__.__name__)

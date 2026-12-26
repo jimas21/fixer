@@ -41,6 +41,8 @@ import fixer_desktop as fd  # noqa: E402
 import fixer_secure as sec  # noqa: E402
 import fixer_self as fs  # noqa: E402
 import fixer_update as fu  # noqa: E402
+fd._prompt_tokens = lambda port, body, cancel=None, written=None: (  # the engine's count, faked: none is there
+    len(json.dumps([body.get("messages"), body.get("tools")])) // 3, True)
 
 checks = failed = 0
 ROOT = Path(TMP)

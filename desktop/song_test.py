@@ -296,7 +296,7 @@ heads = []
 def _fake_open(self, req, *a, **k):
     heads.append(req.full_url)
     if "redirector" in req.full_url:
-        raise urllib.error.HTTPError(req.full_url, 302, "Found", {"Location": "http://10.0.0.130:8088/x"}, io.BytesIO())
+        raise urllib.error.HTTPError(req.full_url, 302, "Found", {"Location": "http://10.1.2.3:8088/x"}, io.BytesIO())
     raise urllib.error.URLError("no network in tests")
 urllib.request.OpenerDirector.open = _fake_open
 seen_files.clear()
@@ -307,7 +307,7 @@ check(seen_files == [True] and wf["9"]["inputs"]["audio"].endswith(".m4a")
 check(wf["5"]["inputs"]["seconds"] == 132.0, "a link: Auto length is the recording's")
 check(FakeYDL.opts_seen["noplaylist"] and FakeYDL.opts_seen["max_filesize"] == fd.SONG_REF_MAX, "one file, capped")
 check(any(o.get("v") == "Getting the recording from the link…" for o in out), "says it is getting the link")
-for bad in ("ftp://x.com/a", "http://localhost/a", "http://192.168.1.5/a", "http://10.0.0.130:8088/x",
+for bad in ("ftp://x.com/a", "http://localhost/a", "http://192.168.1.5/a", "http://10.1.2.3:8088/x",
             "http://2130706433/a", "http://127.1/a", "http://0x7f000001/a", "http://[::1]/a",
             "http://[::ffff:127.0.0.1]/a", "http://127.0.0.1.nip.io/a", "http://nas.example.com/a",
             "https://redirector.example.com/a"):                  # numeric forms, DNS names, and a redirect inward
@@ -323,7 +323,7 @@ try:
 except fd.UserFacing as e:
     check("Couldn't get the audio" in str(e) and set((fd.COMFY_PRIVATE / "input").glob("songref_*")) == before_refs,
           "a failing link says so and leaves nothing")
-check(not any("10.0.0.130" in h for h in heads), "nothing was ever fetched from an inside address")
+check(not any("10.1.2.3" in h for h in heads), "nothing was ever fetched from an inside address")
 # 11-22: the cheap link check runs BEFORE the (slow) engine start; a good link still starts it, after the check
 _order = []
 _real_card = fd._song_card
@@ -403,7 +403,7 @@ if srv6:
 else:
     print("note: no IPv6 loopback here; ::1 checked through _checked_peer only")
 for fam, addr in ((socket.AF_INET6, ("::1", 80, 0, 0)), (socket.AF_INET6, ("::ffff:127.0.0.1", 80, 0, 0)),
-                  (socket.AF_INET6, ("fe80::1%12", 80, 0, 12)), (socket.AF_INET6, ("::ffff:10.0.0.130", 80, 0, 0)),
+                  (socket.AF_INET6, ("fe80::1%12", 80, 0, 12)), (socket.AF_INET6, ("::ffff:10.1.2.3", 80, 0, 0)),
                   (socket.AF_INET, ("169.254.169.254", 80)), (socket.AF_INET, ("0.0.0.0", 80)),
                   (socket.AF_INET, ("", 80)), (socket.AF_INET, ("192.168.1.9", 80))):
     try:

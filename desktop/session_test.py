@@ -540,8 +540,9 @@ async def case_http():
         for good in ("localhost:%d" % client.port, "LOCALHOST", "127.0.0.1", "127.0.0.1.:%d" % client.port):
             r = await client.get("/local/state", headers={"Host": good})
             check(r.status == 200, f"/local/state answers with Host {good}")
-        r = await client.get("/", headers={"Host": "phone.example"})
-        check(r.status == 200, "the plain / page ignores Host")
+        for method in ("GET", "HEAD"):                    # 12-25: the bare address names nothing
+            r = await client.request(method, "/", headers={"Host": "phone.example"})
+            check(r.status == 404 and "fixer" not in (await r.text()).lower() + str(r.headers).lower(), f"{method} / says nothing")
         frames = await call(client, "status", {}, host="phone.example")
         check(frames and frames[-1].get("t") == "done", f"/v1 works with a non-loopback Host {frames}")
         frames = await call(client, "status", {}, host="203.0.113.5:8765")

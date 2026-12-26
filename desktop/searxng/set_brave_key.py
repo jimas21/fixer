@@ -6,11 +6,32 @@ The key is typed at a hidden prompt and goes straight to the NAS over SSH: it is
 this PC or put in the repo. Run it again with a new key to replace it; type "off" to switch the engine off.
 """
 import getpass
+import os
 import re
+import shlex
 import subprocess
 import sys
+from pathlib import Path
 
-SSH = ["ssh", "-i", r"C:\Users\prosn\.ssh\nas_claude", "immortaldaul@10.0.0.130"]
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import fixer_secure as sec  # noqa: E402
+
+
+def ssh() -> list[str]:
+    """Where the NAS is: FIXER_NAS_SSH, or "nas_ssh" in the sealed local.json. Never in this file: the repository is public."""
+    said = os.environ.get("FIXER_NAS_SSH")
+    if not said:
+        try:
+            said = sec.load_settings(Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop")) / "local.json").get("nas_ssh")
+        except Exception:                                # noqa: BLE001
+            said = None
+    words = said if isinstance(said, list) else [w.strip('"') for w in shlex.split(str(said or ""), posix=False)]
+    if not words:
+        sys.exit('Say where the NAS is first: "nas_ssh": ["-i", "<key file>", "<user>@<address>"] in local.json, or FIXER_NAS_SSH.')
+    return ["ssh", *map(str, words)]
+
+
+SSH = ssh()
 CONF = "/volume2/docker/searxng/settings.yml"
 
 

@@ -26,7 +26,7 @@ def ok(cond, msg):
 
 # ---- the SSRF guard: these must be REFUSED (inside the network, or not http/https) ----
 for bad in ["http://127.0.0.1/", "http://127.0.0.1:3000/health", "http://localhost/", "https://localhost:8443/",
-            "http://10.0.0.130:8088/", "http://192.168.1.1/", "http://172.16.0.1/", "http://169.254.169.254/",
+            "http://10.1.2.3:8088/", "http://192.168.1.1/", "http://172.16.0.1/", "http://169.254.169.254/",
             "http://[::1]/", "http://0.0.0.0/", "http://2130706433/", "http://0x7f000001/", "http://127.1/",
             "https://thing.local/", "https://box.lan/", "https://svc.internal/", "https://x.localhost/",
             "ftp://example.com/", "file:///etc/passwd", "about:blank"]:
@@ -54,7 +54,7 @@ except bs.Refused:
 # ---- the per-request route guard (redirects / sub-resources) ----
 ok(bs._request_allowed("http://1.1.1.1/x.png"), "route allows public IP")
 ok(not bs._request_allowed("http://127.0.0.1/x"), "route blocks loopback")
-ok(not bs._request_allowed("http://10.0.0.130/x"), "route blocks LAN IP")
+ok(not bs._request_allowed("http://10.1.2.3/x"), "route blocks LAN IP")
 ok(not bs._request_allowed("data:text/html,hi"), "route blocks non-http scheme")
 
 

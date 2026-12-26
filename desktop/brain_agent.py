@@ -574,8 +574,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             elif no := _blocked(name, args, read_web or (name not in MANAGE and bool(notes and notes.notes)
                                                          and (notes.outside or seen_outside)), known, cap_web):
                 results[c["id"]] = no
-            elif notes and notes.stops(name, args, read_web or seen_outside, cap_web):
-                results[c["id"]] = brain_memory.LEAK
+            elif notes and (no := notes.stops(name, args, read_web or seen_outside, cap_web)):
+                results[c["id"]] = no
             elif notes and name in brain_memory.NAMES:
                 results[c["id"]] = notes.handle(name, args, read_web or seen_outside)
             elif skills and name == brain_skills.OPEN:

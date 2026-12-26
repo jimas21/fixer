@@ -37,6 +37,7 @@ import difflib
 import io
 import json
 import re
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -339,20 +340,123 @@ def set_install(on: bool) -> None:
     fu._save(fu.SELF / "settings.json", {"install": bool(on)})
 
 
-def _chats() -> dict:
-    c = fu._load(fu.SELF / "chats.json", {})
-    return c if isinstance(c, dict) else {}
+# Which chats have taken something in from outside (sealed, 12-25). A list that can't be read makes every chat one that did.
+_MARKED: set[str] = set()                                # marks that couldn't be saved: kept until the server ends
+
+
+def _marks_file():
+    return fu.SELF / "chats.json"
+
+
+def _chats() -> dict | None:
+    """{chat: when it first took something in from outside}. None = unreadable."""
+    try:
+        return sec.load_json_object(_marks_file())
+    except Exception:                                    # noqa: BLE001
+        return None
 
 
 def mark_outside(slot: str) -> None:
-    c = _chats()
-    if slot not in c:
-        c[slot] = int(time.time())
-        fu._save(fu.SELF / "chats.json", dict(sorted(c.items(), key=lambda kv: kv[1])[-400:]))
+    def put(d):
+        if slot in d:
+            return False
+        d[slot] = int(time.time())
+        for k in sorted(d, key=lambda k: d[k])[:-400]:
+            del d[k]
+    if is_outside(slot):
+        return
+    try:
+        sec.update_json(_marks_file(), put, indent=None)
+    except Exception as e:                               # noqa: BLE001
+        fu._log("a chat was not marked: " + type(e).__name__)
+        _MARKED.add(str(slot or "chat"))
 
 
 def is_outside(slot) -> bool:
-    return str(slot or "chat") in _chats()
+    c = _chats()
+    return c is None or str(slot or "chat") in c or str(slot or "chat") in _MARKED
+
+
+# ---- deleting what chats left in self/ (12-25)
+
+def forget_chats(slots: set[str]) -> bool:
+    """Deleted chats (`slots` in lower case): what they read and noted, their mark, their open request. True when all of it is
+    gone."""
+    fine = True
+    for p in (_book_file(), _marks_file()):
+        def put(d):
+            hit = [k for k in d if k.casefold() in slots]
+            for k in hit:
+                del d[k]
+            return bool(hit)
+        try:
+            if p.exists():
+                sec.update_json(p, put, indent=None)
+        except sec.ConfigUnreadable:
+            if p == _book_file():
+                fine = forget_reading() and fine         # nothing in it that can't be read again
+            else:
+                fine = False
+        except Exception as e:                           # noqa: BLE001
+            fu._log("a chat's record was not cleared: " + type(e).__name__)
+            fine = False
+    _MARKED.difference_update({k for k in _MARKED if k.casefold() in slots})
+    a = fu._load(fu.SELF / "ask.json")
+    if isinstance(a, dict) and str(a.get("slot") or "").casefold() in slots:
+        try:
+            fu.drop_request()
+        except OSError:
+            fine = False
+    return fine
+
+
+def tidy() -> None:
+    """Now and then: an approval nobody gave goes, and an older version's plain list of chats is sealed."""
+    p = fu.SELF / "ask.json"
+    try:
+        if p.is_file() and time.time() - p.stat().st_mtime > fu.ASK_S + 60:
+            p.unlink(missing_ok=True)
+        if _marks_file().is_file() and not sec.is_sealed(_marks_file()):
+            sec.migrate(_marks_file(), lock=True)
+    except Exception:                                    # noqa: BLE001
+        pass
+
+
+def forget_records() -> list[str]:
+    """Clear everything: what self/ holds of the owner's words. Returns what is still there."""
+    left = []
+    held = fu.SELF / "handover"
+    shutil.rmtree(held, ignore_errors=True)
+    if held.exists() and any(held.rglob("*")):
+        left.append("hand-over files")
+    records = [fu.WORK / "meta.json", *fu.CANDS.glob("*/checked.json"), *fu.GENS.glob("*/manifest.json")]
+    old = [p for p in records if isinstance(d := fu._load(p), dict) and d.get("ask")]
+    o = fu.outcome()
+    with_log = isinstance(o, dict) and bool(o.get("log"))
+    if old or with_log:
+        lock = fu.Lock("clear everything")
+        if lock.take(3):                                 # never while an update writes the same files
+            try:
+                for p in old:
+                    fu._save(p, {**fu._load(p), "ask": ""})
+                if with_log:
+                    fu._save(fu.OUTCOME, {**o, "log": ""})
+            except (OSError, TypeError):
+                left.append("the request text in update records")
+            finally:
+                lock.release()
+        else:
+            left.append("the request text in update records")
+    try:
+        fu.drop_request()
+    except OSError:
+        left.append("an open approval request")
+    _MARKED.clear()
+    try:
+        _marks_file().unlink(missing_ok=True)
+    except OSError:
+        left.append("the list of chats that read outside things")
+    return left
 
 
 # ------------------------------------------------------------------ one answer
@@ -991,8 +1095,7 @@ class Turn:
             self._edited(want, was, find, new)
             return f"Changed in a copy that I can only hand over, not install: {no}.{broken}"
         raw = (fu.ROOT / rel).read_bytes() if (fu.ROOT / rel).is_file() else b""
-        fu.work_write(rel, text.replace("\n", "\r\n") if b"\r\n" in raw else text, outside=not self.clean, ask=self.ask,
-                      by=self.slot)
+        fu.work_write(rel, text.replace("\n", "\r\n") if b"\r\n" in raw else text, outside=not self.clean, by=self.slot)
         self.touched.add(rel)
         self._seen = None
         self._edited(want, was, find, new)
@@ -1176,7 +1279,7 @@ class Turn:
             out[path] = (new.replace("\n", "\r\n") if "\r\n" in raw else new).encode("utf-8")
         if not out:
             return
-        out["CHANGES.txt"] = ("Asked for: " + self.ask[:500] + "\n\nNot installed and not tested.\n\n" + "\n".join(changes) + "\n").encode("utf-8")
+        out["CHANGES.txt"] = ("Not installed and not tested.\n\n" + "\n".join(changes) + "\n").encode("utf-8")
         stamp = f"{datetime.datetime.now():%Y-%m-%d %H.%M.%S}"
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:

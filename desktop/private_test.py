@@ -316,7 +316,7 @@ try:
           "it proves it has the key without showing it")
     st, body = ask(port, "GET", "/health", {"X-Fixer-Key": KEY})
     check(st == 200 and json.loads(body)["ok"] is True, "with the key it answers")
-    st, body = ask(port, "POST", "/render", {"X-Fixer-Key": KEY}, b'{"url": "http://10.0.0.130/"}')
+    st, body = ask(port, "POST", "/render", {"X-Fixer-Key": KEY}, b'{"url": "http://10.1.2.3/"}')
     check(st == 200 and json.loads(body)["ok"] is False, "and still refuses a link into this network")
     two = subprocess.Popen([sys.executable, str(HERE / "browser_service.py")], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, env={**os.environ, "FIXER_BROWSER_PORT": str(port), "PYTHONPATH": str(fake.parent)})

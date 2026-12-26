@@ -1381,6 +1381,8 @@ def _basalt_args(exe: Path, pack: Path, port: int, key_file: Path, reserve_mib: 
             "--max-running", str(_brain_slots() if elastic else 1), "--totals-file", "none"]
     if start.get("vision", True):
         args += ["--vision", "dynamic"]
+        if (v := re.search(r"v(\d+)\.(\d+)", exe.as_posix())) and (int(v[1]), int(v[2])) >= (0, 11):
+            args += ["--vision-cache-mib", "0"]          # a photo's encoded copy goes with the answer, not when the engine stops
     if start.get("kv"):
         args += ["--kv", start["kv"]]
     if "spec" in start:
@@ -1391,8 +1393,9 @@ def _basalt_args(exe: Path, pack: Path, port: int, key_file: Path, reserve_mib: 
         args += ["--conversation-cache-mib", str(int(start["conversation_cache_mib"]))]   # long chat is not a full read again
     if elastic:
         args += ["--vram-elastic"]
+    args += ["--conversation-cache-disk-mib", "0"]       # no conversation on disk, whatever the pack says
     if elastic or spare is None:                        # a pack with its own spare is left to the engine's defaults
-        args += ["--ram-reserve-mib", str(int(start.get("ram_reserve_mib", 4096))), "--conversation-cache-disk-mib", "0"]
+        args += ["--ram-reserve-mib", str(int(start.get("ram_reserve_mib", 4096)))]
     mib = (reserve_mib if elastic else None) or spare
     return args + (["--vram-reserve-mib", str(int(mib))] if mib is not None else [])
 
@@ -1436,7 +1439,7 @@ def _owner_gone(owner: str) -> bool:
 
 
 def _basalt_env() -> dict:
-    """Its log and the temporary copies of chat photos have no off switch, so they go to a private folder we wipe."""
+    """Its log has no off switch, and a chat photo stands there while it is read: both go to a private folder we wipe."""
     home = str(BASALT_PRIVATE)
     return {**os.environ, "USERPROFILE": home, "HOME": home, "TEMP": home, "TMP": home, ENGINE_OWNER: _engine_owner()}
 
@@ -2406,7 +2409,7 @@ class _EngineGaveUp(UserFacing):
 
 
 def _gave_up(said: str) -> _EngineGaveUp:
-    log.warning("the chat engine gave up mid-answer: %s", said[:200])
+    log.warning("the chat engine gave up mid-answer (%d characters)", len(said))
     e = _EngineGaveUp("The model hit a problem while answering. Try again.")
     e.why = said
     return e
@@ -2725,7 +2728,7 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
                 msg = json.loads(r.read()).get("error", {}).get("message", "")
             except Exception:
                 msg = ""
-            log.warning("the chat engine refused a request (%s): %s", r.status, str(msg)[:300])   # its words, never ours
+            log.warning("the chat engine refused a request (%s, %d characters)", r.status, len(str(msg)))   # never its words
             if "context" in msg.lower():
                 raise UserFacing("This conversation is too long for the model. Start a new chat.")
             raise UserFacing("The model couldn't answer that. Try again.")
@@ -3978,7 +3981,7 @@ def _phone_facts(device) -> str:
 def _jobs_facts(p: dict) -> str:
     note = _queue_note(p.get("_queue") or [], p.get("slot"), _figures, LLAMA.paused_for is not None)
     out = "JOBS\n" + (note or "- nothing is running, waiting or finished on the computer")
-    recent = _recent_jobs_facts(10)
+    recent = _recent_jobs_facts(10, (_phone_of(p), _mode_of(p)))
     return out + ("\n" + "\n".join(recent) if recent else "")
 
 
@@ -4010,7 +4013,7 @@ def _speed_add(p: dict, model_s: float = 0.0, first_at: float | None = None, rou
         log.warning("answer not timed: %s", e.__class__.__name__)
 
 
-def _speed_facts(slot: str) -> str:
+def _speed_facts(slot: str, room=None) -> str:
     """This chat's last five answers, newest first, then what this session's picture and video jobs took."""
     rows = [r for r in list(SPEED) if r["slot"] == slot][-5:]
     L = ["SPEED (answers in this chat, newest first)"]
@@ -4035,12 +4038,12 @@ def _speed_facts(slot: str) -> str:
     if not rows:
         L.append("No answer in this chat has been timed since I started.")
     L.append("Not recorded: the phone, the network, anything before I was last started.")
-    return "\n".join(L + _measured_speed_facts())
+    return "\n".join(L + _measured_speed_facts(room))
 
 
 def lookup_facts(topics: list[str], p: dict) -> str:
     """The facts for a look-up, gathered live and kept nowhere. A topic that fails says so instead of guessing."""
-    get = {"yourself": lambda: "YOURSELF\n" + _about(p.get("_for") or ""), "speed": lambda: _speed_facts(str(p.get("slot") or "chat")),
+    get = {"yourself": lambda: "YOURSELF\n" + _about(p.get("_for") or ""), "speed": lambda: _speed_facts(str(p.get("slot") or "chat"), (_phone_of(p), _mode_of(p))),
            "models": lambda: _models_facts(p.get("_for") or ""), "computer": lambda: _computer_facts(),
            "phone": lambda: _phone_facts(p.get("device")), "clock": _clock_facts, "jobs": lambda: _jobs_facts(p)}
     parts = []
@@ -4054,6 +4057,8 @@ def lookup_facts(topics: list[str], p: dict) -> str:
 
 def job_chat(p: dict, emit, cancel):
     global LAST_BRAIN
+    _enter_room(p)                                       # 12-25: before anything reads the chat
+    p["_queue"] = _jobs_for(p)                           # and the line is cut down to what this room may know
     # First, before any words are looked at: a carry has none of mine, so it can never be an old "approve" or "undo" again.
     if isinstance(p.get("carry"), dict):
         return _chat_carry(p, emit, cancel)
@@ -4112,7 +4117,9 @@ def job_chat(p: dict, emit, cancel):
                 own["messages"][-1] = {**own["messages"][-1], "text": own["agent_text"]}
             emit({"t": "agent"})
             try:
-                return _chat_agent(own, emit, cancel, LLAMA.ensure(repo, choice, status))
+                port = LLAMA.ensure(repo, choice, status)
+                _served(own.get("slot"))
+                return _chat_agent(own, emit, cancel, port)
             except BaseException:                        # it never reached the model's loop: still the latest answer
                 if not own.get("_timed"):
                     _speed_add(own, failed=not cancel.is_set(), stopped=cancel.is_set())
@@ -4120,6 +4127,7 @@ def job_chat(p: dict, emit, cancel):
         tools = _phone_cfg().get("lookup_tools") or LOOKUP_TOOLS_DEFAULT
         p = {**p, "instructions": ((p.get("instructions") or "") + "\n\n" + tools).strip()}
         port = LLAMA.ensure(repo, choice, status)
+        _served(p.get("slot"))
         return _chat_llama({**p, "_slot": CHAT_SLOT}, emit, cancel, port)
     with TRANSFORMERS_CHAT:                            # the fallback shares the card with image jobs
         _chat_transformers(repo, p, emit, cancel, status)
@@ -4153,6 +4161,7 @@ def _chat_carry(p: dict, emit, cancel) -> None:
                 if ENGINE.brain_repo:
                     ENGINE.unload_brain()
                 port = LLAMA.ensure(repo, choice, status)
+                _served(slot)
                 break
             except Exception as e:                       # noqa: BLE001
                 if not busy():                           # (another job may just have started: then wait for that one too)
@@ -4399,9 +4408,12 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         m.get("role") == "assistant" and re.search(
             r"https?://|www\.|What it found:|^\((a found picture|a found clip|a file|video frames)\)", m.get("text") or "", re.I | re.M)
         for m in history)
-    notes = brain_memory.Notes(p.pop("memory", None), turn_.get("text") or "", foreign, emit,
-                               mine="\n".join(m.get("text") or "" for m in history if m.get("role") != "assistant"),
-                               before=next((m.get("text") or "" for m in reversed(history[:-1]) if m.get("role") == "assistant"), ""))
+    memory = p.pop("memory", None)
+    if _mode_of(p) != brain_memory.DEFAULT and not _says_mode(p):
+        memory = None                                    # an older app would file a new note without its mark, as Default's
+    notes = brain_memory.Notes(memory, turn_.get("text") or "", foreign, emit, mine=brain_memory.my_words(history),
+                               before=next((m.get("text") or "" for m in reversed(history[:-1]) if m.get("role") == "assistant"), ""),
+                               mode=_mode_of(p))
     skills = _skills(emit, p.get("slot"))
     listed = skills.prompt()
     p["_day"] = today.isoformat()                        # one date for the whole answer, carried turns too
@@ -4530,7 +4542,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                          {"role": "tool", "tool_call_id": f"past_{i}", "name": "send_to_me",
                           "content": "Delivered, they are in the chat now:\n" + line}]
             continue
-        mind = THOUGHTS.get(_answer_key(slot, m.get("text") or "")) if role == "assistant" else None
+        mind = (THOUGHTS.get(_answer_key(slot, m.get("text") or "")) or (0, None))[1] if role == "assistant" else None
         if role == "assistant" and brain_agent.DRAFT in text:
             # 12-24: a prompt it showed me is the call that showed it. Left as words, a few drafts in a row taught it that
             # words are the whole job: "go ahead and make it" got "Here it is." and nothing was made.
@@ -4664,7 +4676,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                 # an edit comes back as "(a picture)" too, and in my words it must not be enhanced either
                 if tool := {"make": "make_image", "video": "make_video", "redraw": "make_image"}.get(a.get("tool")):
                     MADE.append({"slot": slot, "asked": now, "tool": tool, "prompt": str(a.get("prompt") or "").strip(),
-                                 "exact": p.get("exact_words") is True})
+                                 "exact": p.get("exact_words") is True, "at": time.time()})
                     ctx["made"].append(MADE[-1])
         elif frame.get("t") == "text" and brain_agent.DRAFT in frame["v"]:
             replies.append(frame["v"])                   # a shown prompt counts as reply in the log line
@@ -4870,6 +4882,23 @@ _KIND_WORDS = {"picture": "picture", "pictures": "pictures", "edit": "photo edit
                "video_scan": "video scan", "hunt": "picture hunt"}
 
 
+def _jobs_for(p: dict) -> list[dict]:
+    """What a chat's model may know of the line: this chat's jobs; other jobs of the same phone and mode without their words; of
+    anything else only that the computer is busy with it."""
+    phone, mode, chat, out = _phone_of(p), _mode_of(p), _chat_of(p.get("slot")), []
+    for j in p.get("_queue") or []:
+        j = dict(j)
+        whose, room = j.pop("phone", None), j.pop("mode", brain_memory.DEFAULT)
+        own = bool(p.get("slot")) and _chat_of(j.get("slot")) == chat and (not phone or whose in (phone, None))
+        if own:
+            out.append(j)
+        elif phone and whose == phone and room == mode:
+            out.append({k: v for k, v in j.items() if k not in ("label", "status", "error")})
+        elif j.get("state") in ("running", "waiting"):
+            out.append({k: j.get(k) for k in ("state", "progress", "eta_s", "position")} | {"other": True})
+    return out
+
+
 def _queue_note(jobs: list[dict], slot: str | None, figures=None, paused: bool | None = False) -> str:
     """Empty when nothing is running, waiting or held (the tool text says: no note = nothing there). With neither
     `figures` nor `paused` (None) it is the jobs alone."""
@@ -4878,10 +4907,13 @@ def _queue_note(jobs: list[dict], slot: str | None, figures=None, paused: bool |
     lines = ["(Live status from my computer, added automatically, not part of my message:"]
     for j in jobs:
         js = j.get("slot") or ""
-        origin = ("from this chat" if slot and js == slot else "from another chat" if js.startswith("chat:")
+        mine = bool(slot) and bool(js) and _chat_of(js) == _chat_of(slot)
+        origin = ("from this chat" if mine else "from another chat" if js.startswith("chat:")
                   else "from Make" if js.startswith("make:") else "from the phone")
         word = _KIND_WORDS.get(j.get("kind"), "job")
-        head = f'- job {j.get("id")}: {word} "{j.get("label") or ""}"'
+        head = f'- job {j.get("id")}: {word}' + (f' "{j["label"]}"' if mine and j.get("label") else "")
+        if j.get("other"):                               # another room's: that the computer is busy, no more
+            head, origin = "- other work on the computer", ""
         st = j.get("state")
         if st == "running":
             bits = ["being made now"]
@@ -4889,9 +4921,9 @@ def _queue_note(jobs: list[dict], slot: str | None, figures=None, paused: bool |
                 bits.append(f"{round(j['progress'] * 100)}% done")
             if j.get("eta_s"):
                 bits.append(f"about {max(1, round(j['eta_s'] / 60))} min left")
-            lines.append(f"{head}, {', '.join(bits)}, {origin}")
+            lines.append(f"{head}, {', '.join(bits)}" + (f", {origin}" if origin else ""))
         elif st == "waiting":
-            lines.append(f"{head}, waiting, {_ordinal(j.get('position') or 1)} in line, {origin}")
+            lines.append(f"{head}, waiting, {_ordinal(j.get('position') or 1)} in line" + (f", {origin}" if origin else ""))
         elif st == "ready":
             lines.append(f"{head}, finished, waiting for my phone to collect it, {origin}")
         else:
@@ -5749,11 +5781,17 @@ def _timing_bucket(kind: str) -> str:
     return {"picture": "new picture", "pictures": "new picture", "edit": "edit", "change": "change"}.get(kind, kind)
 
 
-def _timing_recent(n: int = 20) -> list[dict]:
+def _in_room(rec: dict, room) -> bool:
+    """`room`: (phone, mode), mode None = any of that phone's; room None = all (this PC's own page)."""
+    got = rec.get("room")
+    return room is None or got is None or (got[0] == room[0] and room[1] in (None, got[1]))
+
+
+def _timing_recent(n: int = 20, room=None) -> list[dict]:
     now = time.monotonic()
     out = []
-    for r in list(TIMINGS)[::-1][:n]:
-        d = {k: v for k, v in r.items() if k != "at"}
+    for r in [r for r in list(TIMINGS)[::-1] if _in_room(r, room)][:n]:
+        d = {k: v for k, v in r.items() if k not in ("at", "room")}
         for k in ("load_s", "draw_s", "total_s", "engine_start_s", "enhance_s", "mp"):
             if isinstance(d.get(k), float):
                 d[k] = round(d[k], 2)
@@ -5762,13 +5800,13 @@ def _timing_recent(n: int = 20) -> list[dict]:
     return out
 
 
-def _timing_summary() -> list[dict]:
+def _timing_summary(room=None) -> list[dict]:
     """Per (model, kind of job, add-on on/off): how many, average seconds PER PICTURE (a job of 4 pictures counts as
     its total divided by 4, so it compares with a 1-picture job), and loaded vs had-to-load averages. A paint "change"
     (a small crop) is its own kind, apart from full-photo edits. Failed jobs are left out. Most recently used first."""
     groups: dict[tuple, list[dict]] = {}
     for r in list(TIMINGS):
-        if not r.get("ok") or r.get("total_s") is None:
+        if not r.get("ok") or r.get("total_s") is None or not _in_room(r, room):
             continue
         groups.setdefault((r.get("model") or r.get("kind"), _timing_bucket(r.get("kind", "")),
                            bool(r.get("explicit"))), []).append(r)
@@ -5799,10 +5837,10 @@ def _secs(x) -> str:
     return f"{x:.0f} s" if x is not None and x >= 10 else f"{x:.1f} s" if x is not None else "?"
 
 
-def _measured_speed_facts() -> list[str]:
+def _measured_speed_facts(room=None) -> list[str]:
     """Lines for the look-up tool: what this session's real jobs took."""
     L = ["MEASURED SPEED (this session's real jobs, newest first)"]
-    rows = _timing_summary()
+    rows = _timing_summary(room)
     if not rows:
         return L + ["- none yet this session"]
     for g in rows:
@@ -5818,8 +5856,8 @@ def _measured_speed_facts() -> list[str]:
     return L
 
 
-def _recent_jobs_facts(n: int = 10) -> list[str]:
-    rows = _timing_recent(n)
+def _recent_jobs_facts(n: int = 10, room=None) -> list[str]:
+    rows = _timing_recent(n, room)
     if not rows:
         return []
     L = ["RECENT FINISHED JOBS (newest first)"]
@@ -6290,7 +6328,7 @@ def paint_plan(v: dict, cancel) -> tuple[dict, str]:
         try:
             raw = _ask_writer(port, PAINT_SYSTEM, ask, cancel, views, max_tokens=700, temperature=0.2)
         except Exception as e:                           # noqa: BLE001
-            log.warning("painted spot: the chat model's look failed: %s %s", e.__class__.__name__, str(e)[:120])
+            log.warning("painted spot: the chat model's look failed: %s", e.__class__.__name__)
             continue
         if cancel.is_set():
             return plain, ""
@@ -6301,8 +6339,8 @@ def paint_plan(v: dict, cancel) -> tuple[dict, str]:
             d = None
         instr = str(d.get("instruction") or "").strip()[:2000] if isinstance(d, dict) else ""
         if not instr:                                    # never the reply's words: only its size and shape
-            log.warning("painted spot: no instruction in the reply (%d characters, braces %s, read as %s, keys %s)",
-                        len(raw), 0 <= a < b, type(d).__name__, sorted(d)[:6] if isinstance(d, dict) else "-")
+            log.warning("painted spot: no instruction in the reply (%d characters, braces %s, read as %s, %d keys)",
+                        len(raw), 0 <= a < b, type(d).__name__, len(d) if isinstance(d, dict) else 0)
         if instr:
             return {"now": str(d.get("now") or "").strip()[:300], "instruction": instr,
                     "result": str(d.get("result") or "").strip()[:600], "merged": True}, ""
@@ -6892,9 +6930,73 @@ def _answer_key(slot: str, text: str) -> str:
 
 def _keep_thought(slot: str, reply: str, thought: str) -> None:
     if reply.strip() and thought.strip():
-        THOUGHTS[_answer_key(slot, reply)] = thought.strip()[-4000:]
+        THOUGHTS[_answer_key(slot, reply)] = (time.time(), thought.strip()[-4000:])
         while len(THOUGHTS) > 300:
             THOUGHTS.popitem(last=False)
+
+
+# 12-25: which room a thing belongs to. Default is the ordinary mode; every other mode is a sealed room: nothing said, made or
+# held in it reaches another mode's model, list or note. The app says the mode; see brain_memory.mode_key.
+KEEP_S = 24 * 3600                                       # how long what chats left behind is held in memory
+ROOMS: dict[str, dict] = {}                              # chat -> {"phone", "mode", "at"}: one chat, one mode
+ROOM_LOCK = threading.Lock()
+SERVED: dict[str, str] = {}                              # chat -> the engine start (its key) that has read it
+DREW: set[str] = set()                                   # chats whose pictures the picture engine may still hold
+
+
+def _chat_of(slot) -> str:
+    """The chat a place belongs to: "chat:<id>:scan" -> "chat:<id>"; any other place is itself."""
+    slot = str(slot or "chat")
+    return ":".join(slot.split(":")[:2]) if slot.startswith("chat:") else slot
+
+
+def _says_mode(p: dict) -> bool:
+    return isinstance(p.get("mode"), str) and bool(p["mode"].strip())
+
+
+def _mode_of(p) -> str:
+    """The mode a request belongs to. An older app doesn't say it: then the slot its chat model is named by."""
+    if not isinstance(p, dict):
+        return brain_memory.DEFAULT
+    if p.get("_room"):
+        return p["_room"]
+    if _says_mode(p):
+        return brain_memory.mode_key(p["mode"])
+    said = str(p.get("model") or "")
+    name = said[5:].strip().casefold() if said.casefold().startswith("slot:") else ""
+    return brain_memory.DEFAULT if name in ("", "default", "sfw") else {"uncensored": "open", "nsfw": "private"}.get(name, name)[:64]
+
+
+def _phone_of(p: dict) -> str:
+    """The phone a chat came from ("" = not known). Only `handle` sets _loop, and _phone with it."""
+    return str(p.get("_phone") or "") if p.get("_loop") is not None else ""
+
+
+def _enter_room(p: dict) -> None:
+    """First thing in every chat request: its mode is settled, and a chat never changes mode. A sealed room also stays with its
+    phone for as long as that pairing exists; pairing again gives the phone a new id."""
+    p.pop("_room", None)
+    p["_room"] = _mode_of(p)
+    chat = _chat_of(p.get("slot")).casefold()
+    if not _says_mode(p) or not chat.startswith("chat:"):
+        return
+    here = {"phone": _phone_of(p), "mode": p["_room"]}
+    with ROOM_LOCK:
+        was = ROOMS.setdefault(chat, {**here, "at": time.time()})
+        if was["mode"] != here["mode"]:
+            raise UserFacing("This chat belongs to another mode.")
+        if was["phone"] != here["phone"] and here["mode"] != brain_memory.DEFAULT and KEYSTORE.get(was["phone"]) is not None:
+            raise UserFacing("This chat belongs to another phone.")
+        was.update(here, at=time.time())
+
+
+def _served(slot) -> None:
+    """The chat engine has this chat's words in memory from here until it stops."""
+    key = getattr(LLAMA, "key", None)
+    if key:
+        SERVED[_chat_of(slot).casefold()] = key
+        while len(SERVED) > 500:
+            SERVED.pop(next(iter(SERVED)), None)
 
 
 # 12-24: turns that asked to see what they make, parked until the phone says how it went: one per chat, a few at most, in
@@ -6952,7 +7054,8 @@ def _enhance_inputs(op: str, payload: dict | None):
         v = payload.get("values") or {}
         if v.get("enhance") is True and v.get("prompt") and v.get("image_mode") != "paint":
             got = v["prompt"], bool(v.get("image") and v.get("image_mode") in ("edit", "reference")), v.get("image")
-    if got and any(e["exact"] and e["prompt"] == str(got[0]).strip() for e in list(MADE)):
+    if got and any(e["exact"] and e["prompt"] == str(got[0]).strip() and e["slot"] == _chat_of(payload.get("slot"))
+                   for e in list(MADE)):
         return None
     return got
 
@@ -6981,6 +7084,7 @@ def _enhance_job(job) -> None:
     """Runs in a thread right after the job is lined up: the job waits for it (if it reaches the front first)."""
     t0 = time.monotonic()
     try:
+        _served(job.slot)                                # the prompt writer reads the picture's words
         spot = _paint_values(job.op, job.payload)
         if spot is not None:                             # 12-24: a painted spot: see what is under the paint
             if not job.cancel.is_set():
@@ -7003,7 +7107,7 @@ def _enhance_job(job) -> None:
         job.enhance_state = "on" if text else "failed" if note else "kept"     # kept: the words needed nothing
         if text:
             for e in list(MADE):                         # the phone records the rewrite as what the picture was drawn from
-                if e["prompt"] == str(got[0]).strip():
+                if e["slot"] == _chat_of(job.slot) and e["prompt"] == str(got[0]).strip():
                     e["enhanced"] = text.strip()
             job.emit({"t": "enhanced", "v": text})
         elif note:
@@ -7248,7 +7352,8 @@ class Comfy:
             try:
                 self._post("/free", {"unload_models": True, "free_memory": True})
             except Exception:
-                pass
+                return False
+        return True
 
     @property
     def last_recipe(self) -> str | None:
@@ -9611,6 +9716,7 @@ def _phone_config_for_send() -> dict:
     if SEARCH_URL:
         cfg["search_url"] = SEARCH_URL                 # the phone's own search when the computer is off
     cfg["default_personality"] = _default_personality()      # what Custom Instructions and Reset show is what is used
+    cfg["modes"] = 1                                     # 12-25: this computer keeps the modes apart (and knows forget_chat)
     return cfg
 
 
@@ -10748,10 +10854,31 @@ def job_uninstall(p: dict, emit, cancel):
     emit({"t": "info", "uninstalling": True, "home": str(ROOT)})
 
 
+def _clear_log() -> bool:
+    """server.log emptied. The tray writes what this server prints, so what is under way is let through first."""
+    try:
+        if sys.stderr:
+            sys.stderr.flush()
+    except Exception:                                    # noqa: BLE001
+        pass
+    time.sleep(0.5)
+    for _ in range(5):
+        try:
+            with open(ROOT / "server.log", "r+b") as f:
+                f.truncate(0)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            time.sleep(0.2)
+    return False
+
+
 def job_forget(p: dict, emit, cancel):
     """The phone wiped its history: drop everything this PC holds in memory about it. The chat model keeps the last
     conversation in its prompt cache for as long as it runs, and the helper holds the last photo's job; stopping
-    both releases it. Nothing was ever written to disk. Runs at once, even mid-job (ending that job is the point)."""
+    both releases it. What was written to disk (sealed records of code work, marks, the log) goes too. Runs at once, even
+    mid-job (ending that job is the point)."""
     LLAMA.stop()
     MEMORY.empty("stopped")
     ENGINE.unload()                                    # also ends the helper process
@@ -10762,7 +10889,12 @@ def job_forget(p: dict, emit, cancel):
     MADE.clear()                                       # what pictures were described as
     SPEED.clear()                                      # how long answers took
     THOUGHTS.clear()                                   # and the chat model's thinking behind earlier answers
+    with ROOM_LOCK:
+        ROOMS.clear()                                  # which mode each chat was in
+    SERVED.clear()
+    DREW.clear()
     unread_kept = not fixer_self.forget_reading()      # 12-25: what chats read of its own code, and their notes
+    records = fixer_self.forget_records()             # 12-25: hand-over files, request text, marks, approval requests
     TIMINGS.clear()                                    # the speed numbers hold no words, but "nothing is held" means nothing
     for f in (SCAN_MEMORY, SCAN_MEMORY.with_suffix(".tmp")):   # 12-21: what video scans learned from corrections
         try:
@@ -10777,8 +10909,11 @@ def job_forget(p: dict, emit, cancel):
               "the line of pictures and videos, and any finished results it was holding"]
     reading = "what the chat read of its own code, and its notes about it"
     erased.append(reading)
+    held = "hand-over files and request text of changes to Fixer's code"
+    marks = "the list of chats that read outside things, and an open approval request"
+    erased += [x for x in (held, marks) if x not in records and not (x == held and "the request text in update records" in records)]
     # Then check, rather than assume: nothing running that could hold a conversation, the private folder gone.
-    left = [reading] if unread_kept else []
+    left = ([reading] if unread_kept else []) + records
     if LLAMA.running():
         left.append("the chat model is still running")
     if _worker_alive():
@@ -10791,6 +10926,12 @@ def job_forget(p: dict, emit, cancel):
         left.append("what video scans learned from your corrections")
     if QUEUE.has_work():                               # (QUEUE.clear() ran on the loop just before this)
         left.append("work still in the line")
+    if unread_kept:
+        erased.remove(reading)
+    if _clear_log():                                   # last: the steps above write to it
+        erased.append("the log")
+    else:
+        left.append("the log")
     emit({"t": "info", "forgot": True, "erased": erased, "left": left})
 
 
@@ -12225,7 +12366,7 @@ def job_video_scan(p: dict, emit, cancel):
                          chat_busy=lambda: CHATS_ACTIVE > 0,
                          changes=SCAN_CHANGES.get(cancel),
                          # off unless local.json scan_remember is 1: using what was learned made results worse (12-21)
-                         memory=ScanMemory() if p.get("learn") is not False and _tune("scan_remember", 0) else None,
+                         memory=ScanMemory() if p.get("learn") is not False and _tune("scan_remember", 0) and _mode_of(p) == brain_memory.DEFAULT else None,
                          make_detector=make_detector, ask_image=lambda sy, tx, im: _scan_ask_image(sy, tx, im, cancel),
                          tune=_tune,
                          status=lambda s: emit({"t": "status", "v": s}), emit_video=emit_video, cancel=cancel,
@@ -12269,7 +12410,7 @@ JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job
         "macros_get": job_macros_get, "macros_set": job_macros_set, "describe_photo": job_describe_photo,
         "analyze_macro": job_analyze_macro, "recommend_macros": job_recommend_macros, "song": job_song,
         "song_write": job_song_write, "album": job_album, "artwork": job_artwork, "video_scan": job_video_scan,
-        "stop_all": _no_job, "queue": _no_job, "free_memory": _no_job,   # these answer on the event loop
+        "stop_all": _no_job, "queue": _no_job, "free_memory": _no_job, "forget_chat": _no_job,   # these answer on the event loop
         "leave": _no_job, "uninstall": job_uninstall}
 # 11-17: never wait for the line, stream as before. (comfy_recipes never needed the card: it waited behind videos and
 # left Make on "Asking your computer..." for minutes.)
@@ -12278,7 +12419,7 @@ IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_reci
              "song_write", "uninstall", "macros_get",
              "lora_search", "lora_thumb", "lora_inspect",   # 11-21: read-only lookups, never queue behind a job
              "describe_photo", "analyze_macro", "recommend_macros"}   # brain prompt slot, like chat
-ASYNC_OPS = {"queue", "stop_all", "free_memory", "leave"}
+ASYNC_OPS = {"queue", "stop_all", "free_memory", "leave", "forget_chat"}
 
 
 def _comfy_stop_now():
@@ -12367,6 +12508,7 @@ class Job:
         self.id = secrets.token_hex(3)                       # 6 hex; re-rolled on a clash in submit
         self.op, self.payload, self.phone = op, payload, phone
         self.slot = payload.get("slot") or (None if op in ("warm", "remove_model") else f"legacy:{phone}")
+        self.mode = _mode_of(payload)                        # the room it was asked for in
         self.kind = _job_kind(op, payload)
         self.label = _job_label(op, payload)                 # memory only
         self.words = _job_prompt(payload)                    # full prompt; sent back only to the same phone
@@ -12483,7 +12625,9 @@ class JobQueue:
             return None
         return max(1, int((time.monotonic() - j.started) / j.progress * (1 - j.progress)))
 
-    def snapshot(self, phone=None) -> list[dict]:
+    def snapshot(self, phone=None, mode=None) -> list[dict]:
+        """The line for one phone (its own rows; in another mode than `mode`, without their words). No phone: every row with whose
+        it is, for the chat model: _jobs_for cuts that down to its own room."""
         now = time.monotonic()
         keep = _tune("keep_minutes", 30) * 60
         out = []
@@ -12504,6 +12648,15 @@ class JobQueue:
                 d["keep_s"] = max(0, int(j.finished + keep - now))
             if j.state == "failed":
                 d["error"] = j.error
+            if phone is None:
+                d.update(phone=j.phone, mode=j.mode)
+            else:
+                if j.phone != phone:
+                    d["slot"] = None
+                else:
+                    d["mode"] = j.mode
+                if j.phone != phone or (mode and j.mode != mode):
+                    d.update(label="", status="", **({"error": ""} if "error" in d else {}))
             out.append(d)
         return out
 
@@ -12646,6 +12799,8 @@ class JobQueue:
     def _finished(self, job: Job, err):
         """The job's thread has returned (on the loop). Decides: dropped now, or held for the phone to collect."""
         job.finished = time.monotonic()
+        if job.op not in SIDE_OPS and str(job.slot or "").startswith("chat:"):
+            DREW.add(_chat_of(job.slot).casefold())          # the picture engine may still hold its words and pictures
         if job.stop_reason:                                  # stopped: cancel() already told everyone
             job.state = "gone"
             self._drop(job, None)
@@ -12842,7 +12997,7 @@ def _start_hunt(p: dict, args: dict, emit) -> None:
     want = str(args.get("looking_for") or "").strip()
     slot = str(p.get("slot") or "chat")
     job = Job("hunt", {"slot": slot + ":hunt", "chat": slot, "args": args, "safe": p.get("safe") is True, "ack": True,
-                       "label": want}, p["_phone"])
+                       "label": want, "mode": _mode_of(p)}, p["_phone"])
     p["_loop"].call_soon_threadsafe(QUEUE.start_side, job, p["_loop"])
     emit({"t": "started", "id": job.id, "kind": "hunt", "label": job.label})
 
@@ -12914,7 +13069,7 @@ def _chat_change(op: str, p):
         v.update(prompt=str(p.get("prompt") or ""), base_prompt=base, image_mode="edit", refine="auto",
                  from_photo=p.get("from_photo") is not False)
     out = {"recipe": rid, "values": v}
-    for k in ("slot", "safe", "label", "ack"):
+    for k in ("slot", "safe", "label", "ack", "mode"):
         if k in p:
             out[k] = p[k]
     return "comfy_run", out
@@ -12977,6 +13132,7 @@ def _record_timing(job, rec: dict, err) -> None:
     rec["ok"] = err is None
     rec["at"] = time.monotonic()
     rec["enhance"], rec["enhance_s"] = job.enhance_state, job.enhance_s
+    rec["room"] = (getattr(job, "phone", ""), getattr(job, "mode", brain_memory.DEFAULT))
     TIMINGS.append(rec)
 
 
@@ -13148,8 +13304,11 @@ async def _watch(job: Job, send, phone: str, reattach: bool = False, after: int 
         job.results = [r for r in job.results if r["n"] > after]
     try:
         if not job.hidden:
+            own = job.phone == phone
             first = {"t": "queued", "id": job.id, "position": QUEUE.position(job), "kind": job.kind,
-                     "slot": job.slot, "label": job.label}
+                     "slot": job.slot if own else None, "label": job.label if own else ""}
+            if own:
+                first["mode"] = job.mode
             if reattach and job.phone == phone:
                 first.update(words=job.words, state=job.state)
             await send(first)
@@ -13214,13 +13373,15 @@ async def _op_queue(payload: dict, send, phone: str) -> bool:
         figs = await loop.run_in_executor(None, _figures)
         brain = {"state": LLAMA.state(), "why": LLAMA.paused_for, "model": _brain_name(LLAMA.repo or LAST_BRAIN),
                  "card_gb": round(LLAMA.card_gb, 1)}
-        await send({"t": "info", "queue": {"jobs": QUEUE.snapshot(phone), **figs, "brain": brain,
+        said = brain_memory.mode_key(payload["mode"]) if _says_mode(payload) else None
+        await send({"t": "info", "queue": {"jobs": QUEUE.snapshot(phone, said), **figs, "brain": brain,
                                            "keep_minutes": int(_tune("keep_minutes", 30)),
-                                           "recent": _timing_recent(20), "averages": _timing_summary()}})
+                                           "recent": _timing_recent(20, (phone, said)),
+                                           "averages": _timing_summary((phone, said))}})
     elif action == "watch":
         wanted = str(payload.get("id") or "")
         job = QUEUE.find(wanted)
-        if job is None:
+        if job is None or job.phone != phone:              # another phone's job is as good as gone
             reason = QUEUE.gone.get(wanted, ("That job is no longer on your computer.",))[0]
             await send({"t": "info", "gone": reason})
             await send({"t": "error", "v": reason})
@@ -13248,7 +13409,7 @@ async def _op_queue(payload: dict, send, phone: str) -> bool:
         n = 0
         for i in ids:
             j = QUEUE.find(str(i))
-            if j is not None and j.op == "video_scan" and j.state in ("waiting", "running"):
+            if j is not None and j.phone == phone and j.op == "video_scan" and j.state in ("waiting", "running"):
                 j.finish.set()
                 n += 1
         await send({"t": "info", "finishing": n})
@@ -13265,7 +13426,7 @@ async def _op_queue(payload: dict, send, phone: str) -> bool:
         n = 0
         for i in ids:
             j = QUEUE.find(str(i))
-            if j is not None and j.op == "video_scan" and j.state in ("waiting", "running") and allowed:
+            if j is not None and j.phone == phone and j.op == "video_scan" and j.state in ("waiting", "running") and allowed:
                 if j.state == "waiting":                    # not started yet: the change goes into its request
                     for k, v in allowed.items():
                         if k in ("find", "event", "videos", "survey_s"):
@@ -13285,7 +13446,7 @@ async def _op_queue(payload: dict, send, phone: str) -> bool:
         await send({"t": "info", "moved": True, "position": k})
     elif action == "ack":
         j = QUEUE.find(str(payload.get("id") or ""))
-        if j is not None:
+        if j is not None and j.phone == phone:
             QUEUE.ack(j)
         await send({"t": "info", "acked": True})
     else:
@@ -13459,7 +13620,93 @@ async def _leave_check(now: float | None = None) -> bool:
     return True
 
 
-ASYNC_HANDLERS = {"queue": _op_queue, "stop_all": _op_stop_all, "free_memory": _op_free_memory, "leave": _op_leave}
+async def _op_forget_chat(payload: dict, send, phone: str) -> bool:
+    """The phone deleted chats: whatever they left here goes, and the answer says which are gone for certain."""
+    said = payload.get("chats") if isinstance(payload.get("chats"), list) else []
+    ids = list(dict.fromkeys(x for x in said if isinstance(x, str) and re.fullmatch(r"[0-9A-Fa-f-]{36}", x)))[:200]
+    chats = {"chat:" + i.casefold(): i for i in ids}
+    mine = [j for j in QUEUE.all() if j.phone == phone and _chat_of(j.slot).casefold() in chats]
+    for j in mine:
+        QUEUE.cancel(j, "cancelled", _announce=False)
+    QUEUE._announce()
+    end = time.monotonic() + 20                          # their threads end first: one still running would write again
+    while time.monotonic() < end and any(j in QUEUE.all() for j in mine):
+        await asyncio.sleep(0.2)
+    busy = {chats[_chat_of(j.slot).casefold()] for j in mine if j in QUEUE.all()}
+    left = await asyncio.get_running_loop().run_in_executor(None, _forget_chats, chats)
+    for i in sorted(busy):
+        left.setdefault(i, []).append("work that is still stopping")
+    await send({"t": "info", "forgot_chats": [i for i in ids if i not in left], "left": left})
+    return False
+
+
+def _forget_chats(chats: dict[str, str]) -> dict[str, list[str]]:
+    """`chats`: {"chat:<id in lower case>": the id as sent}. Returns {id: what is still there}."""
+    def gone(slot) -> bool:
+        return _chat_of(slot).casefold() in chats
+
+    left: dict[str, list[str]] = {}
+    SHELF.drop(gone)
+    with CARRY_LOCK:
+        for s in [s for s in CARRY if gone(s)]:
+            del CARRY[s]
+    for kept in (MADE, SPEED):
+        for e in [e for e in list(kept) if gone(e["slot"])]:
+            kept.remove(e)
+    for k in [k for k in list(THOUGHTS) if gone(k)]:     # "chat:<id>:<print of the answer>"
+        THOUGHTS.pop(k, None)
+    with ROOM_LOCK:
+        for k in chats:
+            ROOMS.pop(k, None)
+    if not fixer_self.forget_chats(set(chats)):
+        for i in chats.values():
+            left.setdefault(i, []).append("the record of the code it read")
+    in_use = CHATS_ACTIVE > 0 or QUEUE.busy() or getattr(LLAMA, "starting", False)
+    drew = [c for c in chats if c in DREW]
+    if drew:                                             # its last pictures and prompts, in the picture engine's memory
+        if QUEUE.busy() or COMFY.free() is False:
+            for c in drew:
+                left.setdefault(chats[c], []).append("the picture engine's memory")
+        else:
+            if _worker_alive():
+                ENGINE.unload()
+            DREW.difference_update(drew)
+    read = [c for c in chats if SERVED.get(c) and SERVED[c] == getattr(LLAMA, "key", None)]
+    if read:                                             # only stopping the engine lets go of a chat it has read
+        repo = LLAMA.repo
+        if not in_use:
+            LLAMA.stop()
+        if in_use or LLAMA.running():
+            for c in read:
+                left.setdefault(chats[c], []).append("the chat model's memory")
+        elif repo and LEFT_AT is None:                   # he is still here: the model comes back by itself
+            threading.Thread(target=lambda: _quietly(lambda: LLAMA.ensure(repo, gguf_choice(repo), lambda s: None)),
+                             daemon=True).start()
+    for c in chats:
+        if chats[c] not in left:
+            SERVED.pop(c, None)
+    return left
+
+
+def _sweep() -> None:
+    """Every half minute: what chats left behind in memory goes after a day, whether or not anyone chats."""
+    old = time.time() - KEEP_S
+    try:
+        for e in [e for e in list(MADE) if e.get("at", old + 1) < old]:
+            MADE.remove(e)
+        for k in [k for k, v in list(THOUGHTS.items()) if v[0] < old]:
+            THOUGHTS.pop(k, None)
+        with ROOM_LOCK:
+            for k in [k for k, r in ROOMS.items() if r.get("at", 0) < old]:
+                del ROOMS[k]
+        SHELF.prune()
+        fixer_self.tidy()
+    except Exception as e:                               # noqa: BLE001
+        log.warning("sweep: %s", e.__class__.__name__)
+
+
+ASYNC_HANDLERS = {"queue": _op_queue, "stop_all": _op_stop_all, "free_memory": _op_free_memory, "leave": _op_leave,
+                  "forget_chat": _op_forget_chat}
 
 
 def _drop_expired_pairings():
@@ -13498,6 +13745,7 @@ async def idle_unloader(app):
             await asyncio.sleep(30)
             QUEUE.expire()
             _carry_prune()                         # a parked answer is let go after its half hour
+            await asyncio.get_running_loop().run_in_executor(None, _sweep)
             # 11-19: was never called; unused 60 s pairing codes go too. In the executor: it can wait on keys.json.lock
             await asyncio.get_running_loop().run_in_executor(None, _drop_expired_pairings)
             if QUEUE.has_work():                   # queued/running jobs and held results count as use: never unload under them
@@ -13956,8 +14204,21 @@ async def local_unload(request: web.Request) -> web.Response:
     return web.json_response({"loaded": ENGINE.repo})
 
 
+@web.middleware
+async def _say_why(request: web.Request, handler):
+    """12-25: a 401 names its kind, for the app's wording only. Anyone on the network can send a 401, so the app never takes one
+    as done."""
+    resp = await handler(request)
+    if resp.status == 401 and request.path.startswith("/v1/"):
+        stamp = request.headers.get("X-Fixer-Time", "")
+        fresh = stamp.isdecimal() and abs(time.time() - int(stamp)) <= CLOCK_SKEW
+        known = KEYSTORE.get(request.headers.get("X-Fixer-Phone", "")) is not None
+        resp.headers["X-Why"] = "unknown" if not known else "sealed" if fresh else "clock"
+    return resp
+
+
 def app() -> web.Application:
-    a = web.Application(client_max_size=MAX_BODY)
+    a = web.Application(client_max_size=MAX_BODY, middlewares=[_say_why])
     a.cleanup_ctx.append(idle_unloader)
     a.cleanup_ctx.append(queue_runner)
     if COMFY.available():
@@ -13970,7 +14231,6 @@ def app() -> web.Application:
     a.router.add_post("/local/health", local_health)
     # 12-23: the programs of its own that the owner approved to run beside it (fixer_self.Services); they end with it
     threading.Thread(target=lambda: _quietly(fixer_self.SERVICES.start), daemon=True, name="services").start()
-    a.router.add_get("/", lambda r: web.Response(text="Fixer Desktop"))
     return a
 
 

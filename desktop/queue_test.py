@@ -353,9 +353,9 @@ def case_notes():
     want = "\n".join([
         "(Live status from my computer, added automatically, not part of my message:",
         '- job a1b2c3: video "a cat surfing at sunset", being made now, 42% done, about 2 min left, from this chat',
-        '- job d4e5f6: picture "red sports car", waiting, 1st in line, from Make',
-        '- job 9f8e7d: picture "old fisherman", finished, waiting for my phone to collect it, from another chat',
-        '- job 0c0c0c: photo edit "make it night", didn\'t work',
+        '- job d4e5f6: picture, waiting, 1st in line, from Make',
+        '- job 9f8e7d: picture, finished, waiting for my phone to collect it, from another chat',
+        '- job 0c0c0c: photo edit, didn\'t work',
         "Graphics card memory: 10.8 of 15.9 GB in use. Computer memory: 41.2 of 63.9 GB in use. "
         "The chat is paused: no.)"])
     got = fd._queue_note(jobs, "chat:x", FIGS, False)

@@ -12,9 +12,9 @@ server hands over as one line on stdin; a web page (Origin) is refused. GET /hea
 that this service has it, before the server sends anything. Every URL it is asked to open is checked the
 same way the rest of the server checks a link (host_public below mirrors fixer_desktop._song_host_public): a host that
 is, or resolves to, a private / loopback / link-local / reserved / CGNAT address is refused, so the browser can never
-be steered into this network (the NAS at 10.0.0.130, 127.0.0.1, a LAN name). A route guard repeats the check on every
-request the page makes -- redirects and sub-resources included -- so an embedded `<img src=http://10.0.0.130/...>` or a
-redirect to localhost is aborted too. Only http/https are allowed; file:// and the rest are blocked.
+be steered into this network (the NAS, 127.0.0.1, a LAN name). Chromium's only way out is a proxy of this service (the
+door), which checks the address it really connects to: every redirect, sub-resource and WebSocket, and a name that resolves
+differently the second time. Only http/https are allowed; file:// and the rest are blocked.
 
 Check it: python browser_service.py --selftest      (renders a few public pages and prints the result)
 
@@ -29,10 +29,13 @@ import ipaddress
 import json
 import os
 import queue
+import select
 import socket
+import socketserver
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOST = os.environ.get("FIXER_BROWSER_HOST", "127.0.0.1")
@@ -104,12 +107,11 @@ def host_public(url: str) -> None:
             raise Refused("that link points inside your own network")
 
 
-_resolve_cache: dict[str, bool] = {}
-_resolve_lock = threading.Lock()
 
 
 def _request_allowed(url: str) -> bool:
-    """For the route guard, on every request the page makes. Fast for literal IPs; a cached DNS check for names."""
+    """For the route guard, on every request the page makes: scheme, local names and literal addresses. What a name resolves
+    to is checked by the door (below), at the moment it is connected to."""
     scheme, h = _host_of(url)
     if scheme not in ("http", "https"):
         return False
@@ -118,25 +120,105 @@ def _request_allowed(url: str) -> bool:
     try:
         return not _ip_not_public(ipaddress.ip_address(h))
     except ValueError:
-        pass
-    with _resolve_lock:
-        if h in _resolve_cache:
-            return _resolve_cache[h]
-    ok = True
-    try:
-        for info in socket.getaddrinfo(h, None):
-            try:
-                ip = ipaddress.ip_address(str(info[4][0]).split("%")[0])
-            except ValueError:
-                continue
-            if _ip_not_public(ip):
-                ok = False
-                break
-    except (OSError, ValueError):
-        ok = True                                        # unresolved: the navigation guard already let it through
-    with _resolve_lock:
-        _resolve_cache[h] = ok
-    return ok
+        return True
+
+
+# ---------------------------------------------------------------- the door: the browser's only way out
+# 12-25: Playwright's route guard is called for the first address of a redirect chain only, never for a WebSocket, and
+# Chromium looks names up again by itself. So Chromium gets a proxy of this service as its only way out: the proxy looks the
+# name up once, refuses an inside address, and connects to the address it checked. Every hop goes through it.
+INSIDE = "that link points inside your own network"
+
+
+def _connect(host: str, port: int) -> socket.socket:
+    """A connection to a public address only. The name is looked up once, here, and what was checked is what is connected to."""
+    h = host.strip().strip("[]").rstrip(".").lower()
+    if not h or h == "localhost" or h.endswith(PRIVATE_SUFFIXES):
+        raise Refused(INSIDE)
+    found = socket.getaddrinfo(h, port, type=socket.SOCK_STREAM)
+    if not found or any(_ip_not_public(ipaddress.ip_address(str(a[4][0]).split("%")[0])) for a in found):
+        raise Refused(INSIDE)
+    why: Exception = OSError("no address")
+    for family, kind, proto, _, addr in found:
+        s = socket.socket(family, kind, proto)
+        s.settimeout(10)
+        try:
+            s.connect(addr)
+            s.settimeout(60)
+            return s
+        except OSError as e:
+            s.close()
+            why = e
+    raise why
+
+
+class _Door(socketserver.BaseRequestHandler):
+    """One connection from the browser. A refused address gets no answer at all: the page fails."""
+
+    def handle(self):
+        c, head = self.request, b""
+        c.settimeout(60)
+        try:
+            while b"\r\n\r\n" not in head:
+                more = c.recv(65536)
+                if not more or len(head) > 65536:
+                    return
+                head += more
+            head, _, rest = head.partition(b"\r\n\r\n")
+            lines = head.decode("latin-1").split("\r\n")
+            method, target, version = lines[0].split(" ")
+            tunnel = method == "CONNECT"                 # https, and every WebSocket
+            u = urllib.parse.urlsplit("//" + target if tunnel else target)
+            if not tunnel and u.scheme != "http":
+                return
+            # A plain request is for one address only: what follows its body would be for whatever host comes next.
+            said = {k.strip().lower(): v.strip() for k, _, v in (x.partition(":") for x in lines[1:])}
+            body = None if tunnel or "chunked" in said.get("transfer-encoding", "").lower() else int(said.get("content-length") or 0)
+            with _connect(u.hostname or "", u.port or (443 if tunnel else 80)) as up:
+                if tunnel:
+                    c.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                else:
+                    path = urllib.parse.urlunsplit(("", "", u.path or "/", u.query, ""))
+                    keep = [x for x in lines[1:] if x.split(":")[0].strip().lower() not in
+                            ("proxy-connection", "proxy-authorization", "connection")]
+                    if body is not None:
+                        rest, body = rest[:body], body - len(rest[:body])
+                    rest = ("\r\n".join([f"{method} {path} {version}", *keep, "Connection: close"]) + "\r\n\r\n").encode("latin-1") + rest
+                if rest:
+                    up.sendall(rest)
+                while True:
+                    ready, _, _ = select.select([c, up], [], [], 120)
+                    if not ready:
+                        return
+                    for s in ready:
+                        data = s.recv(65536)
+                        if not data:
+                            return
+                        if s is c and body is not None:
+                            if not body:
+                                return
+                            data, body = data[:body], body - len(data[:body])
+                        (up if s is c else c).sendall(data)
+        except (Refused, OSError, ValueError):
+            return
+
+
+class _DoorServer(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+
+def _open_door() -> _DoorServer:
+    door = _DoorServer(("127.0.0.1", 0), _Door)
+    threading.Thread(target=door.serve_forever, name="browser-door", daemon=True).start()
+    return door
+
+
+def _launch(port: int) -> dict:
+    """How Chromium is started. "<-loopback>": it otherwise goes straight to 127.0.0.1, past the proxy. WebRTC would go round a
+    proxy too, so it is off (also in _new_context)."""
+    return {"headless": True, "chromium_sandbox": True, "proxy": {"server": f"http://127.0.0.1:{port}", "bypass": "<-loopback>"},
+            "args": ["--disable-gpu", "--mute-audio", "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]}
 
 
 # ---------------------------------------------------------------- the browser, driven on one worker thread
@@ -167,7 +249,7 @@ class _Browser:
             return
         try:
             with sync_playwright() as pw:
-                launch: dict = {"headless": True, "args": ["--disable-gpu", "--mute-audio"], "chromium_sandbox": True}
+                launch = _launch(_open_door().server_address[1])
                 if EXECUTABLE:
                     launch["executable_path"] = EXECUTABLE
                 if CHANNEL:
@@ -207,7 +289,7 @@ BROWSER = _Browser()
 
 def _new_context(browser):
     ctx = browser.new_context(
-        accept_downloads=False,
+        accept_downloads=False, service_workers="block",
         viewport={"width": 1366, "height": 900}, locale="en-US", ignore_https_errors=False,
         user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/131.0.0.0 Safari/537.36"))
@@ -218,7 +300,9 @@ def _new_context(browser):
         except Exception:                                # noqa: BLE001
             allowed = False
         (route.continue_ if allowed else route.abort)()
-    ctx.route("**/*", _guard)                            # redirects and sub-resources are checked too
+    ctx.route("**/*", _guard)                            # sub-resources; redirects and WebSockets are the door's
+    ctx.add_init_script("for (const k of ['RTCPeerConnection','webkitRTCPeerConnection','WebTransport']) "
+                        "{ try { delete window[k] } catch (e) {} }")
     return ctx
 
 
@@ -233,6 +317,7 @@ def _goto(browser, url: str, wait: str, timeout_ms: int):
             page.wait_for_load_state("networkidle", timeout=min(6000, timeout_ms))
         except Exception:                                # noqa: BLE001
             pass                                         # some pages never go idle; what rendered is enough
+        host_public(page.url)                            # a refused page gives nothing back
         return page, ctx, resp
     except Exception:
         ctx.close()
@@ -250,6 +335,7 @@ def render(url: str, wait: str = "domcontentloaded", timeout_ms: int = NAV_TIMEO
                 text = page.inner_text("body")
             except Exception:                            # noqa: BLE001
                 text = ""
+            host_public(page.url)                        # it may have moved on while it was read
             return {"ok": True, "status": resp.status if resp else None, "final_url": page.url,
                     "title": (page.title() or "")[:500], "html": html[:HTML_CAP], "text": text[:TEXT_CAP],
                     "html_chars": len(html), "text_chars": len(text)}
@@ -266,6 +352,7 @@ def screenshot(url: str, full_page: bool = False, timeout_ms: int = NAV_TIMEOUT_
             img = page.screenshot(full_page=full_page, type="jpeg", quality=80)
             if len(img) > SHOT_CAP:
                 img = page.screenshot(full_page=False, type="jpeg", quality=65)
+            host_public(page.url)
             return {"ok": True, "status": resp.status if resp else None, "final_url": page.url,
                     "image_base64": base64.b64encode(img).decode(), "bytes": len(img), "mime": "image/jpeg"}
         finally:
@@ -284,6 +371,7 @@ def dom(url: str, selector: str, want_all: bool = False, attr: str = "", timeout
                 if el is None:
                     continue
                 out.append(el.get_attribute(attr) if attr else (el.inner_text() or "").strip())
+            host_public(page.url)
             return {"ok": True, "status": resp.status if resp else None, "final_url": page.url,
                     "selector": selector, "count": len(out), "matches": [x for x in out if x is not None][:200]}
         finally:
@@ -420,7 +508,7 @@ def selftest() -> int:
             bad += 1
             print(f"BAD {u}  {type(e).__name__}: {str(e)[:200]}")
     # the guard must refuse the inside of the network
-    for u in ("http://127.0.0.1:3000/health", "http://10.0.0.130:8088/", "http://localhost/"):
+    for u in ("http://127.0.0.1:3000/health", "http://10.1.2.3:8088/", "http://localhost/"):
         try:
             host_public(u)
             print(f"BAD guard let through {u}")

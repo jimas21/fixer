@@ -183,6 +183,18 @@ class Shelf:
         with self.lock:
             self.chats.clear()
 
+    def drop(self, gone) -> None:
+        """Deleted chats: `gone(slot)` says which."""
+        with self.lock:
+            for k in [k for k in self.chats if gone(k)]:
+                del self.chats[k]
+
+    def prune(self) -> None:
+        """What a chat left here goes after a day, whether or not anyone chats."""
+        with self.lock:
+            now = time.time()
+            self.drop(lambda k: now - self.chats[k]["t"] > SHELF_S)
+
 
 # ------------------------------------------------------------------------------------------------ small helpers
 def seconds(x) -> float:

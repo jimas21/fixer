@@ -120,8 +120,10 @@ def same(got, want: list, what: str) -> None:
 def qwen_flags(exe: Path, reserve) -> list:
     return [str(exe), "serve", "--model", str(qwen), "--alias", "fixer", "--host", "127.0.0.1", "--port", "1",
             "--api-key-file", "k", "--health-loading", "503", "--kv", "nvfp4", "--max-context", "65536",
-            "--max-running", "2", "--vision", "dynamic", "--vram-elastic", "--ram-reserve-mib", "1024",
-            "--conversation-cache-disk-mib", "0", "--totals-file", "none"] + (["--vram-reserve-mib", "8192"] if reserve else [])
+            "--max-running", "2", "--vision", "dynamic",
+            *(["--vision-cache-mib", "0"] if "v0.10." not in exe.as_posix() and "v0." in exe.as_posix() else []),
+            "--vram-elastic", "--conversation-cache-disk-mib", "0", "--ram-reserve-mib", "1024",
+            "--totals-file", "none"] + (["--vram-reserve-mib", "8192"] if reserve else [])
 
 
 # a settings file that can't be read is left alone, and nothing is saved over it
@@ -299,7 +301,8 @@ for tight in (False, True):
     same(fd._basalt_args(e, g, 1, k, 8192, tight),
          ["e", "serve", "--model", str(g), "--alias", "fixer", "--host", "127.0.0.1", "--port", "1",
           "--api-key-file", "k", "--health-loading", "503", "--kv", "int8", "--max-context", "32768",
-          "--max-running", "1", "--spec", "0", "--vision", "dynamic", "--vram-reserve-mib", "256", "--totals-file", "none"],
+          "--max-running", "1", "--spec", "0", "--vision", "dynamic", "--conversation-cache-disk-mib", "0",
+          "--vram-reserve-mib", "256", "--totals-file", "none"],
          f"Glimmer's flags, tight {tight}")
 # several conversations parked in RAM: only when a model's settings ask for it
 check("--conversation-cache-mib" not in fd._basalt_args(e, g, 1, k), "no conversation cache flag unless asked for")

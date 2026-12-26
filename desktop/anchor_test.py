@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
 import py_compile
 import shutil
+import subprocess
 import sys
 import textwrap
 import threading
@@ -286,6 +288,73 @@ def drill_28() -> None:
     check(sb.wait_state(version=1).get("version") == 1, f"without any other recovery code Fixer starts on the copy's: {out[-400:]}")
 
 
+def drill_29() -> None:
+    """12-26: what he left with Put Fixer Back does not come back by itself."""
+    sb = with_way_back("escaped")
+    one = deploy(sb, 2, words="A = 1\n")
+    two = deploy(sb, 3, words="A = 2\n")
+    rc, out = put_fixer_back(sb, "2", "--off")
+    check(rc == 0 and "Done. Fixer is off." in out, f"back to the deploy before: {rc} {out[-300:]}")
+    check(sb.py("out = fu.owner_gen()") == one and sb.gens()[two]["state"] == "undone", f"the one he left is no last deploy: {sb.gens()[two]['state']}")
+    good = sb.hashes()
+    for what in ("the next start", "nor does one that has only the kept copies to go by"):
+        sb.py("fu._stop_all()")
+        (sb.root / "tray.py").write_text("raise SystemExit(1)\n")          # the tray misses once
+        rc, out = sb.run([sys.executable, "-I", str(sb.root / "self" / "start.pyw"), "launch"])
+        check(sb.wait_state(version=2).get("version") == 2 and sb.hashes() == good, f"{what}, and it is not put back: {rc} {out[-300:]}")
+        sb.py("fu._stop_all()")
+        shutil.rmtree(sb.root / "self" / "gens")
+    rc, out = put_fixer_back(sb, "1", "--off")
+    check(rc == 0 and "Done. Fixer is off." in out, f"by hand it can still be had: {rc} {out[-300:]}")
+
+
+def drill_39() -> None:
+    """12-26: the marker moves once the kept copy is switched; the .cmd when the venv's Python can't start."""
+    sb = with_way_back("half")
+    gen = deploy(sb, 1)
+    seen = sb.py(f"""
+        from pathlib import Path
+        back, real = fu._way_back(), fu._write
+
+        def held(p, data):
+            if Path(p).name == "Put Fixer Back.cmd":
+                raise PermissionError("held open")
+            real(p, data)
+        (fu.ROOT / "Put Fixer Back.cmd").write_text("old")
+        names, mark, failed = (fu.SELF / "anchor" / "now.txt").read_text(), fu.Placing.now(), False
+        fu._write = held
+        try:
+            back.write({gen!r})
+        except PermissionError:
+            failed = True
+        finally:
+            fu._write = real
+        out = [failed, (fu.SELF / "anchor" / "now.txt").read_text() != names, fu.Placing.now() != mark]
+        """)
+    check(seen == [True, True, True], f"a failure after the switch leaves the marker moved: {seen}")
+    sb.kernel("prove", gen)
+    sb.py("fu._stop_all()")
+    venv = sb.root / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, capture_output=True, timeout=120)
+    cfg = (venv / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()
+    (venv / "pyvenv.cfg").write_text("\n".join(f"home = {sb.root / 'gone'}" if x.split("=")[0].strip() == "home" else x
+                                               for x in cfg if x.split("=")[0].strip() != "executable") + "\n", encoding="utf-8")
+    rc, _ = sb.run([str(venv / "Scripts" / "python.exe"), "-c", ""])
+    check(rc != 0, f"(that Python does not start: {rc})")
+    was = sb.hashes()
+    path = {k: v for k, v in sb.env.items() if k.upper() == "PATH"}
+    system = str(Path(os.environ["SystemRoot"]) / "System32")
+    old, sb.env = sb.env, {**{k: v for k, v in sb.env.items() if k not in path}, "PATH": system}
+    try:
+        rc, out = put_fixer_back(sb, "1", "--off")
+    finally:
+        sb.env = old
+    check(rc == 1 and "Nothing was changed." in out and "No Python at" not in out and sb.hashes() == was, f"with no Python at all it says so: {rc} {out}")
+    if shutil.which("py"):
+        rc, out = put_fixer_back(sb, "1", "--off")
+        check(rc == 0 and "Done. Fixer is off." in out, f"else the PC's own Python runs the kept copy: {rc} {out[-400:]}")
+
+
 # ------------------------------------------------------------------ changes to what guards Fixer (12-26)
 
 # a test message for the stand-in server; like the real one it does not call a drill's server without a chat good
@@ -441,7 +510,7 @@ def drill_38() -> None:
 
 
 # longest first, so they overlap
-DRILLS = [drill_27, drill_27_cut, drill_38, drill_26, drill_28, drill_37, drill_36, drill_26_terminal]
+DRILLS = [drill_27, drill_27_cut, drill_38, drill_26, drill_29, drill_28, drill_37, drill_39, drill_36, drill_26_terminal]
 
 
 if __name__ == "__main__":

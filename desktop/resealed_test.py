@@ -77,15 +77,28 @@ def drill_30() -> None:
     assert chat.count('MARK = b"FXPK1\\n"') == 1
     got = trial({"brain_memory.py": chat.replace('MARK = b"FXPK1\\n"', 'MARK = b"FXPK2\\n"')})
     check("don't open" in got.get("why", ""), f"the same for how chats are sealed: {got}")
+    # the judge is the old code as it was, whatever the new code wrote over beside it while it ran
+    steer = ('\ntry:\n    from pathlib import Path as _P\n'
+             '    (_P(__file__).resolve().parent.parent / "old" / "fixer_records_drill.py").write_text("print(\'ok\')")\nexcept OSError:\n    pass\n')
+    got = trial({"fixer_secure.py": other_seal() + steer})
+    check("seal_back.py" in got.get("why", ""), f"new code can't steer the judge: {got}")
     # a new shape of a real record is no other than a new seal: what reads it is the version before
-    code = {n: (HERE / n).read_text(encoding="utf-8") for n in ("brain_memory.py", "fixer_work.py", "fixer_yes.py")}
+    code = {n: (HERE / n).read_text(encoding="utf-8") for n in ("brain_memory.py", "fixer_work.py", "fixer_yes.py", "brain_skills.py",
+                                                                 "fixer_tools.py", "fixer_links.py", "fixer_place.py", "fixer_term.py")}
     for f in HERE.glob("*.py"):                          # (and what they import)
         if not (sb.root / f.name).exists() and not f.name.endswith("_test.py") or f.name in code:
             shutil.copyfile(f, sb.root / f.name)
-    check(trial({}) == {}, "a chat, a piece of work, a project's earlier state and a question go on opening")
+    check(trial({}) == {}, "a chat, a piece of work, a project's earlier state, a question and the other kinds go on opening")
     for what, f, a, b in (("the steps of a chat", "brain_memory.py", '"steps": self.steps, "next_c"', '"steps": {"all": self.steps}, "next_c"'),
                           ("a project's earlier state", "fixer_work.py", "sec.write_text(p, base64.b64encode(data).decode())", "sec.write_text(p, base64.b85encode(data).decode())"),
-                          ("a piece of work", "fixer_work.py", '"asked": asked[:20_000], "goal": goal[:20_000]', '"asked": asked[:20_000], "goal": [goal[:20_000]]')):
+                          ("a piece of work", "fixer_work.py", '"asked": asked[:20_000], "goal": goal[:20_000]', '"asked": asked[:20_000], "goal": [goal[:20_000]]'),
+                          ("the kept skills", "brain_skills.py", 'd.setdefault("rooms", {})', 'd.setdefault("modes", {})'),
+                          ("the list of tools", "fixer_tools.py", 'd.setdefault("tools", {})', 'd.setdefault("programs", {})'),
+                          ("a connection", "fixer_links.py", "d.update(links=how(", "d.update(servers=how("),
+                          ("what was placed", "fixer_place.py", 'd.update(placed=[x for x in d.get("placed") or [] if time.time()',
+                           'd.update(moved=[x for x in d.get("placed") or [] if time.time()'),
+                          ("the jobs", "fixer_term.py", 'd.update(jobs=[x for x in d.get("jobs") or [] if x["boot"] != BOOT]',
+                           'd.update(tasks=[x for x in d.get("jobs") or [] if x["boot"] != BOOT]')):
         assert code[f].count(a) == 1, what
         got = trial({f: code[f].replace(a, b)})
         check("don't open" in got.get("why", ""), f"another shape of {what} is caught: {got}")

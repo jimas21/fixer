@@ -17,7 +17,9 @@ else, and it is ended with all it started. Its own port and mutex; refused when 
 
 sealing(): records made up for it, written with the code that runs now, opened and written again with the new code, must open with the
 code that runs now: settings and logs, and through the classes and functions that write them for real, a chat, a piece of work, a project's
-earlier state and a question (so a new shape of one is found as well as a new seal). When they don't, the change must bring seal_back.py, which is then run on them, twice.
+earlier state, a question, a kept skill, the list of tools, a connection, a placed file and a job in the background (so a new shape of one
+is found as well as a new seal; NOT_TRIED names what is left out). When they don't, the change must bring seal_back.py, which is then run
+on them, twice. What judges is the old code, laid down anew after the new code has run, so that the new one can't have touched it.
 
 Standard library only."""
 from __future__ import annotations
@@ -43,6 +45,14 @@ CUTS = ("staged", "swapping", "put", "probing", "reverting", "reverted", "confir
 UNITS = ("broken-crash", "back", "broken-mute", "broken-sick", *("cut-" + c for c in reversed(CUTS)), "good", "probe", "start")      # the longest first
 NO_WINDOW = 0x08000000
 LIVE_PORT, LIVE_MUTEX = int(fu.DEFAULT_PORT), fu.DEFAULT_MUTEX
+# files that define stored records of their own which sealing() does not make up: whoever asks him about a change to one says so
+NOT_TRIED = {"fixer_self.py": "the reading record and notes of a chat, and hand-overs, are not made up",
+             "fixer_fetch.py": "the cards of fetched files are not made up",
+             "fixer_knobs.py": "the record of changed settings is not made up",
+             "skill_store.py": "the record of installed skills is not made up",
+             "fixer_desktop.py": "the server's own records (voices, settings and more) are not made up: they need the running server",
+             "fixerctl.py": "what a deploy seals or exports is not made up",
+             "pair.py": "the list of paired phones is only tried as a sealed file, not through pair's own reader"}
 
 TRAY = '''# a stand-in for the tray: holds the mutex, and runs the server in a job that ends with it
 import os, subprocess, sys, time
@@ -305,7 +315,68 @@ plain = lambda p: json.loads(sec.read_text(p))
 sealed = {"keys.json": "keys", "macros.json": "macros", ".fixer-private/library.json": "the library", "self/other.json": "questions", "self/reading.json": "notes"}
 
 
+# more kinds. "write" notes which of them it made, and "more" (another version's drill, perhaps) makes and reads only those
+FILES = {"skills": "brain_skills", "tools": "fixer_tools", "links": "fixer_links", "placed": "fixer_place", "jobs": "fixer_term"}
+kinds = {}
+told = home / "drill-kinds.json"
+for kind, name in FILES.items():
+    if not (here / (name + ".py")).is_file() or (act == "more" and not (told.is_file() and kind in json.loads(told.read_text()))):
+        continue
+    try:
+        kinds[kind] = importlib.import_module(name)
+    except ModuleNotFoundError as e:                     # (a folder that holds only part of Fixer)
+        if act == "more" or (here / (e.name + ".py")).is_file():
+            raise
+
+
+def kept_skills():
+    return kinds["skills"].Kept(home / "kept-skills", home / "self" / "skill-book.json")
+
+
+def write_more(n):
+    if "skills" in kinds:
+        kept_skills().save("open", f"skill-{n}", f"job {n}", text(n, "steps")[:300], chat="c1")
+    if "tools" in kinds:
+        kinds["tools"]._set(f"tool{n}", {"now": f"{n}.0", "at": n, "before": []})
+    if "links" in kinds:
+        row = {"id": f"l{n}", "name": f"conn{n}", "mode": "default", "state": "on", "at": n, "needs": [], "url": f"https://{n}.invalid/"}
+        kinds["links"]._change(lambda rows: rows + [row])
+    if "placed" in kinds:
+        kinds["placed"]._note("c1", f"item{n}", f"name {n}", {"to": f"there {n}"})
+    if "jobs" in kinds:
+        term = kinds["jobs"]
+        boot, term.BOOT = term.BOOT, f"drill{n}"        # (as a start of the server that is over)
+        term.JOBS["d"] = Thing(id=f"job{n}", slot="c1", label=f"label {n}", background=True, ended=False)
+        try:
+            term._note_down()
+        finally:
+            term.JOBS.clear()
+            term.BOOT = boot
+
+
+def look_more(n):
+    each = range(1, n + 1)
+    if "skills" in kinds:
+        rows = kept_skills().rows("open")
+        assert [x["name"] for x in rows] == [f"skill-{i}" for i in each] and all(text(i, "steps")[:300].strip() in x["text"] for i, x in zip(each, rows)), "a kept skill"
+    if "tools" in kinds:
+        assert kinds["tools"]._book() == {f"tool{i}": {"now": f"{i}.0", "at": i, "before": []} for i in each}, "the list of tools"
+    if "links" in kinds:
+        got = [(c["id"], c["name"], c["url"]) for c in kinds["links"]._all()]
+        assert got == [(f"l{i}", f"conn{i}", f"https://{i}.invalid/") for i in each], "a connection"
+    if "placed" in kinds:
+        got = [(x["item"], x["name"], x["to"]) for x in kinds["placed"]._notes()]
+        assert got == [(f"item{i}", f"name {i}", f"there {i}") for i in each], "what was placed"
+    if "jobs" in kinds:
+        f = kinds["jobs"]._list_file()
+        was = f.read_bytes()
+        said = kinds["jobs"].note("c1")                  # (reading it takes them off the list: it is put back as it was)
+        f.write_bytes(was)
+        assert all(f"job{i} ended" in said and f"label {i}" in said for i in each), "the jobs in the background"
+
+
 def look(n):
+    look_more(n)
     for rel, what in sealed.items():
         assert plain(sec.at(home, rel)) == {"v": text(n, what)}, rel
     for name in ("recipes.json", "wording.json"):
@@ -387,6 +458,9 @@ def write(n):
         for i, key in enumerate(KEYS):
             disk.save(f"chat{i}", key, {"v": text(n, "a chat")})
     write_real(n)
+    write_more(n)
+    if act == "write":
+        told.write_text(json.dumps(sorted(kinds)))
 
 
 if act == "write":
@@ -414,23 +488,29 @@ def sealing(new: dict[str, bytes], old: dict[str, bytes], bundles=(), old_bundle
     if "fixer_secure.py" not in new or "fixer_secure.py" not in old:
         return {} if "fixer_secure.py" in new else {"why": "the part that seals the records is gone"}
     bed = fu._tmp("fixer-seal-")
+    def lay(name: str, code: dict) -> str:
+        for rel, data in code.items():
+            if "/" not in rel:
+                fu._write(bed / name / rel, data)
+        # each with the drill it brings: code that names its own functions otherwise says there how it writes. The old one judges at the end
+        fu._write(bed / name / "fixer_records_drill.py", (fu._const(code.get("fixer_drill.py", b""), "RECORDS") or RECORDS).encode("utf-8"))
+        return name
+
     try:
-        for name, code in (("new", new), ("old", old)):
-            for rel, data in code.items():
-                if "/" not in rel:
-                    fu._write(bed / name / rel, data)
-            # each with the drill it brings: code that names its own functions otherwise says there how it writes. The old one judges at the end
-            fu._write(bed / name / "fixer_records_drill.py", (fu._const(code.get("fixer_drill.py", b""), "RECORDS") or RECORDS).encode("utf-8"))
+        lay("new", new)
+        lay("old", old)
         home = bed / "home"                              # (all that the two can write beside their own folder)
         home.mkdir()
         go = lambda code, act, b: fu._run_scratch(["-B", "fixer_records_drill.py", act, str(home)], bed / code, 180, b, [home])  # noqa: E731
+        # the judge: laid down anew each time, after all that the new code ran, in a folder it could not know
+        judge = lambda: go(lay("judge-" + os.urandom(6).hex(), old), "read", old_bundles)  # noqa: E731
         ok, out = go("old", "write", old_bundles)
         if not ok:
             return {"why": "records could not be made to try it on: " + fu._why(out)[-400:]}
         ok, out = go("new", "more", bundles)
         if not ok:
             return {"why": "with this change the records of today don't open: " + fu._why(out)[-400:]}
-        if go("old", "read", old_bundles)[0]:
+        if judge()[0]:
             return {}
         if "seal_back.py" not in new:
             return {"why": "after this change, the version before can't open what the new one writes. It must bring desktop/seal_back.py: run as "
@@ -446,7 +526,7 @@ def sealing(new: dict[str, bytes], old: dict[str, bytes], bundles=(), old_bundle
                 ok, out = fu._run_scratch(["-B", "seal_back.py", str(home)], bed / "new", 300, bundles, [home])
             if not ok:
                 return {"why": f"seal_back.py fails{turn}: " + fu._why(out)[-400:]}
-            ok, out = go("old", "read", old_bundles)
+            ok, out = judge()
             if not ok:
                 return {"why": f"seal_back.py does not bring all records back{turn}: " + fu._why(out)[-400:]}
         return {"converter": True}

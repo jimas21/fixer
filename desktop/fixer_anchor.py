@@ -38,9 +38,10 @@ CMD_TEXT = r"""@echo off
 rem Puts Fixer back to the last deploy that worked. Needs no server, phone or chat model. Made by fixer_anchor.py.
 setlocal
 cd /d "%~dp0"
-set "PY=venv\Scripts\python.exe"
-if not exist "%PY%" set "PY=py"
 if not exist "self\anchor\now.txt" goto none
+set "PY=venv\Scripts\python.exe"
+"%PY%" -I -S -B -c "" >nul 2>&1 || set "PY=py"
+"%PY%" -I -S -B -c "" >nul 2>&1 || goto nopython
 for /f "usebackq tokens=1" %%i in ("self\anchor\now.txt") do (
   if exist "self\anchor\%%i\kernel\fixer_anchor.py" (
     "%PY%" -I -S -B -X "pycache_prefix=%~dp0self\none-%RANDOM%%RANDOM%" "self\anchor\%%i\kernel\fixer_anchor.py" back %* && goto end
@@ -48,6 +49,10 @@ for /f "usebackq tokens=1" %%i in ("self\anchor\now.txt") do (
   )
 )
 echo It could not be put back. Run this again, or run: python desktop\fixerctl.py deploy
+set RC=1
+goto wait
+:nopython
+echo Fixer could not be put back: no Python on this PC can be started. Nothing was changed.
 set RC=1
 goto wait
 :none
@@ -91,11 +96,8 @@ def whole(ident: str) -> bool:
 
 def write(gen: str) -> str | None:
     """Keeps this generation as the owner's last proven deploy. None: it is not one, and nothing was changed."""
-    with fu.Placing() as p:
-        ident = _write(gen)
-        if ident:
-            p.done()
-        return ident
+    with fu.Placing():
+        return _write(gen)
 
 
 def _write(gen: str) -> str | None:
@@ -110,7 +112,7 @@ def _write(gen: str) -> str | None:
     sec = fu._fx()._sec()
     parts.update({"settings/" + rel: (fu.ROOT / rel).read_bytes() for rel in (*sec.SETTINGS, *MORE_SETTINGS) if (fu.ROOT / rel).is_file()})
     runs = [list(m.get("bundles") or []), list(m.get("services") or []), str(m.get("seal") or "")]
-    ident, have = fu.new_id(), listed()
+    ident, have = fu.new_id(), [x for x in listed() if not (read(x) or {}).get("left")]     # (one he left is no way back)
     for rel, data in parts.items():
         fu._write(home() / ident / rel, data)
     fu._save(home() / ident / "anchor.json", {
@@ -124,6 +126,7 @@ def _write(gen: str) -> str | None:
     same = was and was.get("code") == code and [was.get("bundles"), was.get("services"), was.get("seal")] == runs
     keep = [ident, *(have[1:] if same else have[:1])]    # the same deploy once more does not push the one before out
     fu._write(home() / "now.txt", ("\n".join(keep) + "\n").encode("ascii"))     # the one step that counts: cut off before it, nothing changed
+    fu.Placing.done()                                    # at once: whatever fails from here on, no check puts the old copy back over this
     for d in home().iterdir():
         if d.is_dir() and d.name not in keep:
             shutil.rmtree(d, ignore_errors=True)
@@ -134,11 +137,14 @@ def _write(gen: str) -> str | None:
     return ident
 
 
-def as_generation(ident: str) -> str:
-    """This copy as a generation of the owner's, so that everything that goes back can put it in place."""
+def as_generation(ident: str, chosen: bool = False) -> str:
+    """This copy as a generation of the owner's, so that everything that goes back can put it in place. One that was left with Put
+    Fixer Back only when `chosen` by hand: it does not come back by itself."""
     if not whole(ident):
         raise fu.Trouble("that copy is damaged")
     a = read(ident)
+    if a.get("left") and not chosen:
+        raise fu.Trouble("it was left with Put Fixer Back")
     for m in fu.generations():
         if m.get("anchor") == ident and m["files"] == a["files"] and fu.gen_ok(m["id"]):
             return m["id"]
@@ -147,6 +153,21 @@ def as_generation(ident: str) -> str:
         fu._log("packages Fixer had added are no longer there: " + ", ".join(b for b in a["bundles"] if b not in there))
     return fu.snapshot("owner", parent=fu.current(), source=home() / ident / "files", bundles=there, services=list(a.get("services") or []),
                        seal=str(a.get("seal") or ""), anchor=ident)
+
+
+def _leave(ident: str) -> None:
+    """Going to this copy leaves what came after it: those deploys, and what is installed now if it is something else, are no longer
+    good, and the newer copies are passed over, or the next start could put one of them back. The caller holds fu.Placing."""
+    a, now = read(ident), fu.current()
+    for m in fu.generations():
+        if m.get("state") == "good" and not m.get("anchor") and m["files"] != a["files"] \
+                and (m["id"] == now or (m.get("by") == "owner" and m.get("at", 0) > float(a.get("at") or 0))):
+            fu._mark(m["id"], "undone", "Put Fixer Back was used")
+    have = listed()
+    for other in have[:have.index(ident) + 1]:
+        b = read(other)
+        if b and bool(b.get("left")) != (other != ident):
+            fu._save(home() / other / "anchor.json", {**b, "left": other != ident})
 
 
 def _settings(ident: str, all_of_them: bool) -> list[str]:
@@ -196,18 +217,24 @@ def put_back(ident: str, settings: bool = False, start: bool = True, say=print) 
         except Exception as e:                           # noqa: BLE001
             fu._log(f"what was installed was not saved: {type(e).__name__}")
         a = read(ident)
-        gen = as_generation(ident)
+        gen = as_generation(ident, chosen=True)
         new = fu.SELF / "kernels" / str(a["kernel"])
-        for rel in a["sums"]:                            # (nothing uses it before kernel.json names it)
-            if rel.startswith("kernel/"):
-                fu._write(new / rel[7:], (home() / ident / rel).read_bytes())
-        shutil.rmtree(new / "__pycache__", ignore_errors=True)
         was = {"tray": start, "server": start}
-        fu._note("swapping", gen=None, prev=gen, was=was, kernel=new.name)       # cut off from here on, the next start finishes it (recover)
-        fu.Placing.done()                                # (a check that still runs puts nothing of this back)
-        fu._save(fu.SELF / "kernel.json", {"now": new.name, "before": None, "at": time.time()})
-        fu._cut("kernel")
-        fu._write(fu.SELF / "start.pyw", (home() / ident / "start.pyw").read_bytes())
+        try:
+            with fu.Placing() as p:                      # as every writer of these places: no check puts them back meanwhile
+                _leave(ident)
+                for rel in a["sums"]:                    # (nothing uses it before kernel.json names it)
+                    if rel.startswith("kernel/"):
+                        fu._write(new / rel[7:], (home() / ident / rel).read_bytes())
+                shutil.rmtree(new / "__pycache__", ignore_errors=True)
+                fu._note("swapping", gen=None, prev=gen, was=was, kernel=new.name)   # cut off from here on, the next start finishes it (recover)
+                p.done()                                 # (a check that still runs puts nothing of this back)
+                fu._save(fu.SELF / "kernel.json", {"now": new.name, "before": None, "at": time.time()})
+                fu._cut("kernel")
+                fu._write(fu.SELF / "start.pyw", (home() / ident / "start.pyw").read_bytes())
+        except fu.Trouble as e:
+            say(f"Not done: {e}. Fixer is off. Run this again.")
+            return False
         say("Putting the files back.")
         fu.put(gen)
         fu._set_current(gen)

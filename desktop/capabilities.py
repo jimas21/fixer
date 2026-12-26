@@ -11,8 +11,8 @@ is checked, installed by the frozen recovery code in fixer_update.py, and taken 
 does not get an answer afterwards. A new capability goes the same way: Fixer writes the spec and handler here, says what
 it added and why, and installs it. What keeps a page it reads from talking it into widening what it can do: a chat that
 has taken in anything from outside (the web, a file, a picture; every capability tool counts, the browser included)
-still makes the change and calls install, but there the computer shows the owner what would go in and asks, and his plain
-yes in that chat installs it. A page can never give that yes (fixer_self.py). A Python package or a new local service it needs is asked for with update_myself (add_packages, add_service):
+still makes the change and calls install, but there, while Ask After Web is on, the computer shows the owner what would go
+in and asks once for the job, and his plain yes in that chat installs it. A page can never give that yes (fixer_self.py). A Python package or a new local service it needs is asked for with update_myself (add_packages, add_service):
 the owner sees exactly what would be added and it happens only on his yes in that chat (fixer_self.py, fixer_update.py). A handler must also never become a way around a site's bot protection: use the honest, labelled client we ship (the browser is stock
 Chromium, see browser_service.py) and let a 403/429/challenge come straight back.
 

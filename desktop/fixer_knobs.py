@@ -6,7 +6,8 @@ skills' options and the tray's two switches: their own places hold them, this mo
 
 An ordinary setting changes at once on the owner's words. A deep one always asks: what can lock him out, open something that
 is closed, erase what can't be brought back, or change the model of a sealed mode. The switches of the yes book are read here
-and never written: only what he types himself turns them (fixer_yes.owner_said).
+and never written: only what he types himself turns them (fixer_yes.owner_said). Whether Fixer may update itself goes along in
+the question of an install when it is off (updating).
 
 Every change is kept, sealed, in self/knobs.json: who, when, the value before and after. A mode sees its own changes and
 those of the ordinary one. A change the chat model reads as it starts stays "untried" until an answer came from an engine
@@ -296,6 +297,15 @@ BRIEF = {"Video Scans, Fine Tuning", "Long Chats", "Picture Prompts", "Loading a
 
 # ---------------------------------------------------------------- the settings kept elsewhere
 
+INSTALL = Row("install", "Fixer May Update Itself", 0, S, what="changes to its own code can be installed from the chat", deep="it lets the chat change Fixer",
+              group="Protection and Starting", where="install")
+
+
+def updating() -> dict:
+    """The part of a question that turns that switch on (fixer_self.py)."""
+    return {"do": "set", "path": INSTALL.key, "label": INSTALL.label, "value": 1, "undo": "", "shown": "Off → On"}
+
+
 def _of_model(env, ident: str = "") -> list[Row]:
     """Effort, Conversation Memory and the sampling of one chat model, as its page in the app names them."""
     m = env.model(ident)
@@ -332,8 +342,7 @@ def _rows(env, mode: str) -> list[Row]:
               ("warnings", "Allow Skills with Warnings", 0, "skills the check had doubts about can be added", "it lets doubtful ones in"))
     add(lambda: [Row("skills." + k, label, d, S, what=w, deep=deep, group="Voice and Skills", where="skills") for k, label, d, w, deep in skills])
     out += [r for r in ROWS.values() if not r.adult or env.adult()]
-    out += [Row("install", "Fixer May Update Itself", 0, S, what="changes to its own code can be installed after a yes", deep="it lets the chat change Fixer",
-                group="Protection and Starting", where="install"),
+    out += [INSTALL,
             Row("on_at_login", "Turn On Automatically", 1, S, what="Fixer turns on with its tray icon, from the next sign-in", deep="off, it isn't there after a restart",
                 group="Protection and Starting", where="tray")]
     return out
@@ -599,7 +608,8 @@ def _line(r: Row, env) -> str:
 def _questions(mode: str) -> list[str]:
     s = fixer_yes.switches()
     out = [f"- {fixer_yes.AFTER_WEB}: {'On' if s['after_web'] else 'Off'}"]
-    for kind, label in (("site", "Never Asks for Sites"), ("folder", "Never Asks for Folders")):
+    for kind, label in (("site", "Never Asks for Sites"), ("folder", "Never Asks for Folders"), ("run_folder", "Never Asks to Run in"),
+                        ("copy_folder", "Never Asks to Copy"), ("kind", "Never Asks for")):
         mine = [w for w, m in s[kind].items() if m in (DEFAULT, mode)]
         more = len(s[kind]) - len(mine)
         if s[kind]:
@@ -692,6 +702,8 @@ def _do(part: dict, r: Row, ctx) -> str:
 
 
 def _row(key: str, env, mode: str) -> Row:
+    if key == INSTALL.key:                               # (asked for by its own code too, where there is no server to ask)
+        return INSTALL
     got = next((r for r in _rows(env, mode) if r.key == key), None)
     if got is None and key.startswith("model:"):
         got = next((r for r in _of_model(env, key[6:].rsplit(":", 1)[0]) if r.key == key), None)

@@ -27,6 +27,7 @@ import fixer_secure as sec  # noqa: E402
 import fixer_self as fs  # noqa: E402
 import fixer_update as fu  # noqa: E402
 import fixer_work as fw  # noqa: E402
+import fixer_yes  # noqa: E402
 
 checks = failed = 0
 ROOT = Path(TMP)
@@ -75,6 +76,9 @@ class Env:
 
     def read(self, url):
         return "page https://handed.example/x"
+
+    def hands(self, emit):
+        return type("Hands", (), {"tune": self.tune, "free": staticmethod(lambda: 10 ** 12), "start": staticmethod(lambda card: False)})()
 
     def ask(self, msgs, tools, closed, cancel, status):
         self.asked.append((msgs, [t["function"]["name"] for t in tools]))
@@ -135,7 +139,16 @@ def write(path, text, **k):
 DONE = [("step_done", {"result": "done"})]
 
 
+def answer(text, slot="chat:a"):
+    """His next message in a chat, through every place that asks."""
+    import fixer_desktop as fd
+    out = []
+    got = fixer_yes.owner_said(text, out.append, fd._yes_sources({"slot": slot, "mode": "default"}, out.append, threading.Event()), lambda _: None)
+    return got, "".join(f["v"] for f in out if f["t"] == "text")
+
+
 def fresh():
+    (fu.SELF / "yes.json").unlink(missing_ok=True)
     fw.forget_all()
     for pid in list(fw._load()["projects"]):
         d = fw._load()
@@ -301,7 +314,7 @@ def case_packages():
                                   [("ask_me", {"kind": "packages", "packages": ["fixdrillpkg"]})], [("step_done", {"result": "left", "why": "needs it"})],
                                   [("review", {"items": [{"need": "two", "result": "met"}]})], "x"])
         card = next(f["work"] for f in frames if f.get("work", {}).get("kind") == "ask")
-        check(card["ask"]["items"] == ["fixdrillpkg==1.0"] and card["ask"]["yes"] == "approve", f"the exact list is asked: {card['ask']}")
+        check(card["ask"]["items"] == ["fixdrillpkg==1.0"] and card["ask"]["yes"] == "yes", f"the exact list is asked: {card['ask']}")
         check(s["plan"][1]["note"] == "waits for your yes" and "**Waits for your yes:** fixdrillpkg==1.0 for tool" in s["report"], f"said in the report: {s['report']}")
         check(not (fw._home(s["pid"]) / "pkgs" / "on").exists(), "nothing is fetched before his yes")
         out, went = [], []
@@ -317,6 +330,26 @@ def case_packages():
         check([x["state"] for x in s["plan"]] == ["done", "done"], f"and its code uses it: {[(x['state'], x['note']) for x in s['plan']]}")
         w = chat()
         check("there already" in w.call("projects", {"action": "add_packages", "packages": ["fixdrillpkg"]})[0], "not asked twice")
+        # in a chat: one question each, the newest answered first; the other is worked out again when the packages are others by then
+        for n in ("fixdrilltwo", "fixdrillthree", "fixdrillfour"):
+            wheel(shop, n)
+        w = chat()
+        add = lambda n: w.call("projects", {"action": "add_packages", "packages": [n]})[0]  # noqa: E731
+        check("asks for my yes" in add("fixdrilltwo") and "asks for my yes" in add("fixdrillthree"), "two wait")
+        check("**Add these packages to tool?**" in w.frames[-1]["v"] and "Always stops these questions for packages in isolated projects." in w.frames[-1]["v"], w.frames[-1]["v"])
+        note, _ = answer("yes")
+        have = lambda: [p.split("==")[0] for p in fw._load()["projects"][s["pid"]]["packages"]]  # noqa: E731
+        check("Installed in tool: fixdrillthree==1.0" in str(note) and "fixdrilltwo" not in have(), f"the first yes is for the newest: {note} {have()}")
+        got, told = answer("yes")
+        check(got is True and "Changed since the question" in told and "fixdrilltwo" not in have(), f"the older one is shown again: {told}")
+        got, _ = answer("always")
+        now = fixer_yes.switches()
+        check(set(have()) == {"fixdrillpkg", "fixdrilltwo", "fixdrillthree"} and list(now["kind"]) == [fw.SHUT_IN] and now["after_web"]
+              and not now["folder"] and not now["site"], f"always saves this kind and no other: {have()} {now}")
+        w = chat()
+        check(add("fixdrillfour").startswith("Installed: fixdrillfour==1.0"), "then it isn't asked any more")
+        answer(f"ask again for {fw.SHUT_IN}")
+        check(not fixer_yes.switches()["kind"], "until he says so")
     finally:
         os.environ.pop("FIXER_UV_ARGS", None)
 
@@ -423,12 +456,23 @@ def case_a_folder_on_the_pc():
         fw.PRIVATE = tuple(x for x in private if x != "appdata")       # (the throwaway folder is in there)
         w = chat()
         ask = {"action": "bring_in", "name": "src", "from": str(src)}
-        check("asked for my yes" in w.call("projects", ask)[0] and "1 files" in w.frames[-1]["v"] and not fw._load()["projects"], "he is asked, nothing is copied")
-        check(isinstance(fw.owner_said("yes", w.emit, "chat:a"), fw.Note), "his yes carries on")
-        check(fw.owner_said("yes", w.emit, "chat:a") is None, "once")
-        check("Brought in 1 files" in w.call("projects", ask)[0] and list(fw.files(w.turn.pid)) == ["a.py"], "then it is copied, without keys and packages")
-        check("asked for my yes" in chat().call("projects", {**ask, "name": "again"})[0], "the next time he is asked again")
-        check(fw.owner_said("no", w.emit, "chat:a") is False and not [a for a in fw._asks() if a["state"] == "open"], "no is no")
+        check("asks for my yes" in w.call("projects", ask)[0] and "1 files" in w.frames[-1]["v"] and "**Copy this folder into a project?**" in w.frames[-1]["v"]
+              and not fw._load()["projects"], "he is asked, nothing is copied")
+        note, _ = answer("yes")
+        pid = next(iter(fw._load()["projects"]), "")
+        check("Brought in 1 files" in str(note) and pid and list(fw.files(pid)) == ["a.py"], f"his yes copies it, without keys and packages, and the answer carries on: {note}")
+        check(answer("yes")[0] is False, "once")
+        check("asks for my yes" in chat("chat:c").call("projects", {**ask, "name": "again"})[0], "another chat asks again")
+        check(answer("no", "chat:c")[0] is False and not fixer_yes.open_asks() and len(fw._load()["projects"]) == 1, "no is no")
+        chat("chat:c").call("projects", {**ask, "name": "again"})
+        answer("always", "chat:c")
+        now = fixer_yes.switches()
+        check(list(now["copy_folder"]) == [str(src).lower()] and now["after_web"] and not now["kind"] and not now["folder"], f"always is for this folder only: {now}")
+        check("Brought in 1 files" in chat("chat:d").call("projects", {**ask, "name": "third"})[0], "and then no chat asks for it")
+        # asked by the version before: his yes still counts, and the model copies it then
+        answer(f"ask again for {src}")
+        fw._ask_him(kind="folder", slot="chat:e", folder=str(src), what=f"copying {src} into a project")
+        check(isinstance(answer("approve", "chat:e")[0], fw.Note) and "Brought in 1 files" in chat("chat:e").call("projects", {**ask, "name": "older"})[0], "a question from before 12-26 is still good")
     finally:
         fw.PRIVATE = private
         shutil.rmtree(src, ignore_errors=True)
@@ -482,7 +526,7 @@ def case_busy_files():
     env, _, _ = go(sid, [plan(step()), meanwhile, [("step_done", {"result": "left", "why": "x"})], "x"])
     check("changing these files" in got[0] and "changing these files" in got[1] and "Not done" not in got[2], "while it works, a chat only reads the project")
     check("Passed on" in got[3] and any("(From me, just now: in blue)" in str(m["content"]) for m in env.asked[2][0]), "what he adds is in front of the next round")
-    check("Not done" in got[4], "a page can't stop it")
+    check("Not done" not in got[4], f"it can be stopped also after web reading: {got[4]}")
 
 
 def case_own_code():
@@ -504,7 +548,7 @@ def case_own_code():
         change = [("change_code", {"path": "desktop/drill_part.py", "find": "X = 1", "replace": "X = 2"})]
         env, frames, s = go(sid, [plan(step(check={"kind": "run", "path": "x", "expect": ["y"]})), plan(own), change, DONE, DONE,
                                   [("review", {"items": [{"need": "two", "result": "met"}]})], "x"])
-        check(not {"web_search", "run_code", "change_file"} & set(env.asked[2][1]) and "change_code" in env.asked[2][1], "its own tools, no web")
+        check(not {"run_code", "change_file"} & set(env.asked[2][1]) and {"change_code", "web_search", "read_page", "fetch"} <= set(env.asked[2][1]), "its own tools, and the web")
         check(s["state"] == "finished" and s["plan"][0]["tries"] == 1 and s["plan"][0]["note"] == "1 suite passed", f"closed by its suites: {s['plan']}")
         check(asked == ["check"] and applied == [["apply", "cand"]] and "desktop/drill_part.py (+1 -1)" in s["report"], f"checked once more, then installed: {asked} {applied} {s['report']}")
         fu.work_clear()
@@ -520,8 +564,25 @@ def case_own_code():
         w.call("start_work", {"goal": "make X two", "self": True})
         ok[:] = [True] * 9
         _, frames, s = go(w.start.went[-1][0], [plan(own), change, DONE, "", "", "", "x"])
-        check(s["plan"][0]["proven"] is False and "wait for your yes" in s["plan"][0]["note"] and len(ok) == 9, "after outside text its tests wait for his yes")
-        check("Install this into myself?" in said(frames) and not applied and "ask-owner" in asked, f"and he is asked: {asked}")
+        check(s["plan"][0]["proven"] is True and len(ok) == 8, f"after outside text its tests run: {s['plan'][0]['note']}")
+        card = next(f["work"] for f in frames if f.get("work", {}).get("kind") == "ask")
+        check("Install this change to Fixer?" in said(frames) and "always" in said(frames) and not applied and card["ask"]["yes"] == "yes", f"and he is asked before it goes in: {asked}")
+        check(answer("yes", "chat:out")[0] is True and applied == [["apply", "cand"]], "his yes installs it")
+        # the web in the work itself, a file that needs his yes, and Ask After Web off
+        fu.work_clear()
+        applied.clear()
+        ok[:] = [True] * 9
+        fixer_yes.switch("after_web", False)
+        w = chat("chat:web")
+        w.call("start_work", {"goal": "make X two", "self": True})
+        env, frames, s = go(w.start.went[-1][0], [plan(own), [("web_search", {"query": "two"}), ("fetch", {"action": "get", "link": "https://nobody-gave.example/t.zip"})],
+                                                  [("read_page", {"url": "https://nobody-gave.example/x"})], change, DONE,
+                                                  [("review", {"items": [{"need": "two", "result": "met"}]})], "x"])
+        card = next(f["work"] for f in frames if f.get("work", {}).get("kind") == "ask")
+        check("https://nobody-gave.example/t.zip" in said(frames) and fixer_yes.open_asks("chat:web") and card["ask"]["yes"] == "yes", "a link the work made up is asked about, and it goes on")
+        got = [m["content"] for m in env.asked[4][0] if m["role"] == "tool"]
+        check("found.example" in got[0] and "Not opened" in got[2], f"the web is there, by the same rule about links: {got}")
+        check(s["read_web"] and applied == [["apply", "cand"]] and "Install this change" not in said(frames), f"with Ask After Web off it installs without a question: {applied} {s['report']}")
     finally:
         fs.run_tests, fs._kernel, fu.managed, fu.usable, fu.spawn_kernel, fs.may_install = real
         fu.work_clear()

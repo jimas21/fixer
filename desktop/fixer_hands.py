@@ -5,21 +5,27 @@ from outside came back), `describe(part)` (its lines in a question) and `approve
 yes to). A module that is not there is skipped. brain_agent.run and fixer_desktop have one connection each, to `Hands`.
 
 The question before anything that needs his yes is put together here from what the computer knows, one for a whole answer, and
-shown under it. The model never writes it, and it is told so."""
+shown under it. The model never writes it, and it is told so. Changes to its own code (fixer_self.py), skills (skill_store.py) and
+code projects (fixer_work.py) ask through the same question: ASKERS. They have the same functions, and no tool here.
+
+A hand may also have `head(parts)` (the question's first line), `dropped(part, ctx)` (after his no), and `changed(part, parts)` (what
+he was asked about is not what is there now: he is asked again) with `renewed(part, parts)` (the parts as they are now)."""
 from __future__ import annotations
 
 import importlib
+import threading
 
 import brain_agent
 import fixer_self as fs
 import fixer_yes
 
 MODULES = ("fixer_fetch", "fixer_place", "fixer_term", "fixer_knobs", "fixer_links", "fixer_learn")
+ASKERS = ("fixer_self", "fixer_work", "skill_store")
 
 
-def _load() -> list:
+def _load(names=MODULES) -> list:
     out = []
-    for name in MODULES:
+    for name in names:
         try:
             out.append(importlib.import_module(name))
         except ModuleNotFoundError as e:
@@ -39,12 +45,29 @@ def tools(said: str | None = None, slot="chat") -> list[dict]:
 
 
 def _hand(do: str):
-    return next(m for m in HANDS if do in getattr(m, "DOES", ()))
+    """The module a part of a question belongs to; None: there is none in this version."""
+    return next((m for m in (*HANDS, *_load(ASKERS)) if do in getattr(m, "DOES", ())), None)
+
+
+def waiting(slot, tools: bool = True) -> list[dict]:
+    """The questions open in this chat, newest first. `tools` False: the hands are switched off, so only what ASKERS asked."""
+    mine = _load(ASKERS)
+    return [a for a in fixer_yes.open_asks(slot) if all((m := _hand(p["do"])) and (tools or m in mine or _switch(p)) for p in a["parts"])]
+
+
+def _switch(part: dict) -> bool:
+    """The switch "Fixer May Update Itself", which goes along with an install."""
+    return part["do"] == "set" and part.get("path") == "install"
 
 
 class Note(str):
-    """What the answer is told after his yes to something here. That yes never installs code into Fixer (as skill_store.Note)."""
+    """What the answer is told after his yes to something here. `approved`: that yes was about Fixer's own code, so what the
+    answer then installs is covered by it."""
     approved = False
+
+
+class Done(str):
+    """What a part of a question says when he was told already how it went, and no answer has to carry on."""
 
 
 class Hands:
@@ -59,6 +82,7 @@ class Hands:
         self.links, self.read_outside = brain_agent.Links(), False
         if work:
             work.hands = self                            # its runs ask him the same way
+        me.hands = self                                  # and so do changes to its own code
         me.carried.append(lambda: [x for m in HANDS if hasattr(m, "carry") for x in m.carry(self)])
         self.lines: list[str] = []                       # what the computer says under this answer about what was done
         self.needs: list[dict] = []                      # what waits for his yes in this answer: {"part", "why", "text", "saves"}
@@ -86,7 +110,11 @@ class Hands:
 
     def web(self) -> bool:
         """Must the job be asked about because this chat read outside things (Ask After Web)?"""
-        return (self.read_outside or not self.me.clean) and fixer_yes.after_web() and not fixer_yes.agreed(self.slot, "web", self.pid)
+        return (self.read_outside or not self.me.clean) and self.web_asks()
+
+    def web_asks(self) -> bool:
+        """The switch is on, and he has not said yes to it in this job."""
+        return fixer_yes.after_web() and not fixer_yes.agreed(self.slot, "web", self.pid)
 
     def need(self, part: dict, why: str, text: str = "", saves=(), ok=()) -> None:
         self.needs.append({"part": part, "why": why, "text": text, "saves": [list(x) for x in saves], "ok": list(ok)})
@@ -137,7 +165,11 @@ class Hands:
                     m.answered(self)
                 except Exception as e:                   # noqa: BLE001 - never costs the answer
                     fs.fu._log("after an answer: " + type(e).__name__)
-        if not self.needs or self.cancel.is_set():
+        return "" if self.cancel.is_set() else self.written()
+
+    def written(self, at: float = 0) -> str:
+        """What waits for his yes as one question, put into the yes book ("" = nothing does). `at`: when he was asked, if not now."""
+        if not self.needs:
             return ""
         needs, self.needs = self.needs, []
         parts, ok = [], []
@@ -150,57 +182,94 @@ class Hands:
             lines += [x for p in mine for x in _hand(p["do"]).describe(p, self)]
         lines += [n["text"] for n in needs if n["text"]]
         whys = {n["why"] for n in needs}
-        if "web" in whys or any(p["do"] != "terminal" for p in parts):       # (a folder for a program says nothing of the web)
+        if "web" in whys or any(p["do"] in ("get", "place", "set") and not _switch(p) for p in parts):       # (a folder for a program says nothing of the web)
             ok.insert(0, "web")
         if "web" in whys and (saw := fs._SAW.get(self.slot)):
             lines.append("Read in this chat: " + ", ".join(saw) + ".")
-        does, runs = {p["do"] for p in parts}, sum(p["do"] == "terminal" for p in parts)
-        one = len({p.get("item") or p.get("path") for p in parts}) == 1
-        what = "this" if one else "these"
-        head = (f"Get and use {what}?" if any(p.get("use") for p in parts) else f"Get {what} and put {'it' if one else 'them'} in place?") if len(does) > 1 else \
-            f"Get {what}?" if "get" in does else f"Use {what}?" if all(p.get("use") for p in parts) else f"Put {what} in place?"
-        own = [_hand(p["do"]) for p in parts]            # (a hand may have a heading of its own)
-        if hasattr(own[0], "head"):
-            head = own[0].head(parts) if all(m is own[0] for m in own) else "Do these?"
-        elif any(hasattr(m, "head") for m in own):
-            head = "Do these?"
-        if runs:
-            head = "Go ahead with these?" if len(does) > 1 else "Run this?" if runs == 1 else "Run these?"
-        saves: list = []                                 # (no "always" where an old file goes, a stranger's program comes in, or a setting is deep)
+        saves: list = []                                 # (no "always" where an old file goes, a stranger's program comes in, or it is deep)
         for x in (x for n in needs for x in n["saves"]) if not whys & {"replace", "program", "deep"} else ():
             saves += [x] if x not in saves else []
         tail = "\n\nReply **yes** or **no**."
         if saves:
             off = ["turns Ask After Web off" if k == "after_web" else f"stops these questions for {w}" for k, w in saves]
             tail = f"\n\nReply **yes**, **always** or **no**. Always {' and '.join(off)}."
+        head = self._head(parts)
         text = f"**{head}**\n" + "\n".join(dict.fromkeys(lines)) + tail
-        fixer_yes.ask(self.slot, parts, text, head, saves, ok, self.pid)
+        fixer_yes.ask(self.slot, parts, text, head, saves, ok, self.pid, at)
         return text
+
+    @staticmethod
+    def _head(parts: list[dict]) -> str:
+        if (mine := [p for p in parts if not _switch(p)]) and len(mine) < len(parts):
+            return "Updating itself is off. Turn it on and " + ("install?" if [p.get("kind") for p in mine] == ["install"] else "go on?")
+        does, runs = {p["do"] for p in parts}, sum(p["do"] == "terminal" for p in parts)
+        if runs:
+            return "Go ahead with these?" if len(does) > 1 else "Run this?" if runs == 1 else "Run these?"
+        own = [_hand(p["do"]) for p in parts]            # (a hand may have a heading of its own)
+        if any(hasattr(m, "head") for m in own):
+            return own[0].head(parts) if all(m is own[0] for m in own) else "Do these?"
+        one = len({p.get("item") or p.get("path") for p in parts}) == 1
+        what = "this" if one else "these"
+        if len(does) > 1:
+            return f"Get and use {what}?" if any(p.get("use") for p in parts) else f"Get {what} and put {'it' if one else 'them'} in place?"
+        return f"Get {what}?" if "get" in does else f"Use {what}?" if all(p.get("use") for p in parts) else f"Put {what} in place?"
 
     def answer(self, text: str, ask: dict, always: bool):
         """His yes or no to a question of the hands, before any model runs (fixer_yes.Source)."""
         fixer_yes.close(ask["id"])                       # used once, whatever comes of it
-        if fs._plain(text) in fs.NO_WORDS:
-            for p in ask["parts"]:
-                if p["do"] == "get":
-                    OF["fetch"].remove(p["item"])
+        parts, no = ask["parts"], fs._plain(text) in fs.NO_WORDS
+        if no:
+            for p in parts:
+                if dropped := getattr(_hand(p["do"]), "dropped", None):
+                    dropped(p, self)
             self.emit({"t": "text", "v": "Dropped.\n\n"})
             return False
+        if any(m.changed(p, parts) for p in parts if hasattr(m := _hand(p["do"]), "changed")):
+            return self._renew(ask)
         if always:
             for kind, what in ask["saves"]:
                 fixer_yes.switch(kind, False if kind == "after_web" else what, self.mode)
         fixer_yes.agree(self.slot, ask["ok"], ask.get("pid") or self.pid)
-        said, got = [], {p["item"] for p in ask["parts"] if p["do"] == "get"}
-        for p in ask["parts"]:
+        said, done, got = [], [], {p["item"] for p in parts if p["do"] == "get"}
+        for p in sorted(parts, key=lambda p: 0 if _switch(p) else 2 if p.get("kind") in ("install", "undo") else 1):       # (an install comes last)
             if p["do"] != "get" and p.get("item") in got:
                 continue                                 # goes with its download
-            also = next((x for x in ask["parts"] if x["do"] != "get" and x.get("item") == p.get("item")), None) if p["do"] == "get" else None
+            also = next((x for x in parts if x["do"] != "get" and x.get("item") == p.get("item")), None) if p["do"] == "get" else None
             try:
                 said.append(_hand(p["do"]).approved(p, self, also) if also else _hand(p["do"]).approved(p, self))
             except Exception as e:                       # noqa: BLE001
                 said.append(self._trouble(e)[0])
-        if any(p["do"] != "terminal" and getattr(_hand(p["do"]), "OUTSIDE", True) for p in ask["parts"]):        # (the terminal marks the chat itself, when something came in)
+            done += [] if _switch(p) else [isinstance(said[-1], Done)]
+        if any(p["do"] != "terminal" and getattr(_hand(p["do"]), "OUTSIDE", True) for p in parts):        # (the terminal marks the chat itself, when something came in)
             fs.mark_outside(self.slot)
         self.needs = []
-        return Note("(Added automatically: I said yes, and the computer did this: " + "\n".join(said) + "\nGo on with what I asked for, if "
+        if done and all(done):
+            return True
+        note = Note("(Added automatically: I said yes, and the computer did this: " + "\n".join(said) + "\nGo on with what I asked for, if "
                     "anything is left. Don't do these again.)")
+        note.approved = all(p["do"] == "self" or _switch(p) for p in parts) and any(p["do"] == "self" for p in parts)
+        return note
+
+    def _renew(self, ask: dict) -> bool:
+        """What he said yes to is not what is there now: the question again, as things are."""
+        self.needs = []
+        for p in ask["parts"]:
+            m = _hand(p["do"])
+            try:
+                now = m.renewed(p, ask["parts"]) if hasattr(m, "renewed") else [p]
+            except Exception as e:                       # noqa: BLE001
+                now = []
+                self.emit({"t": "text", "v": self._trouble(e)[0] + "\n\n"})
+            for x in now:
+                self.need(x, "deep" if _switch(x) else "web" if "web" in ask["ok"] else "again", saves=ask["saves"], ok=ask["ok"])
+        text = self.written()
+        self.emit({"t": "text", "v": "Changed since the question. As it is now:\n\n" + text if text else "There is nothing left to do."})
+        return True
+
+
+def carry_over(slot, mode: str, parts: list[tuple[dict, str]], at: float) -> None:
+    """A question that was open before it had a place in the yes book, as (part, why)."""
+    ctx = Hands(slot, mode, "", "", fs.Turn(slot, "", lambda f: None), lambda f: None, threading.Event(), None)
+    for part, why in parts:
+        ctx.need(part, why, saves=[["after_web", ""]] if why == "web" else [])
+    ctx.written(at)

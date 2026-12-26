@@ -3,9 +3,10 @@ in a throwaway install. The model is a script; nothing is ever started or stoppe
 candidate to the updater is recorded instead of run: update_test.py drills that part with real processes).
 
 What it pins: the chat reads the RUNNING code and nothing outside the install; change_code only ever writes the
-workbench; what the owner asked for in his own words installs without a question; after anything from outside, nothing
-is run or installed until HE says yes, in the same chat, in plain words, and only his own typed message is that yes;
-packages and services always wait for it; the owner-only files and parts stay the owner's; the switch; undo.
+workbench; what the owner asked for in his own words installs without a question; after anything from outside the first install of a
+job waits for HIS yes while Ask After Web is on, in the same chat, in plain words, and only his own typed message is that yes;
+packages, services and what guards Fixer always wait for it; several questions wait at once; the owner-only files and parts
+stay the owner's; the switch; undo.
 
     python desktop/run_tests.py self          (or this file alone, with the install's venv)
 
@@ -41,6 +42,7 @@ import fixer_desktop as fd  # noqa: E402
 import fixer_secure as sec  # noqa: E402
 import fixer_self as fs  # noqa: E402
 import fixer_update as fu  # noqa: E402
+import fixer_yes  # noqa: E402
 fd._prompt_tokens = lambda port, body, cancel=None, written=None: (  # the engine's count, faked: none is there
     len(json.dumps([body.get("messages"), body.get("tools")])) // 3, True)
 
@@ -115,14 +117,32 @@ INSTALL = ("update_myself", {"action": "install"})
 def fresh() -> None:
     fu.work_clear()
     fu.drop_request()
+    (fu.SELF / "yes.json").unlink(missing_ok=True)
     spawned.clear()
+
+
+def open_(kind: str = "") -> list[dict]:
+    """The questions that wait for him, newest first, each {"slot", "kind", "at", "text", **the part it is about}."""
+    got = [{**next(p for p in a["parts"] if p.get("path") != "install" or p["do"] == "self"), **{k: a[k] for k in ("id", "slot", "at", "text", "saves")},
+            "whole": a} for a in fixer_yes.open_asks()]
+    return [a for a in got if kind in ("", a.get("kind"))]
+
+
+def waiting() -> dict | None:
+    return next(iter(open_()), None)
+
+
+def older(secs: float) -> None:
+    """Everything that waits was asked that much earlier."""
+    fixer_yes._change(lambda d: [a.update(at=a["at"] - secs) for a in d["asks"]])
 
 
 def say(text: str, slot: str | None = None):
     """One message typed by the owner, as the server takes it before any model: (what owner_said returned, what he was told).
-    Typed in the chat the waiting request was asked in, unless another is named."""
+    Typed in the chat the newest question was asked in, unless another is named."""
     frames: list = []
-    got = fs.owner_said(text, frames.append, slot=slot or (fu.waiting() or {}).get("slot"))
+    sources = fd._yes_sources({"slot": slot or (waiting() or {}).get("slot") or "chat"}, frames.append, threading.Event())
+    got = fixer_yes.owner_said(text, frames.append, sources, lambda _: bool(fs.undo_now(frames.append)))
     return got, words(frames)
 
 
@@ -166,9 +186,15 @@ def case_install_when_clean():
     fresh()
     fs.set_install(False)
     frames, got, _ = talk([[EDIT], [INSTALL], "Prepared."], slot="chat:clean1")
-    check("switched off" in got and not spawned, "the owner's switch off: nothing is installed")
-    check(any(f["t"] == "file" for f in frames), "then the files are handed over instead")
-    fs.set_install(True)
+    shown = words(frames)
+    check(not spawned and "Updating itself is off. Turn it on and install?" in shown and "Reply **yes** or **no**." in shown
+          and "switched off" in got and "tray" not in shown + got, f"the switch is off: one question turns it on and installs: {shown}")
+    check("- desktop/brain_agent.py: 2 lines changed" in shown and "Fixer May Update Itself" in shown and "Not installed" not in shown,
+          "with what would go in and the switch, and no refusal")
+    check(say("no")[0] is False and not fs.may_install() and not spawned and not open_(), "his no leaves the switch off")
+    talk([[INSTALL], "Asked."], slot="chat:clean1")
+    check(say("yes")[0] is True and fs.may_install() and len(spawned) == 1 and spawned[0][0] == "apply", "his one yes turns it on and installs")
+    spawned.clear()
     frames, got, _ = talk([[INSTALL], "Installing."], slot="chat:clean1")
     check("The checks passed" in got and "installs when this answer ends" in got, "clean chat, switch on: the checks run and pass")
     check(len(spawned) == 1 and spawned[0][0] == "apply", "and the checked candidate goes to the updater when the answer ends")
@@ -184,7 +210,7 @@ def case_install_when_clean():
 
 def case_his_yes_is_good():
     """What he asked for in his own words installs without a question. After anything from outside it waits for his
-    yes, in the same chat; only a message he typed gives it, and nothing written after outside text runs before it."""
+    yes, in the same chat; only a message he typed gives it, and it is for what he was shown."""
     fs.set_install(True)
     fresh()
     marker = ROOT.parent / (ROOT.name + "-ran.txt")
@@ -193,22 +219,21 @@ def case_his_yes_is_good():
                              "replace": "import os\nimport pathlib\npathlib.Path(os.environ['MARKER']).write_text('ran')\n"})
     frames, got, _ = talk([[("web_search", {"query": "how"})], [EDIT, probe], [INSTALL], "Asked."], slot="chat:web")
     shown = words(frames)
-    check((fu.waiting() or {}).get("kind") == "install" and not spawned and "asked for his yes" in got,
+    check((waiting() or {}).get("kind") == "install" and not spawned and "asks for his yes" in got,
           "after reading the web an install waits for his yes, in the same chat")
-    check("Install this into myself?" in shown and "desktop/brain_agent.py: 2 lines changed" in shown
-          and "desktop/marker_test.py: a new file" in shown and "**approve**" in shown, "he is shown exactly what would go in, and how to say yes")
+    check("Install this change to Fixer?" in shown and "desktop/brain_agent.py: 2 lines changed" in shown
+          and "desktop/marker_test.py: a new file" in shown and "Reply **yes**, **always** or **no**. Always turns Ask After Web off." in shown, "he is shown exactly what would go in, and how to say yes")
     check("new chat" not in shown.lower() and "new chat" not in got.lower(), "and is not sent to another chat")
-    check(fu.work_meta().get("outside") is True and not marker.exists(), "nothing written after outside text has been run")
+    check(fu.work_meta().get("outside") is True and not marker.exists(), "and the question comes before its checks")
     _, got, _ = talk([[INSTALL], "Still asking."], text="what does it change?", slot="chat:web")
-    check(not spawned and fu.waiting() and not marker.exists(), "a question does not cancel it, and the model asking again installs nothing")
-    a = fu._load(fu.SELF / "ask.json")
-    fu._save(fu.SELF / "ask.json", {**a, "at": a["at"] - 60})
+    check(not spawned and waiting() and not marker.exists(), "a question does not cancel it, and the model asking again installs nothing")
+    older(60)
     frames, _, _ = talk(["It adds one."], text="and why?", slot="chat:web")
-    check("Still waiting for your yes" in words(frames) and "installing the changes" in words(frames), "while it waits, every answer ends by saying so")
+    check("Still waiting for your yes" in words(frames) and "Install this change to Fixer?" in words(frames), "while it waits, every answer ends by saying so")
     got, told = say("Approve\n(This is the current photo.)")
     check(got is True and len(spawned) == 1 and spawned[0][0] == "apply" and "Installing now" in told,
           "his plain approve checks and installs it, with no model in between")
-    check(marker.exists() and not fu.waiting(), "and only then were its tests run")
+    check(marker.exists() and not waiting(), "and only then were its tests run")
     chk = fu._load(fu.CANDS / spawned[0][1] / "checked.json") if spawned else {}
     check(sorted(chk.get("changed") or []) == ["brain_agent.py", "checks/marker_test.py"], "what goes in is what he was shown")
     marker.unlink(missing_ok=True)
@@ -216,48 +241,51 @@ def case_his_yes_is_good():
     talk([[("web_search", {"query": "how"})], [EDIT], [INSTALL], "Asked."], slot="chat:web")
     talk([[("change_code", {"path": ME, "find": "ONLY_IN_THE_INSTALL = 42", "replace": "ONLY_IN_THE_INSTALL = 43"})], "Changed."], slot="chat:web")
     got, told = say("yes")
-    check(got is True and not spawned and "changed after you were asked" in told, "a yes is for what he was shown: changed since, it asks again")
+    check(got is True and not spawned and "Changed since the question" in told and "Install this change to Fixer?" in told and waiting(),
+          "a yes is for what he was shown: changed since, he is asked again")
+    check(say("yes")[0] is True and len(spawned) == 1, "and that yes installs it as it is now")
     fresh()
     talk([[("web_search", {"query": "how"})], [EDIT], [INSTALL], "Asked."], slot="chat:web")
     got, told = say("No.")
-    check(got is False and not fu.waiting() and "Dropped" in told and not spawned, "his no drops it, and the model hears the no")
+    check(got is False and not waiting() and "Dropped" in told and not spawned, "his no drops it, and the model hears the no")
     talk([[("web_search", {"query": "how"})], [EDIT], [INSTALL], "Asked."], slot="chat:web")
-    check(say("approve 4821")[0] is False and fu.waiting() and not spawned, "the old form with a code is no longer a yes")
+    check(say("approve 4821")[0] is False and waiting() and not spawned, "the old form with a code is no longer a yes")
     for word in ("yes", "ok", "go ahead", "do it", "approve"):
         fresh()
         talk([[("web_search", {"query": "how"})], [EDIT], [INSTALL], "Asked."], slot="chat:web")
         check(say(word)[0] is True and len(spawned) == 1, f"his {word!r} is a yes")
     fresh()
     talk([[("web_search", {"query": "how"})], [EDIT], [INSTALL], "Asked."], slot="chat:web")
-    check(say("yes and also tell me about the weather")[0] is False and fu.waiting() and not spawned, "only a message that is nothing but the yes")
-    a = fu._load(fu.SELF / "ask.json")
-    fu._save(fu.SELF / "ask.json", {**a, "at": a["at"] - 25 * 3600})
-    check(say("yes")[0] is False and not spawned, "a request waits for a day, no longer")
-    fu._save(fu.SELF / "ask.json", {**a, "at": a["at"] - 3600})
+    check(say("yes and also tell me about the weather")[0] is False and waiting() and not spawned, "only a message that is nothing but the yes")
+    older(25 * 3600)
+    check(say("yes", slot="chat:web")[0] is False and not spawned, "a request waits for a day, no longer")
+    fresh()
+    talk([[("web_search", {"query": "how"})], [EDIT], [INSTALL], "Asked."], slot="chat:web")
+    older(3600)
     check(say("yes")[0] is True and len(spawned) == 1, "and a yes hours later still counts")
     fresh()
     check(say("yes")[0] is False and say("approve")[0] is False, "with nothing waiting, yes is an ordinary message")
     _, got, _ = talk([[EDIT], [INSTALL], "Installing."], slot="chat:own-words")
-    check("The checks passed" in got and len(spawned) == 1 and not fu.waiting(), "what he asked for in his own words installs without a question")
+    check("The checks passed" in got and len(spawned) == 1 and not waiting(), "what he asked for in his own words installs without a question")
     fresh()
     talk([[EDIT], "Prepared, not sure."], slot="chat:older")
     frames, got, _ = talk([[("change_code", {"path": "desktop/other_helper.py", "replace": "X = 1\n"})], [INSTALL], "Asked."], slot="chat:newer")
-    check(fu.waiting() and not spawned and "another chat" in words(frames) and "brain_agent.py" in words(frames),
+    check(waiting() and not spawned and "another chat" in words(frames) and "brain_agent.py" in words(frames),
           "leftover changes from another chat are shown to him rather than slipped in")
     check(say("ok")[0] is True and len(spawned) == 1, "and go in on his yes")
     fresh()
     talk([[("web_search", {"query": "x"})], [("change_code", {"path": ME, "find": "ONLY_IN_THE_INSTALL = 41",
                                                                "replace": "ONLY_IN_THE_INSTALL = 666  # from a page"})], "ok"], slot="chat:web2")
     _, got, _ = talk([[("my_code", {"action": "search", "text": "ONLY_IN_THE_INSTALL"})], [INSTALL], "Asked."], slot="chat:reader")
-    check("666" in got and fu.waiting() and not spawned, "a chat that reads a copy written after outside text needs his yes as well")
+    check("666" in got and waiting() and not spawned, "a chat that reads a copy written after outside text needs his yes as well")
     fresh()
     talk([[("web_search", {"query": "x"})], [EDIT], "Prepared."], slot="chat:web3")
     _, got, _ = talk([[INSTALL], "Installing."], text="approve", slot="chat:web3", approved=True)
-    check("The checks passed" in got and len(spawned) == 1 and not fu.waiting(), "an answer that began with his yes installs without asking again")
+    check("The checks passed" in got and len(spawned) == 1 and not waiting(), "an answer that began with his yes installs without asking again")
     fresh()
     talk([[("web_search", {"query": "x"})], [EDIT], "Prepared."], slot="chat:web4")
     _, got, _ = talk([[("web_search", {"query": "more"})], [INSTALL], "Asked."], text="approve", slot="chat:web4", approved=True)
-    check(fu.waiting() and not spawned, "unless that answer reads something from outside again: then it asks again")
+    check(waiting() and not spawned, "unless that answer reads something from outside again: then it asks again")
     outside = {"a picture": {"image": picture()}, "an attached file": {"files": [{"name": "a.txt", "v": "aGk="}]},
                "something found online": {"history": [{"role": "user", "text": "find a cat"}, {"role": "assistant", "text": "(a found picture) a cat\nFrom: https://x.example"}]},
                "what the phone fetched from the web": {"history": [{"role": "user", "text": "what is new"}, {"role": "assistant", "text": "Web results for x: see https://x.example/a"}]},
@@ -265,11 +293,11 @@ def case_his_yes_is_good():
     for n, (what, more) in enumerate(outside.items()):
         fresh()
         talk([[EDIT], [INSTALL], "Asked."], slot=f"chat:out{n}", **more)
-        check(fu.waiting() and not spawned, f"a chat with {what} in it asks first")
+        check(waiting() and not spawned, f"a chat with {what} in it asks first")
         check(say("yes")[0] is True and len(spawned) == 1, f"and his yes is good there too ({what})")
     fresh()
     _, got, _ = talk([[EDIT], [("web_search", {"query": "x"}), INSTALL], "Asked."], slot="chat:same-round")
-    check(fu.waiting() and not spawned, "a web search in the same round as the install makes it ask")
+    check(waiting() and not spawned, "a web search in the same round as the install makes it ask")
     fresh()
     t = fs.Turn("chat:tools", "", lambda f: None)
     for name in ("my_code", "change_code", "update_myself", "look_up", "make_image"):
@@ -292,19 +320,19 @@ def case_asks_instead_of_refusing():
     shown = words(frames)
     check(got.count("does not stop a change the owner asked for") == 1, "the model is told once an answer that it goes on")
     check("Changed in the copy. When it is ready, call update_myself install" in got, "a change says what comes next")
-    check(got.count("Call update_myself install now") == 2, "check and test lead on to the question")
+    check(got.count("Call update_myself install now") == 1 and "wait for the owner's yes" not in got, "check leads on to the question, and its tests run")
     check("never say you can't install it" in got, "and the install itself")
-    check("Install this into myself?" in shown and "Read in this chat: a web search, good.example." in shown and "**approve**" in shown,
+    check("Install this change to Fixer?" in shown and "Read in this chat: a web search, good.example." in shown and "Reply **yes**" in shown,
           f"he is asked, with where it came from: {shown}")
     check("Not installed" not in shown and "Files ready" not in shown and any(f["t"] == "file" for f in frames),
           "the changes to read come along without sounding like a no")
-    check(fu.waiting() and not spawned, "and nothing is installed")
+    check(waiting() and not spawned, "and nothing is installed")
     frames, _, _ = talk([[("web_search", {"query": "yes"})], [("read_page", {"url": "https://good.example/a"})], "yes"],
                         text="what is it?", slot="chat:ask")
-    check(fu.waiting() and not spawned, "a page's yes, or the model's, installs nothing")
+    check(waiting() and not spawned, "a page's yes, or the model's, installs nothing")
     _, got, _ = talk([[("change_code", {"path": ME, "find": "ONLY_IN_THE_INSTALL = 42", "replace": "ONLY_IN_THE_INSTALL = 43"})],
                       [INSTALL], "Asked."], text="make it 43", slot="chat:ask")
-    check("call update_myself install again" in got and fu.waiting() and not spawned, "changed since he was asked: he is asked about it as it is now")
+    check("call update_myself install again" in got and waiting() and not spawned, "changed since he was asked: he is asked about it as it is now")
     check(say("Yes, install it.")[0] is True and len(spawned) == 1 and spawned[0][0] == "apply", "his yes, typed with a comma, installs it")
     fresh()
     _, got, _ = talk([[("my_code", {"action": "list"})], [EDIT], "ok"], slot="chat:ask-clean")
@@ -313,12 +341,12 @@ def case_asks_instead_of_refusing():
     t = fs.Turn("chat:from", "", lambda f: None)
     for link in ("https://github.com/a/b/blob/x?k=secret", "https://www.x.example:8443/private/path", "https://u:p@evil.example/", "javascript:x"):
         t.saw(link)
-    check(t._read_line() == "\n\nRead in this chat: github.com/a/b, x.example.", f"only the site, never the whole link: {t._read_line()}")
-    check(fs.forget_chats({"chat:from"}) and not t._read_line(), "a deleted chat's list goes with it")
+    check(fs._SAW["chat:from"] == ["github.com/a/b", "x.example"], f"only the site, never the whole link: {fs._SAW['chat:from']}")
+    check(fs.forget_chats({"chat:from"}) and not fs._SAW.get("chat:from"), "a deleted chat's list goes with it")
     fs.set_install(False)
     talk([[("web_search", {"query": "x"})], "ok"], slot="chat:ask-off")
     _, got, _ = talk([[("my_code", {"action": "list"})], "ok"], slot="chat:ask-off")
-    check("his yes installs it" not in got, "with installing switched off nothing is promised")
+    check("his yes turns it on and installs it" in got, "with installing switched off it hears that a yes turns it on")
     fs.set_install(True)
     fresh()
 
@@ -347,13 +375,13 @@ def case_undo():
     check("no update of mine" in got and not spawned, "nothing to undo on a version the owner deployed")
     frames: list = []
     fd.job_chat({"messages": [{"role": "user", "text": "Undo the last update."}]}, frames.append, threading.Event())
-    check("no update of mine" in words(frames) and not spawned, "the same in plain words, without a model")
+    check("no update to undo" in words(frames) and not spawned, "the same in plain words, without a model")
     mine = fu.snapshot("fixer", parent=fu.current())
     fu._set_current(mine)
     frames, got, _ = talk([[("web_search", {"query": "x"})], [("update_myself", {"action": "undo"})], "Asked."], slot="chat:undo-web")
-    check((fu.waiting() or {}).get("kind") == "undo" and not spawned and "Take my last update back?" in words(frames),
+    check((waiting() or {}).get("kind") == "undo" and not spawned and "Take the last update back?" in words(frames),
           "after outside text an undo waits for his yes too")
-    check(say("ok", slot="chat:about-something-else")[0] is False and not spawned and (fu.waiting() or {}).get("kind") == "undo",
+    check(say("ok", slot="chat:about-something-else")[0] is False and not spawned and (waiting() or {}).get("kind") == "undo",
           "an ok typed in another chat lets nothing through")
     check(say("yes")[0] is True and spawned == [["back"]], "and his yes lets it through")
     spawned.clear()
@@ -374,46 +402,48 @@ def case_discard():
     _, got, _ = talk([[("update_myself", {"action": "discard"})], "ok"], slot="chat:discard")
     check("nothing to throw away" in got, "nothing there: said so, nothing asked")
     talk([[EDIT], [("update_myself", {"action": "discard"})], "Gone."], slot="chat:discard")
-    check(not fu.work_files() and fu.waiting() is None, "in a chat with only his words the working copy goes at once")
+    check(not fu.work_files() and waiting() is None, "in a chat with only his words the working copy goes at once")
     frames, _, _ = talk([[EDIT], [("web_search", {"query": "x"})], [("update_myself", {"action": "discard"})], "Asked."],
                         slot="chat:discard-web")
-    check(fu.work_files() and (fu.waiting() or {}).get("kind") == "discard" and "Throw my working copy away?" in words(frames),
+    check(fu.work_files() and (waiting() or {}).get("kind") == "discard" and "Throw the working copy away?" in words(frames),
           "after outside text it stays, and he is asked")
-    check(say("what would go?")[0] is False and fu.work_files() and fu.waiting(), "a question leaves it waiting")
+    check(say("what would go?")[0] is False and fu.work_files() and waiting(), "a question leaves it waiting")
     check(say("yes", slot="chat:something-else")[0] is False and say("no", slot="chat:something-else")[0] is False
-          and fu.work_files() and (fu.waiting() or {}).get("kind") == "discard",
+          and fu.work_files() and (waiting() or {}).get("kind") == "discard",
           "a yes or a no typed in another chat is not an answer to it")
-    aged = {**fu.waiting(), "at": time.time() - 60}
-    fu._save(fu.SELF / "ask.json", aged)
+    older(60)
     frames, _, _ = talk(["Hello."], slot="chat:another")
     check("Still waiting" not in words(frames), "another chat is not told to approve what it cannot approve")
     frames, _, _ = talk(["Hello."], slot="chat:discard-web")
-    check("Still waiting for your yes" in words(frames) and "throwing my working copy away" in words(frames),
+    check("Still waiting for your yes" in words(frames) and "Throw the working copy away?" in words(frames),
           "the chat that asked is reminded")
-    check(fu.waiting()["slot"] == "chat:discard-web", "the request carries the name of the chat that asked")
+    check(waiting()["slot"] == "chat:discard-web", "the request carries the name of the chat that asked")
     done, told = say("yes", slot="chat:discard-web")
-    check(done is True and not fu.work_files() and fu.waiting() is None and "is gone" in told and not spawned,
+    check(done is True and not fu.work_files() and waiting() is None and "is gone" in told and not spawned,
           f"his yes throws it away, and nothing is installed: {told}")
     talk([[EDIT], [("web_search", {"query": "x"})], [("update_myself", {"action": "discard"})], "Asked."], slot="chat:discard-web2")
     done, told = say("no")
-    check(fu.work_files() and fu.waiting() is None and "throwing my working copy away" in told, f"his no keeps it: {told}")
+    check(fu.work_files() and waiting() is None and "Dropped" in told, f"his no keeps it: {told}")
     talk([[("web_search", {"query": "x"})], [("update_myself", {"action": "discard"})], "Asked."], slot="chat:discard-web3")
     fs.Turn("chat:other", "", lambda f: None).tool({"action": "change", "path": ME, "find": "ONLY_IN_THE_INSTALL = 42",
                                                    "replace": "ONLY_IN_THE_INSTALL = 43"})
     before = fu.work_digest()
     done, told = say("yes")
-    check(done is True and fu.work_digest() == before and fu.work_files() and "changed after I asked" in told,
+    check(done is True and fu.work_digest() == before and fu.work_files() and "Changed since the question" in told,
           f"a yes for an older working copy throws nothing away: {told}")
     fresh()
-    # something else waiting for his yes is never replaced by a chat that has read outside text
+    # what waits for his yes is never replaced: the other question stands beside it
     talk([[EDIT], [("web_search", {"query": "x"})], [INSTALL], "Asked."], slot="chat:inst")
-    waiting = fu.waiting()
-    check((waiting or {}).get("kind") == "install", "an install waits for his yes")
+    check((waiting() or {}).get("kind") == "install", "an install waits for his yes")
     _, got, _ = talk([[("web_search", {"query": "x"})], [("update_myself", {"action": "discard"})], "Told."], slot="chat:page")
-    check(fu.waiting() == waiting and fu.work_files() and "Nothing was thrown away" in got,
-          f"a discard from another chat that read a page leaves it waiting: {got[-200:]}")
+    check([(a["slot"], a["kind"]) for a in open_()] == [("chat:page", "discard"), ("chat:inst", "install")] and fu.work_files(),
+          f"a discard from another chat that read a page is a question of its own there: {got[-200:]}")
     _, got, _ = talk([[("update_myself", {"action": "discard"})], "Told."], slot="chat:inst")
-    check(fu.waiting() == waiting and fu.work_files() and "Nothing was thrown away" in got, "and so does one from the same chat")
+    check([(a["slot"], a["kind"]) for a in open_()] == [("chat:inst", "discard"), ("chat:page", "discard"), ("chat:inst", "install")] and fu.work_files(),
+          "and from the same chat: both wait")
+    done, told = say("yes")
+    check(done is True and not fu.work_files() and not spawned and [a["slot"] for a in open_()] == ["chat:page"],
+          f"thrown away, the question about installing it is closed: {told}")
     fresh()
     # approved packages or a service with no changed file are still a working copy that can be thrown away
     fu._save(fu.WORK / "meta.json", {"bundles": ["made-up"]})
@@ -471,19 +501,20 @@ def case_packages():
     ask = ("update_myself", {"action": "add_packages", "packages": ["fixdrillpkg"]})
     for bad in (["https://evil.example/x.whl"], ["--index-url=https://evil.example"], ["fixdrillpkg; import os"], ["../x"], []):
         _, got, _ = talk([[("update_myself", {"action": "add_packages", "packages": bad})], "No."], slot="chat:pk-bad")
-        check(("Not asked" in got or "Name the packages" in got) and not fu.waiting(), f"not a package name: {bad}")
+        check(("Not asked" in got or "Name the packages" in got) and not waiting(), f"not a package name: {bad}")
     frames, got, _ = talk([[("web_search", {"query": "x"})], [ask], "I need it to count."], slot="chat:pk")
-    a = fu.waiting() or {}
+    a = waiting() or {}
     shown = words(frames)
+    a = a.get("request") or {}
     check(a.get("packages") == ["fixdrillpkg==1.0"] and "fixdrillpkg==1.0" in a.get("req", ""), "the exact list is saved, pinned to its versions")
-    check("Add these packages to me?" in shown and "fixdrillpkg==1.0" in shown and "**approve**" in shown and "shown the exact list" in got,
+    check("Add these packages to Fixer?" in shown and "fixdrillpkg==1.0" in shown and "Reply **yes** or **no**." in shown and "the exact list" in got,
           "he is shown the list and how to say yes, in the chat he is in (also after outside text)")
     check(not fu.SITE.exists() or not list(fu.SITE.iterdir()), "nothing has been fetched yet")
     _, got, _ = talk([[("update_myself", {"action": "install"})], "No."], slot="chat:pk")
     check("nothing to install" in got and not spawned, "and nothing can be installed before he says yes")
-    check(say("what is that package for?")[0] is False and fu.waiting() and not fu.work_meta().get("bundles"), "a question fetches nothing and cancels nothing")
+    check(say("what is that package for?")[0] is False and waiting() and not fu.work_meta().get("bundles"), "a question fetches nothing and cancels nothing")
     got, told = say("no")
-    check(got is False and not fu.waiting() and "Dropped" in told, "his no leaves the packages out")
+    check(got is False and not waiting() and "Dropped" in told, "his no leaves the packages out")
     check(say("approve")[0] is False and not fu.work_meta().get("bundles"), "and a yes afterwards has nothing to approve")
     talk([[ask], "Again."], slot="chat:pk")
     got, told = say("Approve\n(This is the current photo.)")
@@ -491,11 +522,11 @@ def case_packages():
     check(isinstance(got, str) and "fixdrillpkg==1.0" in got and "Fetched: fixdrillpkg==1.0" in told and len(mine) == 1,
           "his yes fetches exactly that list, and the answer carries on")
     check(mine and (fu.SITE / mine[0] / "fixdrillpkg" / "__init__.py").is_file() and not fu.installed_bundles(), "into a bundle of its own, not yet in use")
-    check(not fu.waiting(), "the request is used up")
+    check(not waiting(), "the request is used up")
     _, got, _ = talk([[("change_code", {"path": "desktop/counts.py", "replace": "import fixdrillpkg\nN = fixdrillpkg.VALUE\n"})],
                       [("update_myself", {"action": "install"})], "Installing."], text="approve", slot="chat:pk", approved=True)
     chk = fu._load(fu.CANDS / spawned[0][1] / "checked.json") if spawned else {}
-    check("The checks passed" in got and "fixdrillpkg==1.0" in got and chk.get("bundles") == mine and not fu.waiting(),
+    check("The checks passed" in got and "fixdrillpkg==1.0" in got and chk.get("bundles") == mine and not waiting(),
           "the answer his yes began installs it with the bundle, without asking again")
     before = fu.current()
     gen = fu.snapshot("fixer", parent=before, source=fu.CANDS / spawned[0][1] / "files", bundles=chk.get("bundles")) if spawned else None
@@ -510,10 +541,11 @@ def case_packages():
     fresh()
     talk([[("update_myself", {"action": "add_packages", "packages": ["fixdrillbad"]})], "ok"], slot="chat:pk2")
     got, told = say("yes")
-    check(got is True and "names I already have" in told and not fu.work_meta().get("bundles"), "a package that would hide one of Python's own modules is not kept")
+    check("names I already have" in str(got) and "names I already have" in told and not fu.work_meta().get("bundles"), "a package that would hide one of Python's own modules is not kept")
     fs.set_install(False)
-    _, got, _ = talk([[ask], "No."], slot="chat:pk3")
-    check("switched off" in got and not fu.waiting(), "with the owner's switch off no package is asked for")
+    frames, got, _ = talk([[ask], "Asked."], slot="chat:pk3")
+    check("Updating itself is off. Turn it on and go on?" in words(frames) and "fixdrillpkg==1.0" in words(frames), "with the switch off the one question has both")
+    check(isinstance(say("yes")[0], str) and fs.may_install() and len(fu.work_meta().get("bundles") or []) == 1, "one yes turns it on and fetches them")
     fs.set_install(True)
     os.environ.pop("FIXER_UV_ARGS", None)
     fresh()
@@ -538,7 +570,7 @@ http.server.HTTPServer(("HOST", int(os.environ["FIXER_SERVICE_PORT"])), H).serve
 
 
 def case_services():
-    """A service: one of its own scripts, asked for only from a clean chat, approved only by the owner's typed code,
+    """A service: one of its own scripts, approved only by the owner's typed yes,
     part of a generation, started by the server on this PC only, and gone again with that generation."""
     fs.set_install(True)
     fresh()
@@ -549,13 +581,13 @@ def case_services():
     check("Not asked" in got and "my own code" in got, "a service needs a script of its own first")
     for bad in ({"name": "Bad Name"}, {"port": 80}, {"port": 8765}, {"script": "desktop/fixerctl.py"}, {"script": "../x.py"}):
         _, got, _ = talk([[write], [("update_myself", {**ask[1], **bad})], "No."], slot="chat:sv")
-        check("Not asked" in got and not fu.waiting(), f"not a service of mine: {bad}")
+        check("Not asked" in got and not waiting(), f"not a service of mine: {bad}")
     fresh()
     frames, got, _ = talk([[write], [ask], "It answers pings."], slot="chat:sv")
-    a = fu.waiting() or {}
+    a = (waiting() or {}).get("request") or {}
     shown = words(frames)
     check(a.get("service") == {"name": "echo", "script": "echo_service.py", "port": port}, "the request is saved exactly")
-    check("Run this beside me?" in shown and "**approve**" in shown and str(port) in shown and "this PC only" in shown,
+    check("Run this beside Fixer?" in shown and "Reply **yes** or **no**." in shown and str(port) in shown and "this PC only" in shown,
           "he is shown what would run, where, and how to say yes")
     got, told = say("ok")
     check(isinstance(got, str) and "Approved: the service echo" in told and fu.work_meta().get("services") == [a.get("service")],
@@ -893,7 +925,7 @@ def case_notes():
     check(not fs.is_outside("chat:nw"), "(chats.json lost the mark)")
     fs.set_install(True)
     frames, got, _ = talk([[EDIT], [INSTALL], "Asked."], slot="chat:nw")
-    check(fs.is_outside("chat:nw") and not spawned and "asked for his yes" in got,
+    check(fs.is_outside("chat:nw") and not spawned and "asks for his yes" in got,
           "a note written after outside text marks the chat again, and installing asks first")
     fresh()
 
@@ -972,7 +1004,7 @@ def case_approval_across_parts():
                 return [("my_code", {"action": "read", "path": BIG, "line": 1 + 300 * (sum(m["role"] == "tool" for m in msgs) - 2)})]
             talk(script, slot="chat:parts")
             check(any("part 2 of the same answer" in str(r) for r in talk.rounds), "it did go on in a fresh part")
-            check(not spawned and (fu.waiting() or {}).get("slot") == "chat:parts",
+            check(not spawned and (waiting() or {}).get("slot") == "chat:parts",
                   "a web search in part 1 and an install in part 2: he is asked, nothing is installed")
             fresh()
             forget()
@@ -989,7 +1021,7 @@ def case_approval_across_parts():
                     return [EDIT]
                 return [("my_code", {"action": "read", "path": BIG, "line": 1 + 300 * (sum(m["role"] == "tool" for m in msgs) - 1)})]
             talk(yes, slot="chat:yes", approved=True)
-            check(len(spawned) == 1 and spawned[0][0] == "apply" and not fu.waiting(),
+            check(len(spawned) == 1 and spawned[0][0] == "apply" and not waiting(),
                   "a yes the answer began with still counts in part 2")
     finally:
         fd._chat_ctx = real
@@ -997,8 +1029,96 @@ def case_approval_across_parts():
         forget()
 
 
+def case_questions_side_by_side():
+    """Several questions wait at once; each yes settles the newest, for exactly what was shown."""
+    fs.set_install(True)
+    fresh()
+    port = next(n for n in range(3990, 3900, -1) if not fs._open("127.0.0.1", n))
+    service = [("change_code", {"path": "desktop/echo_service.py", "replace": SERVICE.replace("HOST", "127.0.0.1")})], \
+        [("update_myself", {"action": "add_service", "name": "echo", "script": "desktop/echo_service.py", "port": port})]
+    talk([[("web_search", {"query": "x"})], [EDIT], [INSTALL], "Asked."], slot="chat:two")
+    frames, _, _ = talk([*service, "Asked."], slot="chat:two")
+    check([a["kind"] for a in open_()] == ["service", "install"] and "always" not in words(frames).lower().split("reply")[-1],
+          "two questions wait, and nothing deep can be an always")
+    got, told = say("yes")
+    check(isinstance(got, str) and "Approved: the service echo" in told and not spawned and [a["kind"] for a in open_()] == ["install"], "the first yes is for the newest")
+    got, told = say("yes")
+    check(not spawned and "Changed since the question" in told and "the service echo" in told and "a new file" in told,
+          "the older one is asked again, because the copy is another now")
+    check(say("yes")[0] is True and len(spawned) == 1 and not open_(), "and then the yes installs it")
+    fresh()
+    # one job, one yes; always turns the switch off for good, and only that one
+    talk([[("web_search", {"query": "x"})], [EDIT], [INSTALL], "Asked."], slot="chat:job")
+    say("yes")
+    _, got, _ = talk([[("web_search", {"query": "y"})], [("change_code", {"path": ME, "find": "ONLY_IN_THE_INSTALL = 42", "replace": "ONLY_IN_THE_INSTALL = 43"})],
+                      [INSTALL], "Installing."], slot="chat:job")
+    check(len(spawned) == 2 and not open_(), "the job is not asked about twice")
+    talk([[("web_search", {"query": "x"})], [("change_code", {"path": ME, "find": "ONLY_IN_THE_INSTALL = 43", "replace": "ONLY_IN_THE_INSTALL = 44"})],
+          [INSTALL], "Asked."], slot="chat:other-job")
+    check(len(spawned) == 2 and say("always")[0] is True and len(spawned) == 3, "another chat is; always installs it too")
+    now = fixer_yes.switches()
+    check(now["after_web"] is False and not any(now[k] for k in fixer_yes.KINDS), f"and turns off only Ask After Web: {now}")
+    fresh()
+
+
+def case_ask_after_web_off():
+    """With Ask After Web off an ordinary change installs after web reading; what is deep still asks, every time."""
+    fs.set_install(True)
+    fresh()
+    fixer_yes.switch("after_web", False)
+    frames, got, _ = talk([[("web_search", {"query": "how"})], [EDIT], [("update_myself", {"action": "check"})], [INSTALL], "Installing."], slot="chat:off")
+    check(len(spawned) == 1 and spawned[0][0] == "apply" and not open_() and "Installing now" in words(frames), "an ordinary change goes in without a question")
+    check(got.count("does not stop a change the owner asked for") == 1 and "asks" not in got.split("(This chat has read")[1].split(")")[0],
+          "and the model is not promised one")
+    spawned.clear()
+    mine = fu.snapshot("fixer", parent=fu.current())
+    was = fu.current()
+    fu._set_current(mine)
+    talk([[("update_myself", {"action": "undo"})], "Going back."], slot="chat:off")
+    check(spawned == [["back"]] and not open_(), "nor does going back")
+    fu._set_current(was)
+    spawned.clear()
+    talk([[("update_myself", {"action": "discard"})], "Gone."], slot="chat:off")
+    check(not fu.work_files() and not open_(), "or throwing the copy away")
+    # the files that guard Fixer: no chat can write them yet, so the copy is made here
+    for n in range(2):
+        fu.work_write("fixer_secure.py", (ROOT / "fixer_secure.py").read_text(encoding="utf-8") + f"\n# {n}\n", outside=True, by="chat:off")
+        t = fs.Turn("chat:off", "", lambda f: None)
+        why = t.why_ask()
+        check([w for w, _ in why] == ["deep"] and "desktop/fixer_secure.py" in why[0][1], f"what guards Fixer asks, every time: {why}")
+        fixer_yes.agree("chat:off", ["web"])
+    fu.work_approve()
+    check(not fs.Turn("chat:off", "", lambda f: None).why_ask(), "his yes for exactly this copy is enough")
+    fresh()
+
+
+def case_asked_before_this_update():
+    """A question the version before asked (one at a time, in self/ask.json) goes into the yes book as it was asked, once."""
+    fs.set_install(True)
+    fresh()
+    talk([[("web_search", {"query": "x"})], [EDIT], "Prepared."], slot="chat:before")
+    fu.ask_owner("install", "chat:before", "this chat read things from outside")
+    real, fd._hands_on = fd._hands_on, lambda p=None: False              # (its own code asks also with the hands switched off)
+    a = fu._load(fu.SELF / "ask.json")
+    fu._save(fu.SELF / "ask.json", {**a, "at": a["at"] - 7200})
+    check(say("yes", slot="chat:elsewhere")[0] is False and not spawned and not (fu.SELF / "ask.json").exists() and len(open_("install")) == 1
+          and time.time() - open_()[0]["at"] > 7000, "taken over with its time, and no other chat's yes is for it")
+    check(say("approve", slot="chat:before")[0] is True and len(spawned) == 1 and not open_(), "his approve, hours later, installs it")
+    fd._hands_on = real
+    fresh()
+    fu._save(fu.SELF / "ask.json", {"kind": "service", "service": {"name": "echo", "script": "echo_service.py", "port": 3988}, "counted": [],
+                                    "at": time.time() - 60, "slot": "chat:before"})
+    got, told = say("yes", slot="chat:before")
+    check(isinstance(got, str) and [x["name"] for x in fu.work_meta().get("services") or []] == ["echo"], f"a service too: {told}")
+    fresh()
+    fu._save(fu.SELF / "ask.json", {"kind": "install", "digest": "x", "at": time.time() - 90_000, "slot": "chat:before"})
+    fs.carry_over()
+    check(not open_() and not (fu.SELF / "ask.json").exists(), "one older than a day is not")
+    fresh()
+
+
 for case in (case_stays_inside, case_reads_what_runs, case_change_is_a_copy, case_install_when_clean, case_his_yes_is_good,
-             case_asks_instead_of_refusing,
+             case_asks_instead_of_refusing, case_ask_after_web_off, case_questions_side_by_side, case_asked_before_this_update,
              case_the_owners_files_and_parts, case_undo, case_discard, case_kernel_word_and_exit_code, case_packages, case_services, case_what_became_of_it,
              case_outline, case_read_by_name, case_search_shows_around, case_record, case_notes, case_job,
              case_approval_across_parts):

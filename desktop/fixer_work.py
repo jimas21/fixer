@@ -733,11 +733,12 @@ class Work:
     def call(self, name: str, args: dict, read_outside: bool = False) -> tuple[str, bool]:
         """(what the model is told, does it hold words from outside)."""
         room = args.get("_room") if isinstance(args.get("_room"), int) else fs.READ_CHARS      # set by brain_agent.run, never by the model
+        self._outside = read_outside
         try:
             if self.cancel is not None and self.cancel.is_set():
                 raise Trouble("stopped")
             if name in ("start_work", "work"):
-                got = self._by_itself(name, args, read_outside)
+                got = self._by_itself(name, args)
             elif name == "projects" and args.get("action") == "add_packages":
                 got = self._packages(args)               # (not under the lock: it asks the package index)
             elif name == "run_code":                     # (not under the lock: it can take minutes)
@@ -761,7 +762,7 @@ class Work:
                         self._named()
                     if name == "change_file":
                         self._busy_with()
-                    got = {"projects": lambda: self._projects(args, read_outside), "project_files": lambda: self._files(args),
+                    got = {"projects": lambda: self._projects(args), "project_files": lambda: self._files(args),
                            "change_file": lambda: self._change(args)}[name]()
         except (Trouble, box.Off) as e:
             got = f"Not done: {e}."
@@ -779,12 +780,10 @@ class Work:
         if h := next((h for h in _heads().values() if h["pid"] == self.turn.pid and h["state"] == "running"), None):
             raise Trouble(f"the work on {h['title']} that goes on by itself is changing these files; pass on what I want with work tell, or pause it first")
 
-    def _by_itself(self, name: str, args: dict, read_outside: bool) -> str:
+    def _by_itself(self, name: str, args: dict) -> str:
         if not self.start:
             raise Trouble("work that goes on by itself is switched off on this computer (code_sessions in its settings)")
         if name == "work":
-            if read_outside and args.get("action") in ("pause", "stop"):
-                raise Trouble("after reading things from outside, work is only stopped in a new message from me: ask me first")
             return control(self, args, self.start)
         s = begin(self, args, self.start.about)
         self.start.go_on(s, "")
@@ -810,10 +809,26 @@ class Work:
         adds = [p for p in got["packages"] if p not in have]
         if not adds:
             return "They are there already: run_code can use them."
-        _ask_him(kind="packages", slot=self.slot, pid=pid, what=f"{', '.join(adds)} for {name}", adds=adds, **got)
-        self.emit({"t": "text", "v": f"\n\n**Add these packages to {name}?** From the package index:\n" + "\n".join("- " + p for p in adds)
-                   + "\n\nReply **approve**, or **no**.\n\n"})
-        return "I was shown the exact list and asked for my yes. Don't repeat it and don't ask again: say in one sentence what they are for, and stop."
+        part = {"do": "project", "path": pid, "item": " ".join([pid, *adds]), "kind": "packages", "name": name,
+                "names": _package_names(args.get("packages")), "have": have, "adds": adds, **got}
+        import fixer_yes
+        key = "packages:" + pid
+        if not (fixer_yes.always("kind", SHUT_IN) or fixer_yes.agreed(self.slot, key, pid)):
+            self.me.asker().need(part, "packages", saves=[["kind", SHUT_IN]], ok=[key])
+        if self._waits(part):
+            return ("The computer shows me the exact list and asks for my yes. Don't repeat it and don't ask it yourself: say in one sentence what "
+                    "they are for, and stop.")
+        _fetch(pid, part)
+        return f"Installed: {', '.join(adds)}. run_code can use them."
+
+    def _waits(self, part: dict) -> bool:
+        """Is this in the question he is shown (fixer_hands.py)? What the chat read outside puts it there too."""
+        ask = self.me.asker()
+        if ask.web() or self._outside and ask.web_asks():
+            ask.need(part, "web", saves=[["after_web", ""]])
+        waits = any(n["part"] is part for n in ask.needs)
+        self.me.put_question()
+        return waits
 
     def _folder(self, said: str, name: str):
         """The files of a folder on this PC, once he said yes to exactly that folder; until then what the model is told."""
@@ -823,18 +838,21 @@ class Work:
         if not got:
             raise Trouble("there was nothing in it to use")
         if yes:
-            _settle(yes["id"], "used")
+            _settle(yes["id"], "used")                   # (asked and approved before 12-26)
             return got, left
         if not NAME.fullmatch(name.strip().lower()):
             raise Trouble("give it a short lowercase name: letters, digits and dashes")
         size = sum(len(b) for _, b in got) / 1024
-        _ask_him(kind="folder", slot=self.slot, folder=str(p), what=f"copying {p} into a project")
-        self.emit({"t": "text", "v": f"\n\n**Copy this folder into a project?**\n{p}\n{len(got)} files, {size:,.0f} KB"
-                   + (f". Left out: {', '.join(left[:10])}" + (f" and {len(left) - 10} more" if len(left) > 10 else "") if left else "")
-                   + ". The folder itself is not changed.\n\nReply **approve**, or **no**.\n\n"})
-        return "I was shown the folder and asked for my yes. Don't ask again: say so in a sentence, and stop."
+        part = {"do": "project", "path": str(p), "kind": "folder", "name": name.strip().lower(), "about": f"{len(got)} files, {size:,.0f} KB"
+                + (f". Left out: {', '.join(left[:10])}" + (f" and {len(left) - 10} more" if len(left) > 10 else "") if left else "")}
+        import fixer_yes
+        if not (fixer_yes.always("copy_folder", str(p)) or fixer_yes.agreed(self.slot, "copy:" + str(p), self.turn.pid)):
+            self.me.asker().need(part, "folder", saves=[["copy_folder", str(p)]], ok=["copy:" + str(p)])
+        if not self._waits(part):
+            return got, left
+        return "The computer shows me the folder and asks for my yes. Don't ask it yourself: say so in a sentence, and stop."
 
-    def _projects(self, args: dict, read_outside: bool) -> str:
+    def _projects(self, args: dict) -> str:
         act = str(args.get("action") or "list")
         if act == "list":
             rows = []
@@ -879,15 +897,22 @@ class Work:
             return " ".join([f"Back to state {to}. Changed: {names or 'nothing'}. The state before this is {now}, so this can be undone too.", *said])
         if act == "delete":
             self._busy_with()
-            if read_outside:
-                raise Trouble("after reading things from outside, a project is only deleted in a new message from me: ask me first")
-            d = _load()
-            if not _drop(d, pid):
-                raise Trouble("something still holds its files; try again in a moment")
-            _store(d)
-            self.turn.pid, self.turn.name, self.turn._seen = "", "", None
-            return f"{name} is gone, with every earlier state of it."
+            if self._waits({"do": "project", "path": pid, "kind": "delete", "name": name}):
+                return "The project is deleted on my yes: the computer shows me the question. Don't ask it yourself: say so in a sentence, and stop."
+            return self._gone(pid)
         raise Trouble("the actions are list, new, bring_in, add_packages, hand_over, undo, history, close and delete")
+
+    def _gone(self, pid: str) -> str:
+        d = _load()
+        name = (d["projects"].get(pid) or {}).get("name")
+        if not name:
+            raise Trouble("that project is gone already")
+        if not _drop(d, pid):
+            raise Trouble("something still holds its files; try again in a moment")
+        _store(d)
+        if self.turn.pid == pid:
+            self.turn.pid, self.turn.name, self.turn._seen = "", "", None
+        return f"{name} is gone, with every earlier state of it."
 
     def _begin(self, args: dict, fill: bool) -> str:
         name = str(args.get("name") or "").strip().lower()
@@ -1417,7 +1442,54 @@ def work_note(slot) -> str:
             "The tool work has the computer's record of it.)")
 
 
-# ---- what waits for his yes
+# ---- its part of a question in a chat (fixer_hands.py): {"do": "project", "path", "kind": packages, folder or delete, "name"}
+
+DOES, OUTSIDE = ("project",), False                      # (a copied folder marks the chat itself)
+SHUT_IN = "packages in isolated projects"                # what "always" is for there
+
+
+def head(parts: list[dict]) -> str:
+    p = parts[0]
+    return "Do these?" if len(parts) > 1 else {"packages": f"Add these packages to {p['name']}?", "folder": "Copy this folder into a project?",
+                                               "delete": f"Delete the project {p['name']}?"}[p["kind"]]
+
+
+def describe(part: dict, ctx) -> list[str]:
+    if part["kind"] == "packages":
+        return ["From the package index:", *("- " + x for x in part["adds"])]
+    if part["kind"] == "folder":
+        return [f"`{part['path']}`", part["about"] + ".", "The folder itself is not changed."]
+    return ["All its files and every earlier state. That can't be undone."]
+
+
+def changed(part: dict, parts: list[dict]) -> bool:
+    """Packages are worked out with those that are there: with others there now, he is shown the new list."""
+    return part["kind"] == "packages" and ((_load()["projects"].get(part["path"]) or {}).get("packages") or []) != part["have"]
+
+
+def renewed(part: dict, parts: list[dict]) -> list[dict]:
+    p = _load()["projects"].get(part["path"])
+    if not changed(part, parts) or not p:
+        return [part] if p else []
+    got, have = work_out(part["path"], part["names"]), p.get("packages") or []
+    adds = [x for x in got["packages"] if x not in have]
+    return [{**part, "have": have, "adds": adds, **got}] if adds else []
+
+
+def approved(part: dict, ctx) -> str:
+    if part["kind"] == "packages":
+        ctx.emit({"t": "status", "v": "Getting the packages…"})
+        _fetch(part["path"], part)
+        return f"Installed in {part['name']}: {', '.join(part['adds'])}. run_code can use them."
+    if not ctx.work:
+        raise Trouble("code projects are switched off on this computer (code_projects in its settings)")
+    if part["kind"] == "folder":
+        return ctx.work.call("projects", {"action": "bring_in", "from": part["path"], "name": part["name"]})[0]
+    with _LOCK:
+        return ctx.work._gone(part["path"])
+
+
+# ---- what waits for his yes in work that goes on by itself (before 12-26: in the chats too)
 
 def _asks_file() -> Path:
     return fu.SELF / "work_asks.json"
@@ -1502,10 +1574,14 @@ def _fetch(pid: str, a: dict) -> None:
         shutil.rmtree(new, ignore_errors=True)
 
 
+_REPLY = {"run": "Reply **yes**, **always** or **no**. Always turns Ask After Web off.",
+          "packages": f"Reply **yes**, **always** or **no**. Always stops these questions for {SHUT_IN}."}
+
+
 def questions(slot) -> list[dict]:
     """What waits here for his yes in this chat, for the yes book (fixer_yes.Source), newest first."""
     said = lambda a: "Add " + a["what"] if a["kind"] == "packages" else re.sub("^(copy|runn)ing", lambda m: "Copy" if m[1] == "copy" else "Run", a["what"])  # noqa: E731
-    return [{"id": a["id"], "at": a["at"], "text": f"**{said(a)}?**\n\nReply **yes** or **no**."}
+    return [{"id": a["id"], "at": a["at"], "text": f"**{said(a)}?**\n\n{_REPLY.get(a['kind'], 'Reply **yes** or **no**.')}"}
             for a in sorted(_asks(slot), key=lambda a: -a["at"]) if a["state"] == "open"]
 
 
@@ -1513,14 +1589,15 @@ def shown_again(ident: str) -> None:
     sec.update_json(_asks_file(), lambda d: [a.update(at=time.time()) for a in d.get("asks") or [] if a["id"] == ident] and None, indent=None)
 
 
-def owner_said(text: str, emit, slot, go_on=None, only: str = ""):
+def owner_said(text: str, emit, slot, go_on=None, only: str = "", always: bool = False):
     """His yes or no to what was asked here, acted on before any model runs. It settles one question: `only`, which the yes book
     (fixer_yes.owner_said) found to be the last he was shown, else the newest here. True: dealt with; a Note: the answer carries
-    on, told what he approved; False: he said no; None: nothing for this place. `go_on(session, its old job)`: takes up work that
+    on, told what he approved; False: he said no; None: nothing for this place. `always`: and from here on. `go_on(session, its old job)`: takes up work that
     had ended meanwhile."""
     waits = sorted((a for a in _asks(slot) if a["state"] == "open" and only in ("", a["id"])), key=lambda a: -a["at"])[:1]
     if not waits:
         return None
+    import fixer_yes
     said = fs._plain(text)
     if said in fs.NO_WORDS:
         for a in waits:
@@ -1529,7 +1606,7 @@ def owner_said(text: str, emit, slot, go_on=None, only: str = ""):
                 live.heard(a, "no")
         emit({"t": "text", "v": "Dropped: " + "; ".join(a["what"] for a in waits) + ".\n\n"})
         return False                                     # the model hears the no as well
-    if said not in fs.YES_WORDS:
+    if said not in fs.YES_WORDS and not always:
         return None
     good, notes, sids = [], [], []
     for a in waits:
@@ -1537,9 +1614,12 @@ def owner_said(text: str, emit, slot, go_on=None, only: str = ""):
             if a["kind"] == "packages":
                 emit({"t": "status", "v": "Getting the packages…"})
                 _fetch(a["pid"], a)
+                if always:
+                    fixer_yes.switch("kind", SHUT_IN, mode_of(a["pid"]))
             elif a["kind"] == "run":
-                import fixer_yes
                 fixer_yes.agree(a["slot"], ["web"], a["pid"])
+                if always:
+                    fixer_yes.switch("after_web", False)
             _settle(a["id"], "yes")
             good.append(a["what"])
             if a.get("sid"):
@@ -1782,8 +1862,8 @@ class Session:
         elif f.get("t") == "file":
             self.say("state", file=(f["name"], base64.b64decode(f["v"])))
         elif f.get("t") == "text" and (v := str(f.get("v") or "").strip()):
-            yes = "Reply **approve**" in v
-            self.say("ask" if yes else "state", v, **({"ask": {"id": "own", "kind": "install", "items": [], "text": "", "yes": "approve", "no": "no"}}
+            yes = "Reply **yes**" in v
+            self.say("ask" if yes else "state", v, **({"ask": {"id": "own", "kind": "install", "items": [], "text": "", "yes": "yes", "no": "no"}}
                                                       if yes else {}))
 
     # ---- from outside its thread
@@ -1892,7 +1972,7 @@ class Session:
         s, book = self.s, {} if self.helping else self.s["book"]      # what a helper read, the work itself has not
         if s["own"]:
             self.me = _OwnCode(s["slot"], "", self._hear).give(self.docs, book)
-            self.me.draft, self.me.touched = s["draft"], set(s["touched"])
+            self.me.draft, self.me.touched, self.me.mode = s["draft"], set(s["touched"]), s["mode"]
         else:
             self.me = fs.Turn(s["slot"], "", self._hear)
             t = self.env.tune
@@ -1913,7 +1993,7 @@ class Session:
         if not any(a["kind"] == "run" and a.get("sid") == s["id"] for a in _asks(s["slot"])):
             a = _ask_him(kind="run", slot=s["slot"], sid=s["id"], pid=s["pid"], what=f"running {s['title']} for real")
             text = f"**Run {s['title']} for real?** This work read things from the web. Programs run as you: they can read your files and use the internet."
-            self.say("ask", text + "\n\nReply **yes**, or **no**.", ask={"id": a["id"], "kind": "question", "items": [], "text": text, "yes": "yes", "no": "no"})
+            self.say("ask", text + "\n\n" + _REPLY["run"], ask={"id": a["id"], "kind": "question", "items": [], "text": text, "yes": "yes", "no": "no"})
         return False
 
     def _ask(self, msgs: list, tools: list, closed: bool = False) -> tuple[str, list, str]:
@@ -2062,6 +2142,8 @@ class Session:
         s = self.s
         if name in ("web_search", "read_page"):
             return self._web(name, a)
+        if name == "fetch":
+            return self._get(a)[:room]
         if name == "note":
             return self.files.drop(a) if a.get("drop") and not a.get("text") and a.update(number=a["drop"]) is None else self.files.note(a)
         if name == "helper":
@@ -2126,6 +2208,24 @@ class Session:
             s["known"] = (s["known"] + " " + " ".join(re.findall(r"https?://[^\s\"'<>)\]]+", got)))[-200_000:]
         self._fact("web", what=name)
         return got or "Nothing found."
+
+    def _get(self, a: dict) -> str:
+        """fetch, as an answer has it (fixer_hands.py): what needs his yes is asked at once, and the work goes on meanwhile."""
+        import brain_agent
+        import fixer_hands
+        s, me = self.s, self.me
+        links = brain_agent.Links(brain_agent.Links.FIND.findall(f"{s['asked']} {' '.join(x['text'] for x in s['told'])}"))
+        links.add(s["known"], "search")
+        self.status(self._where() + ": getting a file")
+        hands = fixer_hands.Hands(s["slot"], s["mode"], s["phone"], "", me, self._hear, self.cancel, self.env.hands(self._hear))
+        me.alone = True                                  # (no answer's end asks for it)
+        got, outside = hands.call("fetch", a, s["read_web"], links)
+        me.put_question()
+        if outside:
+            s["read_web"] = True
+            s["known"] = (s["known"] + " " + " ".join(re.findall(r"https?://[^\s\"'<>)\]]+", got)))[-200_000:]
+        self._fact("web", what="fetch")
+        return got
 
     def _fact(self, kind: str, **more) -> None:
         self.s["facts"] = [*self.s["facts"], {"k": kind, "step": self.step["n"] if self.step else 0, **more}][-3000:]
@@ -2295,7 +2395,7 @@ class Session:
         s = self.s
         if a.get("kind") == "packages":
             if s["own"]:
-                return "Not asked: packages for my own code are asked for in the chat (update_myself add_packages). Call step_done with left and name them."
+                return self.me.update({"action": "add_packages", "packages": a.get("packages")})
             return self._want(a.get("packages"))
         text, until = (" ".join(str(a.get(k) or "").split())[:500] for k in ("question", "assume"))
         if not text or not until:
@@ -2318,12 +2418,16 @@ class Session:
         adds = [p for p in got["packages"] if p not in have]
         if not adds:
             return "They are there already."
+        import fixer_yes
+        if fixer_yes.always("kind", SHUT_IN):
+            _fetch(s["pid"], got)
+            return f"Installed: {', '.join(adds)}. run_code can use them."
         what = f"{', '.join(adds)} for {s['title']}"
         a = next((a for a in _asks(s["slot"]) if a["state"] == "open" and a.get("sid") == s["id"] and a["what"] == what), None)
         if not a:
             a = _ask_him(kind="packages", slot=s["slot"], sid=s["id"], pid=s["pid"], what=what, adds=adds, **got)
             self.say("ask", f"**Add these packages to {s['title']}?** From the package index:\n" + "\n".join("- " + p for p in adds)
-                     + "\n\nReply **approve**, or **no**.", ask={"id": a["id"], "kind": "packages", "items": adds, "text": "", "yes": "approve", "no": "no"})
+                     + "\n\n" + _REPLY["packages"], ask={"id": a["id"], "kind": "packages", "items": adds, "text": "", "yes": "yes", "no": "no"})
         if self.step:
             self.step["asked"] = a["id"]
         return ("I am asked for exactly these: " + ", ".join(adds) + ". Go on with what doesn't need them. If this step does, call step_done with "
@@ -2389,8 +2493,6 @@ class Session:
         if c["kind"] == "look":
             return None, "", ""
         if s["own"]:
-            if fu.work_meta().get("outside") and not fu.work_approved():
-                return None, "its tests wait for your yes, because this was written after reading things from outside", ""
             res = fs.run_tests([c["path"]])
             s["used"]["runs"] += 1
             if res.get("why"):
@@ -2560,7 +2662,7 @@ class Session:
         whole = all(x["state"] == "done" for x in s["plan"])
         if me.touched and whole:
             said = me.update({"action": "install"})      # checks everything once more; asks him where the rule says so
-            if not me.install and said.startswith(("The checks did not pass", "Installing by myself")):
+            if not me.install and said.startswith("The checks did not pass"):
                 report += "\n\n**Not installed.** " + said.split("\nFix the copy")[0][:3000]
         elif me.touched:
             report += "\n\n**Not installed:** not every step is done. The changes stay on the working copy; say install it to have them as they are."
@@ -2591,7 +2693,7 @@ class Session:
         if s["assume"]:
             out.append("**Assumed:** " + "; ".join(s["assume"]) + ".")
         if open_ := [a["what"] for a in _asks(s["slot"]) if a["state"] == "open" and a.get("sid") == s["id"]]:
-            out.append("**Waits for your yes:** " + "; ".join(open_) + ". Reply **approve**, or **no**.")
+            out.append("**Waits for your yes:** " + "; ".join(open_) + ". Reply **yes** or **no**.")
         if s.get("review"):
             bad = [x for x in s["review"] if x["result"] != "met"]
             out.append(f"**Compared with what you asked, by Fixer:** {len(s['review']) - len(bad)} of {len(s['review'])} met"
@@ -2662,15 +2764,16 @@ _STEP = {"type": "array", "items": {"type": "object", "properties": {
     "files": {"type": "array", "items": {"type": "string"}}}, "required": ["title", "done", "check"]}}
 _READS = {"project_files", "my_code", "web_search", "read_page", "helper", "note"}
 _OFFERS = {"read": _READS, "plan": _READS | {"plan"}, "review": _READS | {"review"},
-           "step": _READS | {"change_file", "run_code", "terminal", "terminal_jobs", "change_code", "update_myself", "change_plan", "ask_me", "step_done"}}
+           "step": _READS | {"change_file", "run_code", "terminal", "terminal_jobs", "change_code", "update_myself", "fetch", "change_plan", "ask_me", "step_done"}}
 
 
 def work_tools(own: bool) -> list[dict]:
-    """Every tool a session can be offered. The web is not there for its own code: what it read outside would stop its tests."""
+    """Every tool a session can be offered."""
     import brain_agent
     from brain_agent import _fn, _list, _s
     if own:
-        base = [t for t in brain_agent.RESEARCH if t["function"]["name"] in ("my_code", "change_code")]
+        base = [t for t in brain_agent.RESEARCH if t["function"]["name"] in ("my_code", "change_code", "web_search", "read_page")]
+        base += [t for t in __import__("fixer_fetch").tools() if t["function"]["name"] == "fetch"]
         base.append(_fn("update_myself", "Run the tests of your own code on the working copy: all, or the ones named in only. Nothing is installed.",
                         {"only": _list("words from the names of the tests to run, for example agent")}))
     else:

@@ -184,9 +184,9 @@ RESEARCH.append(_fn(
     "script and a port from 3001 to 3999; it reads its port from FIXER_SERVICE_PORT and listens on 127.0.0.1 only; I "
     "approve it myself, and the next install starts it. "
     "Install when I asked for the change; if you are unsure it is what I meant, check it and ask me. When something "
-    "needs my yes first (packages, a service, or changes you wrote after reading the web, a file or a picture), the "
+    "needs my yes first (packages, a service, and at times a change you wrote after reading the web, a file or a picture), the "
     "computer shows me exactly what and I answer it myself: never ask me for that yes in your own words. Having read the "
-    "web, a file or a picture never stops you: make the change and call install, and my yes installs it. Don't tell me "
+    "web, a file or a picture never stops you: make the change and call install. Don't tell me "
     "you can't, and don't give me steps to do it by hand.", {
         "action": {"type": "string", "enum": ["check", "test", "install", "undo", "history", "discard", "add_packages", "add_service"]},
         "only": _list("test: words from the names of the tests to run, for example agent"),
@@ -295,7 +295,6 @@ PLAN = {"make_image": "make", "make_video": "video", "edit_photo": "redraw", "re
         "cut_out": "cutout", "upscale_photo": "upscale", "another_take": "more", "watch_video": "watch_video",
         "scan_control": "scan_control", "cancel_jobs": "queue_cancel", "move_job": "queue_move",
         "stop_everything": "stop_all", "free_memory": "free_memory"}
-MANAGE = {"scan_control", "cancel_jobs", "move_job", "stop_everything", "free_memory"}
 
 
 # 12-24: seeing what it made and carrying on. A making call may ask to "come back"; the turn is parked on the computer and
@@ -624,9 +623,7 @@ def _blocked(name: str, args: dict, read_web: bool, known: str, web_readers: fro
         link = str(args.get("url") or "").strip()
         if re.match(r"(https?://|www\.)", link, re.I) and link not in known:
             return "Not started: only links from the search results or from me."
-    if name in MANAGE and read_web:
-        return "Not done: after reading the web, the computer's work is only changed in a new message from me. Ask me first."
-    return None
+    return None                                          # (the line of jobs may be managed: they are its own, and can be made again)
 
 
 def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emit, cancel, room: int = 24000,
@@ -815,8 +812,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 results[c["id"]] = f"Missing: {', '.join(missing)}. Send the call again with it."
             # With my notes in the prompt, a file or picture could talk the model into an address that carries them away: then
             # only links I gave or a search found are opened, as after reading the web.
-            elif no := _blocked(name, args, read_web or (name not in MANAGE and bool(notes and (notes.notes or notes.book))
-                                                         and (notes.outside or seen_outside)), known, cap_web):
+            elif no := _blocked(name, args, read_web or (bool(notes and (notes.notes or notes.book)) and (notes.outside or seen_outside)),
+                                      known, cap_web):
                 results[c["id"]] = no
             elif notes and (no := notes.stops(name, args, read_web or seen_outside, cap_web)):
                 results[c["id"]] = no

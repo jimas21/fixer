@@ -39,6 +39,7 @@ from pathlib import Path
 import brain_skills as bs
 import fixer_secure as sec
 import fixer_update as fu
+import fixer_yes
 
 Refused = bs.Refused
 
@@ -440,11 +441,6 @@ def _fenced(text: str) -> str:
 def fold(text: str) -> str:
     """An earlier answer as the model sees it again: without the stranger's text that was shown to me in it."""
     return _FENCE.sub("(the skill's own words, which were shown to me)", text or "")
-
-
-class Note(str):
-    """What the answer is told after my yes. That yes was for the skill only, never for installing code."""
-    approved = False
 
 
 class Store:
@@ -919,9 +915,9 @@ class Store:
                 d["installed"][name] = self._record(kept, None)
             d["declined"] = [x for x in d["declined"] if x != ident]
             self._keep(d)
-        a = fu.waiting()
-        if a and a.get("kind") == "skill" and a.get("id") == ident:
-            fu.drop_request()
+        for a in fixer_yes.open_asks():
+            if [(p["do"], p.get("item")) for p in a["parts"]] == [("skill", ident)]:
+                fixer_yes.close(a["id"])
         return {"installed": {"name": name, "on": True}}
 
     def decline(self, ident: str) -> None:
@@ -1129,9 +1125,6 @@ class Store:
             return f"The skills catalogue couldn't be used ({type(e).__name__})."
 
     def _suggest(self, ident: str, reason: str, slot: str, emit, status) -> str:
-        a = fu.waiting()
-        if a and not (a.get("kind") == "skill" and a.get("id") == ident):
-            return "Not asked: something else is waiting for his yes. Tell him to answer that first."
         if ident in self.data()["declined"]:
             return "Not asked: he said no to that skill before. Don't offer it again."
         if name := self.name_of(ident):
@@ -1140,7 +1133,6 @@ class Store:
         if not card["can_get"]:
             return f"Not offered. {card['why_not']} Tell him so in a sentence."
         folder = _slug(card["name"], card["id"].rsplit("/", 1)[-1])
-        fu.ask_skill(slot, ident, folder, card["commit"], card["digest"])
         shown = card["text"][:MESSAGE_TEXT]
         flagged = [f"{f['file']} line {f['line']}: {f['kind']}\n    {f['text']}" for f in card["findings"] if f["level"] in ("critical", "high")]
         parts = [f'**Add the skill "{folder}"?** From {card["source"]} on GitHub ({card["trust"]}), licence {_clean(re.sub(r"[^\w .,+()-]", "", card["licence"]), 40)}.',
@@ -1157,6 +1149,8 @@ class Store:
         if len(card["text"]) > len(shown):
             parts.append(f"{len(card['text']) - len(shown)} more characters are not shown here.")
         parts.append("Reply **yes** to add it, or **no**.")
+        fixer_yes.ask(slot, [{"do": "skill", "item": ident, "request": {"id": ident, "name": folder, "commit": card["commit"], "digest": card["digest"]}}],
+                      parts[0] + "\n\nReply **yes** or **no**.", f'Add the skill "{folder}"?', [], [])      # (shown again: without its text)
         if emit:
             emit({"t": "text", "v": "\n\n" + "\n\n".join(parts) + "\n\n"})
             emit({"t": "skill_request", "skill": card, "reason": reason})
@@ -1164,8 +1158,7 @@ class Store:
                 "it and don't ask again: say in one sentence why it fits, and stop.")
 
     def accept(self, a: dict, emit):
-        """His yes to the skill that was shown. True: said and done with; a Note: the answer carries on using it."""
-        fu.drop_request()                                # a request is used once, whatever comes of it
+        """His yes to the skill that was shown. True: said and done with; words: the answer carries on using it."""
         try:
             got = self.get(str(a.get("id") or ""), str(a.get("commit") or ""), str(a.get("digest") or ""),
                            lambda s: emit({"t": "status", "v": s}))
@@ -1176,9 +1169,31 @@ class Store:
             emit({"t": "text", "v": f"Not added: something went wrong ({type(e).__name__})."})
             return True
         if "changed" in got:
-            emit({"t": "text", "v": "Not added: it isn't the text I showed you any more. Ask me for it again to see the new one."})
+            emit({"t": "text", "v": "Not added: its text changed since the question. Ask for it again to see the new one."})
             return True
         name = got["installed"]["name"]
         emit({"t": "text", "v": f'Added the skill "{name}".\n\n'})
-        return Note(f'(Added automatically: I said yes, and the skill "{name}" is added and switched on. Open it with open_skill '
-                    "if it helps and carry on with what I was after.)")
+        return f'The skill "{name}" is added and switched on. Open it with open_skill if it helps with what I was after.'
+
+
+# ---------------------------------------------------------------- its part of a question (fixer_hands.py)
+
+DOES, OUTSIDE = ("skill",), False                        # (opening one marks a chat, adding one does not)
+
+
+def head(parts: list[dict]) -> str:
+    return f'Add the skill "{parts[0]["request"].get("name")}"?'
+
+
+def describe(part: dict, ctx) -> list[str]:
+    return []                                            # he was shown its text when he was asked
+
+
+def approved(part: dict, ctx) -> str:
+    import fixer_hands
+    got = ctx.env.store().accept(part["request"], ctx.emit)
+    return fixer_hands.Done("Not added.") if got is True else str(got)
+
+
+def dropped(part: dict, ctx) -> None:
+    ctx.env.store().decline(part["item"])

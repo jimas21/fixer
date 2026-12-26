@@ -25,6 +25,7 @@ import fixer_secure as sec  # noqa: E402
 import fixer_self as fs  # noqa: E402
 import fixer_update as fu  # noqa: E402
 import fixer_work as fw  # noqa: E402
+import fixer_yes  # noqa: E402
 
 checks = failed = 0
 ROOT = Path(TMP)
@@ -265,8 +266,8 @@ def case_rooms():
     check(fw.forget_chats({"chat:a"}) and count() == 2 and not fw.note("chat:a", "default"), "the ordinary mode's stays without its chat")
     check(fw.forget_all() == (True, 1) and count() == 1, "clear everything: the sealed go, the ordinary stay")
     c = Chat("chat:n", "default")
-    check("only deleted in a new message" in c.work.call("projects", {"action": "delete", "name": "plain"}, True)[0] and count() == 1,
-          "not deleted on the word of a page")
+    check("on my yes" in c.work.call("projects", {"action": "delete", "name": "plain"}, True)[0] and count() == 1
+          and "Delete the project plain?" in fixer_yes.open_asks("chat:n")[0]["text"], "after a page he is asked, by the computer")
     pid = c.work.turn.pid
     check("is gone" in c.do("projects", "delete", name="plain") and not fw._home(pid).exists() and not fw._kept(pid).exists(), "deleted for good")
 
@@ -419,9 +420,7 @@ def case_own_tests():
     (ROOT / "checks" / "tool_test.py").write_text("open(r'" + str(ROOT / "ran") + "', 'w')\n", encoding="utf-8")
     fu.work_write("tool.py", "x = 1\n", outside=True, by="chat:out")
     said = chat("chat:out", outside=True).update({"action": "test"})
-    check("wait for the owner's yes" in said and not (ROOT / "ran").exists(), f"a copy written after outside text is not run: {said}")
-    chat("chat:out", outside=True, approved=True).update({"action": "test", "only": ["tool"]})
-    check((ROOT / "ran").exists(), "after his yes it is")
+    check("suites ran" in said and (ROOT / "ran").exists() and not fu.work_approved(), f"a copy written after outside text is tested too; installing it is what asks: {said}")
     fu.work_clear()
     t = chat()
     said = t.change({"path": "desktop/fixer_work.py", "find": "", "replace": "x = 1\n"})

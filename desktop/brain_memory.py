@@ -396,7 +396,7 @@ GONE_LINE = "**Gone:** what earlier look-ups in this chat returned."
 LOCKED_LINE = "**Locked:** earlier look-ups in this chat."
 SUMMED_LINE = "**Summarized:** the oldest {what}."
 UNSUMMED_LINE = "**Not summarized:** {what}."
-_ADDED = re.compile(r"\s*\*\*Still waiting for your yes:\*\*.*?Reply \*\*approve\*\*, or \*\*no\*\* to drop it\.", re.S)
+_ADDED = re.compile(r"\s*\*\*Still waiting for your yes:\*\*.*?Reply \*\*(?:approve|yes)\*\*, or \*\*no\*\* to drop it\.", re.S)
 _LINES = re.compile(r"\s*^\*\*(?:(?:Left out|Gone):\*\* |Locked:\*\* earlier look-ups in this chat|Summarized:\*\* the oldest |Not summarized:\*\* \d+ message|Casebook(?: \d+)?:\*\* |Locked:\*\* the casebook)[^\n]*", re.M)
 _UNDER = re.compile(r"\n\s*\((?:I painted|This is the current photo|With files:|Added automatically|"
                     r"A video scan is running on my computer)")           # the app's scanNote (Chat.swift)

@@ -157,7 +157,7 @@ fails, and writes the report from what it recorded; the model's own words stand 
 up, waits for chats, pictures and videos (on an engine that takes one request at a time, a chat cuts off the round
 that is running, and it is done again), goes on after a restart (60 s later), and pauses after a third start in ten
 minutes. Packages come after a yes, as ready-built wheels with fingerprints. Its own code goes through the same checks and
-the same yes as in any answer.
+the same yes as in any answer, and it may read the web and fetch files.
 
 ## Changing its own code
 
@@ -172,8 +172,11 @@ itself in `self\kernels`.
 - **Install:** the current version is saved, the files are swapped, and a real sealed chat must be answered. If not,
   the previous version returns.
 - **Approval:** what the owner asked for in his own words installs without a question. After a chat has taken in outside
-  material (web, file, photo, video, browser), the change is still made; the computer shows him what would go in and what
-  the chat read, and his plain yes in that same chat installs it. This mark stays on the chat. Packages and services always wait for his yes. His no, or 30 minutes, drops the request.
+  material (web, file, photo, video, browser), the change is still made, and while Ask After Web is on the first install of the
+  job is in the job's one question: the computer shows him what would go in and what the chat read, and his plain yes in that
+  same chat installs it. With it off, it installs. Packages, services and changes to the files that guard Fixer ask every time.
+  "Fixer may update itself" being off is part of the same question: one yes turns it on and installs. Several questions can wait
+  (`self/yes.json`); a yes is for the newest, and only for what he was shown. His no, or a day, drops one.
 - **Undo:** say "undo the last update", use the tray, or `fixerctl.py undo`. `fixerctl.py self off` (or the tray) stops
   Fixer installing by itself. `fixerctl.py own` and `history` show the state.
 

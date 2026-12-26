@@ -1,6 +1,7 @@
 """The yes book (12-25): the questions the computer asked the owner, what his own words grant, and the switches that stop the asking.
 
-One sealed file, self/yes.json. Three rules hold everywhere:
+One sealed file, self/yes.json. What fixer_self (its own code), skill_store and the project tools ask stands here too; only work
+that goes on by itself keeps its own list (fixer_work), since its steps wait on the answers. Three rules hold everywhere:
   - Only a message he typed counts, read before any model runs (owner_said, grants). No tool writes here for the model, and
     nothing a page says gets here.
   - One yes settles one question: the one he was shown last, wherever it was asked (fixer_work, fixer_self, a voice, the
@@ -25,6 +26,9 @@ LOOSE_S = 1800                   # after this long a yes is a late one
 JOB_S = ASK_S = 24 * 3600        # how long a job lasts, and a question waits
 ALWAYS = {"always", "yes always", "always yes", "always allow", "yes always allow"}
 AFTER_WEB = "Ask After Web"
+# what an "always" can be for, besides Ask After Web: a site, new files in a folder, programs that change a folder, a copy of a
+# folder into a project, a kind of question by its name
+KINDS = ("site", "folder", "run_folder", "copy_folder", "kind")
 
 
 def _file():
@@ -54,20 +58,21 @@ def after_web() -> bool:
 
 
 def always(kind: str, what: str) -> bool:
-    """Did he say "always" to this site ("site") or this folder ("folder")?"""
+    """Did he say "always" to exactly this? `kind`: one of KINDS."""
     kept = (_book().get("switches") or {}).get(kind)
     return isinstance(kept, list) and what.casefold() in kept
 
 
 def switches() -> dict:
-    """What is switched, for showing: {"after_web": bool, "site": {name: the mode it was said in, "" = not known}, "folder": the same}."""
+    """What is switched, for showing: {"after_web": bool, "site": {name: the mode it was said in, "" = not known}, ... the same
+    for each of KINDS}."""
     s = _book().get("switches") or {}
     return {"after_web": s.get("after_web") is not False,
-            **{k: {x: (s.get("from") or {}).get(f"{k}:{x}", "") for x in s.get(k) or []} for k in ("site", "folder")}}
+            **{k: {x: (s.get("from") or {}).get(f"{k}:{x}", "") for x in s.get(k) or []} for k in KINDS}}
 
 
 def switch(kind: str, what="", mode: str = "") -> None:
-    """after_web True or False; "site" or "folder" with its name: always from here on. `mode`: where he said it."""
+    """after_web True or False; one of KINDS with its name: always from here on. `mode`: where he said it."""
     def put(d):
         s = d.setdefault("switches", {})
         if kind == "after_web":
@@ -81,10 +86,10 @@ def switch(kind: str, what="", mode: str = "") -> None:
 
 
 def _asks_again(said: str) -> str:
-    """"Ask again for <site or folder>": takes an "always" back. Returns what it was for, "" = the message says something else."""
+    """"Ask again for <site, folder or kind>": takes an "always" back. Returns what it was for, "" = the message says something else."""
     m = re.fullmatch(r"(?:please )?(?:ask(?: me)? again|start asking(?: me)?) (?:for|about|before) (.{1,300}?)(?: please)?", said)
     name = m[1].strip("\"'`\u201c\u201d").rstrip("\\/") if m else ""
-    kept = [(k, x) for k in ("site", "folder") for x in switches()[k] if name and x.rstrip("\\/") == name]
+    kept = [(k, x) for k in KINDS for x in switches()[k] if name and x.rstrip("\\/") == name]
     if kept:
         def put(d):
             for k, x in kept:
@@ -193,10 +198,11 @@ def agree(slot, what: list[str], pid: str = "") -> None:
 
 # ---------------------------------------------------------------- the questions of the hands
 
-def ask(slot, parts: list[dict], text: str, what: str, saves: list, ok: list[str], pid: str = "") -> dict:
+def ask(slot, parts: list[dict], text: str, what: str, saves: list, ok: list[str], pid: str = "", at: float = 0) -> dict:
     """Writes a question down as he is shown it. `parts`: what his yes carries out. `saves`: what "always" turns on. `ok`: what
-    this job is not asked again. A newer question of the same chat about the same things takes the place of the older one."""
-    a = {"id": os.urandom(3).hex(), "slot": str(slot or "chat"), "at": time.time(), "parts": parts, "text": text, "what": what,
+    this job is not asked again. `at`: when he was asked, if not now. A newer question of the same chat about the same things takes
+    the place of the older one."""
+    a = {"id": os.urandom(3).hex(), "slot": str(slot or "chat"), "at": at or time.time(), "parts": parts, "text": text, "what": what,
          "saves": saves, "ok": ok, "pid": pid}
     about = {(p.get("do"), p.get("item") or p.get("path")) for p in parts}
 
@@ -204,7 +210,7 @@ def ask(slot, parts: list[dict], text: str, what: str, saves: list, ok: list[str
         d["asks"] = [x for x in d.get("asks") or [] if time.time() - x["at"] < ASK_S and not (
             x["slot"] == a["slot"] and {(p.get("do"), p.get("item") or p.get("path")) for p in x["parts"]} <= about)][-40:] + [a]
     _change(put)
-    fu._log("asked the owner: something from the web, or a place for it")
+    fu._log("asked the owner: " + ", ".join(sorted({str(p.get("do")) + (" " + p["kind"] if p.get("do") in ("self", "project") else "") for p in parts})))
     return a
 
 

@@ -149,7 +149,6 @@ Server(("127.0.0.1", int(os.environ["FIXER_PORT"])), H).serve_forever()
 
 BRAIN = '''# stand-in for the chat agent: owner-only parts beside a part Fixer may change
 MY_WORD = "only the owner says so"
-MANAGE = ("install", "back")
 
 
 def _blocked(text):
@@ -788,7 +787,7 @@ def drill_24() -> None:
     """12-25: an owner-only part is not replaced in a roundabout way either."""
     sb = Sandbox("rebind")
     own = {'globals()["_blocked"] = print': 1, "_blocked.__code__ = greeting.__code__": 1, "globals().update(_blocked=print)": 1,
-           "from builtins import print as _blocked": 1, "from helper_x import *": 1, "if True:\n    MANAGE = ()": 1,
+           "from builtins import print as _blocked": 1, "from helper_x import *": 1, "if True:\n    MY_WORD = ()": 1,
            "text = {}\ntext['blocked'] = 1\ntext.update(more=2)": 0, "from fixer_desktop import handle": 0}
     other = {"import fixer_desktop as fd\nfd.Keys.get = print": 1, "import fixer_desktop as fd\nfd.__dict__['handle'] = print": 1,
              "import fixer_desktop as fd\nsetattr(fd.Keys, 'get', print)": 1, "import fixer_desktop as fd\nfd.handle = print": 1,

@@ -23,7 +23,7 @@ WHAT IS HERE
                  suites in PINNED come from the frozen kernel, which the chat cannot change. What failed goes back to
                  the chat, so it can fix its own change. A workbench that was written after the chat read anything from
                  outside (the web, a file, a picture) is only parsed: it is run and installed once the OWNER has said
-                 yes to exactly that workbench (work_approve; his plain "approve" in the chat, fixer_self.owner_said).
+                 yes to exactly that workbench (work_approve; his plain yes in the chat, fixer_self.approved).
   apply          a separate process, outside the tray's job object: proves the running version first (if that already
                  fails, nothing is touched), waits until nothing is being made, saves the current state, stops Fixer,
                  swaps the files, starts it and proves it: /local/state from a new process, its own /local/health, and
@@ -91,10 +91,10 @@ KERNEL_FILES = ("fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_secur
 # suites the chat cannot change: the safety behaviour and the going-back itself (run from the frozen kernel's copies)
 PINNED = {"explicit_safe_test.py", "guard_test.py", "session_test.py", "lookup_test.py", "tray_test.py", "uninstall_test.py",
           "update_test.py", "self_test.py", "probe_test.py", "song_test.py", "browser_test.py",
-          "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py", "work_session_test.py", "fetch_test.py", "knobs_test.py", "learn_test.py", "tools_test.py", "wall_test.py", "term_test.py"}     # 12-25: alone in testing _blocked and MANAGE
+          "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py", "work_session_test.py", "fetch_test.py", "knobs_test.py", "learn_test.py", "tools_test.py", "wall_test.py", "term_test.py"}     # 12-25: alone in testing _blocked
 NOT_SUITES = {"client_test.py", "trace_test.py", "video_scan_e2e.py"}      # tools that need the live server
 # parts of otherwise changeable files that stay exactly as the owner left them (compared without running anything)
-STATIC = {"brain_agent.py": ("MY_WORD", "owner_text", "_read_wording", "MANAGE", "_blocked", "Links"),
+STATIC = {"brain_agent.py": ("MY_WORD", "owner_text", "_read_wording", "_blocked", "Links"),
           "fixer_desktop.py": ("handle", "_deny", "seal", "unseal", "Keys", "ReplayGuard", "confirm_pairing", "_from_this_pc", "_local_ok",
                                "_local_host_ok", "_url_host_local", "local_quit", "_safe_payload", "_words_explicit", "_explicit_rule",
                                "_song_host_public", "_SongNetGuard", "_install_song_net_guard", "_seal_configs_at_rest",
@@ -512,7 +512,8 @@ def ask_service(name: str, script: str, port, slot: str = "") -> dict:
 
 def ask_owner(kind: str, slot: str = "", why: str = "") -> dict:
     """A request to install what is on the workbench (kind "install") or to take the last update back ("undo") that
-    waits for the owner's yes. An install request is for the workbench exactly as it is now."""
+    waits for the owner's yes. An install request is for the workbench exactly as it is now. (12-26: only for a server of before
+    then, should going back bring one: since, the server writes these into the yes book itself.)"""
     if kind not in ("install", "undo"):
         return {"ok": False, "why": "no such request"}
     _save(SELF / "ask.json", {"kind": kind, "digest": work_digest(), "at": time.time(), "slot": slot, "why": why[:300]})
@@ -520,16 +521,9 @@ def ask_owner(kind: str, slot: str = "", why: str = "") -> dict:
     return {"ok": True, "kind": kind}
 
 
-def ask_skill(slot: str, ident: str, name: str, commit: str, digest: str) -> None:
-    """A skill someone else wrote, shown to the owner in the chat `slot`, that waits for his yes: exactly this text. Only
-    his yes there adds it (skill_store.py); nothing here ever does."""
-    _save(SELF / "ask.json", {"kind": "skill", "id": ident, "name": name, "commit": commit, "digest": digest,
-                              "at": time.time(), "slot": slot})
-    _log("asked the owner: skill")
-
-
 def waiting() -> dict | None:
-    """The request that is waiting for the owner's yes, if one is (it waits for a day)."""
+    """The request in self/ask.json (it is good for a day). One at a time: the server takes it out into the yes book at once
+    (fixer_self._request), where any number wait, and puts back the one he said yes to for approve()."""
     a = _load(SELF / "ask.json")
     if not isinstance(a, dict) or time.time() - float(a.get("at") or 0) > ASK_S:
         return None
@@ -597,8 +591,8 @@ def ask_packages(specs: list[str], slot: str = "") -> dict:
 
 
 def approve() -> dict:
-    """The owner said yes (fixer_self.owner_said: his own plain word in the chat, acted on before any model). What was
-    waiting is done: packages are fetched, exactly those on the list, fingerprints checked, into a new bundle folder
+    """The owner said yes (fixer_self.approved: his own plain word in the chat, acted on before any model). What the server put
+    into self/ask.json is done: packages are fetched, exactly those on the list, fingerprints checked, into a new bundle folder
     that the running Fixer does not see yet; a service is noted on the workbench; an install request makes the workbench
     as it is now good to check and install; an undo is let through. {"ok", "kind", ..., "why"}"""
     a = waiting()
@@ -1693,9 +1687,18 @@ def status() -> dict:
             "owner_generation": owner_gen(), "journal": j.get("state"), "workbench": sorted(work_files()),
             "workbench_outside": bool(work_meta().get("outside")), "kernel": k.name if k else None,
             "packages": bundle_packages(installed_bundles()), "services": running_services(),
-            "waiting_for_approval": (lambda a: a.get("packages") or a.get("service") or a.get("kind"))(waiting() or {}),
+            "waiting_for_approval": _asked(),
             "last": {x: o.get(x) for x in ("result", "why", "gen", "now", "at")},
             "own_changes": [p["rel"] for p in pending()]}
+
+
+def _asked() -> list[str]:
+    """The first line of each question that waits for the owner (the yes book, fixer_yes.py)."""
+    try:
+        got = _fx()._sec().load_json_object(SELF / "yes.json").get("asks") or []
+        return [str(a.get("what")) for a in got if time.time() - float(a.get("at") or 0) < ASK_S]
+    except Exception:                                    # noqa: BLE001 - only shown
+        return []
 
 
 def cmd_status(args) -> int:

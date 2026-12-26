@@ -122,7 +122,7 @@ def case_web_text_has_no_power():
     check("Not started" in results(saw), "nor watched")
     job = {"id": "ab12cd", "state": "running", "kind": "picture", "label": "x"}
     frames, saw, _ = talk([first, [("stop_everything", {})], "ok"], _queue=[job])
-    check("Not done" in results(saw) and plan(frames) is None, "nor can web text stop the computer's work")
+    check("Not done" not in results(saw) and plan(frames)["actions"] == [{"tool": "stop_all"}], f"the line of jobs is its own to manage, also then: {plan(frames)}")
     frames, _, _ = talk([[("cancel_jobs", {"ids": ["ab12cd"]})]], _queue=[job])
     check(plan(frames)["actions"] == [{"ids": ["ab12cd"], "tool": "queue_cancel"}], "without web text it can")
     for url in ("http://127.0.0.1:8765/local/state", "http://localhost/", "file:///C:/x", "ftp://a.example/x"):
@@ -848,16 +848,16 @@ def case_carry_waits():
 
 def case_carry_holds_the_rules():
     heard = []
-    with engine(), swapped((fd.fixer_self, "owner_said", lambda *a, **k: heard.append(a) or False)):
+    with engine(), swapped((fd.fixer_yes, "owner_said", lambda *a, **k: heard.append(a) or False)):
         _, back = first()
         carry(back, messages=[me("approve")])
         check(not heard, "a picture coming back is never my yes, or my undo")
         job = {"id": "ab12cd", "state": "running", "kind": "picture", "label": "x"}
         _, back = first([[("web_search", {"query": "a"})], [make()]], _queue=[job])
         frames, saw = carry(back, ([("stop_everything", {})], "ok"))
-        check("Not done" in results(saw) and plan(frames) is None, "after the web, the computer's work still isn't the model's to stop")
+        check("Not done" not in results(saw) and plan(frames), "after the web, it may still stop the computer's work")
         import fixer_self
-        check(fixer_self.is_outside("chat"), "and a chat it looked at a picture in installs nothing")
+        check(fixer_self.is_outside("chat"), "and a chat it looked at a picture in is one that read outside things")
         with swapped((fd, "_chat_ctx", lambda repo=None: 16384)):
             fd.CARRY.clear()
             frames = talk([[("web_search", {"query": "a"})], [make()]], "a fox", caps=CAN, _phone="p1",
@@ -902,7 +902,7 @@ def big(lines: int = LINES, **tune):
     fixer_self.forget_reading()
     real = fd._tune
     try:
-        with swapped((fd, "_chat_ctx", lambda repo=None: 22_600), (fd, "_tune", lambda k, d: tune.get(k, real(k, d)))):
+        with swapped((fd, "_chat_ctx", lambda repo=None: 22_850), (fd, "_tune", lambda k, d: tune.get(k, real(k, d)))):
             yield path
     finally:
         path.unlink(missing_ok=True)
@@ -1068,7 +1068,7 @@ def case_parts_hold_the_rules():
         def web(msgs, closed):
             if "This is part 2 " in str(msgs) and not tried:
                 tried.append(1)
-                return [("stop_everything", {}), ("read_page", {"url": "https://nobody-gave.example/x"}),
+                return [("read_page", {"url": "https://nobody-gave.example/x"}),
                         ("read_page", {"url": "https://in-a-note.example/y"}), ("read_page", {"url": "https://good.example/a"})]
             if "This is part" not in str(msgs) and not any(m["role"] == "tool" for m in msgs):
                 return [("web_search", {"query": "a"}), ("my_code", {"action": "job", "path": BIG})]
@@ -1078,10 +1078,9 @@ def case_parts_hold_the_rules():
         frames, saw, _ = talk(web, "all of it", slot="chat:h", _queue=[job])
         first = next(r for r in saw if "This is part 2 " in str(r) and any(m["role"] == "tool" for m in r))
         got = [m["content"] for m in first if m["role"] == "tool"]
-        check("Not done" in got[0] and plan(frames) is None, f"after the web, part 2 may not manage the work: {got[0]}")
-        check("Not opened" in got[1] and "Not opened" in got[2],
-              f"a link nobody gave stays closed, and one in the notes too: {got[1:]}")
-        check(got[3] == "page words", f"and one the search gave in part 1 still opens: {got[3]}")
+        check("Not opened" in got[0] and "Not opened" in got[1],
+              f"a link nobody gave stays closed, and one in the notes too: {got}")
+        check(got[2] == "page words", f"and one the search gave in part 1 still opens: {got[2]}")
     frames, saw, _ = talk([[("web_search", {"query": "x"})]] + [[("web_search", {"query": str(i)})] for i in range(30)])
     check("no more look-ups in this answer" in saw[-1][-1]["content"], "an answer without own code ends as before")
 

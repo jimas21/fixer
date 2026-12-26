@@ -797,6 +797,10 @@ def start(c: dict, ctx) -> tuple[str, bool]:
             "place puts it where it belongs."), outside
 
 
+def dropped(part: dict, ctx) -> None:
+    remove(part["item"])
+
+
 def describe(part: dict, ctx) -> list[str]:
     """The computer's lines about it in a question."""
     c = load(part["item"])

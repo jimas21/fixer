@@ -4739,15 +4739,15 @@ def _chat_turn(p: dict, emit, cancel):
     began = time.monotonic()                             # for the speed readings
     as_sent = p
     as_sent.pop("_approved", None)                       # only ever set just below, by his own yes
-    # 12-23: the owner's own words that are acted on before any model runs (fixer_self.owner_said): the brake on a
+    # 12-23: the owner's own words that are acted on before any model runs (fixer_yes.owner_said): the brake on a
     # self-update, which must work when the model an update left behind no longer does, and his yes or no to something
     # he was asked to approve (an install written after outside text, packages, a service), which no model may give.
     mine = next((m.get("text") or "" for m in reversed(as_sent.get("messages") or [])
                  if isinstance(m, dict) and m.get("role") != "assistant"), "")
-    # 12-25: whatever asked, it is the question he was shown last that a yes or no answers, and only that one (fixer_yes)
+    # 12-25: whatever asked, it is the question he was shown last that a yes or no answers, and only that one
     asked_by = _yes_sources(as_sent, emit, cancel)
-    voice_last = max((a["at"] for a in asked_by[2].open()), default=0) >= max((a["at"] for s in asked_by for a in s.open()), default=0)
-    said = fixer_yes.owner_said(mine, emit, asked_by, lambda text: fixer_self.owner_said(text, emit, STORE, as_sent.get("slot")))
+    voice_last = max((a["at"] for a in asked_by[1].open()), default=0) >= max((a["at"] for s in asked_by for a in s.open()), default=0)
+    said = fixer_yes.owner_said(mine, emit, asked_by, lambda _: bool(fixer_self.undo_now(emit)))
     if said is True:
         return
     if not said and not fixer_yes.answers(mine) and voice_last:      # the name of one of several voices, or a longer yes
@@ -4758,7 +4758,7 @@ def _chat_turn(p: dict, emit, cancel):
             if isinstance(m, dict) and m.get("role") != "assistant":
                 m["text"] = (m.get("text") or "") + "\n\n" + said
                 break
-        # a yes to a skill was for the skill only: it is never the yes that installs code
+        # a yes to anything but its own code is never the yes that installs code
         as_sent = {**as_sent, "messages": msgs, "_approved": getattr(said, "approved", True)}
     # which voice answers, for the log: a word, never the text
     voice = as_sent.get("personality")
@@ -5018,7 +5018,7 @@ class _HandEnv:
 
 # 12-24: things the server or the phone says that must not read to the model as words of its own, or it copies them
 ON_IT = "On it."                                         # the phone's words for a plan that said nothing
-WAITING = re.compile(r"\s*\*\*Still waiting for your yes:\*\*.*?Reply \*\*approve\*\*, or \*\*no\*\* to drop it\.", re.S)   # fixer_self
+WAITING = re.compile(r"\s*\*\*Still waiting for your yes:\*\*.*?Reply \*\*(?:approve|yes)\*\*, or \*\*no\*\* to drop it\.", re.S)   # fixer_self
 NOT_RECORDED = "(its description was not recorded)"
 STARTED = "(Added automatically: I started making what was asked. It is not finished yet.)"
 SAID_LATER = "(My answer here was nearly the same as a later one, so it is left out.)"
@@ -6149,6 +6149,7 @@ class _HandsEnv:
 
     local, change_local = staticmethod(lambda: _local_config()), staticmethod(lambda how: _change_local(how))
     voice = staticmethod(lambda: _speech()["voice"])
+    store = staticmethod(lambda: STORE)                  # his skills (skill_store.py)
     voices = staticmethod(lambda: {v["id"]: v["name"] for v in _voice_rows()} if SPEAKER.available() else {})
     use_voice = staticmethod(lambda ident: _save_speech(voice=ident))
     skill_options = staticmethod(lambda: STORE.options())
@@ -6222,28 +6223,21 @@ def _hands_on(p: dict | None = None) -> bool:
     return _tune("hands", 1) >= 1
 
 
-def _hands(p: dict, me, emit, cancel, work, said: str | None = None):
-    """The hands of one answer (fixer_hands.py); None when they are switched off (local.json hands 0)."""
-    if not _hands_on(p):
+def _hands(p: dict, me, emit, cancel, work, said: str | None = None, always: bool = False):
+    """The hands of one answer (fixer_hands.py); None when they are switched off (local.json hands 0). `always`: also then, for his
+    yes to what is not a hand."""
+    if not always and not _hands_on(p):
         return None
     return fixer_hands.Hands(p.get("slot"), _mode_of(p), str(p.get("_phone") or ""), me.ask if said is None else said, me, emit, cancel,
                              _HandsEnv(p, emit), work)
 
 
 def _yes_sources(p: dict, emit, cancel) -> list:
-    """Everything that can have asked him something in this chat, for fixer_yes.owner_said: his projects, Fixer's own code and
-    skills, a voice, the hands."""
+    """Everything that can have asked him something in this chat, for fixer_yes.owner_said: work that goes on by itself, a voice,
+    and the yes book (the hands, Fixer's own code, skills, projects)."""
     slot = str(p.get("slot") or "chat")
     chat = _chat_of(slot).casefold()
-
-    def own():
-        a = fixer_update.waiting()
-        return [{"id": "own", "at": float(a.get("at") or 0), "text": f"**{fixer_self._request_words(a)[:1].upper()}{fixer_self._request_words(a)[1:]}**"
-                 "\n\nReply **yes** or **no**."}] if a and str(a.get("slot") or slot) == slot else []
-
-    def own_again(_):
-        if a := fixer_update.waiting():
-            fixer_update._save(fixer_update.SELF / "ask.json", {**a, "at": time.time()})
+    fixer_self.carry_over()
 
     def voice():
         v = VOICE_ASKED.get(chat)
@@ -6251,13 +6245,12 @@ def _yes_sources(p: dict, emit, cancel) -> list:
 
     def hands(text, ask, always):
         me = fixer_self.Turn(slot, "", emit)
-        return _hands({**p, "slot": slot}, me, emit, cancel, _work_on(p, me, emit, cancel), "").answer(text, ask, always)
+        return _hands({**p, "slot": slot}, me, emit, cancel, _work_on(p, me, emit, cancel), "", True).answer(text, ask, always)
     return [fixer_yes.Source(lambda: fixer_work.questions(slot),
-                             lambda text, a, _: fixer_work.owner_said(text, emit, slot, _WorkStart(p, emit).go_on, a["id"]) or False,
+                             lambda text, a, always: fixer_work.owner_said(text, emit, slot, _WorkStart(p, emit).go_on, a["id"], always) or False,
                              lambda a: fixer_work.shown_again(a["id"])),
-            fixer_yes.Source(own, lambda text, a, _: fixer_self.owner_said(text, emit, STORE, slot), own_again),
             fixer_yes.Source(voice, lambda text, a, _: bool(_voice_answer(text, slot)), lambda a: VOICE_ASKED[chat].update(at=time.time())),
-            fixer_yes.Source(lambda: fixer_yes.open_asks(slot) if _hands_on(p) else [], hands, lambda a: fixer_yes.shown_again(a["id"]))]
+            fixer_yes.Source(lambda: fixer_hands.waiting(slot, _hands_on(p)), hands, lambda a: fixer_yes.shown_again(a["id"]))]
 
 
 def _fetch_job(card: dict) -> Job:
@@ -6362,6 +6355,7 @@ class _WorkEnv:
     tune = staticmethod(lambda name, default: _tune(name, default))
     quitting = staticmethod(lambda: _QUITTING.is_set())
     read = staticmethod(lambda url: _read_page(url))
+    hands = staticmethod(lambda emit: _HandsEnv(None, emit))         # for its fetch (fixer_hands.py)
 
     @staticmethod
     def search(query: str) -> str:

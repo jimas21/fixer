@@ -1140,6 +1140,10 @@ def case_settings_reading():
         check("- Effort: High (thinking is on for this answer)" in got and "18+: Off" in got, f"high says high: {got}")
         check(f"- Picture Model: {fd.CREATE_RECIPES['qwen21']['name']}\n- Enhance Prompt: On\n- Match Prompt: Off\n- Sharpen Faces: On" in got,
               f"the picture settings a request carries: {got}")
+        got = reading(effort="off", think=False, check={"count": 3, "hash": "x"},
+                      options={"model_choice": "auto", "enhance": False, "check": True, "faces": False})
+        check("- Picture Model: Auto\n- Enhance Prompt: Off\n- Match Prompt: On\n- Sharpen Faces: Off" in got and "not known here" not in got,
+              f"a chat message's own picture settings are read: {got}")
         SENT.update(effort="off", temperature=0.7, top_k=20, max_tokens=8000, context=65536, used=5321, exact=True, tools=["look_up"])
         try:
             got = reading(effort="off", think=False)

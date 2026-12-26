@@ -479,6 +479,13 @@ final class Desktop: ObservableObject {
         payload["mode_level"] = mode.level
         payload["safe"] = !mode.adult                   // picture searches keep to the 18+ switch
         payload["exact_words"] = rules.useMyWords       // the computer's model builds the prompt from my own wording
+        // 12-25: the chat's own picture choices, so the computer can say what they are set to when asked.
+        let pictureOptions: [String: Any] = [
+            "model_choice": rules.chatModelChoice,
+            "enhance": UserDefaults.standard.object(forKey: "chat.enhance") as? Bool ?? true,
+            "check": UserDefaults.standard.bool(forKey: "make.check"),
+            "faces": UserDefaults.standard.bool(forKey: "make.faces")]
+        payload["options"] = pictureOptions
         if plain != nil, let notes = MemoryStore.shared.payload(for: mode.room) { payload["memory"] = notes }
         // 12-23: the reply is a job of its own on the computer: it finishes without this phone, and the part that was missed
         // comes when the phone is back. An older computer ignores this and streams as before.

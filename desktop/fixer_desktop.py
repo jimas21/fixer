@@ -4437,14 +4437,15 @@ def _settings_facts(p: dict) -> str:
 
     def voice():
         if not SPEAKER.available():
-            return "- Speak Replies: not available, no speaker is installed on this computer"
+            return "- Voice: not available, no speaker is installed on this computer"
         speech = _speech()
         row = next((v for v in _voice_rows() if v["id"] == speech["voice"]), None)
-        return f"- Speak Replies: {on(speech['on'])}; Voice: {row['name'] if row else 'none'}"
+        return f"- Voice: {row['name'] if row else 'none'}; replies are read aloud in voice mode and when Speak is tapped under an answer"
 
     def pictures():
         L, missing = [], []
-        choice = p.get("model_choice")
+        o = p.get("options") if isinstance(p.get("options"), dict) else p    # 12-25: a chat message carries them here
+        choice = o.get("model_choice")
         if not isinstance(choice, str) or not choice:
             missing.append("Picture Model")
         elif choice == "auto":
@@ -4453,8 +4454,8 @@ def _settings_facts(p: dict) -> str:
             r = CREATE_RECIPES.get(choice)
             L.append("- Picture Model: " + (r["name"] if r else "one this computer doesn't know"))
         for key, label in (("enhance", "Enhance Prompt"), ("check", "Match Prompt"), ("faces", "Sharpen Faces")):
-            if isinstance(p.get(key), bool):
-                L.append(f"- {label}: {on(p[key])}")
+            if isinstance(o.get(key), bool):
+                L.append(f"- {label}: {on(o[key])}")
             else:
                 missing.append(label)
         if missing:
@@ -4472,7 +4473,7 @@ def _settings_facts(p: dict) -> str:
     for label, line in (("Effort", lambda: _effort_fact(p)), ("Mode", mode), ("Model", model), ("Loaded", card),
                         ("Conversation Memory", context), ("Room for this reply", room), ("Sampling", sampling),
                         ("Memory", memory), ("Skills", lambda: f"- Skills switched on: {keeps.get('skills', unread)}"),
-                        ("Speak Replies", voice), ("Pictures", pictures), ("Tools", tools)):
+                        ("Voice", voice), ("Pictures", pictures), ("Tools", tools)):
         try:
             L.append(line())
         except Exception:                                # noqa: BLE001 - one that fails never hides the others

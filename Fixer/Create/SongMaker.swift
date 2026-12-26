@@ -694,8 +694,15 @@ enum AudioFocus {
         try s.setActive(true)
     }
 
+    /// Voice mode is open: the audio stays Fixer's between listening and speaking, so his music doesn't start and stop with
+    /// every turn.
+    private static var held = false
+
+    static func hold(_ on: Bool) { held = on }
+
     /// Done: hand the audio back, so the music or podcast that was playing resumes.
     static func release() {
+        guard !held else { return }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         mix()
     }

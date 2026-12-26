@@ -2688,12 +2688,12 @@ final class Chat: ObservableObject {
         }
     }
 
-    /// Speak Replies: the computer reads this answer, from the moment it starts writing it.
+    /// Voice mode: the computer reads this answer, from the moment it starts writing it.
     private func readReply(_ message: UUID, _ what: [String: Any], in conv: UUID) {
-        guard Voices.shared.speaks, conversation.id == conv else { return }
+        guard conversation.id == conv, VoiceMode.shared.reads(message, in: conv) else { return }
         Speaker.shared.follow(message, what, words: { [weak self] in
             self?.conversation.messages.first { $0.id == message }?.text ?? ""
-        }, failed: { [weak self] line in self?.notice = line })
+        }, failed: { line in VoiceMode.shared.failed(line) })
     }
 
     private func streamTurn(_ prompt: String, image: CGImage?, history: [PastMessage],

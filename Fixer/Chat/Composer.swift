@@ -1,9 +1,10 @@
 import SwiftUI
 import UIKit
 
-/// The message bar. At rest one capsule: +, the words, the microphone, Send. With words, photos, files or something to say about the
-/// chat's work it grows: the strip, the files, the words across the full width, then + at the left and Stop and Send
-/// side by side at the right. Messages waiting their turn sit above it.
+/// The message bar. At rest one capsule: +, the words, the microphone, and Voice where Send comes once there is
+/// something to send. With words, photos, files or something to say about the chat's work it grows: the strip, the files,
+/// the words across the full width, then + at the left and Stop and Send side by side at the right. Messages waiting
+/// their turn sit above it.
 /// 12-20: that Stop never stops a video scan (the scan's card has its own two buttons).
 struct QuietComposer: View {
     @ObservedObject var chat: Chat
@@ -18,11 +19,13 @@ struct QuietComposer: View {
     let onScan: () -> Void
     let onQueue: () -> Void
     let onOpenPhoto: () -> Void
+    let onVoice: () -> Void
     let onSend: () -> Void
 
     @ObservedObject private var desktop = Desktop.shared
     @ObservedObject private var clip = ClipboardWatch.shared
     @ObservedObject private var speaker = Speaker.shared
+    @ObservedObject private var voices = Voices.shared
     @State private var stopTick = 0
     @StateObject private var dictation = Dictation()
     /// The pencil took a waiting message back into the bar: the place it had in the line.
@@ -35,6 +38,8 @@ struct QuietComposer: View {
     }
     /// Something of this chat runs: Stop stands beside Send.
     private var running: Bool { chat.busy != nil || minePending || chat.phoneWork || speaker.showsStop }
+    /// Voice stands in Send's place while there is nothing to send.
+    private var showsVoice: Bool { !typed && !running && !dictation.isListening && voices.here && desktop.linkState == .on }
     /// 12-23: only what goes with THIS message: a photo just added, or the open one with an area painted on it. A picture
     /// the chat made is not carried over; saying "make it night" still finds it.
     private var painted: UIImage? { attachments.isEmpty && chat.mask != nil ? chat.photo : nil }
@@ -258,7 +263,16 @@ struct QuietComposer: View {
                     if !onlySpeaking { chat.stopHere() }        // a picture being made has a second press
                 }
             }
-            FxRoundButton("arrow.up", .send, label: "Send", enabled: typed, action: send)
+            if showsVoice {
+                FxRoundButton("waveform", .send, label: "Voice") {
+                    dictation.cancel()
+                    typing.wrappedValue = false
+                    plusOpen = false
+                    onVoice()
+                }
+            } else {
+                FxRoundButton("arrow.up", .send, label: "Send", enabled: typed, action: send)
+            }
         }
     }
 

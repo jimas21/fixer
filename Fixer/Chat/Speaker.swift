@@ -54,7 +54,7 @@ final class Speaker: ObservableObject {
 
     // MARK: what to speak
 
-    /// A new reply reads itself, after what is already being spoken. Never over the microphone, the lock or another screen.
+    /// Voice mode: a new reply is read, after what is already being spoken. Never over the microphone, the lock or another screen.
     func follow(_ message: UUID, _ payload: [String: Any], words: @escaping @MainActor () -> String = { "" },
                 failed: @escaping @MainActor (String) -> Void) {
         guard chatOnScreen, !Dictation.isOpen, !AppLock.shared.sessionHidden,
@@ -261,7 +261,7 @@ final class Speaker: ObservableObject {
         let engine = AVAudioEngine()
         let node = AVAudioPlayerNode()
         do {
-            try AudioFocus.speak(tapped: tapped)
+            try AudioFocus.speak(tapped: tapped || VoiceMode.shared.isOn)
             // Without an output AVFoundation raises an error Swift cannot catch: silent then, not a crash.
             guard engine.outputNode.outputFormat(forBus: 0).sampleRate > 0 else { return false }
             engine.attach(node)

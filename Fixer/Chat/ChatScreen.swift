@@ -70,6 +70,8 @@ struct ChatScreen: View {
     @State private var showDrawing = false
     @State private var showScanVideo = false
     @State private var showOptions = false
+    @State private var showVoice = false
+    @State private var voiceEnded = 0       // bumped when voice mode closes: the chat shows its end
     @State private var afterOptions: AfterOptions?          // what Options asked for, opened once it has closed
 
     private enum AfterOptions { case memory, queue }
@@ -163,12 +165,15 @@ struct ChatScreen: View {
 
     private var watched: some View {
         pickers
+            .fullScreenCover(isPresented: $showVoice, onDismiss: { voiceEnded += 1 }) {
+                VoiceScreen(chat: chat, send: { deliver($0) }, close: { showVoice = false })
+            }
             .onChange(of: router.clearedCount) { _, _ in
                 input = ""; attachments = []; files = []; picks = []; viewer = nil; plusOpen = false; cleared += 1
                 drafts = [:]; shutDraft = nil; below = nil
             }
             .onChange(of: hidden) { _, now in
-                if now { viewer = nil; plusOpen = false; showOptions = false; typing = false }
+                if now { viewer = nil; plusOpen = false; showOptions = false; showVoice = false; typing = false }
             }
             .sensoryFeedback(.success, trigger: chat.doneCount)
             .sensoryFeedback(.error, trigger: chat.errorCount)
@@ -334,6 +339,7 @@ struct ChatScreen: View {
                               viewer = ChatViewerStart(id: last.id)
                           }
                       },
+                      onVoice: { showVoice = true },
                       onSend: send)
     }
 
@@ -377,6 +383,7 @@ struct ChatScreen: View {
                 if mine != nil { proxy.scrollTo("turn", anchor: .top) }
             }
             .onChange(of: scanJump) { _, _ in proxy.scrollTo("scan", anchor: .top) }
+            .onChange(of: voiceEnded) { _, _ in proxy.scrollTo("turn", anchor: .bottom) }
             .onChange(of: keyboard.visible) { _, up in
                 // I tapped the message box while looking at the end: keep the end above the keyboard (once, and never
                 // while a reply is being written).
@@ -650,7 +657,7 @@ struct ChatScreen: View {
         chat.send(text, attachments: photos, files: along)
     }
 
-    /// Words made somewhere else (Scan Video): sent now, or in line while Fixer is busy.
+    /// Words made somewhere else (Scan Video, voice mode): sent now, or in line while Fixer is busy.
     private func deliver(_ words: String) {
         guard chat.maySend() else { return }
         if chat.goesNow { chat.send(words, attachments: []) }

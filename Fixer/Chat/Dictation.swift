@@ -3,15 +3,18 @@ import Speech
 import SwiftUI
 import UIKit
 
-/// Speech to words for the message box, on this iPhone only: the microphone's sound goes straight to the on-device
-/// recogniser, is never saved and never sent anywhere, and there is no fallback to a server. Words are added after
-/// what is already in the box. Nothing is sent by itself.
+/// Speech to words for the message box and for voice mode, on this iPhone only: the microphone's sound goes straight to
+/// the on-device recogniser, is never saved and never sent anywhere, and there is no fallback to a server. Words are added after
+/// what is already in the box. Nothing is sent from here.
 @MainActor
 final class Dictation: ObservableObject {
     @Published private(set) var isListening = false
 
     private var text: Binding<String>?
     private var notice: ((String) -> Void)?
+    private var ended: (() -> Void)?    // it stopped by itself or by `stop`, and the last words are in
+    private var first = 10.0            // seconds to wait for the first word
+    private var then = 5.0              // and after the last one
     private var before = ""             // what was in the box when dictation began
     private var kept = ""               // words of finished stretches of speech
     private var current = ""            // words of the stretch being heard
@@ -26,6 +29,7 @@ final class Dictation: ObservableObject {
     private let feed = AudioFeed()
     private var silence: Task<Void, Never>?
     private var failures = 0
+    private var asked = Date()          // when the present request began
     private var observers: [NSObjectProtocol] = []
     private var holdsAudio = false { didSet { Self.isOpen = holdsAudio } }
     /// The microphone is open: nothing is spoken over it.
@@ -33,9 +37,18 @@ final class Dictation: ObservableObject {
     private var pausedSong = false
 
     func start(into text: Binding<String>, notice: @escaping (String) -> Void) {
+        listen(into: text, first: 10, then: 5, notice: notice, ended: nil)
+    }
+
+    /// The same with other waits. `ended` comes once, after the last words; not after `cancel` or a `notice`.
+    func listen(into text: Binding<String>, first: Double, then: Double, notice: @escaping (String) -> Void,
+                ended: (() -> Void)?) {
         cancel()                        // an earlier one may still be waiting for its last words
         self.text = text
+        self.first = first
+        self.then = then
         self.notice = notice
+        self.ended = ended
         let mine = run
         Task { await begin(mine) }
     }
@@ -48,8 +61,14 @@ final class Dictation: ObservableObject {
         let mine = generation
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
-            if self?.generation == mine { self?.cancel() }
+            if self?.generation == mine { self?.finish() }
         }
+    }
+
+    private func finish() {
+        let tell = ended
+        cancel()
+        tell?()
     }
 
     /// Closes the microphone and drops anything still to come.
@@ -63,6 +82,7 @@ final class Dictation: ObservableObject {
         recognizer = nil
         text = nil
         notice = nil
+        ended = nil
     }
 
     /// The box changed: if not by dictation (typed, sent, cleared), dictation is over.
@@ -134,6 +154,7 @@ final class Dictation: ObservableObject {
     private func newRequest() {
         guard let recognizer else { return }
         generation += 1
+        asked = Date()
         task?.cancel()
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
@@ -155,10 +176,11 @@ final class Dictation: ObservableObject {
         }
         if ended { closed = true }
         guard done || failed else { return }
-        guard isListening else { cancel(); return }
+        guard isListening else { finish(); return }
         // A request ends by itself (about a minute, or a long pause): keep its words and carry on with a new one.
         keep()
-        if failed { failures += 1 }
+        // One that ran for a while and heard nothing has not failed.
+        if failed, Date().timeIntervalSince(asked) < 3 { failures += 1 }
         if failures > 3 {
             fail("Dictation stopped. Check Dictation in Settings > General > Keyboard")
         } else {
@@ -208,7 +230,7 @@ final class Dictation: ObservableObject {
     /// Stops by itself once nothing new has been said for a while (longer before the first word).
     private func waitForSilence() {
         silence?.cancel()
-        let seconds = kept.isEmpty && current.isEmpty ? 10 : 5
+        let seconds = kept.isEmpty && current.isEmpty ? first : then
         silence = Task { [weak self] in
             try? await Task.sleep(for: .seconds(seconds))
             if !Task.isCancelled { self?.stop() }

@@ -108,6 +108,7 @@ enum Fx {
 enum FxFont {
     static let body = Font.body
     static let title = Font.headline
+    static let state = Font.largeTitle.weight(.semibold)      // voice mode's one line
     static let large = Font.title3.weight(.semibold)
     static let sub = Font.subheadline
     static let subBold = Font.subheadline.weight(.semibold)

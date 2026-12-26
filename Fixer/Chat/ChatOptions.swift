@@ -51,7 +51,6 @@ struct ChatOptionsSheet: View {
     @ObservedObject private var rules = Rules.shared
     @ObservedObject private var desktop = Desktop.shared
     @ObservedObject private var chatModels = ChatModels.shared
-    @ObservedObject private var voices = Voices.shared
     @AppStorage("chat.enhance") private var enhance = true
     @AppStorage("make.check") private var checkOn = false      // 12-17: the same two saved switches as Make's
     @AppStorage("make.faces") private var facesOn = false
@@ -68,7 +67,6 @@ struct ChatOptionsSheet: View {
             VStack(alignment: .leading, spacing: 0) {
                 summary
                 thinking
-                speech
                 pictureModel
                 pictures
                 more
@@ -136,23 +134,6 @@ struct ChatOptionsSheet: View {
 
     private func effortBinding(_ m: InstalledModel) -> Binding<String> {
         Binding(get: { chatModels.effort(m) ?? "" }, set: { chatModels.setEffortNow($0) })
-    }
-
-    // MARK: - Speech
-
-    @ViewBuilder private var speech: some View {
-        if desktop.isOn, voices.here {
-            FxSheetRows {
-                FxToggleRow("Speak Replies", isOn: Binding(get: { voices.on }, set: { speakReplies($0) }))
-            }
-        }
-    }
-
-    private func speakReplies(_ on: Bool) {
-        if !on { Speaker.shared.stop() }
-        Task {
-            do { try await voices.turn(on: on) } catch { chat.notice = error.localizedDescription }
-        }
     }
 
     // MARK: - Pictures

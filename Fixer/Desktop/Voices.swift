@@ -33,13 +33,12 @@ struct VoiceFound: Identifiable, Equatable {
     }
 }
 
-/// The computer's voices and its two speech settings, as it last said them. Nothing is kept on the phone.
+/// The computer's voices and the one in use, as it last said them. Nothing is kept on the phone.
 @MainActor
 final class Voices: ObservableObject {
     static let shared = Voices()
 
     @Published private(set) var here = false            // this computer can speak
-    @Published private(set) var on = false              // Speak Replies
     @Published private(set) var current = ""
     @Published private(set) var list: [Voice] = []
     @Published private(set) var loaded = false
@@ -52,15 +51,12 @@ final class Voices: ObservableObject {
 
     private init() {}
 
-    /// A new reply is to be read.
-    var speaks: Bool { here && on && Desktop.shared.isOn }
     var name: String? { list.first { $0.id == current }?.name }
 
     /// `speech` in the computer's config. Not there: it can't speak, and nothing about speech is shown.
     func heard(_ speech: Any?) {
         guard let d = speech as? [String: Any] else {
             here = false
-            on = false
             current = ""
             list = []
             loaded = false
@@ -70,7 +66,6 @@ final class Voices: ObservableObject {
             return
         }
         here = true
-        on = d["on"] as? Bool ?? false
         current = d["voice"] as? String ?? ""
         links = d["voice_links"] as? Bool ?? false
         maker = d["voice_maker"] as? Bool ?? false
@@ -83,16 +78,6 @@ final class Voices: ObservableObject {
             failed = nil
         } catch {
             failed = error.localizedDescription
-        }
-    }
-
-    func turn(on want: Bool) async throws {
-        on = want                                       // the switch moves at once
-        do {
-            try await ask(["action": "on", "on": want])
-        } catch {
-            on = !want
-            throw error
         }
     }
 

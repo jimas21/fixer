@@ -18213,6 +18213,7 @@ def app() -> web.Application:
     a.router.add_post("/local/health", local_health)
     # 12-23: the programs of its own that the owner approved to run beside it (fixer_self.Services); they end with it
     threading.Thread(target=lambda: _quietly(fixer_self.SERVICES.start), daemon=True, name="services").start()
+    threading.Thread(target=lambda: _quietly(fixer_self.build_map), daemon=True, name="map").start()      # 12-26: the map of its own code
     return a
 
 

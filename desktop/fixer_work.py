@@ -995,8 +995,21 @@ class Work:
                 (f" Left out: {', '.join(left[:20])}" + (f" and {len(left) - 20} more" if len(left) > 20 else "") + "." if left else ""))
 
     def _files(self, args: dict) -> str:
-        act, t = str(args.get("action") or "list"), self.turn
+        """What was asked. The first time in an answer, and again in a fresh part of it, the layout of the project comes before it."""
+        t, room = self.turn, args["_room"] if isinstance(args.get("_room"), int) else 0
+        now, first = (t.pid, self.me.part), ("", False)
         self.emit({"t": "status", "v": f"Reading {t.name}"})
+        if t._mapped != now and room > fs.MAP_LEAST:
+            first = fs.layout(t, {r: s.st_size for r, s in files(t.pid).items()}, min(fs.LAYOUT_CHARS, room - fs.MAP_LEAST))
+        first, whole = first
+        if not first:
+            return self._asked(args)
+        got = self._asked({**args, "_room": room - len(first) - 2})
+        t._mapped = now
+        return first if args.get("action", "list") == "list" and not args.get("path") and whole else first + "\n\n" + got
+
+    def _asked(self, args: dict) -> str:
+        act, t = str(args.get("action") or "list"), self.turn
         if act == "changes":
             n = args.get("number")
             got = diff(t.pid, n if isinstance(n, int) else None)

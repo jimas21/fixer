@@ -19,7 +19,8 @@ same question. His yes is acted on before any model runs (fixer_yes.owner_said),
 give that yes; it is for exactly the copy he was shown (changed), once, while this server runs. So a chat that has read
 the web still makes the change and calls install, and the texts the model gets say so (ASKS, ASK_NEXT).
 
-BIG CODE, SMALL MEMORY (12-25). my_code outlines a file and reads one function by name. For each chat the computer
+BIG CODE, SMALL MEMORY (12-25). The first step with its own code in an answer brings a map of all of it, made from the files (code_map,
+12-26). my_code outlines a file and reads one function by name. For each chat the computer
 keeps what was read (never the text) and the model's working notes, sealed in self/reading.json, and tells it each
 answer. A "job" names what must be read in full: the computer counts the lines, and while some are unread the answer
 goes on in fresh parts (brain_agent.run, fixer_desktop._agent_run), each starting from that record and the notes.
@@ -38,6 +39,7 @@ import socket
 import threading
 import difflib
 import io
+import itertools
 import json
 import re
 import shutil
@@ -240,6 +242,284 @@ def _outline(path: str, text: str) -> list[tuple[int, int, int, str, str, str]]:
     return out
 
 
+# ---- the map (12-26): what there is and where, made from the files themselves each time, so it can't be out of date
+
+MAP_CHARS = 12500             # of the map; with it in front, a first result still has MAP_LEAST left
+MAP_LEAST = 3000
+LAYOUT_CHARS = 4000           # of the layout of one of his projects
+FACTS_MOST = 2000             # file versions remembered; the oldest go first
+MAP = ("(Added automatically: the map of Fixer, made by the computer just now from the files themselves. A line number is where "
+       "something starts now. It says where to look, not how it works: read the code before you explain or change it. To find a "
+       "function, class, heading or file by name or word, call my_code with map and text.)")
+LAYOUT = "(Added automatically: the files of {name}, as they are now.)"
+HOW_IT_WORKS = (
+    "What Fixer makes or downloads for its own use (models, add-ons, training data and results, tools, code) stays inside this folder, "
+    "each kind in its place above.",
+    "Something leaves this folder only when the owner asks for it to be put or installed on the PC. The place tool does that. Programs that "
+    "Fixer starts can write only in the project they work on, in {open}, and in a folder of the owner's that he agreed to.",
+    "Programs run in the background, without a window on the PC's screen. One that can draw windows is run in its headless form.",
+    "A folder marked as hidden refuses to be listed. That does not mean it is empty: look_up models says which models are there.",
+)
+HOW_TO_CHANGE = (
+    "Find the place with this map, and read it.",
+    "change_code edits the working copy in {work}. Nothing that runs is touched.",
+    "update_myself test runs the test suites on the working copy: only takes names from the list above, without it all of them run.",
+    "update_myself install checks the copy, swaps the files, starts the server again and has it answer a real message. If that fails, "
+    "the version before comes back by itself. update_myself undo goes back later.",
+    "The server's files are installed this way. The phone app is only changed in a copy that is handed to the owner, who builds it.",
+)
+_FACTS: dict[tuple, dict] = {}
+_FACTS_LOCK = threading.Lock()
+_SECTION = re.compile(r"^# ?[-=]{4,} ?(\S.*?)[ =-]*$")
+_INSIDE = re.compile(r"^(?:[@\w() ]+ )?(class|struct|enum|actor|extension|protocol)\b")      # holds functions, is none itself
+
+
+def places() -> list[tuple[str, str]]:
+    """(folder or file inside the install, what is kept there). By their purpose: the random names inside the hidden ones, and what the
+    owner has in them, are never told. self_map_test.py fails when the code uses a folder that is not named here."""
+    s = fu.SELF.name + "/"
+    return [
+        ("*.py, " + fu.SUITES + "/", "the running code and its test suites"),
+        ("basalt/engine/, basalt/model/", "the chat engine; the chat models (.basalt, .gguf)"),
+        ("models/", "hidden: downloaded picture, video and other models"),
+        (".fixer-private/", "hidden: picture and video add-ons (LoRAs), also those Fixer trains, and downloaded skills"),
+        (sec.SKILLS.split("/")[0] + "/", "hidden: the owner's skills"),
+        ("comfyui/", "the picture and video engine"),
+        ("voice/", "the speaking tools, and the voices made"),
+        ("browsers/", "the headless browser"),
+        ("venv/, llama/", "the server's Python; an engine no longer used"),
+        ("Projects/", "code projects of the ordinary mode, each under its name; training data and results belong in a project"),
+        ("work/", "hidden: projects of the other modes and isolated ones"),
+        ("fetched/", "downloads, until place puts them where they belong"),
+        ("tools/", "programs and packages for the terminal, and their caches"),
+        ("tmp/", "temporary files of programs and of chats without a project"),
+        ("run/", "hidden: files of running jobs, wiped at every start"),
+        ("box/, wall/", "the Python for isolated projects; what the write wall is tried on"),
+        ("*.json", "settings, macros, lists and small state, most of them sealed: not code, so not read here. The settings tool shows the settings"),
+        ("civitai_token, hf_token, hand", "sealed: keys, never shown"),
+        ("*.log", "the logs: numbers and fixed words, no chats"),
+        (s + "memory/", "sealed: chat records and casebooks"),
+        (s + "projects.json, " + s + "projects/, " + s + "sessions/", "sealed: the list of projects, their earlier states, work that goes on by itself"),
+        (s + fu.WORK.name + "/, " + s + fu.CANDS.name + "/, " + s + fu.GENS.name + "/", "the working copy of its code; checked copies; the versions installed before"),
+        (s + fu.SOURCE.name + "/, " + s + fu.OWN.name + "/", "a copy of the phone app's code and notes to read; its own changes, kept for the owner's next deploy"),
+        (s + "kernels/, " + s + "anchor/, " + s + "converters/, " + s + "records/", "the way back: recovery code and the last good version"),
+        (s + fu.SITE.name + "/", "Python packages it added to itself"),
+        (s + "undo/, " + s + "handover/, " + s + "rooms/, " + s + "links/", "what a placed file replaced; changes handed over; the connections' folders and keys"),
+        (s + "*.json, " + s + "tmp/", "its switches, questions, notes on code, tools in use, and small state"),
+    ]
+
+
+def _short(text: str, most: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= most else text[:max(0, most - 3)].rsplit(" ", 1)[0].rstrip(",;:(") + "..."
+
+
+def first_words(path: str, text: str) -> str:
+    """What a file says it is: the first sentence of its own description, or its first heading ("" = it doesn't say)."""
+    kind, top = "." + path.rsplit(".", 1)[-1].lower(), text[:6000].replace("\r\n", "\n").lstrip("\ufeff")
+    said = ""
+    if kind == ".md":
+        said = next((m[2] for x in top.split("\n") if (m := _MD.match(x))), "")
+    elif kind in (".html", ".htm"):
+        said = m[1] if (m := re.search(r"<title[^>]*>([^<]+)", top, re.I)) else ""
+    elif kind == ".py" and (m := re.match(r"""[rRuU]?(\"{3}|'{3})(.+?)(?:\1|\n[ \t]*\n|\Z)""", "\n".join(
+            itertools.dropwhile(lambda x: not x.strip() or x.lstrip().startswith("#"), top.split("\n"))), re.S)):
+        said = m[2]
+    elif kind != ".json":
+        rows = []
+        for x in top.split("\n")[:30]:
+            x = x.strip()[:300]
+            if not rows and (not x or x.startswith(("#!", "# -*-", "<?", "import ", "from ", "'use", '"use', "param", "@echo"))):
+                continue
+            m = re.match(r"(?:///?|/\*+|\*+(?!/)|#(?!\w)|<#|--(?!-)|;|rem )\s*(.*?)\s*(?:\*/|#>)?$", x, re.I)
+            if not m or not re.search(r"\w", m[1]):
+                break
+            rows.append(m[1])
+        said = " ".join(rows)
+    said = " ".join(said.split())
+    m = re.match(r".{20,}?[.!?](?=\s|$)", said)
+    return re.sub(r"^" + re.escape(path.rsplit("/", 1)[-1].rsplit(".", 1)[0]) + r": ", "", m[0] if m else said)[:300]
+
+
+def facts(path: str, text: str) -> dict:
+    """{"n": lines, "doc", "sections": [(line, heading)], "entries": _outline's}. Worked out once for each content of a file."""
+    key = (path.rsplit("/", 1)[-1], _print(text))
+    with _FACTS_LOCK:
+        got = _FACTS.pop(key, None)
+        if got is None:
+            rows = _rows(text)
+            got = {"n": len(rows), "doc": first_words(path, text), "entries": _outline(path, text), "sections": [
+                (i, m[1]) for i, x in enumerate(rows, 1) if (m := _SECTION.match(x[:300]))] if path.endswith(".py") else []}
+        _FACTS[key] = got                                # the newest last
+        while len(_FACTS) > FACTS_MOST:
+            del _FACTS[next(iter(_FACTS))]
+        return got
+
+
+def build_map() -> None:
+    """At the server's start, in the background: every file is looked through once, so the first question doesn't wait for it."""
+    seen, t = Turn("fixer_map", "", lambda f: None), time.monotonic()
+    for path in seen._files():
+        try:
+            facts(path, seen._peek(path))
+        except (OSError, KeyError):
+            continue
+        time.sleep(0.01)                                 # what else starts goes first
+    fu._log(f"the map of the code: {len(seen._files())} files in {time.monotonic() - t:.1f} s")
+
+
+def _by_folder(paths: list[str]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for p in paths:
+        out.setdefault(p.rpartition("/")[0], []).append(p.rpartition("/")[2])
+    return out
+
+
+def code_map(seen: Turn, limit: int = MAP_CHARS) -> str:
+    """The map as the model gets it: the running code with the working copy laid over it ("" = there is no code here)."""
+    import fixer_wall
+    view = {p: k for p, (k, _) in seen.view().items() if k in ("mine", "rest")}
+    code = [p for p, k in view.items() if k == "mine" and p.endswith(".py")]
+    suite = re.compile(r"(?:^|/)(?:test_\w+|\w+_test)\.py$")
+    main = sorted(p for p in code if not suite.search(p))    # (what needs the live server is a tool, and stands with neither)
+    if not main:
+        return ""
+    copies = {p for p, (k, ref) in seen.view().items() if k == "mine" and fu.work_read(ref) is not None}
+    known, big = {}, ""
+    for p in main:
+        try:
+            known[p] = facts(p, seen._quiet(p))
+        except OSError:
+            continue
+        if known[p]["sections"] and (not big or known[p]["n"] > known[big]["n"]):
+            big = p
+    suites = [re.sub(r"^test_|_test$", "", p.rsplit("/", 1)[-1][:-3]) for p in sorted(code)
+              if suite.search(p) and p.rsplit("/", 1)[-1] not in fu.NOT_SUITES]
+    rest = [p for p in sorted(view) if p not in code]
+    app, other = [p for p in rest if p.endswith(".swift")], [p for p in rest if not p.endswith(".swift") and not suite.search(p)]
+    s = fu.SELF.name + "/"
+
+    def put(doc: int, names: bool) -> str:
+        out = [MAP, "", "PC server: file, lines, what it is"]
+        for p, f in known.items():
+            said = _short(f["doc"], doc) if doc else ""
+            out.append(f"{p} {f['n']:,}" + (" (changed in the working copy)" if p in copies else "") + (f": {said}" if said else ""))
+        if big:
+            out += ["", f"Parts of {big}: line, heading", *(f"{i} {_short(x, 90 if doc > 60 else 45)}" for i, x in known[big]["sections"])]
+        if suites:
+            out += ["", "Test suites (desktop/NAME_test.py): " + ", ".join(suites)]
+        if app:
+            out += ["", "iPhone app (SwiftUI, .swift files)"]
+            out += [f"{d}/: " + (", ".join(x[:-6] for x in got) if names else f"{len(got)} files") for d, got in _by_folder(app).items()]
+        if other:
+            out += ["", "Other files: " + "; ".join((d + "/: " if d else "") + ", ".join(got) for d, got in _by_folder(other).items())]
+        out += ["", f"Where things are kept, in {fu.ROOT}", *(f"{a}: {b}" for a, b in places())]
+        out += ["", "How Fixer works", *("- " + x.replace("{open}", " and ".join((", ".join(fixer_wall.OPEN[:-1]), fixer_wall.OPEN[-1]))) for x in HOW_IT_WORKS)]
+        out += ["", "Changing its own code", *(f"{i}. " + x.replace("{work}", s + fu.WORK.name) for i, x in enumerate(HOW_TO_CHANGE, 1))]
+        return "\n".join(out)
+
+    for doc, names in ((160, True), (120, True), (90, True), (70, True), (50, True), (50, False), (0, False)):
+        got = put(doc, names)
+        if len(got) <= limit:
+            return got
+    rows, size = [], 40
+    for x in got.split("\n"):
+        size += len(x) + 1
+        if size > limit:
+            return "\n".join([*rows, "(The map goes on: ask with text.)"])
+        rows.append(x)
+    return got
+
+
+def find_in_map(seen: Turn, files: list[str], words: str, limit: int) -> str:
+    """Every function, class, heading, file and place whose name or first line has all these words; names that fit best first."""
+    want = words.lower().split()
+    found = []                                           # (how well, file, line, what is shown)
+    for p in files:
+        f = facts(p, seen.text(p))
+        rows = [(1, f["n"], p.rsplit("/", 1)[-1], f["doc"], p)]
+        rows += [(i, i, x, "", "") for i, x in f["sections"]] if p.endswith(".py") else []
+        rows += [(a, b, name, doc, "") for a, b, _, name, _, doc in f["entries"]]
+        for a, b, name, doc, whole in rows:
+            low = (whole or name).lower()
+            if not all(w in low or w in doc.lower() for w in want):
+                continue
+            last = low.rsplit(".", 1)[-1] if not whole else low.rsplit("/", 1)[-1]
+            how = 0 if words.lower() in (low, last) else 1 if all(w in low for w in want) else 2
+            found.append((how, p, a, f"{p} ({b:,} lines)" + (f" | {_short(doc, 160)}" if doc else "") if whole else
+                          f"{p}:{a}" + (f"-{b}" if b > a else "") + f" {name}" + (f" | {doc}" if doc else "")))
+    for a, b in places():
+        if all(w in (a + " " + b).lower() for w in want):
+            found.append((1, "", 0, f"{fu.ROOT}: {a}: {b}"))
+    if not found:
+        return "Nothing in the map has that. Try one word, or another word for it; search looks through the code itself."
+    found.sort(key=lambda x: x[:3])
+    out, size = [], 80
+    for _, _, _, line in found:
+        size += len(line) + 1
+        if size > limit:
+            return "\n".join([*out, f"({len(found)} found; the first {len(out)} are shown. Give another word, or part of a path.)"])
+        out.append(line)
+    return "\n".join(out)
+
+
+def layout(seen: Turn, sizes: dict[str, int], limit: int = LAYOUT_CHARS) -> tuple[str, bool]:
+    """(the files of the project that is open, is every one named). `sizes`: its files and their bytes. Many files: by folder."""
+    if not sizes:
+        return "", False
+    left, rows = 4_000_000, {}                           # bytes read for it: a big project is only named
+    for rel, size in sizes.items():
+        n, doc = 0, ""
+        if size <= 300_000 and size <= left and len(rows) < 400:
+            left -= size
+            try:
+                text = seen.text(f"{seen.name}/{rel}")
+                n, doc = (0, "") if text.startswith("(not text") else (len(_rows(text)), first_words(rel, text))
+            except Exception:                            # noqa: BLE001 - gone meanwhile, or a link: it is only named
+                pass
+        rows[rel] = (f"{n:,} lines" if n else "empty" if not size else f"{max(1, size // 1024):,} KB", doc)
+    head = LAYOUT.format(name=seen.name)
+    for most in (100, 60, 0):
+        got = "\n".join([head, *(f"{r} ({n})" + (f": {_short(d, most)}" if most and d else "") for r, (n, d) in rows.items())])
+        if len(got) <= limit:
+            return got, True
+    folders = _by_folder(list(rows))
+    say = lambda d, x: (d or "top folder") + f"/ ({len(x)} files)"  # noqa: E731
+    got = "\n".join([head, *(say(d, x) + ": " + ", ".join(f"{f} {rows[(d + '/' if d else '') + f][0].removesuffix(' lines')}" for f in x)
+                             for d, x in folders.items())])
+    if len(got) <= limit:
+        return got, True
+    out, size = [head], len(head) + 120
+    for i, (d, x) in enumerate(folders.items()):
+        few = say(d, x) + ": " + ", ".join(x[:6]) + (", ..." if len(x) > 6 else "")
+        few = few if len(few) <= 300 else say(d, x)
+        size += len(few) + 1
+        if size > limit:
+            out.append(f"(and {len(folders) - i} more folders)")
+            break
+        out.append(few)
+    return "\n".join([*out, "(list with part of a path names every file there)"]), False
+
+
+def _names_in(seen: Turn, path: str, e: dict, most: int = 6) -> str:
+    """The functions that the lines read fall in, those with the most lines read; in the order of the file. "" when all was read, or when
+    the file holds words from outside (then even a name is one)."""
+    if e["r"] == [[1, e["n"]]] or not seen._ours(path):
+        return ""
+    got = []
+    kept: list = []                                      # (last line, is it a function): what an entry can sit inside
+    for a, b, _, name, head, _ in facts(path, seen._peek(path))["entries"]:
+        while kept and kept[-1][0] < a:
+            kept.pop()
+        inside, holds = any(f for _, f in kept), bool(_INSIDE.match(head)) or path.endswith(".md")
+        kept.append((b, not holds))
+        if not inside and not path.endswith(".md") and (n := sum(max(0, min(b, y) - max(a, x) + 1) for x, y in e["r"])):
+            got.append((n, a, b, name, holds))
+    got = [g for g in got if not g[4] or not any(o[1] > g[1] and o[2] <= g[2] for o in got)]       # a class only when none of its functions is named
+    top = sorted(sorted(got, key=lambda g: -g[0])[:most], key=lambda g: g[1])
+    return ", ".join(g[3] for g in top) + (f" and {len(got) - most} more" if len(got) > most else "")
+
+
 # ---- one change
 
 def put_in(old: str, find: str, new: str, line=None) -> tuple[str | None, str, int]:
@@ -339,11 +619,13 @@ def _file_lines(seen: Turn, files: dict, most: int = 12) -> list[str]:
     out = []
     newest = sorted(files.items(), key=lambda kv: -float(kv[1].get("at") or 0))
     for path, e in newest[:most]:
+        names = ""
         try:
             changed = _print(seen._peek(path)) != e.get("h")
+            names = "" if changed else _names_in(seen, path, e)
         except (OSError, KeyError):
             changed = True
-        out.append(f"- {path}: {_lines_said(e['r'], e['n'])}" + (", changed since" if changed else ""))
+        out.append(f"- {path}: {_lines_said(e['r'], e['n'])}" + (f" ({names})" if names else "") + (", changed since" if changed else ""))
     if len(newest) > most:
         out.append(f"- and {len(newest) - most} more files")
     return out
@@ -565,6 +847,7 @@ class Turn:
         self.tests_old = False                           # ...and the copy was changed after that
         self.may_test = False                            # a piece of work that goes on by itself asked about its test runs (fixer_work.Session._free)
         self._told = False                               # ASKS was given in this answer
+        self._mapped = False                             # the map (a project: its layout) is in front of the model, in this part of the answer
         self.beside: list = []                           # what else is said in the line under the answer (fixer_work)
         self.carried: list = []                          # what else a fresh part is told (fixer_work, fixer_hands): each gives lines
         self.hands = None                                # the answer's fixer_hands.Hands, whose question its own are part of
@@ -639,12 +922,28 @@ class Turn:
             return got if got is not None else (fu.ROOT / ref).read_text(encoding="utf-8", errors="replace")
         return ref.read_text(encoding="utf-8", errors="replace")
 
+    def _ours(self, path: str) -> bool:
+        """May words of this file be told without marking the chat? Not those of a copy written after outside text, or of his files."""
+        if path in self.draft or not self.clean:
+            return True
+        kind, ref = self.view()[path]
+        return kind == "rest" or kind == "mine" and (fu.work_read(ref) is None or not fu.work_meta().get("outside"))
+
+    def _quiet(self, path: str) -> str:
+        """The file for the map, which comes unasked: the running one where the copy holds words from outside."""
+        if self._ours(path):
+            return self._peek(path)
+        p = fu.ROOT / str(self.view()[path][1])
+        return p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+
     # ---- the tools
 
     def tool(self, args: dict) -> str:
         if args.get("tool") == "update_myself":
             return self.update(args)
-        got = self._tool(args)
+        first, args = self._map_first(args)
+        got = first if first and args.get("action", "list") == "list" and not args.get("path") else \
+            first + ("\n\n" if first else "") + self._tool(args)
         off = not may_install()
         if type(self) is not Turn or (self.clean and not off):
             return got
@@ -654,6 +953,28 @@ class Turn:
         with self._lock:                                 # once an answer: with the first thing it does with its own code
             told, self._told = self._told, True
         return got if told else got + (OFF_ASKS if off else ASKS if asks else GOES)
+
+    def _map_first(self, args: dict) -> tuple[str, dict]:
+        """The map, before what the first step with its own code brings (again in a fresh part, whose memory is empty), and what that
+        step may still take. Steps that don't say what room there is, those with too little, and those of a job leave it to a later one."""
+        args = {k: v for k, v in args.items() if k != "_mapped"}
+        room = args["_room"] if isinstance(args.get("_room"), int) else 0
+        if self.whose != "my code" or args.get("action", "list") not in ("list", "search", "outline", "read", "map"):
+            return "", args
+        if args.get("action") == "map" and not str(args.get("text") or "").strip():
+            return "", args                              # (it is the map itself)
+        with self._lock:                                 # up to four steps at once: one of them brings it
+            if self._mapped or self._left():             # (a job says itself what to read next, and needs the room: the map comes after it)
+                return "", args
+            try:
+                got = code_map(self) if room >= MAP_LEAST * 2 else ""
+            except Exception as e:                       # noqa: BLE001 - it never costs the step
+                fu._log("the map could not be made: " + type(e).__name__)
+                got = ""
+            if not got or room - len(got) < MAP_LEAST:
+                return "", args
+            self._mapped = True
+        return got, {**args, "_room": room - len(got) - 2, "_mapped": True}
 
     # ---- his yes
 
@@ -697,11 +1018,20 @@ class Turn:
         act = args.get("action")
         if act == "change":
             return self.change(args)
-        if act in ("job", "note", "drop", "outline"):
+        if act in ("job", "note", "drop", "outline", "map"):
             return getattr(self, act)(args)
         return self.read(args)
 
     # ---- finding and reading
+
+    def map(self, args: dict) -> str:
+        words, want = str(args.get("text") or "").strip(), str(args.get("path") or "").strip().lstrip("/").lower()
+        if words:
+            return find_in_map(self, [f for f in self._files() if want in f.lower()], words, self._limit(args))
+        got = code_map(self, min(MAP_CHARS, self._limit(args)))
+        if got:
+            self._mapped = True
+        return got or "My source code isn't on this computer."
 
     def _files(self) -> list[str]:
         return sorted({*self.view(), *self.draft})
@@ -799,7 +1129,7 @@ class Turn:
         if done:
             out.append("(That was the last of the job. Keep with note what you have not kept yet, then write your answer: "
                        "once, from your notes, naming what you covered.)")
-        elif cut and limit < READ_CHARS:
+        elif cut and limit < READ_CHARS and not args.get("_mapped"):
             out.append(f"(Stopped here: the reading room of this part is nearly used up. {path} is read up to line {last:,} "
                        f"of {n:,}; {last + 1:,} to {n:,} are not read here.)")
         elif cut and not self.job_on and path not in self._hinted:
@@ -1140,7 +1470,7 @@ class Turn:
 
     def next_part(self) -> str:
         with self._lock:
-            self.part, self.moved = self.part + 1, False
+            self.part, self.moved, self._mapped = self.part + 1, False, False
             earlier = {p: e for p, e in (self._my().get("files") or {}).items() if p not in self.now}
             more, own = self._carried(), bool(self.now or earlier or self.job_on)
             out = [READING + NEXT_PART.format(part=self.part) if own or not more else WORK_PART.format(part=self.part)]

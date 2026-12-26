@@ -150,17 +150,18 @@ RESEARCH = [
 ]
 RESEARCH.append(_fn(
     "my_code", "Your own source code, read-only: how you, Fixer, really work. Use it when I ask how you do something, why "
-    "something happened, what you can do, or what you're made of; read before you explain, and never guess. Your files are "
-    "bigger than your memory, so find first and read second: search for words, or outline a file to see its functions with "
-    "their lines, then read only the function or the lines you need. When I ask for all of something (a whole file, every "
+    "something happened, what you can do, or what you're made of; read before you explain, and never guess. Your first look in "
+    "an answer brings a map: your files, where things are kept, how a change goes in. Start from it. Your files are "
+    "bigger than your memory, so find first and read second: map with text finds a function or file by name, search finds words, "
+    "outline shows a file's functions; then read only the lines you need. When I ask for all of something (a whole file, every "
     "place that calls X), set it with job first: the computer counts what is read, and the work goes on by itself in fresh "
     "parts until all of it is. Then \"I read enough\" is not yours to decide. While you work, keep what you find with note: "
     "file, line, what you saw, what is left to do. The code is gone from your memory by my next message; your notes come "
     "back. When you report on code, name the files and lines you read in this answer, and say what you did not read. Never "
     "say you read something because an earlier answer did: read it again, or say it is from your notes.", {
-        "action": {"type": "string", "enum": ["list", "search", "outline", "read", "job", "note", "drop"]},
-        "path": _s("read, outline: the file; job: the file to read whole; list, search: only paths containing this"),
-        "text": _s("search: the words to find; outline: only entries with this; job: the text whose every place must be read; "
+        "action": {"type": "string", "enum": ["map", "list", "search", "outline", "read", "job", "note", "drop"]},
+        "path": _s("read, outline: the file; job: the file to read whole; map, list, search: only paths containing this"),
+        "text": _s("map, search: the words to find; outline: only entries with this; job: the text whose every place must be read; "
                    "note: what to keep"),
         "name": _s("read, outline: one function or class, for example check or Turn.read"),
         "line": {"type": "integer", "description": "read, outline: the line to start at"},
@@ -369,7 +370,10 @@ ABOUT = (
     "can read your code with my_code, change a working copy of it with change_code, and install that into yourself "
     "with update_myself: it is checked first, and if you don't come back working, the version before returns by itself. What you keep: "
     "the record of each chat (look_back) and your casebook, linked notes by topic with one book for each mode, both sealed on the PC "
-    "under a key only my phone keeps; and my memories, which are on my phone alone.")
+    "under a key only my phone keeps; and my memories, which are on my phone alone. What you make or download for your own use (models, "
+    "add-ons, training data and results, tools, code) stays inside Fixer's own folder on the PC, each kind in its place; my_code map "
+    "shows which. Something leaves that folder only when I ask for it to be put or installed on the PC. The programs you start "
+    "run in the background, without a window on the PC's screen.")
 
 
 def _with_back(tools: list[dict], said: str) -> list[dict]:

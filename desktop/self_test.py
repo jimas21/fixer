@@ -152,7 +152,8 @@ def case_reads_what_runs():
     _, got, _ = talk([[("my_code", {"action": "search", "text": "ONLY_IN_THE_INSTALL"})], "ok"])
     check(ME + ":" in got and "= 41" in got, "my_code reads the running code, not the repo's")
     _, got, _ = talk([[("my_code", {"action": "list"})], "ok"])
-    check(ME in got and "keys.json" not in got and "local.json" not in got and "server.log" not in got,
+    # (the list begins with the map, where fixer_secure.py's own first line says keys.json: listed it would stand at the start of a line)
+    check(ME in got and not re.search(r"(^|desktop/|[;:,] )(keys\.json|local\.json|server\.log)", got, re.M),
           "the list is my code: no keys, settings or logs")
     t = fs.Turn("chat:paths", "", lambda f: None)
     for bad in ("../.claude/settings.json", "C:/FixerDesktop/keys.json", "/etc/passwd", "desktop/server.log", "desktop/keys.json",

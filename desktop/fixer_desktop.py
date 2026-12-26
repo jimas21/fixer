@@ -2894,12 +2894,42 @@ def _data_uri(b64: str) -> str:
 
 class _TooLong(UserFacing):
     """The conversation doesn't fit the model: no try more would help."""
+    kind = "context"
+
+
+class _ModelAway(UserFacing):
+    """The model was not there to finish. `kind`: gone, switched or late."""
+
+    def __init__(self, kind: str, words: str):
+        super().__init__(words)
+        self.kind = kind
 
 
 class _EngineGaveUp(UserFacing):
     """The engine reported a failure of its own, at the start of an answer or in it. `why`: what it said, for the code only.
-    `final`: it was tried again already."""
-    why, final = "", False
+    `final`: it was tried again already. `kind`: what it was about (_refusal_kind, or "card": the model has lent its share of the
+    card to picture work). `status`: the answer it refused the whole request with; 0 = it failed while answering."""
+    why, final, kind, status = "", False, "other", 0
+
+
+# 12-26: why the model could not answer, by kind: in the line under an answer, and as the start of the error
+MODEL_FAILED = {"card": "the graphics card is busy with a picture", "memory": "the computer is out of memory",
+                "picture": "the model could not read the picture", "context": "the chat is too long for the model",
+                "gone": "the model stopped unexpectedly", "switched": "the chat model was switched", "late": "the model took too long"}
+
+
+def _because(e) -> str:
+    """Why an answer failed, from the kind of the failure alone."""
+    status = getattr(e, "status", 0)
+    return MODEL_FAILED.get(getattr(e, "kind", "")) or (f"the chat engine refused the request ({status})" if status else "the model failed")
+
+
+def _refused_words(e: _EngineGaveUp) -> str:
+    """The same as an error of its own."""
+    if e.kind == "other" and not e.status:
+        return "The model hit a problem while answering. Try again."
+    why = _because(e)
+    return why[0].upper() + why[1:] + (". Start a new chat." if e.kind == "context" else ". Try again.")
 
 
 def _refusal_kind(said: str) -> str:
@@ -2916,8 +2946,9 @@ def _gave_up(said: str, status: int = 0) -> _EngineGaveUp:
         log.warning("the chat engine refused a request (%s, %s, %d characters)", status, _refusal_kind(said), len(said))
     else:
         log.warning("the chat engine gave up mid-answer (%s, %d characters)", _refusal_kind(said), len(said))
-    e = _EngineGaveUp("The model hit a problem while answering. Try again.")
-    e.why = said
+    e = _EngineGaveUp()
+    e.why, e.kind, e.status = said, _refusal_kind(said), status
+    e.args = (_refused_words(e),)
     return e
 
 
@@ -3069,11 +3100,17 @@ def _chat_llama_counted(p: dict, emit, cancel, port: int):
         except _EngineGaveUp as e:
             if cancel.is_set():
                 return "", []
+            pictured = chats and _pictures_in(p)
+            if not e.final:
+                if pictured and getattr(LLAMA, "lent", 0):
+                    e.kind = "card"
+                    e.args = (_refused_words(e),)
+                if p.get("_refused") is not None:        # for the log line, also when a later try works
+                    p["_refused"].append(e.kind)
             if out or e.final:
                 raise
             if mind is not None:
                 del mind[had:]
-            pictured = chats and _pictures_in(p)
             if pictured and not waited and getattr(LLAMA, "lent", 0):
                 waited = True
                 _share_back(emit, cancel)
@@ -3086,7 +3123,7 @@ def _chat_llama_counted(p: dict, emit, cancel, port: int):
                 log.info("the picture is left out of the request")
                 p = _without_pictures(p)
                 if blind is not None:
-                    blind.append(1)
+                    blind.append(e.kind)
             else:
                 e.final = True
                 raise
@@ -3458,11 +3495,11 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
         if not LLAMA.running():
             if not LLAMA.asleep:
                 LLAMA.stop()
-            raise UserFacing("The model stopped unexpectedly. Try again.")
+            raise _ModelAway("gone", "The model stopped unexpectedly. Try again.")
         if LLAMA.port != port:                          # another model was loaded under this answer
-            raise UserFacing("The chat model was switched while it was answering. Send it again.")
+            raise _ModelAway("switched", "The chat model was switched while it was answering. Send it again.")
         if isinstance(e, TimeoutError):
-            raise
+            raise _ModelAway("late", "The model took too long. Try again.") from e
         raise _gave_up("") from e                        # the line to it broke, and it is still there
     finally:
         done.set()
@@ -4404,16 +4441,19 @@ def _alike(a: str, b: str) -> float:
     return 2 * len(x & y) / (len(x) + len(y))
 
 
-def _log_turn(p: dict, reply: str, tools: list[str], rounds: int, skills=(), ended: str = "done") -> None:
+def _log_turn(p: dict, reply: str, tools: list[str], rounds: int, skills=(), ended: str = "done", refused=(), failed=()) -> None:
     """One line per chat turn, so a repeating or runaway model shows in the log. Never any of the chat's words. `ended`: done,
-    stopped, replaced (by a newer message), failed, empty (no words came) or length (cut off by the room for the reply)."""
+    stopped, replaced (by a newer message), failed, empty (no words came), length (cut off by the room for the reply) or limit
+    (told to finish: no more rounds or room). `refused`: the kinds of what the engine refused, also where a later try worked.
+    `failed`: the names of the tools that failed."""
     try:
         before = next((m.get("text") or "" for m in reversed(p.get("messages") or []) if m.get("role") == "assistant"), "")
-        log.info("chat turn: model=%s effort=%s thought=%d reply=%d tools=%s rounds=%d ended=%s finish=%s alike=%.2f voice=%s skills=%s",
+        log.info("chat turn: model=%s effort=%s thought=%d reply=%d tools=%s rounds=%d ended=%s finish=%s alike=%.2f voice=%s refused=%s failed=%s skills=%s",
                  _answering() or "none", _effort(_turn_asks(p), _model_settings()),
                  len("".join(p.get("_thought") or [])), len(reply), ",".join(tools) or "none", rounds, ended,
                  (p.get("_end") or {}).get("finish") or "none", _alike(reply, before),
-                 p.get("_voice") or "-", ",".join(skills) or "none")
+                 p.get("_voice") or "-", ",".join(dict.fromkeys(refused)) or "none", ",".join(dict.fromkeys(failed)) or "none",
+                 ",".join(skills) or "none")
     except Exception as e:                               # noqa: BLE001 - a log line never costs an answer
         log.warning("chat turn not logged: %s", e.__class__.__name__)
 
@@ -4422,19 +4462,37 @@ def _chat_llama(p: dict, emit, cancel, port: int):
     """One answer, with up to LOOKUP_ROUNDS look-ups on the way (each: the brain asks, the PC gathers, it answers again)."""
     msgs = list(p.get("messages") or [])
     said: list[str] = []
-    asked, p = p, {**p, "_thought": [], "_sent": {}, "_end": {}}
+    asked, p = p, {**p, "_thought": [], "_sent": {}, "_end": {}, "_refused": [], "_blind": []}
 
     def heard(frame):
         if frame.get("t") == "text":
             said.append(frame["v"])
         emit(frame)
 
+    def over(ended):
+        _log_turn({**asked, "_thought": p["_thought"], "_end": p["_end"]}, "".join(said), [], 1, ended=ended, refused=p["_refused"])
+
+    def under(line, **more):
+        emit({"t": "text", "v": ("\n\n" if "".join(said).strip() else "") + line, **more})
+
     for rnd in range(LOOKUP_ROUNDS + 1):
         gate = _LookupGate(heard, allow=rnd < LOOKUP_ROUNDS)
-        _chat_llama_once({**p, "messages": msgs}, gate.frame, cancel, port)
+        try:
+            _chat_llama_once({**p, "messages": msgs}, gate.frame, cancel, port)
+        except Exception as e:                           # noqa: BLE001
+            if not cancel.is_set():
+                p["_refused"].append(getattr(e, "kind", "other"))
+                over("failed")
+                raise
         req = gate.finish()
         if req is None or cancel.is_set():
-            _log_turn({**asked, "_thought": p["_thought"], "_end": p["_end"]}, "".join(said), [], 1, ended=_ended(cancel) if cancel.is_set() else "done")
+            ended = _ended(cancel) if cancel.is_set() else "length" if p["_end"].get("finish") == "length" else "done"
+            if cancel.is_set():
+                under(_how_far(ended, []), closing=True)
+            else:
+                for line in _unseen_line(p["_blind"]) + [CUT_LINE] * (ended == "length"):
+                    under(line)
+            over(ended)
             return
         emit({"t": "status", "v": "Looking that up…"})
         try:
@@ -6164,10 +6222,17 @@ CUT_CALL = ("(Added automatically: your last tool call was cut off, because it w
             "again in smaller pieces: several shorter calls, each with a part of it.)")
 
 
-def _how_far(why: str, did: list[str]) -> str:
-    """The line under an answer that ended early. `did`: the titles of its steps."""
-    head = {"replaced": "Stopped for a newer message", "failed": "Stopped because the model failed",
-            "long": "Stopped because the chat is too long for the model"}.get(why, "Stopped")
+CUT_LINE = "Cut off at the length limit."
+
+
+def _unseen_line(blind: list) -> list[str]:
+    """What is said when a picture was left out of the request. `blind`: why, one kind each time."""
+    return ["Picture not seen: the graphics card was busy." if "card" in blind else "Picture not seen."] if blind else []
+
+
+def _how_far(why: str, did: list[str], because: str = "the model failed") -> str:
+    """The line under an answer that ended early. `did`: the titles of its steps. `because`: what failed."""
+    head = {"replaced": "Stopped for a newer message", "failed": f"Stopped because {because}"}.get(why, "Stopped")
     if not did:
         return head + "."
     kinds = collections.Counter(did)
@@ -6241,9 +6306,11 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             did.append(frame["v"]["title"])
         to_phone(frame)
 
-    def close(why: str) -> str:
+    refused, ends_said = [], [False]                             # the kinds of what the engine refused
+
+    def close(why: str, because: str = "") -> str:
         """The answer's own last line, when it was ended early. Returns it as shown."""
-        line = _how_far(why, did if steps.on else [brain_agent.step_of(name, {})["_done"] for name in used_tools[:ran[0]]])
+        line = _how_far(why, did if steps.on else [brain_agent.step_of(name, {})["_done"] for name in used_tools[:ran[0]]], because)
         shown = ("\n\n" if last[0].strip() and not last[0].endswith("\n\n") else "") + line
         emit({"t": "text", "v": shown, **({"closing": True} if why in ("stopped", "replaced") else {})})
         return shown
@@ -6269,9 +6336,18 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
     answer, dropped = ctx.get("record"), []                      # this answer's place in the chat record
     record, book = answer.record if answer else None, ctx.get("book")
 
-    def under(more: str = "") -> str:
-        """What is said under this answer, once: what of the chat it could not be given."""
-        out = []
+    def ends(plan: bool) -> list[str]:
+        """What kept this answer from being a whole one, once."""
+        if ends_said[0] or broke[0] or cancel.is_set():
+            return []
+        ends_said[0] = True
+        return [*_unseen_line(blind), *([steps.limit] if steps.limit else []),
+                *([CUT_LINE] if not plan and end.get("finish") == "length" else []),
+                *([steps.failure + "."] if steps.wordless and steps.failure else [])]
+
+    def under(more: str = "", plan: bool = False) -> str:
+        """What is said under this answer, once: how it ended, and what of the chat it could not be given."""
+        out = ends(plan)
         if line := ctx.pop("left_line", "") or (brain_memory.LEFT_LINE.format(what="messages")
                                                 if dropped and not ctx.get("left_said") else ""):
             out.append(line)
@@ -6346,7 +6422,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         began = time.monotonic()
         try:
             text, calls = _chat_llama_once({**p, "_raw": messages, "_tools": offered, "_closed": closed, "_slot": CHAT_SLOT,
-                                            "_thought": mind, "_dropped": dropped, "_doing": line.working, "_end": end, "_blind": blind,
+                                            "_thought": mind, "_dropped": dropped, "_doing": line.working, "_end": end, "_blind": blind, "_refused": refused,
                                             **({"_goes_on": True} if before else {})},
                                            (opening or goes_on).frame if opening or goes_on else frame, cancel, port)
         finally:
@@ -6394,10 +6470,11 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                     if cancel.is_set():
                         break
                     continue
+                refused.append(getattr(e, "kind", "other"))
                 if not rounds[0]:                        # nothing was done yet: an error, with Retry
                     raise
                 log.warning("the answer ends after %d rounds: %s", rounds[0], e.__class__.__name__)
-                broke[0] = close("long" if isinstance(e, _TooLong) else "failed").strip()
+                broke[0] = close("failed", _because(e)).strip()
                 if not quiet:
                     said = (said + "\n\n" + broke[0]).strip()
                 break
@@ -6424,7 +6501,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         return said, calls, "".join(minds)
 
     def told(frame):                                     # what brain_agent itself says to the phone
-        if frame.get("t") == "plan" and (line := under(str(frame["v"].get("say") or ""))):   # the phone shows only the plan's words
+        if frame.get("t") == "plan" and (line := under(str(frame["v"].get("say") or ""), True)):   # the phone shows only the plan's words
             said = str(frame["v"].get("say") or "")
             frame = {**frame, "v": {**frame["v"], "say": (said + "\n\n" if said else "") + line}}
         if frame.get("t") == "plan":
@@ -6492,15 +6569,22 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         if not cancel.is_set():
             _ask_frame(p, emit, cancel, asked_from)
         ended = (stopped() if cancel.is_set() else "failed" if broke[0] else "done" if planned[0] else
-                 "length" if end.get("finish") == "length" else "done" if "".join(replies).strip() else "empty")
-        _log_turn({**p, "_thought": thought, "_end": end}, "".join(replies), used_tools, rounds[0], skills.opened, ended)
+                 "length" if end.get("finish") == "length" else "empty" if not "".join(replies).strip() else
+                 "limit" if steps.limit else "done")
+        _log_turn({**p, "_thought": thought, "_end": end}, "".join(replies), used_tools, rounds[0], skills.opened, ended, refused, steps.failed)
         _keep_thought(slot, "".join(replies), "".join(thought))
         finished = not broke[0]
-    except Exception:
+    except Exception as e:
         ended = stopped() if cancel.is_set() else "failed"
-        _log_turn({**p, "_thought": thought, "_end": end}, "".join(replies), used_tools, rounds[0], skills.opened, ended)
-        if not cancel.is_set():                              # (one that was stopped has ended, whatever it was doing)
+        if ended == "failed" and steps.now:                  # a tool broke, not the model: which one, under what is shown
+            steps.broke(f"That didn't work: {e}" if isinstance(e, UserFacing) else f"That didn't work ({e.__class__.__name__})")
+            close("failed", steps.failure)
+        _log_turn({**p, "_thought": thought, "_end": end}, "".join(replies), used_tools, rounds[0], skills.opened, ended, refused, steps.failed)
+        if not cancel.is_set() and not steps.now:            # (one that was stopped has ended, whatever it was doing)
             raise
+        if not cancel.is_set():
+            log.warning("a tool ended the answer: %s", e.__class__.__name__)
+            return
     finally:                                             # a failed answer is timed too
         if kept_with:
             brain_memory.RECORDS.steps_end(kept_with.record, kept_with.n)
@@ -6899,7 +6983,7 @@ def _yes_sources(p: dict, emit, cancel) -> list:
 
             def shows(name, args):
                 step = early.pop()[1] if early and early[0][0] == (name, args) else steps.begin(brain_agent.step_of(name, args))
-                return lambda said: steps.end(step, said if brain_agent._worked(name, args, said) else "That didn't work")
+                return lambda said: steps.end(step, said, not brain_agent._worked(name, args, said))
             got.shows = shows
         try:
             return got.answer(text, ask, always)

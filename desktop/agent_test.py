@@ -100,7 +100,7 @@ def case_plain_and_research():
     check("already have this result" in results(saw), "the same search is not run twice")
     frames, saw, offered = talk([[("web_search", {"query": "x"})]] + [[("web_search", {"query": str(i)})] for i in range(30)])
     check(len(saw) == ba.ROUNDS + 1 and offered[-1][1] and offered[-2][1] and not offered[-3][1], "endless searching ends in a round without tools, asked once more for words")
-    check(ba.NO_ANSWER in frames[-1]["v"] or "round in circles" in frames[-1]["v"], f"and in words, whatever the model does: {frames[-1]}")
+    check("round in circles" in frames[-2]["v"] and frames[-1]["v"] == "\n\n" + ba.STEP_LIMIT, f"and in words, whatever the model does: {frames[-2:]}")
 
 
 def case_failures_are_plain():
@@ -1010,7 +1010,7 @@ def case_no_early_answer():
                 return [("my_code", {"action": "job", "path": BIG})]
             return "I read enough."
         frames, saw, _ = talk(lazy, "review all of it", slot="chat:l")
-        check(text_of(frames) == "I stopped early.", f"an answer with lines unread is not shown: {text_of(frames)!r}")
+        check(text_of(frames) == "I stopped early.\n\nStopped with 1,767 lines not read.", f"an answer with lines unread is not shown: {text_of(frames)!r}")
         check("Not read yet: lines 1 to 1,767 of desktop/big_helper.py" in str(saw[2][-1]["content"]), "it is told which lines")
         check(len(saw) == 5 and "no more reading in this answer" in saw[-1][-1]["content"]
               and "Not read: lines 1 to 1,767" in saw[-1][-1]["content"],
@@ -1024,11 +1024,11 @@ def case_parts_end():
         frames, saw, _ = talk(reader("I stopped part way."), "all of it", slot="chat:e")
         last = saw[-1][-1]["content"]
         check(len(parts_of(saw)) == 1 and "Not read: lines " in last and "no more reading" in last
-              and text_of(frames) == "rows look fine\n\nI stopped part way.", f"two parts, then the closing message: {last[:300]}")
+              and text_of(frames).startswith("rows look fine\n\nI stopped part way.\n\nStopped with "), f"two parts, then the closing message: {last[:300]}")
         check("The job is not finished. Not read yet" in fixer_self.reading_note("chat:e"), "the job is still open")
     with big(code_minutes=0.0000001):
         frames, saw, _ = talk(reader("Out of time."), "all of it", slot="chat:t")
-        check(not parts_of(saw) and len(saw) <= 3 and text_of(frames) == "Out of time.", f"the time limit: {len(saw)}")
+        check(not parts_of(saw) and len(saw) <= 3 and text_of(frames).startswith("Out of time.\n\nStopped with "), f"the time limit: {len(saw)}")
     with big():
         cancel = threading.Event()
         act = reader()
@@ -1054,11 +1054,11 @@ def case_parts_end():
                 return [("my_code", {"action": "read", "path": BIG, "line": 200 * done})]
             return [("my_code", {"action": "search", "text": f"row_000{done:02d}"})]
         frames, saw, _ = talk(stuck, "all of it", slot="chat:k")
-        check(len(parts_of(saw)) >= 1 and text_of(frames) == "rows look fine\n\nStuck." and len(saw) < ba.CODE_ROUNDS * 3,
+        check(len(parts_of(saw)) >= 1 and text_of(frames).startswith("rows look fine\n\nStuck.\n\nStopped with ") and len(saw) < ba.CODE_ROUNDS * 3,
               f"parts that read nothing new end: {len(parts_of(saw))} {len(saw)}")
     with big(code_parts=1):
         frames, saw, _ = talk(reader("One part."), "all of it", slot="chat:1")
-        check(not parts_of(saw) and "is read up to line" in results(saw) and text_of(frames) == "One part.",
+        check(not parts_of(saw) and "is read up to line" in results(saw) and text_of(frames).startswith("One part.\n\nStopped with "),
               "with one part there is no fresh one, and the last read says where it stopped")
 
 

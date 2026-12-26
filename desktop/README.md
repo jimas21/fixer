@@ -52,7 +52,7 @@ the model's working notes. Notes about the owner live on the phone; the computer
 | `models\` | downloaded models, capped at 250 GB; nothing is removed automatically |
 | `.fixer-private\`, `skills\` | picture add-ons, the owner's skills |
 | `self\` | saved versions, the workbench, recovery code, notes on code work |
-| `self\memory\` | chat records sealed under the phone's keys, and the list of which chat is in which mode |
+| `self\memory\` | chat records and one casebook for each mode, sealed under the phone's keys, and the list of which chat is in which mode |
 | `run\` | files of running jobs, wiped at every start |
 | `keys.json`, settings files, `server.log` | pairing keys, settings, the log (no request content) |
 
@@ -114,7 +114,7 @@ manage the computer's work and only opens links it was given.
 | File | What it adds |
 |---|---|
 | `brain_files.py` | find pictures, take frames and clips from videos, read and write files |
-| `brain_memory.py` | notes about the owner, stored on the phone; the record of each chat |
+| `brain_memory.py` | notes about the owner, stored on the phone; the record of each chat; the casebook |
 | `brain_skills.py` | skill folders (`SKILL.md` instructions); nothing in a skill is run |
 | `skill_store.py` | other people's skills: shown whole, saved only on the owner's yes |
 | `capabilities.py` | a registry of extra tools; today the headless browser (`browser_service.py`, optional) |
@@ -171,7 +171,9 @@ Environment variables: `FIXER_HOME` (`C:\FixerDesktop`), `FIXER_PORT` (8765), `F
 
 `local.json` (see `local.example.json`) holds knobs, including `search_url`, `brain_slots`, `basalt_lend_mib`,
 `glimmer_share_gb`, `chat_agent`, `leave_free_minutes`, `comfy_cache_active_gb`, `comfy_cache_inactive_gb`,
-`qwen_edit`, `aio_version`, `video_max_seconds`, `record_days` (30: chat records unused that long are erased).
+`qwen_edit`, `aio_version`, `video_max_seconds`, `record_days` (30: chat records unused that long are erased),
+`casebook` (1), `casebook_index_chars` (12000), `casebook_undo_days` (30: how long a change can be undone), `memory_search_ask`
+(1: a web search with a detail of a phone memory needs a yes).
 
 `wording.json` holds the owner's own texts, each in place of a neutral default in the code: `personality`, `former` (earlier
 defaults), `my_word`, `picture_rule`, `writer_rule`, `change_rule`, `lyrics_rule`, `explicit_pattern`, `adult_toggles`,
@@ -202,4 +204,9 @@ the copy. A plain file put in its place also works.
   pieces of a chat. An erased file's old bytes can stay on the drive, still sealed.
 - `fixerctl.py private` checks this from outside. `fixerctl.py open-up` (Fixer stopped) opens everything for repair; the
   next start closes it. Folders are closed only when the recovery code can reopen them (`deploy --kernel`, `restart`).
+- **The casebook** (`book-a.fxm`, `book-b.fxm`: two copies, written in turn) is sealed the same way in the mode's folder: entries, lines with
+  who said them, their chat and message, and what the last 30 days changed. In every mode but Default a line is erased from both
+  copies with the chat it came from, also when that chat's record ages out. If the key did not come with the deletion, a print of the
+  chat waits in the list and the lines go before the book is next read. In a chat that has read nothing from outside a detail may go
+  into a web search; in one that has, the lines read in that answer are held back, the index is not.
 - **Never deploy a checkout without this sealing over a sealed install** without `open-up` first.

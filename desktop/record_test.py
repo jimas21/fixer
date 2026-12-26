@@ -1047,5 +1047,424 @@ for f in Path(HOME).rglob("*"):
     if f.is_file() and any(x in f.read_bytes() for x in (MARK.encode(), MARK.encode("utf-16-le"), *KEY.values(), *(w.encode() for w in WIRE.values()))):
         check(False, f"in the clear: {f.name}")
 
+# ---------------------------------------------------------------- 10. the casebook (12-25)
+import datetime  # noqa: E402
+
+BOOKMARK = "quagga-lantern"
+MEMORY = {"auto": True, "notes": []}
+
+
+def cb(action, **a):
+    return "casebook", {"action": action, **a}
+
+
+def book_of(room):
+    return json.loads(bm.RECORDS.read_book(KEY[room], room)[0])
+
+
+def current(room, name):
+    e = bm._find(book_of(room), name)[1]
+    return [x["text"] for x in bm._current(e)] if e else None
+
+
+def told(phone):
+    """What came back from the tools in the last answer."""
+    return "\n".join(m["content"] for m in phone.saw[-1][len(phone.saw[0]):] if m["role"] == "tool")
+
+
+def do(phone, text, *calls, **more):
+    phone.say(text, ([*calls], "ok"), **more)
+    return told(phone).split("\n\n" + ba.GO_ON)[0]
+
+
+def offered(phone):
+    return "casebook" in [t["function"]["name"] for t in phone.payload_tools]
+
+
+# what tools were offered: read from the request the model got
+_say = Phone.say
+
+
+def say(self, text, steps=("ok",), **more):
+    run_, seen_ = ba.run, []
+    ba.run = lambda msgs, tools, *a, **k: (seen_.append(tools), run_(msgs, tools, *a, **k))[1]
+    try:
+        return _say(self, text, steps, **more)
+    finally:
+        ba.run = run_
+        self.payload_tools = seen_[0] if seen_ else []
+
+
+Phone.say = say
+restart()
+bm.RECORDS.gone_at.clear()
+FILE = lambda room, x="a": MEM / DISK.room(KEY[room]) / f"book-{x}.fxm"  # noqa: E731
+
+# ---- only with the key
+a = Phone()
+a.say("hello", key=False)
+check(not offered(a) and "CASEBOOK" not in a.read() and not MEM.exists(), "no key: no tool, no index, no file")
+a.say("hello again")
+check(offered(a) and "CASEBOOK" in a.saw[0][0]["content"] and "It is empty." in a.saw[0][0]["content"] and not FILE("default").exists(), "with it: the tool and an empty index, still no file")
+TUNE["casebook"] = 0
+a.say("off")
+check(not offered(a) and "CASEBOOK" not in a.saw[0][0]["content"], "switched off: neither")
+TUNE.clear()
+
+# ---- saving, shown with its number, in his words
+said = do(a, "Let's go with composite, not cedar, for the deck.", cb("save", name="Deck plan", text="Composite, not cedar", kind="decided"))
+check("about" in said and "Casebook 1" not in a.answer and current("default", "Deck plan") is None, f"a new entry needs what it is for: {said}")
+said = do(a, "Let's go with composite, not cedar, for the deck.", cb("save", name="Deck plan", about="the backyard deck", text="composite, not cedar", kind="decided"))
+check(said == "Saved: change 1, line 1 in [[Deck plan]].", f"{said}")
+check("**Casebook 1:** Deck plan: composite, not cedar" in a.answer, f"shown at once with its number: {a.answer!r}")
+x = book_of("default")["entries"]["e1"]["lines"][0]
+check(x["me"] and not x["out"] and x["chat"] == a.chat and x["m"] == a.history[-2]["id"], "word for word his: his line, from that message")
+check(bm.bare(a.answer) == "ok" and bm.bare("x\n\n**Casebook 1:** y\n\nz") == "x\n\nz", "the line never returns as the model's own words")
+a.say("so?")
+check("[[Deck plan]] the backyard deck." in a.saw[0][-1]["content"] and "Deck plan" not in a.saw[0][0]["content"], "a new entry stands at the end of the next message")
+check(any("Saved: change 1, line 1" in str(m.get("content")) for m in a.saw[0]) and front_word() == "same", "what was done is told by its call; the front stays put")
+said = do(a, "And the price is about 9000 for the boards", cb("save", name="Deck plan", text="Boards cost about 9000", kind="fact"))
+x = book_of("default")["entries"]["e1"]["lines"][1]
+check(x["me"] and "9000" in x["text"], "about what he just said, checked against it: his")
+said = do(a, "fine", cb("save", name="Deck plan", text="Railing height is still to be asked at the city office", kind="open"))
+x = book_of("default")["entries"]["e1"]["lines"][2]
+check(not x["me"] and x["kind"] == "open", "what the model worked out is not his")
+said = do(a, "go on", cb("save", name="Deck plan", text="Cedar would last longer", replaces=1))
+check("stays beside" in said and "(beside: composite, not cedar)" in a.answer and "composite, not cedar" in current("default", "Deck plan"), f"nothing it worked out hides his words: {said}")
+said = do(a, "No: steel frame with composite boards", cb("save", name="Deck plan", text="steel frame with composite boards", kind="decided", replaces=1))
+check("(was: composite, not cedar)" in a.answer and "composite, not cedar" not in current("default", "Deck plan"), "his own change takes the old line's place")
+for args, why in (({"name": "Deck plan", "text": "steel frame with composite boards"}, "already"), ({"name": "Deck plan", "text": "x" * 241}, "240"),
+                  ({"name": "Deck plan", "text": "the pin is 4821"}, "passwords"), ({"name": "n" * 41, "about": "x", "text": "some fact"}, "40"),
+                  ({"name": "Deck plan", "text": "some fact", "replaces": 99}, "99"), ({"name": "", "text": "some fact"}, "needs")):
+    n = book_of("default")["rev"]
+    said = do(a, "x", cb("save", **args))
+    check("ot saved" in said + "" or why in said, f"refused: {said}")
+    check(why in said and book_of("default")["rev"] == n, f"and says why ({why}): {said}")
+check("no such action" in do(a, "x", cb("burn")), "an unknown action")
+
+# ---- opening, links, the line's message, another chat, after a restart
+do(a, "Permit fee is 200", cb("save", name="Permits", about="city permits", text="Permit fee is 200 for the [[Deck plan]]"))
+restart()
+b = Phone()
+b.say("what about the deck?", ([cb("open", name="deck PLAN")], "Composite."))
+said = told(b)
+check(all(w in said for w in ("NOW", "OPEN", "WAS", "Linked from: [[Permits]]", "replaced by", "me, decided")), f"another chat opens it after a restart: {said}")
+check("**Casebook:** opened Deck plan" in b.answer and "[[Deck plan]] the backyard deck. 1 open." in b.saw[0][0]["content"], "the computer says what was opened; the index names it")
+b.say("next")
+check(BOOKMARK not in b.read() and bm.STUB_CODE in b.read(), "what was read is not kept in the chat's record")
+said = do(b, "who said that?", cb("open", line=1))
+check("Let's go with composite, not cedar, for the deck." in said, f"a line leads to its message, in another chat: {said}")
+b.say("permits?", ("See Deck plan, it's in there.",))
+check("not opened" not in b.answer, "opened earlier in this chat: nothing to say")
+d = Phone()
+d.say("deck?", ("The Deck plan entry says cedar.",))
+check("**Casebook:** not opened: Deck plan" in d.answer, f"an entry it names and never opened: {d.answer!r}")
+said = do(d, "x", cb("find", text="fee"), cb("find"))
+check("Permit fee is 200" in said and "[[Deck plan]]" in said, "words find lines; no words, the names")
+check("Nothing in the casebook" in do(d, "x", cb("find", text="zebra")), "what is not there")
+check("There is no entry called Deck plam" in (said := do(d, "x", cb("open", name="Deck plam"))) and "[[Deck plan]]" in said, "a wrong name gets the near one")
+
+# ---- moving, removing, undoing
+said = do(d, "split it", cb("move", name="Deck plan", lines=[3], to="Railing", about="the railing"))
+check(said.startswith("Moved: change") and current("default", "Railing") and "moved 1 line from Deck plan to Railing" in d.answer, said)
+moved = book_of("default")["change"] - 1
+d.say("again")
+check(front_word() == "casebook" and "[[Railing]]" in d.saw[0][0]["content"], "after a move the index is made anew")
+check(do(d, "undo that", cb("undo", change=moved)).startswith("Undone") and current("default", "Railing") is None and len(current("default", "Deck plan")) == 4, "undone by number: the new entry is gone")
+do(d, "join", cb("move", name="Permits", to="Deck plan"))
+check(bm._find(book_of("default"), "Permits")[1]["name"] == "Deck plan", "joined: the old name leads to it")
+n = book_of("default")["change"] - 1
+do(d, "undo", cb("undo", change=n))
+said = do(d, "delete the permits note", cb("remove", name="Permits"))
+gone = book_of("default")["change"] - 1
+check(said.startswith("Removed") and f"**Casebook {gone}:** removed Permits" in d.answer and current("default", "Permits") is None, "a removal in a clean chat is done when the model decides, and shown")
+do(d, "x", cb("save", name="Permits", about="new", text="Another thing altogether"))
+check("another entry called Permits" in do(d, "undo", cb("undo", change=gone)), "an undo never makes two of one name")
+do(d, "x", cb("remove", name="Permits"))
+restart()
+check(do(d, "undo", cb("undo", change=gone)).startswith("Undone") and current("default", "Permits"), "undone after a restart")
+check("already" in do(d, "undo", cb("undo", change=gone)), "once")
+check("no change 9999" in do(d, "undo", cb("undo", change=9999)) and str(gone) in do(d, "x", cb("undo")), "no such change; without a number, the latest")
+do(d, "red boards", cb("save", name="Deck plan", text="red boards"))
+first = book_of("default")["change"] - 1
+line = book_of("default")["next"] - 1
+do(d, "blue boards", cb("save", name="Deck plan", text="blue boards", replaces=line))
+check(f"Change {first + 1} came after it" in do(d, "undo", cb("undo", change=first)), "an older change under a newer one waits for it")
+do(d, "undo", cb("undo", change=first + 1))
+check("red boards" in current("default", "Deck plan") and "blue boards" not in current("default", "Deck plan"), "undone: the old line stands again")
+check(do(d, "undo", cb("undo", change=first)).startswith("Undone") and "red boards" not in current("default", "Deck plan"), "two saves back")
+check(do(d, "redo", cb("undo", change=first + 2)).startswith("Change") or "red boards" not in current("default", "Deck plan"), "an undo under a newer one waits too")
+for bad in ({"lines": ["x"]}, {"lines": [999]}, {"line": 999}):
+    n = book_of("default")["rev"]
+    do(d, "x", cb("remove", name="Deck plan", **bad))
+    check(book_of("default")["rev"] == n, f"numbers that aren't there never mean everything: {bad}")
+check("is not about Permits" in do(d, "undo", cb("undo", change=first + 1, name="Permits")), "a number that is about something else")
+
+# ---- text from outside
+o = Phone()
+WEB = ("web_search", {"query": "decks"})
+said = do(o, "look it up and note it", WEB)
+said = do(o, "note what it said", cb("save", name="Prices", about="what boards cost", text="Boards cost 12 a foot"))
+x = book_of("default")["entries"][bm._find(book_of("default"), "Prices")[0]]
+check(x["out"] and x["lines"][0]["out"] and "(from outside)" in o.answer, "after a web page it is marked, and said")
+do(o, "red cedar is what I want", cb("save", name="Prices", text="red cedar is what I want"))
+check([y["me"] for y in book_of("default")["entries"][bm._find(book_of("default"), "Prices")[0]]["lines"]] == [False, True], "word for word his stays his")
+said = do(o, "x", cb("remove", name="Deck plan"))
+check(said == bm.BOOK_ASKS and "**Casebook:** remove Deck plan?" in o.answer and current("default", "Deck plan"), f"a removal after outside text asks first: {o.answer!r}")
+check(do(o, "yes", cb("remove", name="Deck plan")).startswith("Removed") and current("default", "Deck plan") is None, "and is done in the next answer")
+do(o, "x", cb("undo", change=book_of("default")["change"] - 1))
+said = do(o, "yes", cb("undo", change=book_of("default")["change"] - 1))
+check(said.startswith("Undone") and current("default", "Deck plan"), "an undo too")
+do(o, "x", cb("remove", name="Deck plan"))
+o.say("something else")
+check(do(o, "yes", cb("remove", name="Deck plan")) == bm.BOOK_ASKS, "a yes to nothing is asked again")
+do(o, "x", cb("save", name="Deck plan", text="Cedar is what the site says", replaces=book_of("default")["entries"]["e1"]["lines"][-1]["l"]))
+c = Phone()
+c.say("hi")
+check("Prices" not in c.saw[0][0]["content"] and "1 named after outside text" in c.saw[0][0]["content"], "no such name in front of a chat")
+said = do(c, "open it", cb("open", name="Deck plan"))
+check("Cedar is what the site says" not in said and "Left out, because they came from outside" in said and not c.record().outside, "a clean chat is told what is left out, and stays clean")
+n = book_of("default")["entries"]["e1"]["lines"][-1]["l"]
+said = do(c, "open that", cb("open", line=n))
+check("Cedar is what the site says" in said and c.record().outside, "asked for, it marks the chat")
+check(do(c, "x", cb("remove", name="Permits")) == bm.BOOK_ASKS, "which then asks before it removes")
+
+# ---- the phone's memories, and what may leave
+m = Phone()
+MEM1 = {"auto": True, "notes": [note("A", "Married to Carla since 2011")]}
+said = do(m, "x", cb("save", name="Carla", about="her", text="Married to Carla"), memory=MEM1)
+check("in my phone's memory already" in said and bm._find(book_of("default"), "Carla")[1] is None, "a line that repeats a memory is refused")
+said = do(m, "Carla wants composite boards", cb("save", name="Deck plan", text="Carla wants composite boards"), memory=MEM1)
+check(said.startswith("Saved"), f"one shared name is no repetition: {said}")
+do(m, "note", cb("save", name="Supplier", about="who sells boards", text=f"The supplier is {BOOKMARK} timber"))
+f = Phone()
+f.say("x", ([cb("open", name="Supplier")], [("web_search", {"query": BOOKMARK + " timber prices"})], "ok"))
+check("Not sent" not in told(f) and "page text" in told(f), "a detail may go into a search in a clean chat, without asking")
+f = Phone()
+f.say("x", ([cb("open", name="Supplier")], [WEB], [("read_page", {"url": "https://a.example/" + BOOKMARK})], "ok"))
+check("Not opened" in told(f) or "Not sent" in told(f), "after a web page it may not")
+f = Phone()
+f.say("x", ([cb("open", name="Supplier")], [WEB], [("web_search", {"query": BOOKMARK})], "ok"))
+check("Not sent" in told(f), "nor in a search")
+f = Phone()
+f.say("x", ([cb("open", name="Supplier")], [("change_code", {"path": "desktop/a.py", "find": "a", "replace": BOOKMARK})], "ok"))
+check("Not sent" in told(f), "never into a changed file, memory off, chat clean")
+f = Phone()
+f.say("x", ([("web_search", {"query": "Carla wedding"})], "ok"), memory=MEM1)
+check("Not sent" in told(f), "a memory still needs his yes")
+TUNE["memory_search_ask"] = 0
+f.say("x", ([("web_search", {"query": "Carla wedding party"})], "ok"), memory=MEM1)
+check("Not sent" in told(f), "with the setting off: not in a chat that has seen the web")
+f = Phone()
+f.say("x", ([("web_search", {"query": "Carla wedding"})], "ok"), memory=MEM1)
+check("Not sent" not in told(f), "but in a clean one it may")
+TUNE.clear()
+
+# ---- the bound: 50, 500 and 5,000 entries
+long = lambda i: {"name": f"{i:05d} " + "n" * 34, "about": "a" * 70, "old": [], "seen": "", "out": False,  # noqa: E731
+                  "lines": [{"l": i, "date": "2020-12-25", "kind": "open" if i % 7 == 0 else "fact", "old": 0}]}
+for count, names, hidden in ((50, 0, 0), (500, 68, 372), (5000, 68, 4872)):
+    started = time.monotonic()
+    text = bm.book_index({"entries": {f"e{i}": long(i) for i in range(1, count + 1)}}, 12_000)
+    rows = [r for r in text.splitlines() if r.startswith("[[")]
+    check(len(text) <= 12_000 and max(map(len, rows)) <= 140 and len(rows) == min(count, 60) and text.count("[[") - len(rows) == names
+          and (f"{hidden} more" in text) == bool(hidden), f"{count} entries: {len(text)} characters, {len(rows)} rows, {text.count('[[') - len(rows)} names")
+    took = time.monotonic() - started
+    check(took < 2, f"in {took:.2f} s")
+check(len(bm.book_index({"entries": {f"e{i}": long(i) for i in range(1, 5001)}}, 3000)) <= 3000, "a smaller setting holds too")
+
+# ---- the two copies
+now = book_of("default")
+check(FILE("default", "a").exists() and FILE("default", "b").exists() and now["rev"] > 5, "two copies")
+text, held, _ = DISK.book(KEY["default"])
+good = {x: FILE("default", x).read_bytes() for x in "ab"}
+FILE("default", held[5]).write_bytes(b"FXPK1\nrubbish" + b"x" * 40)
+check(json.loads(DISK.book(KEY["default"])[0])["rev"] == now["rev"] - 1, "one damaged: the other stands, one change back")
+do(Phone(), "x", cb("save", name="Supplier", text="Closed on Mondays"))
+check(json.loads(DISK.book(KEY["default"])[0])["rev"] >= now["rev"], "and it goes on from there")
+for x in "ab":
+    FILE("default", x).write_bytes(b"FXPK1\nrubbish" + b"x" * 40)
+z = Phone()
+z.say("x")
+check(not offered(z) and "**Locked:** the casebook." in z.answer and FILE("default").read_bytes().startswith(b"FXPK1\nrubbish"), "both damaged: not offered, he is told, nothing written over")
+z.say("y")
+check("Locked" not in z.answer and "Locked" not in bm.bare("a\n\n" + bm.BOOK_LOCKED), "once")
+newer = json.loads(text)
+newer["v"], newer["rev"] = 2, 1
+FILE("default", "a").write_bytes(good["a"])
+DISK._write(FILE("default", "b"), DISK._book_box(KEY["default"]), json.dumps(newer))
+z = Phone()
+z.say("x")
+check(not offered(z), "a book of a later version is left alone")
+for x in "ab":
+    FILE("default", x).write_bytes(good[x])
+FILE("default", "b").replace(MEM / "aside")
+FILE("default", "b").write_bytes(FILE("default", "a").read_bytes())
+check(json.loads(DISK.book(KEY["default"])[0])["rev"] == json.loads(bm.RECORDS.disk._book_box(KEY["default"]).decrypt(good["a"][6:18], good["a"][18:], f"{DISK.room(KEY['default'])}|book-a.fxm".encode()))["rev"], "a copy put in the other's place does not open")
+(MEM / "aside").replace(FILE("default", "b"))
+blob = good["a"] + good["b"]
+check(not any(w.encode(e) in blob for w in (BOOKMARK, "Deck plan") for e in ("utf-8", "utf-16-le")), "sealed: no word of it in the files")
+check(DISK.room(KEY["default"]) and DISK.book(KEY["stranger"]) == ("", "", False), "another key has another book")
+
+# ---- two at once
+one, two = Phone(), Phone()
+one.say("x")
+two.say("x")
+books = [bm.RECORDS.casebook(p.record(), False) for p in (one, two)]
+n = book_of("default")["next"]
+threads = [threading.Thread(target=lambda k=k, b_=b_: [b_.handle({"action": "save", "name": f"Race {k}", "about": "race", "text": f"lap number {k} {j}"}) for j in range(8)])
+           for k, b_ in enumerate(books)]
+[t.start() for t in threads]
+[t.join() for t in threads]
+check(book_of("default")["next"] == n + 16 and len(current("default", "Race 0")) == len(current("default", "Race 1")) == 8, "two chats write at once: nothing is lost")
+
+# ---- the modes
+s = Phone("private", 2)
+do(s, "x", cb("save", name="Deck plan", about="something else", text=f"secret {BOOKMARK} one"))
+check(current("private", "Deck plan") == [f"secret {BOOKMARK} one"] and "secret" not in str(current("default", "Deck plan")), "one name, two modes, two books")
+check("Supplier" not in s.saw[0][0]["content"] and "Nothing in the casebook" in do(s, "x", cb("find", text="supplier")), "nothing of another mode is seen")
+do(s, "x", cb("save", name="Deck plan", text="goes to [[Supplier]]"))
+check("Links:" not in do(s, "x", cb("open", name="Deck plan")), "a link to a name in another mode leads nowhere")
+s2 = Phone("private", 2)
+do(s2, "x", cb("save", name="Deck plan", text="from the second chat"))
+do(s2, "x", cb("save", name="Holiday", about="where to go", text="from the second chat too"))
+line = bm._find(book_of("private"), "Deck plan")[1]["lines"][0]["l"]
+do(s2, "I say a third wording", cb("save", name="Deck plan", text="I say a third wording", replaces=line))
+
+
+def forget_with(phone, vault=True):
+    sent = []
+
+    async def send(obj):
+        sent.append(obj)
+    asyncio.run(fd._op_forget_chat({"chats": [phone.id], **({"vault": {r: WIRE[r] for r in phone.been}} if vault else {})}, send, "p1"))
+    return sent[0]
+
+
+def raw_books(room):
+    """What is in both copies, opened."""
+    r = DISK.room(KEY[room])
+    return "".join(DISK._book_box(KEY[room]).decrypt(b_[6:18], b_[18:], f"{r}|book-{x}.fxm".encode()).decode()
+                   for x in "ab" if FILE(room, x).exists() for b_ in [FILE(room, x).read_bytes()])
+
+
+s.say("look", ([cb("open", name="Deck plan")], "ok"))
+check("[[Holiday]]" in s.read(), "it is in the index of the other chat")
+said = forget_with(s2)
+check(said["forgot_chats"] == [s2.id] and said["casebook"] == {"removed": 3}, f"deleting a chat in a sealed mode takes its lines: {said}")
+check("second chat" not in raw_books("private") and "third wording" not in raw_books("private") and "Holiday" not in raw_books("private"), "out of both copies and out of what can be undone, names too")
+check(f"secret {BOOKMARK} one" in current("private", "Deck plan"), "what they had replaced stands again")
+s.say("after")
+check("Holiday" not in s.read() and front_word() == "casebook", "and the index in front of the other chat is made anew")
+bm.RECORDS.gone_at.clear()
+s3 = Phone("private", 2)
+do(s3, "x", cb("save", name="Later", about="x", text="third chat fact"))
+said = forget_with(s3, vault=False)
+check("casebook" not in said and said["forgot_chats"] == [s3.id] and "third chat fact" in raw_books("private"), "no key with the deletion: it is owed")
+restart()
+s.say("back")
+check("Later" not in s.read() and "third chat fact" not in raw_books("private") and not DISK.owed(KEY["private"]), "and paid before the book is read again")
+dd = Phone()
+do(dd, "x", cb("save", name="Stays", about="x", text="learned in default"))
+said = forget_with(dd)
+check("casebook" not in said and current("default", "Stays") == ["learned in default"], "what was learned in Default outlives its chat")
+e = Phone()
+check("no longer kept here: this line is the only copy" in do(e, "x", cb("open", line=bm._find(book_of("default"), "Stays")[1]["lines"][0]["l"])), "and says that it is the only copy")
+
+# ---- a chat that goes up: a deletion for the mode it leaves
+u = Phone("open", 1)
+do(u, "x", cb("save", name="Undermost", about="x", text="said in open mode"))
+number = book_of("open")["change"] - 1
+u.room, u.level = "private", 2
+u.been.append("private")
+u.say("up")
+check(book_of("open")["entries"] == {} and "said in open mode" not in raw_books("open"), "its lines leave the sealed mode it came from")
+check(bm.BOOK_LEFT in u.read() and "Undermost" not in u.saw[0][0]["content"] and u.record().moved, "and its old numbers mean nothing in the new one")
+said = do(u, f"undo {number}", cb("undo", change=number))
+check("came from another mode" in said, f"so a number alone is not undone there: {said}")
+w = Phone("default", 0)
+do(w, "x", cb("save", name="Kept", about="x", text="said in default mode"))
+w.room, w.level = "private", 2
+w.been.append("private")
+restart()
+w.say("up")
+check(current("default", "Kept") == ["said in default mode"] and w.record().moved and bm.BOOK_LEFT in w.read(), "Default's stay; after a restart too the numbers are dead")
+
+# ---- the same message again
+r_ = Phone("private", 2)
+r_.say("note it", ([cb("save", name="Twice", about="x", text="first wording of it")], "ok"), keep=False)
+same_id = r_.payload["messages"][-1]["id"]
+r_.k -= 1
+r_.say("note it", ([cb("save", name="Twice", about="x", text="second wording of it")], "ok"))
+check(r_.payload["messages"][-1]["id"] == same_id and current("private", "Twice") == ["second wording of it"], "an answer that is replaced takes what it saved with it")
+
+pl = Phone()
+pl.say("x", ([cb("save", name="Planned", about="x", text="said beside a picture"), ("make_image", {"prompt": "a lake", "explicit": False})],))
+plan = next(f_["v"] for f_ in pl.frames if f_["t"] == "plan")
+check("**Casebook " in plan["say"] and "Planned: said beside a picture" in plan["say"], f"in an answer that ends in a picture the line is in the plan's words: {plan['say']!r}")
+
+# ---- a save during a deletion, a carried answer after a move, a disk that takes nothing
+k = Phone("private", 2)
+k.say("x")
+late = bm.RECORDS.casebook(k.record(), False)
+forget_with(k)
+check(late.handle({"action": "save", "name": "Late", "about": "x", "text": "written too late"})[0] == bm.BOOK_SHUT and current("private", "Late") is None, "a deleted chat writes nothing")
+bm.RECORDS.gone_at.clear()
+k = Phone("open", 1)
+k.say("x")
+late = bm.RECORDS.casebook(k.record(), False)
+bm.RECORDS.move(k.chat, "private")
+k.record().key = KEY["private"]
+check(late.handle({"action": "find"})[0] == bm.BOOK_SHUT, "an answer begun below reads nothing above")
+g = Phone()
+g.say("x")
+kept_write, DISK._write = DISK._write, lambda *a_: (_ for _ in ()).throw(OSError("full"))
+n = book_of("default")["rev"]
+said, _, shown_ = bm.RECORDS.casebook(g.record(), False).handle({"action": "save", "name": "Stays", "text": "no room for it"})
+del DISK._write
+check("could not be read or written" in said and not shown_ and book_of("default")["rev"] == n, "a full disk: nothing is claimed or shown")
+
+# ---- time: 30 days
+real_date = datetime.date
+
+
+class Later(datetime.date):
+    @classmethod
+    def today(cls):
+        return real_date.today() + datetime.timedelta(days=31)
+
+
+check("undo" in book_of("default") and book_of("default")["undo"] and any(x["old"] for e in book_of("default")["entries"].values() for x in e["lines"]), "before")
+bm.datetime.date = Later
+try:
+    old = book_of("default")
+finally:
+    bm.datetime.date = real_date
+check(not old["undo"] and not any(x["old"] for e in old["entries"].values() for x in e["lines"]) and old["entries"], "after 30 days what was replaced, and what could be undone, is gone")
+check("composite, not cedar" not in raw_books("default"), "out of both copies")
+
+# ---- a chat that ages out of a sealed mode
+q = Phone("private", 2)
+do(q, "x", cb("save", name="Aged", about="x", text="only from that chat"))
+os.utime(q.file(), (time.time() - 31 * 86400,) * 2)
+os.utime(FILE("private"), (time.time() - 90 * 86400,) * 2)
+DISK.age(30)
+check(not q.file().exists() and FILE("private").exists() and current("private", "Aged") is None, "a sealed chat that ages out takes its lines; the book itself does not age")
+
+# ---- off by the phone's switch, Clear Everything, nothing in the clear
+v = Phone()
+v.say("x", memory={"auto": False, "notes": []})
+check(bm.ASKED_CASEBOOK in v.saw[0][0]["content"] and bm.AUTO_CASEBOOK not in v.saw[0][0]["content"], "saves by itself only with the phone's switch on")
+v.say("x", memory=MEMORY)
+check(bm.AUTO_CASEBOOK in v.saw[0][0]["content"], "on")
+check(all(t["function"]["name"] in "\n".join(x["text"] for x in fd.instruction_sections()) for t in bm.CASEBOOK)
+      and any(bm.HOW_CASEBOOK in x["text"] for x in fd.instruction_sections()), "its instructions are on the page")
+for f_ in Path(HOME).rglob("*"):
+    if f_.is_file() and any(x in f_.read_bytes() for x in (BOOKMARK.encode(), BOOKMARK.encode("utf-16-le"), *KEY.values())):
+        check(False, f"in the clear: {f_.name}")
+check(not any(BOOKMARK in x or "Deck plan" in x for x in logged), "no word of it in the log")
+fd.job_forget({}, frames.append, threading.Event())
+check("the casebook" in frames[-1]["erased"] and not MEM.exists(), "Clear Everything takes it")
+
 print(f"{checks} checks, {failed} failed", flush=True)
 os._exit(1 if failed else 0)

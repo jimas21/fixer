@@ -22,5 +22,9 @@
   "picture_ram_gb": 0,
   "keep_minutes": 30,
   "record_days": 30,
+  "casebook": 1,
+  "casebook_index_chars": 12000,
+  "casebook_undo_days": 30,
+  "memory_search_ask": 1,
   "queue_max": 30
 }

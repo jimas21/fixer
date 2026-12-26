@@ -4258,6 +4258,9 @@ def job_chat(p: dict, emit, cancel):
     _filing_stop()
     keys = _take_keys(p)                                 # 12-25: first of all
     _enter_room(p, keys)                                 # 12-25: before anything reads the chat
+    brain_memory.RECORDS.undo_days = max(1.0, _tune("casebook_undo_days", 30))
+    if keys:                                             # what chats that are gone, or went up, left in a sealed mode's casebook
+        brain_memory.RECORDS.settle(keys)
     chat = _chat_of(p.get("slot")).casefold()
     if not chat.startswith("chat:"):
         return _chat_turn(p, emit, cancel)
@@ -4824,6 +4827,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         m.get("role") == "assistant" and re.search(
             r"https?://|www\.|What it found:|^\((a found picture|a found clip|a file|video frames)\)", m.get("text") or "", re.I | re.M)
         for m in history)
+    # 12-25: the linked notes of this chat's mode. Only with the phone's key.
+    book = brain_memory.RECORDS.casebook(chatrec, foreign) if chatrec and _tune("casebook", 1) >= 1 else None
     memory = p.pop("memory", None)
     if _mode_of(p) != brain_memory.DEFAULT and not _says_mode(p):
         memory = None                                    # an older app would file a new note without its mark, as Default's
@@ -4842,12 +4847,15 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         settings = brain_memory.print_of(p.get("instructions"), memory is not None, bool(memory and memory.get("locked")),
                                          bool(memory and memory.get("auto")), p.get("exact_words") is True, listed,
                                          [t["function"]["name"] for t in skills.tools()], _effort(_turn_asks(p), cfg),
-                                         _mode_of(p), hands, "carry" in (p.get("caps") or []))
+                                         _mode_of(p), hands, "carry" in (p.get("caps") or []), book is not None)
         why = ("new" if not front else "engine" if front.get("engine") != engine
                else "new" if front.get("settings") != settings else "")
     notes = brain_memory.Notes(memory, turn_.get("text") or "", foreign, emit, mine=brain_memory.my_words(history),
                                before=next((m.get("text") or "" for m in reversed(history[:-1]) if m.get("role") == "assistant"), ""),
                                mode=_mode_of(p), front={**front, "anew": bool(why)} if chatrec else None)
+    notes.ask = _tune("memory_search_ask", 1) >= 1
+    if book:
+        notes.book, book.notes = book, notes
     if chatrec:
         unreadable = bool(front.get("shown")) and (not notes.on or notes.locked)     # memory just switched off or locked
         if notes.gone or unreadable:
@@ -4863,6 +4871,11 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         front.setdefault("day", today.isoformat())
     p["_day"] = front.get("day") or today.isoformat()    # one date for the whole answer, carried turns too
     newer = notes.added()
+    if book:                                             # its index stays as it was placed; what is new stands at the end
+        if not book.keeps(front.get("index")):
+            why = why or "casebook"
+            front["index"] = book.index(int(_tune("casebook_index_chars", 12_000)))
+        newer = "\n\n".join(x for x in (newer, book.added(front["index"])) if x)
     tail = newer
     if chatrec and front["day"] != today.isoformat():     # the day in front stays; today's is said at the end
         tail = "\n\n".join(x for x in (tail, brain_memory.NEW_DAY.format(day=f"{today:%A} {today.day} {today:%B %Y}")) if x)
@@ -4871,6 +4884,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         """The system text; `left`: how many of the oldest messages are not sent; `earlier`: their lines."""
         return "\n\n".join([(p.get("instructions") or "").strip(), brain_agent.GUIDE, *([brain_files.HOW] if hands else []),
                             *([listed] if listed else []), *([notes.prompt()] if notes.on else []),
+                            *([book.prompt(front["index"])] if book else []),
                             *([earlier or brain_memory.LEFT_NOTE.format(count=left)] if left else []),
                             _day_line(family, p["_day"])])      # last: _full_day may swap it
     system = system_with(0)
@@ -5060,7 +5074,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     if desk:
         tools = tools + desk.tools(every=chatrec is not None)
     if chatrec:
-        tools = tools + brain_agent.RECORD
+        tools = tools + brain_agent.RECORD + (brain_memory.CASEBOOK if book else [])
     cap_on = {"browser"} if BROWSER.available() else set()      # extra capabilities (capabilities.py); browser when installed
     tools = tools + capabilities.extra_tools(cap_on) + ([VOICE_TOOL] if _voices_on(p) else []) + notes.tools() + skills.tools()
 
@@ -5115,7 +5129,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
            "notes": notes, "skills": skills, "cap_on": cap_on, "room": room, "me": me, "repo": repo, "legs": 1, "noted": set(),
            "base": list(msgs), "reading": len(reading), "hidden": newer, "has_photo": bool(last.get("image")),
            "record": brain_memory.Answer(brain_memory.RECORDS, chatrec, numbers[-1]) if chatrec else None,
-           "left_line": left_line, "start": start, "window": _chat_ctx(repo)}
+           "left_line": left_line, "start": start, "window": _chat_ctx(repo), "book": book}
     _agent_run(ctx, emit, cancel, port)
 
 
@@ -5177,9 +5191,9 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         to_phone(frame)
     ctx["made"], parked = [], []                                 # this leg's MADE entries, and the id it was parked under
     answer, dropped = ctx.get("record"), []                      # this answer's place in the chat record
-    record = answer.record if answer else None
+    record, book = answer.record if answer else None, ctx.get("book")
 
-    def under() -> str:
+    def under(more: str = "") -> str:
         """What is said under this answer, once: what of the chat it could not be given."""
         out = []
         if line := ctx.pop("left_line", "") or (brain_memory.LEFT_LINE.format(what="messages")
@@ -5194,6 +5208,11 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         if record and record.say_locked:
             out.append(brain_memory.LOCKED_LINE)
             record.say_locked = False
+        if record and record.say_book:
+            out.append(brain_memory.BOOK_LOCKED)
+            record.say_book = False
+        if book:
+            out += book.under("".join(replies) + more)
         return "\n\n".join(out)
 
     def rest(name: str) -> str:
@@ -5248,7 +5267,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         return text, calls, "".join(mind)
 
     def told(frame):                                     # what brain_agent itself says to the phone
-        if frame.get("t") == "plan" and (line := under()):   # the phone shows only the plan's words
+        if frame.get("t") == "plan" and (line := under(str(frame["v"].get("say") or ""))):   # the phone shows only the plan's words
             said = str(frame["v"].get("say") or "")
             frame = {**frame, "v": {**frame["v"], "say": (said + "\n\n" if said else "") + line}}
         if frame.get("t") == "plan":
@@ -5278,7 +5297,8 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                    cap_web=frozenset(capabilities.web_names(cap_on)),
                                    used=lambda name: None if name == "voices" else me.used(name),   # it brings no words in
                                    notes=notes, skills=skills,
-                                   keep=keep, resume=resume, job=me, record=answer, rest=rest, hidden=ctx.get("hidden", ""))
+                                   keep=keep, resume=resume, job=me, record=answer, rest=rest, hidden=ctx.get("hidden", ""),
+                                   book=book)
             if not more or cancel.is_set():
                 break
             note = me.next_part()
@@ -12470,6 +12490,7 @@ def job_forget(p: dict, emit, cancel):
             pass
     erased = ["the chat model's memory of your conversations",
               "the computer's record of your chats",
+              "the casebook",
               "what video scans learned from your corrections",
               "pictures, frames and files the chat was holding for you",
               "the picture and video engine, with any photo, prompt or result it held",
@@ -12485,8 +12506,9 @@ def job_forget(p: dict, emit, cancel):
     if any(not e["done"].is_set() for _, e in answers):
         left.append("an answer that is still stopping")
     if not sealed_gone:
-        erased.remove("the computer's record of your chats")
-        left.append("the computer's record of your chats")
+        for x in ("the computer's record of your chats", "the casebook"):
+            erased.remove(x)
+            left.append(x)
     (erased if voices_gone else left).append("voices you made, with their recordings")
     if LLAMA.running():
         left.append("the chat model is still running")
@@ -14503,7 +14525,7 @@ def instruction_sections() -> list[dict]:
     cfg = _phone_cfg()
     every: dict[str, dict] = {}
     for t in (brain_agent.toolbox(True, False, True, True) + brain_agent.toolbox(True, True, True, True) + brain_files.TOOLS + brain_memory.TOOLS
-              + brain_agent.RECORD + brain_skills.TOOLS + skill_store.TOOLS + capabilities.extra_tools({"browser"}) + [VOICE_TOOL]):
+              + brain_agent.RECORD + brain_memory.CASEBOOK + brain_skills.TOOLS + skill_store.TOOLS + capabilities.extra_tools({"browser"}) + [VOICE_TOOL]):
         every.setdefault(t["function"]["name"], t)
     S = lambda group, title, note, text: {"group": group, "title": title, "note": note, "text": str(text)}  # noqa: E731
     out = [
@@ -14525,6 +14547,9 @@ def instruction_sections() -> list[dict]:
         S("Chat", "Finding and handing over", "Sent with every message.", brain_files.HOW),
         S("Chat", "Your memory", "Sent when memory is on, followed by your notes. Notes live only on your iPhone.",
           brain_memory.HOW + brain_memory.AUTO + brain_memory.NEVER + "\n\nWith \"Save by itself\" off, instead:" + brain_memory.ASKED_ONLY),
+        S("Chat", "Casebook", "Sent with its index when the phone's key is there.",
+          brain_memory.HOW_CASEBOOK + brain_memory.AUTO_CASEBOOK + "\n\nWith \"Save by itself\" off, instead:" + brain_memory.ASKED_CASEBOOK
+          + "\n\n" + "\n\n".join((brain_memory.BOOK_ADDED.format(rows="(the entries)"), brain_memory.BOOK_ASKS, brain_memory.BOOK_LEFT))),
         S("Chat", "Your skills", "Sent when a skill is switched on, followed by their names.", brain_skills.HOW),
         S("Chat", "What Fixer is made of", "Given when it looks itself up.", _about(_slots()["active"])),
         S("Chat", "Added by itself", "Not instructions, but the model sees them.",
@@ -15236,17 +15261,20 @@ async def _op_forget_chat(payload: dict, send, phone: str) -> bool:
     while time.monotonic() < end and (any(j in QUEUE.all() for j in mine) or any(not e["done"].is_set() for _, e in answers)):
         await asyncio.sleep(0.2)
     busy = {chats[_chat_of(j.slot).casefold()] for j in mine if j in QUEUE.all()}
-    left = await asyncio.get_running_loop().run_in_executor(None, _forget_chats, chats)
+    keys, went = _take_keys(payload), []
+    left = await asyncio.get_running_loop().run_in_executor(None, _forget_chats, chats, keys, went)
     for i in sorted(busy):
         left.setdefault(i, []).append("work that is still stopping")
     for i in sorted({chats[c] for c, e in answers if not e["done"].is_set()}):
         left.setdefault(i, []).append("an answer that is still stopping")
-    await send({"t": "info", "forgot_chats": [i for i in ids if i not in left], "left": left})
+    await send({"t": "info", "forgot_chats": [i for i in ids if i not in left], "left": left,
+                **({"casebook": {"removed": sum(went)}} if sum(went) else {})})
     return False
 
 
-def _forget_chats(chats: dict[str, str]) -> dict[str, list[str]]:
-    """`chats`: {"chat:<id in lower case>": the id as sent}. Returns {id: what is still there}."""
+def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | None = None) -> dict[str, list[str]]:
+    """`chats`: {"chat:<id in lower case>": the id as sent}. Returns {id: what is still there}. `keys`: the phone's, for what they
+    left in a sealed mode's casebook (without them it goes before that book is read again); `went` takes how many lines that was."""
     def gone(slot) -> bool:
         return _chat_of(slot).casefold() in chats
 
@@ -15279,6 +15307,17 @@ def _forget_chats(chats: dict[str, str]) -> dict[str, list[str]]:
             left.setdefault(i, []).append("the record of the code it read")
     for k in brain_memory.RECORDS.disk.forget(set(chats)):
         left.setdefault(chats[k], []).append("the computer's record of it")
+    lines, well = brain_memory.RECORDS.settle(keys or {})
+    if went is not None:
+        went.append(lines)
+    if not well:
+        for i in chats.values():
+            left.setdefault(i, []).append("the notes it left in the casebook")
+    shown, brain_memory.RECORDS.unshown = brain_memory.RECORDS.unshown, set()     # other chats of that mode had read them
+    for k in [k for k in list(THOUGHTS) if _chat_of(k).casefold() in shown]:
+        THOUGHTS.pop(k, None)
+    engine = getattr(LLAMA, "key", None)
+    seen = bool(engine) and any(SERVED.get(c) == engine for c in shown)
     in_use = CHATS_ACTIVE > 0 or QUEUE.busy() or getattr(LLAMA, "starting", False)
     drew = [c for c in chats if c in DREW]
     if drew:                                             # its last pictures and prompts, in the picture engine's memory
@@ -15289,7 +15328,7 @@ def _forget_chats(chats: dict[str, str]) -> dict[str, list[str]]:
             if _worker_alive():
                 ENGINE.unload()
             DREW.difference_update(drew)
-    read = [c for c in chats if SERVED.get(c) and SERVED[c] == getattr(LLAMA, "key", None)]
+    read = [c for c in chats if seen or (SERVED.get(c) and SERVED[c] == engine)]
     if read:                                             # only stopping the engine lets go of a chat it has read
         repo = LLAMA.repo
         if not in_use:

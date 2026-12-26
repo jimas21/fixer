@@ -331,7 +331,9 @@ ABOUT = (
     "capabilities such as a real browser for pages that need JavaScript (desktop/capabilities.py, desktop/browser_service.py), pictures and "
     "video (ComfyUI) and video scans (desktop/video_scan.py). When the PC can't answer, a small model on the iPhone does. You "
     "can read your code with my_code, change a working copy of it with change_code, and install that into yourself "
-    "with update_myself: it is checked first, and if you don't come back working, the version before returns by itself.")
+    "with update_myself: it is checked first, and if you don't come back working, the version before returns by itself. What you keep: "
+    "the record of each chat (look_back) and your casebook, linked notes by topic with one book for each mode, both sealed on the PC "
+    "under a key only my phone keeps; and my memories, which are on my phone alone.")
 
 
 def _with_back(tools: list[dict], said: str) -> list[dict]:
@@ -486,7 +488,8 @@ def _blocked(name: str, args: dict, read_web: bool, known: str, web_readers: fro
 def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emit, cancel, room: int = 24000,
         photo: dict | None = None, own=None, several: int = 0, desk=None,
         caps=None, cap_names: frozenset = frozenset(), cap_web: frozenset = frozenset(), used=None, notes=None,
-        skills=None, keep=None, resume: dict | None = None, job=None, record=None, rest=None, hidden: str = "") -> dict | None:
+        skills=None, keep=None, resume: dict | None = None, job=None, record=None, rest=None, hidden: str = "",
+        book=None) -> dict | None:
     """One answer. `turn(messages, tools, closed)` streams the model's words to the phone itself and returns (text, tool calls),
     each call {"id", "name", "arguments"}, and after those, if it has it, the thinking behind them. The rest are the helpers behind the research tools (text in, text out).
     `photo`: the open picture as a message part, shown only when the model asks to look. `room`: characters all tool results together may take in the model's memory.
@@ -496,7 +499,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     memory for reading its own code is full and there is work left, the state for a fresh part is returned (else None).
     `record`: this answer's place in the chat record: `look_back(args)` and `kept(tool, args, result, outside)`.
     `rest(name)`: "" or why that tool can't work right now. `hidden`: words added to my message that are not mine, so no
-    link in them counts as one I gave."""
+    link in them counts as one I gave. `book`: the answer's brain_memory.Casebook."""
     msgs = list(messages)
     names = {t["function"]["name"] for t in tools}
     needed = {t["function"]["name"]: t["function"]["parameters"]["required"] for t in tools}
@@ -603,6 +606,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         # A tool that can't work now is refused before anything else: nothing was read, so it marks nothing.
         refused = {c["id"]: why for c in calls if rest and c["name"] in names and (why := rest(c["name"]))}
         ran: set[str] = set()                            # calls that did something: they go into the record
+        strange: set[str] = set()                        # calls of the casebook that brought words from outside back
         if used:                                         # before any of them runs: what an answer takes in decides what it may install
             for c in calls:
                 # a note or a shown prompt brings nothing in
@@ -611,7 +615,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 # page. What a skill has you fetch from the web counts by that tool's own call.
                 if (parsed[c["id"]] is not None and c["name"] in names and c["name"] not in brain_memory.NAMES
                         and (c["name"] not in brain_skills.NAMES or (skills and skills.outside(parsed[c["id"]])))
-                        and c["name"] != SHOW and c["name"] != LOOK_BACK and c["id"] not in refused):
+                        and c["name"] not in (SHOW, LOOK_BACK, brain_memory.BOOK) and c["id"] not in refused):
                     used(c["name"])
         for c in calls:
             name, args = c["name"], parsed[c["id"]]
@@ -627,7 +631,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 results[c["id"]] = f"Missing: {', '.join(missing)}. Send the call again with it."
             # With my notes in the prompt, a file or picture could talk the model into an address that carries them away: then
             # only links I gave or a search found are opened, as after reading the web.
-            elif no := _blocked(name, args, read_web or (name not in MANAGE and bool(notes and notes.notes)
+            elif no := _blocked(name, args, read_web or (name not in MANAGE and bool(notes and (notes.notes or notes.book))
                                                          and (notes.outside or seen_outside)), known, cap_web):
                 results[c["id"]] = no
             elif notes and (no := notes.stops(name, args, read_web or seen_outside, cap_web)):
@@ -641,6 +645,19 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                     read_web = seen_outside = True
                     if used:
                         used(name)
+            elif book and name == brain_memory.BOOK:
+                rounds = max(rounds, DESK_ROUNDS)
+                results[c["id"]], outside, line = book.handle(
+                    args, read_web or seen_outside, max(1500, min(RESULT_CHARS, room - spent - sum(map(len, results.values())))))
+                ran.add(c["id"])
+                if outside:                              # as with look_back
+                    strange.add(c["id"])
+                    read_web = seen_outside = True
+                    if used:
+                        used(name)
+                if line:                                 # shown at once, so an answer that is stopped has shown what it saved
+                    emit({"t": "text", "v": ("\n\n" if said else "") + line + "\n\n"})
+                    said.append(line)
             elif skills and name == brain_skills.OPEN:
                 rounds = max(rounds, DESK_ROUNDS)
                 seen_outside = seen_outside or skills.outside(args)
@@ -717,7 +734,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             for c in calls:
                 if record and c["id"] in ids:
                     record.kept(c["name"], parsed[c["id"]], results[c["id"]],
-                                c["name"] in FROM_OUTSIDE or c["name"] in cap_web
+                                c["name"] in FROM_OUTSIDE or c["name"] in cap_web or c["id"] in strange
                                 or bool(c["name"] in brain_skills.NAMES and skills and skills.outside(parsed[c["id"]])))
         record_them(ran)
         for prompt in drafts:                            # word for word; before the plan, whose "say" replaces the bubble

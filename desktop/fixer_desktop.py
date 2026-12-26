@@ -18358,6 +18358,8 @@ def main():
     _JOB.own()                                         # 11-18: first, before any child: every child dies with us
     if not fixer_wall.guard_me():                      # 12-25: a program of a project can't end or open this process (without it none is run)
         log.warning("this process could not be closed to the programs of projects; none will run")
+    if plain := sec.encrypt_folders(ROOT):             # 12-26: first, so that what is made below inherits it
+        log.warning("Windows does not encrypt new files in: %s", ", ".join(plain))
     hidden = sec.open_run(ROOT)                        # 12-24: photos, videos, the browser's files: wiped, and not listable
     sec.temp_inside(ROOT, empty=True)                  # what versions before this one left in ROOT/tmp
     sec.temp_inside(ROOT, folder=sec.run_folder(ROOT) / "tmp")   # before anything can write: temp files inside, and

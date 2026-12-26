@@ -49,11 +49,12 @@ STARTUP = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start
 NO_WINDOW = 0x08000000
 STOP_FAILED = "Couldn't stop everything (see tray.log)"   # 11-18: shown instead of "Off" when a stop fell short
 QUIT_NOTICE = ("Fixer Desktop couldn't stop everything before quitting. Some of it may still be running: "
-               "see tray.log in its folder.")
+               "restart the PC if so. In its folder, fixer_update.py log tray shows what stayed.")
 QUIT_NOTICE_S = 5.0                                     # 11-18: a short Quit keeps the icon this long so it is seen
 _sleep = time.sleep                                     # the checks swap this out
 
 
+# tray.json stays plain: one switch of the tray, which fixerctl.py and fixer_knobs.py read and write too. No words of his are in it.
 def load_conf() -> dict:
     try:
         return json.loads(CONF.read_text(encoding="utf-8"))
@@ -66,12 +67,12 @@ def save_conf(c: dict):
 
 
 def log(msg: str):
-    """One short line per stop (no request data). Never raises; the file is cut when it grows past 200 KB."""
+    """One short line per stop (no request data), sealed (12-26): `fixer_update.py log tray` shows them. Never raises; the file is
+    cut when it grows past 600 KB (a sealed line is about four times as long). What can't be sealed is not written."""
     try:
-        if LOG.exists() and LOG.stat().st_size > 200_000:
+        if LOG.exists() and LOG.stat().st_size > 600_000:
             LOG.write_text("", encoding="utf-8")
-        with open(LOG, "a", encoding="utf-8") as f:
-            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+        sec.append_log(LOG, (time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n").encode("utf-8"))
     except Exception:
         pass
 
@@ -98,6 +99,7 @@ def server_log():
         if SERVER_LOG.exists() and SERVER_LOG.stat().st_size > 1_500_000:      # sealed lines are a third longer
             SERVER_LOG.write_text("", encoding="utf-8")
         sec.seal_log(SERVER_LOG)
+        sec.seal_log(LOG)
     except Exception as e:                              # noqa: BLE001
         log(f"server.log could not be sealed ({type(e).__name__})")
     _log_batch(time.strftime("--- %Y-%m-%d %H:%M:%S server start\n").encode())
@@ -347,14 +349,14 @@ class Tray:
 
     def may_self_update(self) -> bool:
         try:
-            return json.loads((SELF / "settings.json").read_text(encoding="utf-8")).get("install") is True
+            return json.loads(sec.read_text(SELF / "settings.json")).get("install") is True
         except Exception:
             return False
 
     def toggle_self_update(self, *_):
         try:
             SELF.mkdir(exist_ok=True)
-            (SELF / "settings.json").write_text(json.dumps({"install": not self.may_self_update()}), encoding="utf-8")
+            sec.save_record(SELF / "settings.json", json.dumps({"install": not self.may_self_update()}), ROOT)
         except Exception as e:                       # noqa: BLE001
             log(f"self-update switch: {type(e).__name__}")
         self.icon.update_menu()

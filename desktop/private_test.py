@@ -155,9 +155,82 @@ for now, bef, want in (("old", None, False), ("new", "old", False), ("old", "new
 (h / "self" / "kernel.json").write_text(json.dumps({"now": "new", "before": "old"}), encoding="utf-8")
 check(sec.tuck(h) == ["models", ".fixer-private"] and (h / "models" / "hub").is_dir() and not (h / "hidden.json").exists(), "an old one: nothing is hidden")
 sec.save_settings(h / "recipes.json", '{"b": 1}', h)
-check((h / "recipes.json").read_text() == '{"b": 1}', "and settings are saved plain")
+check(sec.is_sealed(h / "recipes.json") and sec.load_settings(h / "recipes.json") == {"b": 1}, "settings are never saved plain all the same")
 (h / "self" / "kernel.json").write_text("{broken", encoding="utf-8")
 check(sec.recovery_knows(h) is False, "an unreadable kernel.json: nothing is closed")
+sec.save_settings(h / "recipes.json", '{"b": 2}', h)
+check(sec.is_sealed(h / "recipes.json"), "but what is saved meanwhile is sealed")
+with mock.patch.object(sec, "_protect", side_effect=OSError):
+    try:
+        sec.save_settings(h / "recipes.json", '{"b": 3}', h)
+        check(False, "what can't be sealed is not written")
+    except OSError:
+        check(sec.load_settings(h / "recipes.json") == {"b": 2} and not list(h.glob("recipes.json.*")), "what can't be sealed is not written")
+
+# ---- downloads that wait, and the small records: once every way back knows them, that of the kept deploys too
+h = home("waiting")
+one = h / "fetched" / "0123456789ab"
+one.mkdir(parents=True)
+(one / "file").write_text(WORD, encoding="utf-8")
+(h / "self" / "undo").mkdir(parents=True)
+(h / "fixer_secure.py").write_text("STYLE = 5\n", encoding="utf-8")
+for d in ("kernels/k", "anchor/a1/kernel", "anchor/a2/kernel"):
+    (h / "self" / d).mkdir(parents=True)
+    (h / "self" / d / "fixer_secure.py").write_text("STYLE = 5\n", encoding="utf-8")
+(h / "self" / "kernel.json").write_text(json.dumps({"now": "k", "before": None}), encoding="utf-8")
+(h / "self" / "anchor" / "now.txt").write_text("a1\na2\n", encoding="ascii")
+(h / "self" / "anchor" / "a2" / "kernel" / "fixer_secure.py").write_text("STYLE = 4\n", encoding="utf-8")
+sec.save_record(h / "self" / "settings.json", '{"install": true}', h)
+(h / "self" / "outcome.json").write_text(json.dumps({"why": WORD}), encoding="utf-8")
+(h / "self" / "update.log").write_text(WORD + "\n", encoding="utf-8")
+check(sec.recovery_knows(h, 4) and not sec.recovery_knows(h, 5) and sec.tuck(h) == [] and (one / "file").is_file() and sec.at(h, "fetched") == h / "fetched",
+      "a kept deploy from before: downloads stay where its version finds them")
+check(sec.seal_records(h) == [] and not sec.is_sealed(h / "self" / "settings.json") and not sec.is_sealed(h / "self" / "outcome.json"), "and the records as it reads them")
+check(WORD not in (h / "self" / "update.log").read_text() and sec.read_log(h / "self" / "update.log") == WORD + "\n", "the log is sealed at once: nothing but a person reads it")
+(h / "self" / "anchor" / "a2" / "kernel" / "fixer_secure.py").write_text("STYLE = 5\n", encoding="utf-8")
+check(sec.tuck(h) == [] and not seen(h / "fetched").strip() and (sec.at(h, "fetched") / "0123456789ab" / "file").read_text() == WORD, "all of them know it: hidden, whole")
+check(sec.seal_records(h) == [] and all(sec.is_sealed(h / "self" / n) for n in ("settings.json", "outcome.json")) and json.loads(sec.read_text(h / "self" / "outcome.json")) == {"why": WORD},
+      "and the records are sealed")
+(h / "self" / "seal.json").write_text('{"now": "20261226-own"}', encoding="utf-8")
+check(not sec.seals_records(h), "not while a way of sealing of its own is in use")
+(h / "self" / "seal.json").unlink()
+check(sec.no_list(h / "self" / "undo") and sec.no_list(h / "self" / "undo"), "the folder of replaced files refuses to be listed")
+(h / "self" / "undo" / "k1").write_text(WORD, encoding="utf-8")
+check(WORD not in seen(h / "self" / "undo") and "k1" not in seen(h / "self" / "undo") and (h / "self" / "undo" / "k1").read_text() == WORD, "who knows the name works in it")
+sec.open_up(h)
+check((one / "file").read_text() == WORD and json.loads((h / "self" / "settings.json").read_text()) == {"install": True} and os.listdir(h / "self" / "undo") == ["k1"],
+      "going back: all of it as the version before knows it")
+h2 = home("no-downloads")
+check(sec.tuck(h2) == [] and (h2 / "fetched").is_dir() and not seen(h2 / "fetched").strip(), "the place is there and hidden before the first download")
+
+# ---- Windows' own encryption: the mark on the folders, looked up
+h = home("mark")
+for n in ("self", "run", "basalt"):
+    (h / n).mkdir()
+(h / "self" / "old").write_text(WORD, encoding="utf-8")
+sec.tuck(h)
+t = time.monotonic()
+left = sec.encrypt_folders(h)
+took = time.monotonic() - t
+if left == [] and sec.is_encrypted(h):                          # (a Windows Home, or a disk without it, has none)
+    (h / "self" / "new").write_text(WORD, encoding="utf-8")
+    check(sec.is_encrypted(h / "self" / "new") and not sec.is_encrypted(h / "self" / "old"), "a new file is encrypted, one that was there is not touched")
+    inner = sec.at(h, "fetched")
+    check(sec.is_encrypted(h / "fetched") and sec.is_encrypted(inner) and not seen(h / "fetched").strip(), "a hidden folder too, inside and out, and it stays hidden")
+    check(not sec.is_encrypted(h / "models"), "the models are left alone")
+    t = time.monotonic()
+    check(sec.encrypt_folders(h) == [] and time.monotonic() - t < 0.5, "the next start only looks")
+else:
+    check(set(left) >= {"the install folder", "self"}, f"without it, those are named: {left}")
+with mock.patch.object(sec, "is_encrypted", return_value=False):
+    check({"the install folder", "self", "fetched", "basalt"} <= set(sec.encrypt_folders(h)), "a mark that did not take is not believed")
+
+# ---- a folder of a test goes, whatever is in it
+h = home("goes")
+sec.tuck(h)
+(h / "ro").write_text("x")
+os.chmod(h / "ro", 0o400)
+check(sec.remove_tree(h) and not h.exists(), "hidden folders and read-only files too")
 
 # ---- my skills: a hidden folder of their own
 def skill(folder: Path, name: str, text: str) -> None:
@@ -498,9 +571,22 @@ src = (HERE / "fixer_desktop.py").read_text(encoding="utf-8")
 check('"main.py"' not in src[src.index("class Comfy:"):src.index("COMFY = Comfy()")].replace('COMFY_DIR / "main.py"', ""), "ComfyUI is only ever started through its guard")
 check(not re.search(r"(PHONE_CONFIG|PROMPT_TOGGLES|RECIPE_FILE|MODEL_SETTINGS|SCAN_MEMORY)[.]read_text", src), "no settings file is read around the seal")
 
-for d in TMP.iterdir():
-    for n in ("run", *sec.HIDDEN):
-        sec.show_names(d / n)
-shutil.rmtree(TMP, ignore_errors=True)
+
+# ---- what earlier runs of the suites left in Temp
+if (HERE / "run_tests.py").is_file():                          # (it is not in an install)
+    import run_tests
+    temp = TMP / "temp"
+    old = time.time() - 7 * 3600
+    for n, at in (("fixer-tests-old", old), ("fixer-tests-new", None), ("fixer_tray_test_old", old), ("his-folder", old), ("fixer-update-0a", old)):
+        sec.no_list(temp / n / "work")
+        (temp / n / "work" / "x").write_text("x")
+        if at:
+            os.utime(temp / n, (at, at))
+    keep = (temp / "fixer-tests-old" / "work" / "x").open("rb")
+    check(run_tests.sweep(temp) == (1, 1) and not (temp / "fixer_tray_test_old").exists(), "removed and not removed are counted")
+    keep.close()
+    os.utime(temp / "fixer-tests-old", (old, old))
+    check(run_tests.sweep(temp) == (1, 0) and sorted(os.listdir(temp)) == ["fixer-tests-new", "fixer-update-0a", "his-folder"], "only old ones, and only by their names")
+check(sec.remove_tree(TMP), "nothing of this suite is left")
 print(f"{checks} checks, {fails} failed")
 sys.exit(1 if fails else 0)

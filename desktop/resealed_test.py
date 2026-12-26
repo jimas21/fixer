@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fixer_secure as sec  # noqa: E402
 import update_test as ut  # noqa: E402
 from anchor_test import anchor, deep, guarded, in_charge, install, put_fixer_back  # noqa: E402
 from update_test import HERE, TMP, Sandbox, _numbers, check, fu, server  # noqa: E402
@@ -145,7 +146,7 @@ def drill_35() -> None:
     res = deep(sb, {"fixer_secure.py": other_seal(), "seal_back.py": SEAL_BACK, "fixer_desktop.py": server(2)})
     got = install(sb, res)
     check(got.get("result") == "installed" and got.get("recovery") == "new" and sb.json("self/seal.json"), f"with one it goes in: {got}")
-    log = (sb.root / "self" / "update.log").read_text(encoding="utf-8")
+    log = sec.read_log(sb.root / "self" / "update.log", 1 << 30)
     check(log.index("recovery code tried") < log.rindex("swapping"), "its recovery code was tried before anything was changed")
     two = got["gen"]
     in_charge(sb)

@@ -27,6 +27,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import fixer_secure as sec  # noqa: E402
 import fixer_update as fu  # noqa: E402  (only its pure file rules are used here)
 import fixerctl as fx  # noqa: E402
 
@@ -257,7 +258,7 @@ class Sandbox:
     # ---- looking
     def json(self, rel: str):
         try:
-            return json.loads((self.root / rel).read_text(encoding="utf-8"))
+            return json.loads(sec.read_text(self.root / rel) or "")       # (some are sealed: fixer_secure.RECORDS)
         except (OSError, ValueError):
             return None
 
@@ -630,7 +631,6 @@ def drill_18() -> None:
 
 def drill_19() -> None:
     """12-24: going back to a version from before settings were sealed and folders hidden: it finds both as it knows them."""
-    import fixer_secure as sec
     sb = Sandbox("older", OPEN_S=0.2)
     new = (sb.root / "fixer_secure.py").read_bytes()
     (sb.root / "fixer_secure.py").write_bytes(b"# a version that knows nothing of it\n")
@@ -645,7 +645,18 @@ def drill_19() -> None:
     (sb.root / ".fixer-private" / "skills" / "mine").mkdir(parents=True)
     (sb.root / ".fixer-private" / "skills" / "mine" / "SKILL.md").write_text("how", encoding="utf-8")
     check(sec.recovery_knows(sb.root), "the frozen recovery code can open what is closed")
+    (sb.root / "fetched" / "0a0a0a0a0a0a").mkdir(parents=True)
+    for n in ("card.json", "part"):
+        (sb.root / "fetched" / "0a0a0a0a0a0a" / n).write_text("{}", encoding="utf-8")
+    sb.py("fu._save(fu.SELF / 'settings.json', {'install': True}); fu._outcome('went_back', 'a reason')")
+    check(all(sec.is_sealed(sb.root / r) for r in ("self/settings.json", "self/outcome.json")) and sb.json("self/outcome.json")["why"] == "a reason",
+          "the small records are sealed")
+    log = (sb.root / "self" / "update.log").read_bytes()
+    check(log and all(x.startswith(sec.LOG_MARK) for x in log.split(b"\n") if x), "and so is every line of the log")
+    rc, text = sb.run(sb.command("log", "5"))
+    check(rc == 0 and "outcome went_back: a reason" in text, f"which the recovery code shows: {text[-300:]}")
     check(sec.tuck(sb.root) == [] and sec.seal_settings(sb.root) == [], "closed")
+    check(not (sb.root / "fetched" / "0a0a0a0a0a0a").exists() and (sec.at(sb.root, "fetched") / "0a0a0a0a0a0a" / "part").is_file(), "what was fetched too")
     sb.py(f"fu.put({latest!r})")
     check(sec.is_sealed(sb.root / "recipes.json") and not (sb.root / "models" / "hub").exists(), "a version that knows it leaves it closed")
     sb.py(f"fu._keep_sealed({old!r})")
@@ -661,7 +672,9 @@ def drill_19() -> None:
     check((sb.root / "recipes.json").read_text(encoding="utf-8") == '{"r": 1}', "the older version finds plain settings")
     check((sb.root / "models" / "hub" / "m").read_text() == "weights" and (sb.root / ".fixer-private" / "library.json").is_file(),
           "and the folders where it looks for them")
-    check(not (sb.root / "hidden.json").exists() and "laid open" in (sb.root / "self" / "update.log").read_text(encoding="utf-8"), "and the log says so")
+    check(not (sb.root / "hidden.json").exists() and "laid open" in sec.read_log(sb.root / "self" / "update.log", 1 << 30), "and the log says so")
+    check(all((sb.root / "fetched" / "0a0a0a0a0a0a" / n).is_file() for n in ("card.json", "part")), "and what was fetched")
+    check(all(not sec.is_sealed(sb.root / r) for r in sec.RECORDS) and sb.json("self/settings.json") == {"install": True}, "and the small records")
     sb.py(f"fu.put({latest!r})")
     check(sec.tuck(sb.root) == [] and sec.seal_settings(sb.root) == [] and (sec.at(sb.root, "models") / "hub" / "m").read_text() == "weights",
           "forward again: closed again, nothing lost")
@@ -1091,8 +1104,7 @@ def clean_up() -> None:
         time.sleep(1)
     check(rows is not None and not ours, f"no process of the drills is left: {ours}")
     for _ in range(20):
-        shutil.rmtree(TMP, ignore_errors=True)
-        if not TMP.exists():
+        if sec.remove_tree(TMP):
             break
         time.sleep(0.5)
     check(not TMP.exists(), f"the temp folder is removed: {TMP}")

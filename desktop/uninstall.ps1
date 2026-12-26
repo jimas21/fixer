@@ -57,7 +57,7 @@ if ($resolved -eq "C:\FixerDesktop" -and (Get-Command wsl.exe -ErrorAction Silen
 }
 
 # Its hidden folders refuse to be listed, and what can't be listed can't be emptied: show them first.
-foreach ($d in "run", "models", ".fixer-private", "skills", "work") {
+foreach ($d in "run", "models", ".fixer-private", "skills", "work", "fetched", "self\undo") {
     $p = Join-Path $HomeDir $d
     if (Test-Path -LiteralPath $p) { & "$env:SystemRoot\System32\icacls.exe" $p /remove:d "*S-1-1-0" 2>&1 | Out-Null }
 }
@@ -77,4 +77,7 @@ if (Test-Path $HomeDir) {
 # 4. Its own leftovers: temporary download folders, and the one-off task that ran this.
 Get-ChildItem $env:TEMP -Directory -Filter "fixer-*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 if ($Task) { schtasks /Delete /TN $Task /F 2>$null | Out-Null }
-Say "Fixer Desktop is gone from this computer."
+if (-not (Test-Path $HomeDir)) {
+    Say "Fixer Desktop is gone from this computer."
+    Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue      # it stays only when something is left to do
+}

@@ -341,6 +341,9 @@ def case_an_installer():
         got, _ = yes(env)
         time.sleep(0.2)
         check("Windows asks on the PC's screen" in got and len(started) == 1 and started[0].endswith("node-setup.exe") and not ft.in_use(), f"his yes starts it once: {got}")
+        check(not ff.held_file(ff.load(i)).exists() and Path(started[0]).is_file(), "only the copy that runs is still there")
+        ff.unfinished()
+        check(not Path(started[0]).exists(), "until the next start")
         # one whose name did not say so before it was here
         link = "https://t.example/thing.exe"
         site.put(link, b"MZ requireAdministrator " + b"\0" * 100)

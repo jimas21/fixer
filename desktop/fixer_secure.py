@@ -214,11 +214,15 @@ def confined() -> bool:
 # ComfyUI opens, a model) sits in a folder with a random name, inside one that refuses to be listed: whoever knows the name
 # works in it as usual, everything else sees nothing. This stops commands, searches and browsing. It does not stop a program
 # written to get in under the owner's own account: that one can lift the lock or ask Windows to unseal, as Fixer does.
-STYLE = 4                                  # 2: this version reads sealed settings and hidden folders. 3: skills have their own.
+STYLE = 5                                  # 2: this version reads sealed settings and hidden folders. 3: skills have their own.
                                            # 4: an add-on's file has a random name (cover_addons)
+                                           # 5: what was fetched is in a hidden folder, and RECORDS are sealed
 SETTINGS = ("recipes.json", "recipes.example.json", "prompt_toggles.json", "phone_config.json", "local.json",
             "model_settings.json", "scan_memory.json", "community_skills.json", "wording.json")
-HIDDEN = ("models", ".fixer-private", "skills")   # folders that last (the picture models, the add-ons, my skills); see tuck()
+RECORDS = ("self/outcome.json", "self/ask.json", "self/settings.json")     # small ones that the server and the recovery code share
+HIDDEN = ("models", ".fixer-private", "skills", "fetched")   # folders that last (the picture models, the add-ons, my skills, downloads that
+                                           # wait to be placed); see tuck()
+_SINCE = {"skills": 3, "fetched": 5}       # the STYLE that knows them; the others: 2
 SKILLS, SKILLS_BEFORE = "skills/My skills", ".fixer-private/skills"   # where they are, and where STYLE 2 kept them
 LOG_MARK = b"FXL1:"
 _RUN_NAMES: dict[str, str] = {}
@@ -257,6 +261,47 @@ def run_folder(root: str | os.PathLike, what: str = "files") -> Path:
     return Path(root) / "run" / _RUN_NAMES.setdefault(what, os.urandom(8).hex())
 
 
+def no_list(folder: str | os.PathLike) -> bool:
+    """Makes this folder if it is not there and has it refuse to be listed. For files under random names that are found by a sealed
+    note, not by looking."""
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    try:
+        os.listdir(folder)
+    except PermissionError:
+        return True
+    return hide_names(folder)
+
+
+def remove_tree(folder: str | os.PathLike) -> bool:
+    """Deletes a folder with all in it, also folders that refuse to be listed (what can't be listed can't be emptied) and read-only
+    files. Links are taken away, never followed. True = it is gone."""
+    top = str(folder)
+    if os.path.islink(top) or os.path.isjunction(top):
+        return False
+    todo = [top]
+    while todo:
+        d = todo.pop()
+        for tries in range(2):
+            try:
+                with os.scandir(d) as it:
+                    todo += [e.path for e in it if e.is_dir(follow_symlinks=False) and not e.is_junction()]
+                break
+            except PermissionError:
+                if tries == 0:
+                    show_names(d)
+            except OSError:
+                break
+
+    def writable(do, path, _):
+        try:
+            os.chmod(path, 0o700)
+            do(path)
+        except OSError:
+            pass
+    shutil.rmtree(top, onexc=writable)
+    return not os.path.lexists(top)
+
+
 def open_run(root: str | os.PathLike) -> bool:
     """At the server's start: what an earlier run left is wiped, and `root`/run refuses to be listed. False = it could not
     be hidden (Fixer still works; the files are only in the encrypted install, as before)."""
@@ -269,7 +314,8 @@ def open_run(root: str | os.PathLike) -> bool:
 
 def recovery_knows(root: str | os.PathLike, need: int = 2) -> bool:
     """May this install seal and hide things? Only when every frozen copy of the recovery code (self/kernel.json) can undo
-    it, so going back to an older version never leaves that version with files it cannot read."""
+    it, so going back to an older version never leaves that version with files it cannot read. From STYLE 5 on the kept deploys
+    count too (fixer_anchor.py): Put Fixer Back runs their own recovery code."""
     here = Path(root) / "self"
     try:
         k = json.loads((here / "kernel.json").read_text(encoding="utf-8"))
@@ -278,7 +324,15 @@ def recovery_knows(root: str | os.PathLike, need: int = 2) -> bool:
         return True                                        # no recovery code at all (a fresh or test install)
     except Exception:                                      # noqa: BLE001
         return False
-    return all(knows_style(here / "kernels" / str(d), need) for d in frozen if d)
+    ways = [here / "kernels" / str(d) for d in frozen if d]
+    if need >= 5:
+        try:
+            ways += [here / "anchor" / n / "kernel" for n in (here / "anchor" / "now.txt").read_text(encoding="utf-8").split()]
+        except FileNotFoundError:
+            pass                                           # no deploy was kept yet
+        except (OSError, ValueError):
+            return False
+    return all(knows_style(d, need) for d in ways)
 
 
 def knows_style(folder: str | os.PathLike, need: int = 2) -> bool:
@@ -288,6 +342,49 @@ def knows_style(folder: str | os.PathLike, need: int = 2) -> bool:
     except OSError:
         return False
     return m is not None and int(m[1]) >= need
+
+
+# -- Windows' own encryption (EFS)
+# 12-26: until then it was only taken for granted that the install is encrypted. The folder's mark is what counts: a new file in it is
+# encrypted. Left out are models, venv and comfyui (programs and weights, nothing of his). What is in a folder already stays as it is.
+ENCRYPTED = ("", "fetched", "Projects", "work", "run", "tmp", "self", "skills", ".fixer-private", "voice", "tools", "basalt", "browser")
+
+
+def is_encrypted(path: str | os.PathLike) -> bool:
+    try:
+        return bool(getattr(os.stat(path), "st_file_attributes", 0) & 0x4000)      # FILE_ATTRIBUTE_ENCRYPTED
+    except OSError:
+        return False
+
+
+def _encrypt(folder: Path) -> bool:
+    """Marks this one folder, nothing below it. Whether it took is looked up, not believed."""
+    try:
+        refuses = False
+        try:
+            os.listdir(folder)
+        except PermissionError:
+            refuses = True
+        if refuses:                                        # Windows has to open it for the mark
+            show_names(folder)
+        try:
+            ctypes.windll.advapi32.EncryptFileW(ctypes.c_wchar_p(str(folder)))
+        finally:
+            hidden = hide_names(folder) if refuses else True
+        return hidden and is_encrypted(folder)
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
+def encrypt_folders(root: str | os.PathLike) -> list[str]:
+    """At the server's start: every folder of ENCRYPTED that is there has the mark, also the inner one of a hidden folder. Returns those
+    that don't (a disk or a Windows without it); Fixer works all the same."""
+    left = []
+    for rel in ENCRYPTED if _AVAILABLE else ():
+        for d in dict.fromkeys((Path(root) / rel, at(root, rel) if rel else Path(root))):
+            if d.is_dir() and not is_encrypted(d) and not _encrypt(d.absolute()) and rel not in left:
+                left.append(rel)
+    return [rel or "the install folder" for rel in left]
 
 
 # -- settings
@@ -312,11 +409,51 @@ def load_settings(path: str | os.PathLike):
 
 
 def save_settings(path: str | os.PathLike, text: str, root: str | os.PathLike) -> None:
-    """Writes a settings file: sealed, unless going back could not open it again (recovery_knows)."""
-    if _AVAILABLE and recovery_knows(root):
-        write_text(path, text)
-    else:
-        Path(path).write_text(text, encoding="utf-8")
+    """Writes a settings file, always sealed; what can't be sealed is not written (it raises, and the file stays as it was).
+    12-26: until then it was written plain when recovery_knows said no, for recovery code from before STYLE 2, but also when
+    kernel.json could not be read for a moment. Such an old version starts on its defaults now; the file stays, and
+    `fixerctl.py open-up` lays it open for it."""
+    write_text(path, text)
+
+
+def seals_records(root: str | os.PathLike) -> bool:
+    """May RECORDS be sealed? Both sides read them: the version that is installed, and every recovery code that may come. Not while
+    Fixer runs on a way of sealing it made itself (self/seal.json): the recovery code in charge may be from before that."""
+    try:
+        own = json.loads((Path(root) / "self" / "seal.json").read_text(encoding="utf-8")).get("now")
+    except FileNotFoundError:
+        own = ""
+    except Exception:                                      # noqa: BLE001
+        return False
+    return _AVAILABLE and not own and knows_style(root, 5) and recovery_knows(root, 5)
+
+
+def save_record(path: str | os.PathLike, text: str, root: str | os.PathLike) -> None:
+    """Writes one of RECORDS, sealed as soon as all who read it can open it."""
+    if seals_records(root):
+        return write_text(path, text)
+    p = Path(path)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.new")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, p)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def seal_records(root: str | os.PathLike) -> list[str]:
+    """At the server's start: what earlier versions wrote plain. Returns what could not be sealed (left exactly as it was)."""
+    root, left = Path(root), []
+    for rel in RECORDS if seals_records(root) else ():
+        try:
+            migrate(root / rel)
+        except Exception:                                  # noqa: BLE001
+            left.append(rel)
+    try:
+        seal_log(root / "self" / "update.log")
+    except Exception:                                      # noqa: BLE001
+        left.append("self/update.log")
+    return left
 
 
 def seal_settings(root: str | os.PathLike) -> list[str]:
@@ -332,10 +469,10 @@ def seal_settings(root: str | os.PathLike) -> list[str]:
 
 
 def open_settings(root: str | os.PathLike) -> None:
-    """For an older version that only reads plain files: the settings in use are laid open again. One that can't be stays
-    as it is and does not keep the others closed; then it raises, naming them."""
+    """For an older version that only reads plain files: the settings and RECORDS in use are laid open again. One that can't be
+    stays as it is and does not keep the others closed; then it raises, naming them."""
     left = []
-    for n in SETTINGS:
+    for n in (*SETTINGS, *RECORDS):
         p = Path(root) / n
         try:
             if is_sealed(p):
@@ -419,9 +556,12 @@ def tuck(root: str | os.PathLike) -> list[str]:
 def _tuck_locked(root) -> list[str]:
     left = []
     own = recovery_knows(root, 3)                          # else the skills stay where the frozen recovery code knows them
+    known = [rel for rel in HIDDEN if recovery_knows(root, _SINCE.get(rel, 2))]
     if own and at(root, SKILLS_BEFORE).is_dir():
         (Path(root) / "skills").mkdir(exist_ok=True)       # hidden first, then they move in: never a moment in the open
-    for rel in HIDDEN if own else [r for r in HIDDEN if r != "skills"]:
+    if "fetched" in known:
+        (Path(root) / "fetched").mkdir(exist_ok=True)      # there before the first download
+    for rel in known:
         outer = Path(root) / rel
         if not outer.is_dir():
             continue
@@ -503,6 +643,7 @@ def open_up(root: str | os.PathLike) -> None:
                 _untuck_one(root, rel)
             except Exception:                              # noqa: BLE001
                 left.append(rel)
+        show_names(Path(root) / "self" / "undo")           # (an older version finds its files by name; to clear them it has to see them)
         if not left:
             (Path(root) / "hidden.json").unlink(missing_ok=True)
         try:
@@ -751,6 +892,9 @@ def seal_log(path: str | os.PathLike) -> None:
     if read_log(tmp, 1 << 40) != text:
         tmp.unlink(missing_ok=True)
         raise RuntimeError("the log did not read back")
+    if p.stat().st_size != len(raw):                       # another program wrote a line meanwhile: at the next start
+        tmp.unlink(missing_ok=True)
+        return
     os.replace(tmp, p)
 
 
@@ -797,13 +941,19 @@ def shut_proof(root: str | os.PathLike) -> list[str]:
     return [str(p.relative_to(root)) for p in there if p.is_file() and not shut(p)]
 
 
+def sealed(text: str) -> bytes:
+    """What a sealed file with this text holds, tried first: it opens again."""
+    blob = MAGIC + _protect(text.encode("utf-8"))
+    if _unprotect(blob[len(MAGIC):]).decode("utf-8") != text:
+        raise RuntimeError("DPAPI round-trip check failed; refusing to write")
+    return blob
+
+
 def write_text(path: str | os.PathLike, text: str) -> None:
     """Seal `text` and write it atomically. Verifies the round-trip first, so the file is never left unreadable."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    blob = MAGIC + _protect(text.encode("utf-8"))
-    if _unprotect(blob[len(MAGIC):]).decode("utf-8") != text:
-        raise RuntimeError("DPAPI round-trip check failed; refusing to write")
+    blob = sealed(text)
     tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.seal.tmp")   # unique per process AND thread
     try:
         if p.name in PROOF:

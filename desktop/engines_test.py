@@ -604,14 +604,19 @@ def case_converted():
         env.start = lambda card: jobs.append(card["id"]) or True
         said = place(h, i, "chat_model", use=True)
         check("being converted" in said and jobs == [i] and not list(MODELS.glob("Gem*")), f"a side job: {said}")
-        frames = []
-        ff.go(i, env, frames.append, threading.Event())
+        frames, held, real = [], {}, ff.let_go
+        ff.let_go = lambda ident, *a: (held.update({ident: ff.held_file(ff.load(ident)).read_bytes()}), real(ident, *a))[1]
+        try:
+            ff.go(i, env, frames.append, threading.Event())
+        finally:
+            ff.let_go = real
         works = [f["work"] if "work" in f else f["v"] for f in frames if "work" in f or f.get("t") == "work"]
         check([s["title"] for s in works[0]["steps"]] == ["Convert", "Check", "Put in Place"] and works[0]["steps"][0]["state"] == "now", f"its card: {works[0]}")
         check("**Converted:** `Gem.basalt` is converted" in frames[-1]["hunt"] and "uses it from the next message" in frames[-1]["hunt"] and [s["state"] for s in works[-1]["steps"]] == ["done"] * 3, f"way {way}: {frames[-1]}")
         check((MODELS / "Gem.basalt").read_bytes() == t.pack() and not ft.wall.left_open(MODELS), "whole, and closed to programs behind the wall")
-        check(all(ff.held_file(c).read_bytes()[-1:] != b"!" for c in ff.cards(CHAT)), "what was fetched is untouched")
-    check("taken back" in place(h, "", "undo") and not (MODELS / "Gem.basalt").exists() and ff.held_file(ff.load(i)).is_file(), "undo: the new file goes, what was fetched stays")
+        check(len(held) == len(links) - 1 and all(x[-1:] != b"!" for x in held.values()), "what was fetched is untouched until it is in place")
+        check([c["name"] for c in ff.cards(CHAT) if ff.held_file(c).exists()] == ["code.py"], "and gone then, all but what the converter did not take")
+    check("taken back" in place(h, "", "undo") and not (MODELS / "Gem.basalt").exists() and [c["name"] for c in ff.cards(CHAT)] == ["code.py"], "undo: the new file goes, and its parts can be fetched again")
     # a GGUF of a family it knows
     j = t.got_in2(h, site, "https://m.example/mini.gguf", gguf("qwen35moe"))
     check("being converted" in place(h, j, "chat_model"), "a GGUF it knows goes the same way")

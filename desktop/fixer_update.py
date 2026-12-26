@@ -6,6 +6,7 @@ the phone sends it, the old one returns.
 
     python fixer_update.py status            which generation runs, what is on the workbench, the last outcome
     python fixer_update.py history           the generations, newest first
+    python fixer_update.py log [tray] [n]    the last lines of self/update.log, or of the tray's log (both are sealed)
     python fixer_update.py check             put the workbench through the gates (prints JSON; installs nothing)
     python fixer_update.py apply <candidate> install a checked candidate, prove it, or go back (runs detached)
     python fixer_update.py back [generation] undo Fixer's last update (or go to a named generation)
@@ -290,13 +291,17 @@ def _cut(point: str) -> None:
 
 
 def _log(msg: str) -> None:
-    """One line per step, never request data. Never raises."""
+    """One line per step, never request data; sealed (12-26), `fixer_update.py log` shows them. Never raises."""
     try:
         SELF.mkdir(parents=True, exist_ok=True)
-        if LOG.exists() and LOG.stat().st_size > 300_000:
+        if LOG.exists() and LOG.stat().st_size > 900_000:          # (a sealed line is about four times as long)
             LOG.write_text("", encoding="utf-8")
-        with open(LOG, "a", encoding="utf-8") as f:
-            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+        at = time.strftime("%Y-%m-%d %H:%M:%S ")
+        try:
+            _fx()._sec().append_log(LOG, (at + msg + "\n").encode("utf-8"))
+        except Exception:                                # noqa: BLE001 - that something happened is still worth a line
+            with open(LOG, "a", encoding="utf-8") as f:
+                f.write(at + "(a line that could not be sealed)\n")
     except Exception:                                    # noqa: BLE001
         pass
 
@@ -355,13 +360,30 @@ def _write(dst: Path, data: bytes) -> None:
 
 def _load(p: Path, default=None):
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except ValueError:                               # sealed (one of fixer_secure.RECORDS), or damaged
+            return json.loads(_fx()._sec().read_text(p) or "")
     except Exception:                                    # noqa: BLE001
         return default
 
 
 def _save(p: Path, obj) -> None:
-    _write(p, json.dumps(obj, indent=1, ensure_ascii=False).encode("utf-8"))
+    """Those of fixer_secure.RECORDS sealed, once every version that may read them can open them. The others stay plain on purpose: the
+    start file, the tray and the recovery code read them before anything else works, and they hold no words of his but a manifest's
+    "ask", which is the request a change was made for."""
+    text = json.dumps(obj, indent=1, ensure_ascii=False)
+    if p in (OUTCOME, SELF / "ask.json", SELF / "settings.json"):
+        sec = _fx()._sec()
+        if sec.seals_records(ROOT):
+            try:
+                data = sec.sealed(text)
+            except Exception:                            # noqa: BLE001
+                if p != OUTCOME:
+                    raise
+                data = json.dumps({k: obj[k] for k in ("result", "at", "seen", "now") if k in obj}).encode("utf-8")      # how it ended, without a word of why
+            return _write(p, data)
+    _write(p, text.encode("utf-8"))
 
 
 def _made_by_it() -> set[str]:
@@ -861,7 +883,7 @@ def _keep_records(seal: str) -> None:
     for d in SELF.iterdir() if SELF.is_dir() else []:
         if d.is_file():
             look.append(d)
-        elif d.name not in ("gens", "kernels", "candidates", "source", "site", "tmp", "anchor", "work", "converters", "records", "undo", "projects"):
+        elif d.name not in ("gens", "kernels", "candidates", "source", "site", "tmp", "anchor", "work", "converters", "records", "undo", "projects", "uv"):
             look += [p for p in d.rglob("*") if p.is_file()]
     try:
         look += [p for p in _fx()._sec().at(ROOT, ".fixer-private").rglob("*") if p.is_file()]       # (its outer folder lists nothing)
@@ -1021,7 +1043,10 @@ def _uv(args: list[str], limit: float = 300, index: bool = False) -> tuple[int, 
     if not exe:
         raise Trouble("uv, the package tool, is not on this computer")
     more = os.environ.get("FIXER_UV_ARGS", "").split() if index else []
-    r = subprocess.run([exe, *args, *more], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=limit,
+    # what it keeps (packages, the index, a Python should it ever want one) stays in the install; kept, so that what was fetched once
+    # installs again without the network
+    env = {**os.environ, "UV_CACHE_DIR": str(SELF / "uv" / "cache"), "UV_PYTHON_INSTALL_DIR": str(SELF / "uv" / "python"), "UV_TOOL_DIR": str(SELF / "uv" / "tools")}
+    r = subprocess.run([exe, *args, *more], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=limit, env=env,
                        stdin=subprocess.DEVNULL, creationflags=NO_WINDOW if sys.platform == "win32" else 0)
     return r.returncode, r.stdout + r.stderr
 
@@ -2722,6 +2747,13 @@ def cmd_history(args) -> int:
     return 0
 
 
+def cmd_log(args) -> int:
+    """`log [tray] [lines]`: the end of self/update.log, or of the tray's log, opened."""
+    n = next((int(a) for a in args if a.isdigit()), 60)
+    print("\n".join(_fx()._sec().read_log(ROOT / "tray.log" if "tray" in args else LOG, 1 << 30).splitlines()[-n:]))
+    return 0
+
+
 def cmd_check(args) -> int:
     res = check()
     print(json.dumps(res))
@@ -2881,7 +2913,7 @@ def cmd_launch(args) -> int:
 
 COMMANDS = {"status": cmd_status, "history": cmd_history, "check": cmd_check, "apply": cmd_apply, "back": cmd_back,
             "recover": cmd_recover, "guard": cmd_guard, "launch": cmd_launch, "prove": cmd_prove, "ask": cmd_ask,
-            "approve": cmd_approve, "ask-service": cmd_ask_service, "ask-owner": cmd_ask_owner}
+            "approve": cmd_approve, "ask-service": cmd_ask_service, "ask-owner": cmd_ask_owner, "log": cmd_log}
 
 
 def main(argv=None) -> int:

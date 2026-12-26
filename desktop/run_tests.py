@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +19,14 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE if (HERE / "fixer_secure.py").is_file() else HERE.parent))      # (in the install the suites are in checks/)
+import fixer_secure as sec  # noqa: E402
+
+# what suites leave in Windows Temp when they are run by themselves or cut off
+LEFT = re.compile(r"fixer-tests-.+|fixer_deploy_test_.+|fixer_session_test_.+|fixer_tray_test_.+|fixer-speech-test-.+|fixer-store-test-.+|"
+                  r"fixer-self-test-.+|fixer_measure_.+")
+LEFT_H, SWEEP_S = 6, 120                                 # younger ones may be in use; a sweep takes no longer than this
+STAYED: list[str] = []                                   # this run's own folders that could not be removed
 LIVE = {"client_test.py", "trace_test.py"}
 VENV = Path(r"C:\FixerDesktop\venv\Scripts\python.exe")
 AT_ONCE, LIMIT_S, MANY_S = 5, 240, 480                  # (MANY_S: for those of MANY, which take 160 to 230 s beside the others)
@@ -40,8 +47,28 @@ def run(suite: Path) -> tuple[str, bool, float, str]:
     except Exception as e:                               # noqa: BLE001 - one suite that can't be started is one failure,
         ok, out = False, f"FAIL: could not be run: {type(e).__name__}: {e}"   # not the end of the whole run
     finally:
-        shutil.rmtree(home, ignore_errors=True)          # (a suite that hid a folder shows it again itself)
+        for wait in (0, 1, 2, 4):                        # (a program of it that is just ending may hold a file)
+            time.sleep(wait)
+            if gone := sec.remove_tree(home):
+                break
+        if not gone:
+            STAYED.append(home)
     return suite.name, ok, time.time() - t, out
+
+
+def sweep(temp: Path) -> tuple[int, int]:
+    """Folders of earlier runs: (removed, still there). Only those named as in LEFT and not touched for LEFT_H hours."""
+    gone = left = 0
+    end = time.monotonic() + SWEEP_S
+    for d in sorted(temp.iterdir()) if temp.is_dir() else []:
+        try:
+            old = LEFT.fullmatch(d.name) and d.is_dir() and time.time() - d.stat().st_mtime > LEFT_H * 3600
+        except OSError:
+            continue
+        if old:
+            ok = time.monotonic() < end and sec.remove_tree(d)
+            gone, left = gone + ok, left + (not ok)
+    return gone, left
 
 
 def main() -> int:
@@ -76,6 +103,9 @@ def main() -> int:
                 bad += 1
                 for x in ([x for x in lines if re.search(r"FAIL|Error|stopped", x)] or lines[-6:])[:12]:
                     print("       ", x[:220])
+    gone, left = sweep(Path(tempfile.gettempdir()))
+    if gone or left or STAYED:
+        print(f"\ntest folders in Temp: {gone} of earlier runs removed, {left + len(STAYED)} could not be removed")
     print(f"\n{len(suites)} suites, {bad} failed")
     return 1 if bad else 0
 

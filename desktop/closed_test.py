@@ -172,9 +172,12 @@ sys.exit(fx.main(sys.argv[1:]))
 '''
 
 
+_server = ut.server                                                 # (install puts another in its place while other cases run)
+
+
 def closed_server(version: int = 1, deaf: bool = False) -> str:
     """update_test's stand-in, closed by the server's own code. deaf: once a file "deaf" is there it answers nothing any more."""
-    text = ut.server(version)
+    text = _server(version)
     for old, new in (("class H(", "CLOSED = False\n\n\n" + inspect.getsource(fd.close_process) + "\n\nCLOSED = close_process()\n\n\nclass H("),
                      ('"version": VERSION}', '"version": VERSION, "closed": CLOSED}'),
                      *([("    def do_GET(self):\n", "    def do_GET(self):\n        while os.path.exists(os.path.join(here, 'deaf')):\n            time.sleep(1)\n"),
@@ -305,5 +308,7 @@ if __name__ == "__main__":
                 job.result()
     finally:
         ut.clean_up()
+        if Path(os.environ["FIXER_HOME"]).name.startswith("fixer-closed-test-"):     # made above
+            sec.remove_tree(os.environ["FIXER_HOME"])
     print(f"{ut.checks} checks, {ut.failed} failed")
     sys.exit(1 if ut.failed else 0)

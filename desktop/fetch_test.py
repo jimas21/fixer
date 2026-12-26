@@ -15,6 +15,7 @@ import threading
 import time
 from pathlib import Path
 
+OWN = not os.environ.get("FIXER_HOME")                   # made here, so it goes at the end
 TMP = os.environ.get("FIXER_HOME") or tempfile.mkdtemp(prefix="fixer-fetch-test-")
 os.environ.update(FIXER_HOME=TMP, FIXER_COMFY="0")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -756,6 +757,8 @@ def case_his_folders():
         check("ZoneId=3" in open(f"{DESK / 'notes.pdf'}:Zone.Identifier").read(), "Windows knows it is from the web")
     except OSError:
         check(False, "Windows knows it is from the web")
+    check(not ff.held_file(ff.load(i)).exists() and "in place already" in use(h, "place", item=i, to="documents", **{"as": "pc_folder"}), "the copy it was made from is gone")
+    check("Fetched" in use(h, "fetch", action="get", item=i) and ff.held_file(ff.load(i)).read_bytes() == b"%PDF one", "for another place it is fetched again")
     use(h, "place", item=i, to="documents", **{"as": "pc_folder"})
     q = h.question()
     check("**Put this in place?**" in q and "Documents" in q and not (DESK.parent / "Documents").exists(), f"another folder asks: {q}")
@@ -768,11 +771,24 @@ def case_his_folders():
     q = h2.question()
     check("Replaces `notes.pdf`" in q and "always" not in q and (DESK / "notes.pdf").read_bytes() == b"%PDF one", f"a file that is there asks, every time: {q}")
     answers("yes", env=env)
+    try:
+        check(not os.listdir(fu.SELF / "undo"), "the kept ones can't be listed")
+    except PermissionError:
+        check(True, "the kept ones can't be listed")
+    sec.show_names(fu.SELF / "undo")
     check((DESK / "notes.pdf").read_bytes() == b"%PDF two" and len(list((fu.SELF / "undo").iterdir())) == 1, "his yes replaces it, the old one is kept")
+    old = next((fu.SELF / "undo").iterdir())
+    os.utime(old, (time.time() - 5 * 86400,) * 2)
+    (fu.SELF / "undo" / "older").write_bytes(b"x")
+    os.utime(fu.SELF / "undo" / "older", (time.time() - 40 * 86400,) * 2)
+    fp.tidy()
+    check(old.is_file() and not (fu.SELF / "undo" / "older").exists() and _refuses(fu.SELF / "undo"), "after a month they go, the others stay; and it is closed again")
     check("taken back" in use(h2, "place", **{"as": "undo"}) and (DESK / "notes.pdf").read_bytes() == b"%PDF one", "undo brings the old one back")
+    check(ff.load(j)["state"] == "ready" and ff.held_file(ff.load(j)).read_bytes() == b"%PDF two", "and what was fetched waits here again")
     use(h2, "place", item=j, to="desktop", name="new.pdf", **{"as": "pc_folder"})
     (DESK / "new.pdf").write_text("his own words now")
-    check("changed since" in use(h2, "place", **{"as": "undo"}) and (DESK / "new.pdf").exists(), "a file he changed since is not taken away")
+    check("changed since" in use(h2, "place", **{"as": "undo"}) and (DESK / "new.pdf").exists() and not ff.held_file(ff.load(j)).exists(), "a file he changed since is not taken away")
+    use(h2, "fetch", action="get", item=j)
     for bad in (r"C:\Windows\System32", "C:\\", str(ROOT), str(ROOT / "self"), r"\\server\share", str(Path.home()), str(Path.home() / ".ssh"), "relative", r"C:\x\..\Windows"):
         said = use(chat(f"put it into {bad}", env=env), "place", item=j, to=bad, **{"as": "pc_folder"})
         check(said.startswith("Not done"), f"never {bad}: {said}")
@@ -862,6 +878,46 @@ def case_the_project():
     check((DESK / "data.csv").exists() or "Waits" in said, f"and out of it to a folder of his: {said} {q}")
 
 
+def _refuses(folder) -> bool:
+    try:
+        os.listdir(folder)
+        return False
+    except PermissionError:
+        return True
+
+
+def case_nothing_is_left_lying():
+    """12-26: the holding place is hidden, and what nobody needs goes at the next start, not after a month."""
+    fresh()
+    check(sec.tuck(ROOT) == [] and _refuses(ROOT / "fetched") and ff._top().parent == ROOT / "fetched", "the holding place refuses to be listed")
+    site, env = desk()
+    link = "https://f.example/a.bin"
+    h = chat(f"get {link}", env=env)
+    i = got_in(h, site, link, BIG)
+    check([c["id"] for c in ff.cards(CHAT)] == [i] and ff.held_file(ff.load(i)).read_bytes() == BIG, "it works in there as before")
+    new = lambda state, *files, **more: _with(ff.new_card(CHAT, "default", "me", url=f"https://f.example/{state}", state=state, **more), files)  # noqa: E731
+    stopped, failed_, small = new("stopped", "part"), new("failed", "part", "part-1", "file"), new("going", "part")
+    job, placed = new("going", "part", job="abc123"), new("placed", "file", "setup.exe")
+    lost = ff._top() / "00000000aaaa"
+    lost.mkdir()
+    (lost / "part").write_bytes(b"x")
+    check(sorted(c["id"] for c in ff.unfinished()) == sorted([small, job]), "what goes on is known")
+    left = {n: sorted(p.name for p in ff._dir(x).iterdir()) for n, x in (("stopped", stopped), ("failed", failed_), ("small", small), ("job", job), ("placed", placed), ("ready", i))}
+    check(left == {"stopped": ["card.json"], "failed": ["card.json", "file"], "small": ["card.json"], "job": ["card.json", "part"], "placed": ["card.json"], "ready": ["card.json", "file"]}
+          and not lost.exists(), f"only the part a job goes on with stays, and what waits to be placed: {left}")
+    check(ff.forget({CHAT}) and not ff.cards() and not list(ff._top().iterdir()), "a deleted chat takes all of it along")
+    use(h, "fetch", action="get", link=link)
+    check(fp.forget(None) and not (fu.SELF / "undo").exists(), "Clear Everything empties the kept ones too")
+    sec.open_up(ROOT)
+    check(len(ff.cards(CHAT)) == 1 and (ROOT / "fetched" / only()["id"] / "file").read_bytes() == BIG, "going back: where the version before looks")
+
+
+def _with(card, files) -> str:
+    for n in files:
+        (ff._dir(card["id"]) / n).write_bytes(b"x")
+    return card["id"]
+
+
 def case_the_courier_alone():
     """The program checks for itself, whatever the server says."""
     import subprocess
@@ -912,4 +968,6 @@ def main() -> int:
 if __name__ == "__main__":
     code = main()
     sys.stdout.flush()
+    if OWN:
+        sec.remove_tree(TMP)
     os._exit(code)

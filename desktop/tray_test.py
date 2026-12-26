@@ -50,6 +50,7 @@ sys.modules["PIL"] = mock.MagicMock()
 sys.modules["PIL.Image"] = mock.MagicMock()
 sys.modules["PIL.ImageDraw"] = mock.MagicMock()
 
+import fixer_secure as sec  # noqa: E402
 import fixerctl as fx  # noqa: E402
 import tray  # noqa: E402
 
@@ -514,7 +515,8 @@ with mock.patch.object(fx, "stop_everything", stop_with):
     t.stop_thread.join(10)
 check(order == ["stop_everything", "stop_everything", "icon.stop"] and t.detail == tray.STOP_FAILED,
       f"Quit: two short stops, the icon goes and the failure is logged ({order})")
-check("not everything stopped; trying once more" in tray.LOG.read_text(encoding="utf-8"), "the retry is in tray.log")
+check("not everything stopped; trying once more" in sec.read_log(tray.LOG), "the retry is in tray.log")
+check(all(x.startswith(sec.LOG_MARK) for x in tray.LOG.read_bytes().split(b"\n") if x), "and its lines are sealed")
 t.stop_failed = False
 
 # 11-18: a Quit that falls short is shown before the icon goes: a notification (when pystray has one) and the icon kept
@@ -836,8 +838,19 @@ with mock.patch.object(tray.subprocess, "Popen") as pop:
 check([Path(c.args[0][1]).name for c in pop.call_args_list] == ["fixer_links.py", "pair.py"] and all(c.args[0][2:] == ["--window"] for c in pop.call_args_list),
       "Add Key and Pair a phone open their own windows")
 
+# 12-26: the switch for its own updates, sealed once the version that is installed and the recovery code can open it
+own = Path(TMP) / "switch"
+(own / "self").mkdir(parents=True)
+with mock.patch.multiple(tray, ROOT=own, SELF=own / "self"):
+    for style, closed in (("4", False), ("5", True)):
+        (own / "fixer_secure.py").write_text(f"STYLE = {style}\n", encoding="utf-8")
+        was = t9.may_self_update()
+        t9.toggle_self_update()
+        check(t9.may_self_update() is not was and sec.is_sealed(own / "self" / "settings.json") is closed, f"STYLE {style}: switched and read back, sealed: {closed}")
+
 check(tray.icon_image("stopping") is not None, "icon_image accepts the 'stopping' state")
 
+sec.remove_tree(TMP)
 print(f"{CHECKS} checks, {len(FAILS)} failed")
 if FAILS:
     sys.exit(1)

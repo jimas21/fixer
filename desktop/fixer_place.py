@@ -325,7 +325,7 @@ def _converted(card: dict, part: dict, env, files=None, names=None) -> tuple[str
         if ft.wall.left_open(out.parent):
             raise Trouble("the converted file could still be changed by other programs, so it is not put in place")
         _in(out, to)
-    undo = {"moved": str(to), "made": True}
+    undo = {"moved": str(to), "made": True, "used": sorted({f.parent.name for f in files})}      # (their items: put lets go of them)
     return f"`{name}` is converted for Basalt and in the chat models." + ("" if env.knows(to) else " Its family is not known, so it runs on the default settings.") + \
         _used(part, to, env, undo), undo
 
@@ -415,8 +415,16 @@ COURIER = Path(fixer_courier.__file__)
 RUN = ("tool", "engine")                                 # kinds that are run when they are put in place
 
 
+def _kept() -> Path:
+    """Where replaced and taken-back files wait for a month, under random names, in a folder that refuses to be listed."""
+    d = fu.SELF / "undo"
+    if not sec.no_list(d):
+        fu._log("the folder of replaced files could not be hidden")
+    return d
+
+
 def _courier(job: dict) -> list:
-    job = {"root": str(fu.ROOT), "undo": str(fu.SELF / "undo"), **job}
+    job = {"root": str(fu.ROOT), "undo": str(_kept()), **job}
     big = sum(os.path.getsize(f[0]) for f in job["files"] if os.path.isfile(f[0]))
     try:
         r = subprocess.run([sys.executable, "-I", "-B", str(COURIER)], input=json.dumps(job).encode(), capture_output=True,
@@ -491,8 +499,8 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
         kind = "engine"
     if card and card["state"] in ("failed", "stopped"):
         raise Trouble("it is not here yet: get it with its id first")
-    if card and card["state"] == "placed" and kind != "pc_folder":
-        raise Trouble("it is in place already")
+    if card and card["state"] == "placed" and (kind != "pc_folder" or not ff.held_file(card).is_file()):
+        raise Trouble("it is in place already" + ("; to put it somewhere else too, get it with its id first" if card.get("spent") else ""))
     title = ff.clean_name(str(args.get("name") or "") or (card["name"] if card else want))
     if taken and len(taken) == 1 and args.get("name") and "/" not in taken[0][0]:
         taken = [(title, taken[0][1])]
@@ -637,7 +645,11 @@ def put(card: dict, part: dict, env, work=None) -> str:
         said, back = TABLE[part["as"]](src, {**part, "work": work, "from": card}, env)
     except fixer_courier.No as e:
         raise Trouble(str(e)) from None
-    ff.change(card["id"], state="placed")
+    # for a project, a folder of his and an installer the file here was only copied from: the item can be fetched again (spent)
+    ff.change(card["id"], state="placed", spent=part["as"] in ("project", "pc_folder") or bool(part.get("installer")))
+    for ident in {card["id"], *(back.get("used") or [])}:
+        ff.change(ident, state="placed")
+        ff.let_go(ident)
     _note(card["slot"], back.pop("item", card["id"]), part["name"], back)
     return said
 
@@ -671,14 +683,14 @@ def undo(ctx, want: str = "") -> str:
     if x.get("engine"):
         said = ft.engine_back(Path(x["engine"]), ctx.env)
     if x.get("files"):
-        _courier({"do": "back", "files": x["files"]})
+        _files_back(x)
     if x.get("moved"):
         p = Path(x["moved"])
         if p.exists():
             if why := ctx.env.in_use(p):
                 raise Trouble(why)
             card = ff.load(x["item"]) if not x.get("made") else None
-            to = ff.held_file(card) if card else fu.SELF / "undo" / os.urandom(8).hex()
+            to = ff.held_file(card) if card else _kept() / os.urandom(8).hex()
             if x.get("pictures"):
                 ctx.env.pictures_changed()               # it may hold the file
             for item, part in x.get("also") or []:
@@ -686,8 +698,10 @@ def undo(ctx, want: str = "") -> str:
                 _in(Path(part), ff.held_file(c) if c else to.with_name(to.name + "-" + Path(part).name))
                 if c:
                     ff.change(item, state="ready", then=None)
-            if x.get("made"):                            # what it was made from is still where it was
+            if x.get("made"):                            # what it was made from went when it was made: it can be fetched again
                 p.unlink()
+                for ident in x.get("used") or []:
+                    ff.remove(ident)
             else:
                 _in(p, to)
     if x["item"] and (card := ff.load(x["item"])):
@@ -699,6 +713,24 @@ def undo(ctx, want: str = "") -> str:
     return said or f"{x['name']} is taken back."
 
 
+def _files_back(x: dict) -> None:
+    """Out of his folder again. A fetched file waits here again then, as before it was put there."""
+    card = ff.load(x["item"]) if x["item"] and len(x["files"]) == 1 else None
+    to = ff.held_file(card) if card else None
+    if to is None or to.exists():
+        _courier({"do": "back", "files": x["files"]})
+        return
+    try:
+        shutil.copyfile(x["files"][0][0], to)
+    except OSError:                                      # (he moved it, or the disk is full: then it is fetched again)
+        to.unlink(missing_ok=True)
+    try:
+        _courier({"do": "back", "files": x["files"]})
+    except BaseException:
+        to.unlink(missing_ok=True)
+        raise
+
+
 def forget(slots: set[str] | None) -> bool:
     """Deleted chats: the notes of what they put where. The files stay: they are his now."""
     try:
@@ -706,7 +738,9 @@ def forget(slots: set[str] | None) -> bool:
             sec.update_json(_notes_file(), lambda d: d.update(placed=[x for x in d.get("placed") or [] if slots is not None and x["slot"].casefold() not in slots]),
                             indent=None)
         if slots is None:
+            sec.show_names(fu.SELF / "undo")             # (what can't be listed can't be emptied)
             shutil.rmtree(fu.SELF / "undo", ignore_errors=True)
+            return not (fu.SELF / "undo").exists()
         return True
     except Exception as e:                               # noqa: BLE001
         fu._log("the list of what was put where was not cleared: " + type(e).__name__)
@@ -716,6 +750,15 @@ def forget(slots: set[str] | None) -> bool:
 def tidy() -> None:
     """At the start of the server: replaced files kept longer than a month go, and what is left of old versions of tools."""
     ft.tidy()
-    for p in (fu.SELF / "undo").glob("*"):
-        if p.is_file() and time.time() - p.stat().st_mtime > UNDO_DAYS * 86400:
-            p.unlink(missing_ok=True)
+    d = fu.SELF / "undo"
+    if not d.is_dir():
+        return
+    sec.show_names(d)
+    try:
+        for p in d.glob("*"):
+            if p.is_file() and time.time() - p.stat().st_mtime > UNDO_DAYS * 86400:
+                p.unlink(missing_ok=True)
+    except OSError as e:
+        fu._log("the replaced files were not looked through: " + type(e).__name__)
+    finally:
+        _kept()

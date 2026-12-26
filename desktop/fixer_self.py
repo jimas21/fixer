@@ -2099,7 +2099,8 @@ def outcome_note(slot=None) -> str:
         return (f"(Added automatically: the change to your own code was not installed at {when}: {o.get('why')}. "
                 "Nothing was touched. Tell me in a sentence.)")
     return (f"(Added automatically: at {when} an update to your own code failed and going back did not fully work: "
-            f"{o.get('why')}. Tell me plainly, and that the owner or Claude should look at the Fixer folder's self/update.log.)")
+            f"{o.get('why')}. Tell me plainly, and that the owner or Claude should look at the Fixer folder's self/update.log: "
+            "`python fixer_update.py log` there shows it.)")
 
 
 # ------------------------------------------------------------------ its part of a question (fixer_hands.py)
@@ -2181,6 +2182,9 @@ def begin() -> None:
         fu.work_unapprove()
     except OSError as e:                                 # (it names the process it was good for, so it counts for nothing in any case)
         fu._log(f"an old yes could not be cleared: {type(e).__name__}")
+    if fu.journal().get("state") not in fu.IN_FLIGHT:        # (else the updater writes them just now)
+        if left := sec.seal_records(fu.ROOT):
+            fu._log("could not be sealed (left as they are): " + ", ".join(left))
 
 
 def carry_over() -> None:

@@ -26,8 +26,10 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 TMP = tempfile.mkdtemp(prefix="fixer-self-test-")
 with socket.socket() as _s:                              # never the live server's port, whatever this suite does
@@ -216,7 +218,7 @@ def case_his_yes_is_good():
     yes, in the same chat; only a message he typed gives it, and it is for what he was shown."""
     fs.set_install(True)
     fresh()
-    ran = lambda: (fu.SELF / "update.log").read_text(encoding="utf-8").count(": passed (") - was  # noqa: E731 - its own files are gone with its run
+    ran = lambda: sec.read_log(fu.SELF / "update.log", 1 << 30).count(": passed (") - was  # noqa: E731 - its own files are gone with its run
     was = 0
     was = ran() if (fu.SELF / "update.log").is_file() else 0
     probe = ("change_code", {"path": "desktop/marker_test.py",
@@ -709,6 +711,12 @@ def case_packages():
     a = waiting() or {}
     shown = words(frames)
     a = a.get("request") or {}
+    check((fu.SELF / "uv" / "cache").is_dir(), "the package tool keeps what it keeps inside Fixer's folder")
+    with mock.patch.object(fu.subprocess, "run", return_value=types.SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
+        fu._uv(["pip", "list"])
+    env = run.call_args.kwargs["env"]
+    check(all(Path(env[n]).is_relative_to(fu.SELF) for n in ("UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_TOOL_DIR")) and env.get("PATH") == os.environ.get("PATH"),
+          "at every call, a Python it might fetch too")
     check(a.get("packages") == ["fixdrillpkg==1.0"] and "fixdrillpkg==1.0" in a.get("req", ""), "the exact list is saved, pinned to its versions")
     check("Add these packages to Fixer?" in shown and "fixdrillpkg==1.0" in shown and "Reply **yes** or **no**." in shown and "the exact list" in got,
           "he is shown the list and how to say yes, in the chat he is in (also after outside text)")
@@ -1134,7 +1142,7 @@ def case_record():
         check(turn_()._my()["files"][BIG]["r"] == [[1, upto]], "the record survives a restart")
         t.tool({"action": "note", "text": "SECRETNOTE line 4"})
         raw = (fu.SELF / "reading.json").read_bytes()
-        log_ = (fu.SELF / "update.log").read_text(encoding="utf-8") if (fu.SELF / "update.log").is_file() else ""
+        log_ = sec.read_log(fu.SELF / "update.log", 1 << 30)
         check(sec.is_sealed(fu.SELF / "reading.json") and b"SECRETNOTE" not in raw and b"big_helper" not in raw
               and "SECRETNOTE" not in log_ and "big_helper" not in log_, "sealed, inside self, nothing of it in the log")
         forget()

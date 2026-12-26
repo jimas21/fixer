@@ -1,8 +1,8 @@
 """Fetching anything from the web (12-25: one downloader for every kind of file, not one per kind).
 
-What is fetched goes into a holding place in the install, fetched/<random id>/: `part` while it comes in, `file` when it is whole,
-and a sealed card.json that says what it is and where it is from. Nothing in it is ever run from there; fixer_place.py puts it
-where it belongs. Up to 50 MB comes inside the answer, more as a side job with the work card, which goes on after a cut
+What is fetched goes into a holding place in the install, a folder that refuses to be listed (fixer_secure.HIDDEN), <random id>/: `part`
+while it comes in, `file` when it is whole, and a sealed card.json that says what it is and where it is from. Nothing in it is ever run
+from there; fixer_place.py puts it where it belongs, and then only the card stays (let_go). Up to 50 MB comes inside the answer, more as a side job with the work card, which goes on after a cut
 connection and after a restart from where it was.
 
 What asks him first (fixer_yes.py; the computer writes the question): a link the model put together itself, before anything is
@@ -104,7 +104,7 @@ def checksum_words(card: dict) -> str:
 # ---------------------------------------------------------------- the holding place
 
 def _top() -> Path:
-    return fu.ROOT / "fetched"
+    return sec.at(fu.ROOT, "fetched")
 
 
 def _dir(ident: str) -> Path:
@@ -180,6 +180,21 @@ def remove(ident: str) -> bool:
     d = _dir(ident)
     shutil.rmtree(d, ignore_errors=True)
     return not d.exists()
+
+
+_BYTES = re.compile(r"(?:file|part)(?:-\d+)?")
+
+
+def let_go(ident: str, only: re.Pattern = _BYTES) -> None:
+    """The bytes of an item go, its card stays (for undo, and to know it was fetched). Nothing needs them once it is in place: undo
+    takes a file back from where it was put. What is still held by another program goes at the next start (unfinished)."""
+    d = _dir(ident)
+    for p in list(d.iterdir()) if d.is_dir() else []:
+        if p.name != "card.json" and only.fullmatch(p.name):
+            try:
+                p.unlink()
+            except OSError:
+                pass
 
 
 def forget(slots: set[str] | None) -> bool:
@@ -666,10 +681,18 @@ def _words(e: Exception) -> str:
 
 
 def unfinished() -> list[dict]:
-    """At the start of the server: downloads that were going on, and reports the phone does not have yet. What nobody put
-    anywhere for a month goes."""
+    """At the start of the server: downloads that were going on, and reports the phone does not have yet. A part that no job goes on
+    with goes at once, and so does all that is left of what was put in place (an installer needed its file while it ran). What
+    nobody put anywhere for a month goes."""
     out = []
+    for p in list(_top().iterdir()) if _top().is_dir() else []:
+        if ID.fullmatch(p.name) and not (p / "card.json").exists():      # its card is gone: nobody can ask for it any more
+            shutil.rmtree(p, ignore_errors=True)
     for c in cards():
+        if c["state"] == "placed":
+            let_go(c["id"], re.compile(".*", re.S))
+        elif c["state"] != "going" or not c["job"]:
+            let_go(c["id"], re.compile(r"part(?:-\d+)?"))
         if c["state"] == "going" or c["out"]:
             out.append(c)
         elif time.time() - c["at"] > KEEP_DAYS * 86400:
@@ -762,6 +785,8 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
                          **({"more": row["more"]} if row.get("more") else {}))
             return _once(c, ctx) or _begin(c, ctx)
         c = _mine(ctx, want)
+        if c.get("spent"):                               # its copy here went when it was put in place: once more, and nowhere by itself
+            c = change(c["id"], state="stopped", spent=False, then=None, etag="", changed="", got="")
         if c["state"] in ("ready", "placed", "asked") or c["id"] in LIVE:
             return f"{c['id']}, {c['name']}: {_state(c)}.", c["source"] not in ("him", "starter")
         return start(c, ctx)
@@ -794,7 +819,7 @@ def _tools():
 def _once(c: dict, ctx) -> tuple[str, bool] | None:
     """The same file, fetched in this chat before."""
     for old in cards(ctx.slot):
-        if old["id"] != c["id"] and old["url"] == c["url"] and old["state"] in ("ready", "going", "placed", "asked"):
+        if old["id"] != c["id"] and old["url"] == c["url"] and not old.get("spent") and old["state"] in ("ready", "going", "placed", "asked"):
             remove(c["id"])
             return f"It was fetched before: {old['id']}, {old['name']}: {_state(old)}.", old["source"] != "starter"
     return None

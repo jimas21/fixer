@@ -15,6 +15,7 @@ The folders of his are reached only through fixer_courier.py, a program of its o
 `env` is the server's half (fixer_desktop._HandsEnv). Standard library only."""
 from __future__ import annotations
 
+import filecmp
 import hashlib
 import json
 import os
@@ -34,6 +35,7 @@ import fixer_fetch as ff
 import fixer_secure as sec
 import fixer_tools as ft
 import fixer_update as fu
+import fixer_work
 import fixer_yes
 
 NAMES, DOES = ("place", "models"), ("place",)
@@ -122,6 +124,18 @@ def _in(src: Path, to: Path) -> None:
         Path(src).unlink(missing_ok=True)
 
 
+def _beside(to: Path, src: Path | None, card: dict) -> Path:
+    """Where it goes. What our project made anew under a name that is taken goes beside the earlier one, as -2, -3: that one may be in
+    use. The same file twice is said."""
+    at, n = to, 1
+    while card.get("made") and at.exists():
+        if src and filecmp.cmp(src, at, shallow=False):
+            raise Trouble("it is in place already")
+        n += 1
+        at = to.with_name(f"{to.stem}-{n}{to.suffix}")
+    return at
+
+
 def _chat_model(src: Path, part: dict, env) -> tuple[str, dict]:
     kind = _weights(part["from"])
     if kind == "raw":
@@ -132,9 +146,9 @@ def _chat_model(src: Path, part: dict, env) -> tuple[str, dict]:
     name = part["name"]
     if not name.lower().endswith(".basalt"):
         name += ".basalt"
-    to = env.chat_folder() / name
+    to = _beside(env.chat_folder() / name, src, part["from"])
     _in(src, to)
-    undo, said = {"moved": str(to)}, f"`{name}` is in the chat models."
+    undo, said = {"moved": str(to)}, f"`{to.name}` is in the chat models."
     if not env.knows(to):
         said += " Its family is not known, so it runs on the default settings."
     return said + _used(part, to, env, undo), undo
@@ -227,6 +241,9 @@ def _gguf(part: dict, env) -> tuple[str, dict]:
         s = fe.split(names[0])
         stem = ff.clean_name((s[0][:50] if s else re.sub(r"(?i)\.gguf$", "", part["name"])) + ".gguf")[:-5]
         to = [env.chat_folder() / (f"{stem}-{i + 1:05d}-of-{len(files):05d}.gguf" if s else f"{stem}.gguf") for i in range(len(files))]
+        if not s:
+            to = [_beside(to[0], files[0], part["from"])]
+            stem = to[0].stem
         if there := next((p for p in to if p.exists()), None):
             raise Trouble(f"there is a {there.name} already; give another name")
         done: list[int] = []
@@ -307,7 +324,8 @@ def _converted(card: dict, part: dict, env, files=None, names=None) -> tuple[str
     elif s := fe.split(names[0]):
         stem = s[0]
     name = ff.clean_name(stem[:70] + ".basalt")
-    to = env.chat_folder() / name
+    to = _beside(env.chat_folder() / name, None, card)
+    name = to.name
     if to.exists():
         raise Trouble(f"there is a {name} already; give another name")
     with ft._room() as source, ft._room() as room:       # only the second is open to it: the fetched files can't be changed
@@ -360,10 +378,10 @@ def _picture_model(src: Path, part: dict, env) -> tuple[str, dict]:
     if not kind:
         raise Trouble("it can't be told which part of a picture model it is; say so in to: " + ", ".join(PICTURE_FOLDERS))
     name = part["name"] if part["name"].lower().endswith(".safetensors") else part["name"] + ".safetensors"
-    to = env.picture_folder(kind) / name
+    to = _beside(env.picture_folder(kind) / name, src, part["from"])
     _in(src, to)
     env.pictures_changed()
-    return (f"`{name}` is with the picture models ({kind.replace('_', ' ')}). It is not in the list of models to choose until there is a recipe for it."), {"moved": str(to), "pictures": True}
+    return (f"`{to.name}` is with the picture models ({kind.replace('_', ' ')}). It is not in the list of models to choose until there is a recipe for it."), {"moved": str(to), "pictures": True}
 
 
 def _add_on(src: Path, part: dict, env) -> tuple[str, dict]:
@@ -479,15 +497,19 @@ def _models(args: dict, ctx) -> str:
     if act not in ("list", "open"):
         raise Trouble("the actions are list and open")
     rows = ctx.env.models()
+    names = [m["name"].casefold() for m in rows]
+    called = lambda m: m["name"] + (f" ({m['id']})" if names.count(m["name"].casefold()) > 1 else "")  # noqa: E731 - (two of one name: its id tells them apart)
     if act == "list":
-        return "\n".join(f"{m['kind']}: {m['name']}, {ff.size_words(m['size'])}" for m in rows) or "There are no models on this computer."
+        return "\n".join(f"{m['kind']}: {called(m)}, {ff.size_words(m['size'])}" for m in rows) or "There are no models on this computer."
     if not want:
         raise Trouble("say which in name; list shows them")
-    hits = [m for m in rows if want in (m["name"].casefold(), m["id"].casefold())] or [m for m in rows if want in m["name"].casefold()]
+    if ctx.work and ctx.work.isolated():
+        raise Trouble("this project is isolated: what runs in it can't read a model")
+    hits = [m for m in rows if want == m["id"].casefold()] or [m for m in rows if want in (m["name"].casefold(), called(m).casefold())] or [m for m in rows if want in m["name"].casefold()]
     if not hits:
         raise Trouble("there is no such model here; list shows them")
     if len(hits) > 1:
-        raise Trouble("that fits more than one: " + ", ".join(m["name"] for m in hits[:12]))
+        raise Trouble("that fits more than one: " + ", ".join(called(m) for m in hits[:12]))
     where = ctx.env.model_files(hits[0]["id"])
     if not where:
         raise Trouble("its files are not here")
@@ -518,6 +540,46 @@ def tools() -> list[dict]:
 
 # ---- what our project made, into the libraries (12-26)
 
+LIBRARIES = ("add_on", "picture_model", "chat_model")
+
+
+def _find(kind: str, want: str, ctx, copies: list) -> tuple[dict | None, list | None, str]:
+    """What `item` names: (an item of the holding place, None, ""), or for a folder of his (None, the project's own files, their path). The copy an earlier
+    placing of a project file left never stands for that file: what goes in is the file as it is in the project now."""
+    if kind not in (*LIBRARIES, "pc_folder") or not ctx.work:
+        return ff._mine(ctx, want), None, ""
+    here = [c for c in reversed(ff.cards(ctx.slot)) if want and (c["id"] == want or c["name"].casefold() == want.casefold())]
+    card = next((c for c in here if c["id"] == want), None) or next((c for c in here if not c.get("made")), None)
+    if card and card.get("made"):
+        return _anew(kind, card, ctx, copies)
+    if card and (card["id"] == want or card["state"] != "placed" or ff.held_file(card).is_file()):
+        return card, None, ""
+    try:
+        taken = ctx.work.take_out(want)
+    except fixer_work.Trouble:
+        if card:                                         # (fetched, and in place)
+            return card, None, ""
+        if made := next(iter(here), None):               # the name of a file in a folder of the project
+            return _anew(kind, made, ctx, copies)
+        raise
+    return (None, taken, want) if kind == "pc_folder" else (_from_project(kind, want, ctx, copies), None, "")
+
+
+def _anew(kind: str, card: dict, ctx, copies: list) -> tuple[dict | None, list | None, str]:
+    """The project's file that this item is a copy of, as it is now. Only when the project has it no more does the copy count."""
+    pid, _, rel = card["made"].partition("/")
+    if not ctx.work or ctx.work.turn.pid != pid:
+        raise Trouble("that project is not open in this chat")
+    rel = f"{ctx.work.turn.name}/{rel}"
+    try:
+        taken = ctx.work.take_out(rel)
+    except fixer_work.Trouble:
+        if ff.held_file(card).is_file():
+            return card, None, ""
+        raise
+    return (None, taken, rel) if kind == "pc_folder" else (_from_project(kind, rel, ctx, copies), None, "")
+
+
 def _from_project(kind: str, want: str, ctx, out: list) -> dict:
     """A file our project made (a trained add-on, a model; for a chat model also the folder of its weights) as an item of the holding
     place, like one that was fetched. Copied: a program can still change its own file, and a file that is moved keeps the project's mark.
@@ -534,7 +596,10 @@ def _from_project(kind: str, want: str, ctx, out: list) -> dict:
     sizes = [p.stat().st_size for _, p in taken]
     if sum(sizes) + ff.SPARE > ctx.env.free():
         raise Trouble(f"there is not enough room for it: it takes {ff.size_words(sum(sizes))}")
-    made = f"{ctx.pid}/{want}"
+    rel = want.replace("\\", "/").strip("/")
+    made = f"{ctx.pid}/{rel.removeprefix(ctx.work.turn.name + '/')}"
+    if any(c.get("made") == made and c["state"] == "going" for c in ff.cards(ctx.slot)):
+        raise Trouble("an earlier version of it is still being converted: place it again when that is done")
     for old in ff.cards(ctx.slot):                       # the copy of an earlier try
         if old.get("made") == made and old["state"] not in ("going", "placed"):
             ff.remove(old["id"])
@@ -571,12 +636,8 @@ def _place(args: dict, ctx, copies: list) -> tuple[str, bool]:
         return undo(ctx, want), False
     if kind not in TABLE:
         raise Trouble("as is one of " + ", ".join([*TABLE, "undo"]))
-    try:
-        card, taken = ff._mine(ctx, want), None
-    except Trouble:
-        if kind not in ("pc_folder", "add_on", "picture_model", "chat_model") or not ctx.work:
-            raise
-        card, taken = (None, ctx.work.take_out(want)) if kind == "pc_folder" else (_from_project(kind, want, ctx, copies), None)
+    card, taken, path = _find(kind, want, ctx, copies)
+    want = path or want
     if card and kind == "tool" and ft.is_engine(ft.official(card.get("url"))):
         kind = "engine"
     if card and card["state"] in ("failed", "stopped"):
@@ -631,6 +692,7 @@ def _place(args: dict, ctx, copies: list) -> tuple[str, bool]:
     asked = card and card["state"] == "asked"
     if asked and not any(n["part"] is part for n in ctx.needs):
         ctx.need(part, "with")                           # nothing more to ask, but it belongs to the question of the download
+    ctx.needs[:] = [n for n in ctx.needs if n["part"].get("do") != "place" or not n["part"].get("item") or ff.load(n["part"]["item"])]
     ctx.needs[:] = [n for n in ctx.needs if n["part"] is part or n["part"].get("do") != "place" or
                     (n["part"].get("item"), n["part"].get("path")) != (part.get("item"), part.get("path"))]      # the last word about an item counts
     if any(n["part"] is part for n in ctx.needs):
@@ -683,10 +745,26 @@ def approved(part: dict, ctx) -> str:
     card = ff.load(part["item"]) if part.get("item") else None
     if part.get("item") and not card:
         raise Trouble("it was thrown away meanwhile")
+    if card and card.get("made") and part["as"] in LIBRARIES:
+        copies: list[dict] = []
+        try:                                             # (its program may have written it anew since the question)
+            card, *_ = _anew(part["as"], card, ctx, copies)
+            return _do({**part, "item": card["id"]}, card, None, ctx)
+        except BaseException:                            # (the project still has its own)
+            for c in copies:
+                ff.remove(c["id"])
+            raise
     if card and card["state"] == "going":
         _then(card, part)
         return f"{card['name']} goes there by itself when it is all here."
     return _do(part, card, None if card else ctx.work.take_out(part["path"]) if ctx.work else None, ctx)
+
+
+def dropped(part: dict, ctx) -> None:
+    """After his no: the copy of a project file goes. What was fetched stays in the holding place."""
+    if part.get("item") and (card := ff.load(part["item"])) and card.get("made") and card["state"] == "ready":
+        for c in [*_repo(card).values(), card]:
+            ff.remove(c["id"])
 
 
 def _then(card: dict, part: dict) -> None:

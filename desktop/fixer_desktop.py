@@ -6926,6 +6926,8 @@ class _HandsEnv:
         family = part.get("to") or ""
         if family and family not in LORA_FAMILIES:
             raise UserFacing("to is one of " + ", ".join(LORA_FAMILIES))
+        if card.get("made") and any(e.get("sha256") == card["got"] and family in ("", e.get("family")) for e in _lora_lib().values()):
+            raise UserFacing("it is in place already")    # (added anew, it would lose what he set for it)
         plan = {"source": "civitai" if civitai else "link", "source_id": "" if civitai else card["url"], "base": "", "triggers": [],
                 "name": re.sub(r"\.safetensors$", "", part["name"], flags=re.I), "nsfw": card.get("nsfw", True),      # (not known: counted as 18+)
                 "files": [{"name": re.sub(r"(\.safetensors)?$", ".safetensors", part["name"], count=1, flags=re.I), "url": card["url"], "size": card["size"], "sha256": card["got"],

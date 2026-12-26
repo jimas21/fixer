@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import ctypes
+import hashlib
 import http.server
 import io
 import json
@@ -262,6 +263,13 @@ def case_models():
     c.do("models", action="open", name="b/two")
     check("a part of Fixer itself" not in c.do("terminal", command=f'& "{PY}" -c "print(1)" "{two}\\two.safetensors"'), "a model that is one file")
     check("a part of Fixer itself" in c.do("terminal", command=f'dir "{two}"'), "is that file and not its folder")
+    Env.PACKS = [*Env.PACKS, {"id": "added/vae/one", "name": "One", "kind": "picture", "size": 5, "at": [one]}]
+    got = c.do("models", action="list")
+    check("One (a/one)" in got and "One (added/vae/one)" in got and "Two (" not in got, f"two of one name are told apart: {got}")
+    check("more than one: One (a/one), One (added/vae/one)" in c.do("models", action="open", name="one") and str(one) in c.do("models", action="open", name="a/one"), "and opened by that")
+    real, c.work.isolated = c.work.isolated, lambda: True
+    check("isolated" in c.do("models", action="open", name="b/two"), "an isolated project is told that it can't read one")
+    c.work.isolated = real
     check("no such model" in c.do("models", action="open", name="three") and "say which" in c.do("models", action="open"), "one that is not here")
 
 
@@ -330,6 +338,127 @@ def case_made():
         check("Waits for my yes" in got and "`trains`" not in text and "out/style.safetensors" in text and "from the project" in text, f"after web reading he is asked, as for any other: {got} {text}")
     finally:
         fh.Hands.web_asks = asks
+
+
+def case_made_anew():
+    """Train, add, train again, add again: what goes in is the file as it is in the project now; and his folders still get it."""
+    c = Chat("chat:n")
+    c.do("projects", action="new", name="again")
+    top, family = fw._at(c.work.turn.pid), next(iter(fd.LORA_FAMILIES))
+    lora = lambda n, at="lora.safetensors": st_file(top / at, {"unet.a.lora_A.weight": 0, "unet.a.lora_B.weight": 0}, {"n": str(n)})  # noqa: E731
+    sums = lambda: {e["sha256"] for e in fd._lora_lib().values()}  # noqa: E731
+    sha = lambda at="lora.safetensors": hashlib.sha256((top / at).read_bytes()).hexdigest()  # noqa: E731
+    was = len(sums())
+    for n in range(3):
+        lora(n)
+        got = c.do("place", item="lora.safetensors", **{"as": "add_on", "to": family})
+        check("is with the add-ons" in got and sha() in sums() and len(sums()) == was + n + 1, f"trained and added, time {n + 1}: {got}")
+    row = len(ff.cards("chat:n"))
+    got = c.do("place", item="lora.safetensors", **{"as": "add_on", "to": family})
+    check("in place already" in got and len(sums()) == was + 3 and len(ff.cards("chat:n")) == row, f"the same one again is said: {got}")
+    lora(7, "out/lora.safetensors")
+    c.do("place", item="out/lora.safetensors", **{"as": "add_on", "to": family})
+    lora(8)
+    c.do("place", item="lora.safetensors", **{"as": "add_on", "to": family})
+    check(sha("out/lora.safetensors") in sums() and sha() in sums(), "one of the same name in a folder does not stand for it")
+    ident = ff.cards("chat:n")[-1]["id"]
+    lora(9)
+    c.do("place", item=ident, **{"as": "add_on", "to": family})
+    check(sha() in sums(), "by the id of an earlier copy it is the newest too")
+
+    # a folder of his, before and after
+    his, put, real = Path(LAB) / "his", [], (place._folder, place._courier)
+    his.mkdir()
+    place._folder = lambda said, env: his
+
+    def courier(job):
+        put.extend((n, Path(f).read_bytes()) for f, n, _ in job["files"])
+        return [[f, str(his / n), "", ""] for f, n, _ in job["files"]]
+    place._courier = courier
+    try:
+        lora(10)
+        for item in ("lora.safetensors", "out/lora.safetensors", ident, "again/lora.safetensors", "lora.safetensors"):
+            c.hands.needs.clear()
+            got = c.do("place", item=item, to="desktop", **{"as": "pc_folder"})
+            if "Waits for my yes" in got:
+                part = c.hands.needs[0]["part"]
+                got = place.approved(part, c.hands)
+            now = (top / ("out/lora.safetensors" if item.startswith("out") else "lora.safetensors")).read_bytes()
+            check(put and put[-1] == ("lora.safetensors", now), f"in his folder, by {item}: {got}")
+            c.do("place", item="lora.safetensors", **{"as": "add_on", "to": family})
+        lora(11, "deep/only.safetensors")
+        c.do("place", item="deep/only.safetensors", **{"as": "add_on", "to": family})
+        c.hands.needs.clear()
+        got = c.do("place", item="only.safetensors", to="desktop", **{"as": "pc_folder"})
+        got = place.approved(c.hands.needs[0]["part"], c.hands) if c.hands.needs else got
+        check(put[-1] == ("only.safetensors", (top / "deep/only.safetensors").read_bytes()), f"and by its bare name once it was added: {got}")
+    finally:
+        place._folder, place._courier = real
+        c.hands.needs.clear()
+
+    # models: beside the earlier one
+    part = lambda n: st_file(top / "v.safetensors", {"decoder.a": 0, "quant_conv.b": 0}, {"n": str(n)})  # noqa: E731
+    added = fd.PICTURES_ADDED / "vae"
+    for n, name in enumerate(("v", "v-2", "v-3")):
+        part(n)
+        got = c.do("place", item="v.safetensors", **{"as": "picture_model"})
+        check(f"`{name}.safetensors`" in got and (added / f"{name}.safetensors").read_bytes() == (top / "v.safetensors").read_bytes(), f"a model trained again: {got}")
+    check("in place already" in c.do("place", item="v.safetensors", **{"as": "picture_model"}) and not (added / "v-4.safetensors").exists(), "the same one twice is not")
+
+    for n, name in enumerate(("m.basalt", "m-2.basalt")):
+        (top / "m.basalt").write_bytes(struct.pack("<8sIIQBB6s32s", b"BASALTMF", 1, 1, 0, 0, 0, b"", b"") + struct.pack("<64sQQ32sB15s", b"a", 0, 8, b"", 0, bytes([n])))
+        got = c.do("place", item="m.basalt", **{"as": "chat_model"})
+        to = Env.chat_folder() / name
+        check(f"`{name}`" in got and to.is_file() and to.read_bytes() == (top / "m.basalt").read_bytes(), f"a chat model made again: {got}")
+
+    # a question between: what is there at his yes
+    asks = fh.Hands.web_asks
+    fh.Hands.web_asks = lambda self: True
+    try:
+        ask = lambda: c.hands.call("place", {"item": "v.safetensors", "as": "picture_model"}, True)[0]  # noqa: E731
+        part(20)
+        check("Waits for my yes" in ask(), "after web reading he is asked")
+        part(21)
+        check("Waits for my yes" in ask() and len(c.hands.needs) == 1, f"asked again it is one question: {c.hands.needs}")
+        one = c.hands.needs[0]["part"]
+        part(22)
+        got = place.approved(one, c.hands)
+        check((added / "v-4.safetensors").is_file() and (added / "v-4.safetensors").read_bytes() == (top / "v.safetensors").read_bytes(), f"his yes puts in what is there now: {got}")
+        c.hands.needs.clear()
+        part(23)
+        ask()
+        one = c.hands.needs[0]["part"]
+        check(ff.load(one["item"]) is not None, "a copy waits")
+        place.dropped(one, c.hands)
+        check(ff.load(one["item"]) is None and (top / "v.safetensors").is_file(), "and goes with his no")
+        ask()
+        one = c.hands.needs[-1]["part"]
+    finally:
+        fh.Hands.web_asks = asks
+        c.hands.needs.clear()
+    part(24)
+    got = c.do("place", item="v.safetensors", **{"as": "picture_model"})
+    check((added / "v-5.safetensors").read_bytes() == (top / "v.safetensors").read_bytes(), f"nor does a copy left by an open question go in: {got}")
+    check(not any(ff.held_file(x).exists() for x in ff.cards("chat:n")), "no copy is left between")
+
+    was = (top / "v.safetensors").read_bytes()
+    ident = ff.cards("chat:n")[-1]["id"]
+    c.do("place", **{"as": "undo"})
+    (top / "v.safetensors").unlink()
+    c.do("place", item="v.safetensors", **{"as": "picture_model"})
+    check((added / "v-5.safetensors").read_bytes() == was and ff.load(ident)["state"] == "placed", "what was taken back goes in again when the project has it no more")
+    check(c.do("place", item="v.safetensors", **{"as": "picture_model"}).startswith("Not done"), "but not twice")
+
+    # fetched ones keep their name
+    card = ff.new_card("chat:n", "default", "", name="lora.safetensors", source="him", state="ready")
+    ff.held_file(card).write_bytes(b"fetched")
+    check(place._find("add_on", "lora.safetensors", c.hands, [])[0]["id"] == card["id"], "a fetched one that waits is what its name says")
+    ff.held_file(card).unlink()
+    ff.change(card["id"], state="placed")
+    copies: list = []
+    check(place._find("add_on", "lora.safetensors", c.hands, copies)[0].get("made"), "one that is in place does not hide the project's")
+    for x in copies:
+        ff.remove(x["id"])
 
 
 def main() -> int:

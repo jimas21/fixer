@@ -1122,6 +1122,8 @@ _BOOK = {"open": ("Reading Notes", "Read Notes"), "find": ("Searching Notes", "S
 _SELF = {"check": ("Testing Its Changes", "Tested Its Changes"), "test": ("Testing Its Changes", "Tested Its Changes"),
          "install": ("Preparing the Install", "Prepared the Install"), "undo": ("Undoing an Install", "Asked for Undo"),
          "history": ("Reading Versions", "Read Versions")}
+_FETCH = {"get": ("Downloading", "Downloaded"), "list": ("Listing Downloads", "Listed Downloads"),
+          "stop": ("Stopping a Download", "Stopped a Download"), "drop": ("Removing a Download", "Removed a Download")}
 _PROJECT = {"list": "Listed Projects", "new": "New Project", "bring_in": "Brought In a Project", "add_packages": "Asked for Packages",
             "hand_over": "Handed Over the Project", "undo": "Undid a Change", "history": "Read the History"}
 
@@ -1192,6 +1194,10 @@ def step_of(name: str, args: dict) -> dict:
         got = ("wait", "Checking the Work", "Checked the Work", "")
     elif name == "voices":
         got = ("other", "Working on the Voice", "Worked on the Voice", get("name"))
+    elif name == "fetch":
+        got = ("file", *_FETCH.get(act, _FETCH["get"]), _site(args.get("link")) or get("item"), args.get("link"))
+    elif name == "place":
+        got = ("file", "Putting in Place", "Put in Place", get("name") or get("item"))
     else:
         got = ("other", "Using a Tool", "Used a Tool", "")
     kind, now, done, what, *link = got

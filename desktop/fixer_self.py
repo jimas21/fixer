@@ -601,9 +601,24 @@ def _keep_book(slot, book: dict) -> None:
         fu._log("the reading record was not saved: " + type(e).__name__)
 
 
-def forget_reading() -> bool:
-    """Clear everything: the record and notes of every chat. True when they are gone."""
+def forget_reading(before: float | None = None) -> bool:
+    """Clear everything: the record and notes of every chat. True when they are gone. `before`: only what is older than that, for the
+    rest of an erase that was not done in its time."""
     p = _book_file()
+    if before is not None and p.exists():
+        def put(d):
+            for k in [k for k, v in d.items() if not isinstance(v, dict) or float(v.get("at") or 0) <= before]:
+                del d[k]
+        try:
+            sec.update_json(p, put, indent=None)
+            return True
+        except sec.ConfigUnreadable:                         # nothing in it that can't be read again
+            pass
+        except Exception as e:                               # noqa: BLE001
+            fu._log("the reading record was not cleared: " + type(e).__name__)
+            return False
+    elif before is not None:
+        return True
     with _SAW_LOCK:
         _SAW.clear()
     try:

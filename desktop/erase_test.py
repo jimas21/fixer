@@ -85,6 +85,7 @@ def project(name: str, slot="chat:a", mode="open", files=("a.txt",)) -> tuple[fw
 def answer(chat: str, does) -> tuple[threading.Event, dict, list]:
     """An answer that is being written: `does(cancel)` in a thread of its own."""
     cancel, came = threading.Event(), []
+    fd.brain_memory.RECORDS.gone_at.clear()              # (the erase of the case before is less than a minute ago)
     entry = fd._answer_begins(chat, cancel, "p1")
 
     def run():
@@ -375,6 +376,172 @@ def case_the_next_start():
     fd._erase_owed()
     check(True, "a note that can't be read stops no start")
     fd.ERASE_NOTE.unlink()
+
+
+def writes_late(seconds: float):
+    """An answer that goes on for so long after Stop, and leaves things behind as it ends."""
+    def does(cancel):
+        cancel.wait(60)
+        time.sleep(seconds)
+        fd.MADE.append({"slot": "chat:late"})
+        fd.THOUGHTS["chat:late:x"] = (time.time(), "x")
+        fs._keep_book("chat:late", {"files": {}})
+        try:                                             # (while everything is erased none can be made)
+            fw.Work("chat:late", "open", fs.Turn("chat:late", "x", lambda f: None), lambda f: None, threading.Event(), held=dict).call(
+                "projects", {"action": "new", "name": "late"})
+        except OSError:                                  # the erase took it away meanwhile
+            pass
+    return does
+
+
+def left_behind() -> list:
+    book = fs._book_file()
+    return [*fd.MADE, *fd.THOUGHTS, *(k for k in (fd.sec.load_json_object(book) if book.exists() else {}) if k == "chat:late"),
+            *(p for p in fw._load()["projects"].values() if p["name"] == "late")]
+
+
+def case_an_answer_that_ends_late():
+    project("before", "chat:late")
+    # in time for the erasing to be done again: nothing is left, and nothing named
+    _, entry, came = answer("chat:late", writes_late(fd.ERASE_S / 3 + 0.2))
+    said, took = forget()
+    check(entry["done"].is_set() and came == [None] and took <= fd.ERASE_S, f"it ended meanwhile: {came} {took:.1f}")
+    check(said["left"] == [] and left_behind() == [], f"what it left is gone: {said['left']} {left_behind()}")
+    # beside a step that hangs: that one can't be done again in time, so the answer is named
+    real = fs.forget_reading
+    with swapped((fs, "forget_reading", lambda *a: (time.sleep(fd.ERASE_S * 0.6), real(*a))[1])):
+        answer("chat:late", writes_late(fd.ERASE_S / 3 + 0.2))
+        said, took = forget()
+        check("an answer that is still stopping" in said["left"] and took <= fd.ERASE_S, f"named: {said['left']} {took:.1f}")
+        check(over() and left_behind() == [], f"and taken up: {left_behind()}")
+    # after the answer to the phone, when there is a new chat already
+    _, entry, came = answer("chat:late", writes_late(fd.ERASE_S + 1))
+    said, took = forget()
+    check(said["left"] == ["an answer that is still stopping"] and not entry["done"].is_set(), f"named: {said['left']}")
+    check(fd.sec.load_json_object(fd.ERASE_NOTE)["late"] == ["chat:late"], "its chat is noted")
+    fd.MADE.append({"slot": "chat:new"})
+    _, new = project("new-one", "chat:new")
+    check(over() and came == [None], f"it is waited for: {came}")
+    check(left_behind() == [{"slot": "chat:new"}] and new in fw._load()["projects"], f"what it left goes, the new chat's stays: {left_behind()}")
+    fd.MADE.clear()
+    # the server ends before the answer does
+    now = fd._erase_new(late=[("chat:late", {})])
+    now["at"] = time.time()
+    fd._erase_note(now, ["answers"])
+    writes_late(0)(types.SimpleNamespace(wait=lambda s: None))
+    fd._erase_owed()
+    check(over() and left_behind() == [], f"the next start takes it up: {left_behind()}")
+
+
+def case_work_that_ends_late():
+    live = types.SimpleNamespace(cancel=threading.Event(), s={"slot": "chat:late", "state": "running", "job": "j", "id": "s1"})
+    fw.LIVE["s1"] = live
+
+    def ends():
+        writes_late(fd.ERASE_S + 1)(live.cancel)
+        fw.LIVE.pop("s1")
+    threading.Thread(target=ends, daemon=True).start()
+    said, _ = forget()
+    check(live.cancel.is_set() and said["left"] == ["an answer that is still stopping"], f"told to stop, and named: {said['left']}")
+    check(over() and not fw.LIVE and left_behind() == [], f"and taken up: {left_behind()}")
+
+
+def case_a_lock_that_hangs():
+    let_go = threading.Event()
+    cancel, _, _ = answer("chat:a", lambda c: c.wait(60))
+    has = threading.Event()
+
+    def holder():
+        with fd.ANSWERS_LOCK:
+            has.set()
+            let_go.wait(60)
+    threading.Thread(target=holder, daemon=True).start()
+    has.wait(5)
+    said, took = forget()
+    check(took <= fd.ERASE_S and cancel.is_set() and not wall.ERASING.is_set(), f"it is not waited for, and answers stop all the same: {took:.1f}")
+    check(said["left"] == ["an answer that is still stopping"], f"named: {said['left']}")
+    let_go.set()
+    check(over(), "done in the end")
+    prog = types.SimpleNamespace(proc=types.SimpleNamespace(poll=lambda: 0 if let_go.is_set() else None), end=lambda: None)
+    let_go.clear()
+    with swapped((fd.SPEAKER, "prog", prog), (fd.SPEAKER, "stop", lambda: let_go.wait(60))):
+        said, took = forget()
+        check(took <= fd.ERASE_S and said["left"] == ["the speaker is still running", "voices you made, with their recordings"], f"nor is the speaker, which the voices wait for: {took:.1f} {said['left']}")
+        let_go.set()
+        check(over(), "done in the end")
+
+
+def case_only_what_is_older():
+    fs._keep_book("chat:old", {"files": {}})
+    at = time.time()
+    time.sleep(0.05)
+    fs._keep_book("chat:new", {"files": {}})
+    check(fs.forget_reading(at) and list(fd.sec.load_json_object(fs._book_file())) == ["chat:new"], "a later try leaves what a new chat read")
+    fs._book_file().write_text("{", encoding="utf-8")
+    check(fs.forget_reading(at) and not fs._book_file().exists(), "one that can't be read goes")
+    check(fs.forget_reading(at) and fs.forget_reading(), "nothing there is fine")
+
+
+def case_a_start_that_is_under_way():
+    ended = threading.Event()
+    proc = types.SimpleNamespace(poll=lambda: 0 if ended.is_set() else None, kill=ended.set)
+    fd.COMFY.lock.acquire()
+    try:
+        said, _ = forget()
+        check(said["left"] == ["the picture engine is still running"], f"named: {said['left']}")
+        fd.COMFY.proc = proc                             # its process is there only now
+        check(ended.wait(5), "it is ended")
+    finally:
+        fd.COMFY.lock.release()
+    check(over(), "and that is waited for")
+    new = types.SimpleNamespace(poll=lambda: None, kill=lambda: check(False, "one started since is let be"))
+    with swapped((fd.COMFY, "proc", new)):
+        check(fd._erase_pictures(fd._erase_new(had={"COMFY": proc}), True), "a later try has nothing to do")
+    # one that did not end is tried again, not called done
+    stays = types.SimpleNamespace(poll=lambda: None, kill=lambda: None)
+    now = fd._erase_new(had={"COMFY": None})
+    with swapped((fd.COMFY, "proc", stays)):
+        check(not fd._erase_pictures(now, False) and now["had"]["COMFY"] is stays and not fd._erase_pictures(now, True), "still running: not done")
+    fd.COMFY.proc = None
+
+
+def case_a_leftover():
+    first, one = project("first", "chat:1", "default", ())
+    second, two = project("second", "chat:2", "default")
+    real, odd, stuck = fw._wipe, fw._at(one) / "odd.", []
+    open("\\\\?\\" + str(odd), "w").close()              # a name Windows takes only when it is written out in full
+
+    def wipe(p, until=None):
+        if not stuck or not str(p).endswith(tuple(stuck)):
+            real(p, until)
+    check("with every earlier state" in first._gone(one) and fw._leftovers() == [], "a file with an odd name goes too")
+    third, three = project("third", "chat:3", "default")
+    with swapped((fw, "_wipe", lambda p, until=None: None)):
+        said = third._gone(three)
+    check("is gone" in said and "next start" in said and three not in fw._load()["projects"], f"off the list, and what is left is said: {said}")
+    stuck[:] = [x.rsplit("/", 1)[-1] for x in fd.sec.load_json_object(fw._gone_file())["gone"]]
+    check(len(stuck) == 2 and [x["pid"] for x in fw._leftovers()] == [three] * 2, f"whose it is, is known: {stuck}")
+    with swapped((fw, "_wipe", wipe)):
+        said = second._gone(two)
+        check(said == "second is gone, with every earlier state of it." and two not in fw._load()["projects"], f"another project's delete is not failed by it: {said}")
+        project("sealed", "chat:4")
+        check(fw.forget_chats({"chat:4"}), "nor a chat's")
+        project("sealed", "chat:4")
+        check(fw.forget_all(5)[0], "nor an erase of the sealed ones")
+        # but what is left of a sealed one counts, for its own chat and for the erase
+        project("sealed", "chat:5")
+        with swapped((fw, "_wipe", lambda p, until=None: None)):
+            check(not fw.forget_chats({"chat:5"}) and not fw.forget_chats({"chat:5"}), "its own chat is not called clean")
+            check(fw.forget_chats({"chat:6"}) and not fw.forget_all(5)[0], "another is; the erase is not")
+        check(fw.forget_all(5)[0], "until it is gone")
+    check(len(fw._leftovers()) == 2, "the first is still there")
+    fd._erase_owed()
+    check(until(lambda: not fw._leftovers()) and not any((ROOT / "Projects").iterdir()), "the next start deletes it")
+    # one that a program holds stays with its chat, so that the next try finds it
+    _, held = project("held", "chat:7")
+    with open(fw._at(held) / "a.txt", "rb"):
+        check(not fw.forget_chats({"chat:7"}) and fw._load()["projects"][held]["slots"] == ["chat:7"], "it stays on the list, with its chat")
+    check(fw.forget_chats({"chat:7"}) and held not in fw._load()["projects"], "and goes with the next try")
 
 
 def main() -> int:

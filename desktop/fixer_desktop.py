@@ -14863,25 +14863,58 @@ def job_forget(p: dict, emit, cancel):
 
 def _erase_new(**more) -> dict:
     return {"over": threading.Event(), "said": None, "began": time.monotonic(), "until": time.monotonic() + ERASE_S, "at": time.time(), "slots": set(),
-            "pids": set(), "answers": [], "done": {}, "records": [], "stay": 0,
-            "had": {k: getattr(globals().get(k), "proc", None) for k in ("LLAMA", "WORKER", "COMFY")}, **more}
+            "pids": set(), "done": {}, "records": [], "stay": 0,
+            "answers": [], "told": threading.Event(),    # those that ran, and whether each was told to stop
+            "late": [], "owed": set(),                   # those that still ran when the erasing began; their chats, from the note of an earlier start
+            "had": {**{k: getattr(globals().get(k), "proc", None) for k in ("LLAMA", "WORKER", "COMFY")}, "SPEAKER": SPEAKER.prog}, **more}
 
 
-def _erase_engine(now: dict, name: str, stop, again: bool) -> None:
-    """Stops an engine. When it is tried again: only the one that ran at the erase, not one that was started since."""
-    if not again or (now["had"][name] is not None and globals()[name].proc is now["had"][name]):
+def _erase_engine(now: dict, name: str, stop, alive, again: bool) -> bool:
+    """Stops an engine. When it is tried again: only the one that was not over then, not one that was started since."""
+    it, was = globals().get(name), now["had"][name]
+    if again and (was is None or getattr(it, "proc", None) is not was):
+        return True
+    try:
         stop()
+    finally:
+        if still := alive():
+            now["had"][name] = it.proc
+    return not still
 
 
-def _erase_pictures(now: dict, seconds: float, again: bool) -> bool:
-    proc = now["had"]["COMFY"]
-    if proc is not None and proc.poll() is None:
-        proc.kill()                                      # first: a start that is under way holds the lock for minutes
-    if not COMFY.lock.acquire(timeout=max(0.0, seconds)):
-        return False
+def _erase_pictures(now: dict, again: bool) -> bool:
+    """ComfyUI, with its private folder; it restarts on next use. A start that is under way holds the lock for minutes and has its process
+    late: that one is ended as soon as it is there. (This goes on after the answer then, and is not done before.)"""
+    if again:
+        return _erase_engine(now, "COMFY", COMFY.stop, COMFY.running, True)
+    was = now["had"]["COMFY"]
+    was = was if was is not None and was.poll() is None else None
+    while not COMFY.lock.acquire(timeout=0.2):
+        if was is None and COMFY.running():
+            was = COMFY.proc
+        if was is not None and was.poll() is None:
+            was.kill()
     COMFY.lock.release()
-    _erase_engine(now, "COMFY", COMFY.stop, again)       # and ComfyUI, with its private folder; it restarts on next use
-    return again or not COMFY.running()
+    if was is not None and COMFY.running() and COMFY.proc is not was:
+        return True                                      # started since
+    return _erase_engine(now, "COMFY", COMFY.stop, COMFY.running, False)
+
+
+def _erase_speaker(now: dict, again: bool) -> bool:
+    """The speaker keeps no text, but its program has seen it."""
+    prog = now["had"]["SPEAKER"]
+    if not again:
+        SPEAKER.stop()
+    elif prog is not None:
+        prog.end()
+    return prog is None or prog.proc.poll() is not None
+
+
+def _erase_jobs(now: dict, seconds: float, again: bool) -> bool:
+    """One that ends while everything is erased can't shut its folders. The step "folders" does that, or this when it comes after it."""
+    end = time.monotonic() + seconds
+    fine = fixer_term.forget(now["slots"] if again else None, seconds)
+    return fine and ((not again and time.monotonic() < end) or fixer_wall.shut_rest())
 
 
 def _erase_held() -> bool:
@@ -14943,33 +14976,80 @@ def _erase_fetched(now: dict, again: bool) -> bool:
 
 
 def _erase_answers(now: dict, seconds: float) -> bool:
-    """Answers that did not stop in time: once they have, what they left behind meanwhile goes too."""
+    """Answers that did not stop before the erasing began: once they have, what they left behind meanwhile goes too, by their chats, as
+    there may be new ones."""
     end = time.monotonic() + seconds
-    if not all(e["done"].wait(max(0.0, end - time.monotonic())) for _, e in now["answers"]):
+    if not now["told"].wait(seconds) or not _erase_ended(now, end):
         return False
-    return not _forget_chats({c.casefold(): c for c, _ in now["answers"]})
+    if not (chats := {c: c for c in [*(c for c, _ in now["late"]), *now["owed"]]}):
+        return True
+    fine = not _forget_chats(chats)
+    return not fixer_self.forget_records(now["at"]) and fine     # (the request text in update records names no chat)
+
+
+def _erase_ended(now: dict, until: float) -> bool:
+    return all([e["done"].wait(max(0.0, until - time.monotonic())) for _, e in now["late"]])
+
+
+class _WorkEnds:
+    """Work that goes on by itself, waited for like an answer."""
+
+    def __init__(self, sid: str):
+        self.sid = sid
+
+    def is_set(self) -> bool:
+        return self.sid not in fixer_work.LIVE
+
+    def wait(self, seconds: float) -> bool:
+        end = time.monotonic() + seconds
+        while not self.is_set() and time.monotonic() < end:
+            time.sleep(0.05)
+        return self.is_set()
+
+
+def _erase_stop(now: dict) -> None:
+    """Every record is dead, every answer and all work that goes on by itself told to stop. A lock that hangs holds up no more than this."""
+    def tell() -> None:
+        now["answers"] = _stop_answers()
+        now["told"].set()
+    _erase_within(ERASE_S / 5, tell)
+    if not now["told"].is_set():
+        now["answers"] = [(c, e) for c, es in list(ANSWERS.items()) for e in list(es)]
+        for _, e in now["answers"]:
+            e["cancel"].set()
+    for sid, live in list(fixer_work.LIVE.items()):
+        live.cancel.set()
+        now["answers"] = [*now["answers"], (_chat_of(live.s["slot"]).casefold(), {"cancel": live.cancel, "done": _WorkEnds(sid)})]
+
+
+def _erase_within(seconds: float, does, *args) -> None:
+    """Does it, and waits no longer than this for it."""
+    t = threading.Thread(target=does, args=args, daemon=True, name="erase-" + does.__name__.strip("_"))
+    t.start()
+    t.join(max(0.0, seconds))
 
 
 # name -> (does it: (the erase, seconds, again) -> bool, is it on the disk). `again`: a later try, which leaves alone what was made since.
 ERASE_STEPS = {
-    "chat model": (lambda now, s, again: _erase_engine(now, "LLAMA", lambda: (LLAMA.stop(), MEMORY.empty("stopped")), again) or again or not LLAMA.alive(), False),
-    "picture helper": (lambda now, s, again: _erase_engine(now, "WORKER", ENGINE.unload, again) or again or not _worker_alive(), False),
-    "picture engine": (_erase_pictures, False),
+    "chat model": (lambda now, s, again: _erase_engine(now, "LLAMA", lambda: (LLAMA.stop(), MEMORY.empty("stopped")), LLAMA.alive, again), False),
+    "picture helper": (lambda now, s, again: _erase_engine(now, "WORKER", ENGINE.unload, _worker_alive, again), False),
+    "picture engine": (lambda now, s, again: _erase_pictures(now, again), False),
+    "speaker": (lambda now, s, again: _erase_speaker(now, again), False),
     "memory": (lambda now, s, again: _erase_held(), False),
-    "jobs": (lambda now, s, again: fixer_term.forget(now["slots"] if again else None, s), True),
+    "jobs": (_erase_jobs, True),
     "records": (lambda now, s, again: _erase_old(brain_memory.RECORDS.disk.folder, now["at"]) if again else brain_memory.RECORDS.disk.forget_all(), True),
     "voices": (_erase_voices, True),
-    "reading": (lambda now, s, again: fixer_self.forget_reading(), True),
+    "reading": (lambda now, s, again: fixer_self.forget_reading(now["at"] if again else None), True),
     "requests": (lambda now, s, again: _erase_requests(now, again), True),
     "projects": (_erase_projects, True),
     "fetched": (lambda now, s, again: _erase_fetched(now, again), True),
     "skills": (lambda now, s, again: KEPT.forget_chats(now["slots"] if again else None), True),
     "scans": (lambda now, s, again: _erase_scans(now, again), True),
     "folders": (lambda now, s, again: fixer_wall.shut_rest(), True),
-    "answers": (lambda now, s, again: _erase_answers(now, s), False),
+    "answers": (lambda now, s, again: _erase_answers(now, s), True),
     "log": (lambda now, s, again: _clear_log(), True),
 }
-ERASE_FIRST = ("chat model", "picture helper", "picture engine")          # beside the wait for the answers
+ERASE_FIRST = ("chat model", "picture helper", "picture engine", "speaker")          # beside the wait for the answers
 ERASE_LAST = ("folders", "answers", "log")                                # these have a place of their own in _erase_all
 
 
@@ -14984,8 +15064,9 @@ def _erase_scans(now: dict, again: bool) -> bool:
     return fine
 
 
-def _erase_begin(now: dict, names, until: float, again: bool = False) -> list[threading.Thread]:
-    """Starts these steps, each in a thread of its own. What one came to is in now["done"]; nothing there: it is not over."""
+def _erase_begin(now: dict, names, until: float, again: bool = False, came: list | None = None) -> list[threading.Thread]:
+    """Starts these steps, each in a thread of its own. What one came to is in now["done"]; nothing there: it is not over. `came` takes
+    the names of those that were done by this very try."""
     def run(name: str) -> None:
         busy = ERASE_BUSY.setdefault(name, threading.Lock())
         if not busy.acquire(timeout=max(0.0, until - time.monotonic())):
@@ -14993,7 +15074,9 @@ def _erase_begin(now: dict, names, until: float, again: bool = False) -> list[th
         try:
             if again and now["done"].get(name):
                 return                                   # that try has done it meanwhile
-            now["done"][name] = bool(ERASE_STEPS[name][0](now, max(0.0, until - time.monotonic()), again))
+            now["done"][name] = fine = bool(ERASE_STEPS[name][0](now, max(0.0, until - time.monotonic()), again))
+            if fine and came is not None:
+                came.append(name)
         except Exception as e:                           # noqa: BLE001
             now["done"][name] = False
             fixer_update._log(f"erase: {name} failed ({type(e).__name__})")
@@ -15031,7 +15114,8 @@ def _erase_note(now: dict, names) -> None:
     """What the next start of the server has to take up."""
     try:
         if names := [n for n in names if ERASE_STEPS[n][1]]:
-            sec.write_text(ERASE_NOTE, json.dumps({"at": now["at"], "steps": names, "slots": sorted(now["slots"]), "pids": sorted(now["pids"])}))
+            sec.write_text(ERASE_NOTE, json.dumps({"at": now["at"], "steps": names, "slots": sorted(now["slots"]), "pids": sorted(now["pids"]),
+                                                  "late": sorted({*(c for c, _ in now["late"]), *now["owed"]})}))
         else:
             ERASE_NOTE.unlink(missing_ok=True)
     except Exception as e:                               # noqa: BLE001
@@ -15049,20 +15133,23 @@ def _erase_all(now: dict) -> None:
     until, names = now["until"] - 2.5, [n for n in ERASE_STEPS if n not in ERASE_LAST]
     fixer_wall.ERASING.set()
     try:
-        now["answers"] = _stop_answers()                 # 12-25: every record is dead, every answer told to stop
+        _erase_stop(now)
         jobs = fixer_term.kill()
-        SPEAKER.stop()
         going = _erase_begin(now, ERASE_FIRST, until)
-        _erase_known(now)
+        _erase_within(ERASE_S / 5, _erase_known, now)
+        now["late"] = now["answers"]                     # (for the note)
         _erase_told(f"begins: {len(now['answers'])} answers, {jobs} jobs, {len(now['pids'])} projects")
-        _erase_note(now, ERASE_STEPS)
-        end = min(until, now["began"] + ERASE_S / 3)     # their threads end before the erasing: none writes again after it
-        for _, e in now["answers"]:
-            e["done"].wait(max(0.0, end - time.monotonic()))
-        going += _erase_begin(now, [n for n in names if n not in ERASE_FIRST], until)
+        _erase_within(ERASE_S / 15, _erase_note, now, ERASE_STEPS)
+        # their threads end before the erasing: none writes again after it. One that still runs then may, so once it has ended all of
+        # it is done again: now, or after the answer, which names it (_erase_answers)
+        _erase_ended(now, min(until, now["began"] + ERASE_S / 3))
+        now["late"], names, came = [x for x in now["late"] if not x[1]["done"].is_set()], [n for n in names if n not in ERASE_FIRST], []
+        going += _erase_begin(now, names, until)
+        if now["late"] and _erase_ended(now, until - ERASE_S / 6):
+            going += _erase_begin(now, names, until, came=came)
         _erase_wait(going, until)
         _erase_wait(_erase_begin(now, ["folders"], until + 0.5), until + 0.5)
-        now["done"]["answers"] = all(e["done"].is_set() for _, e in now["answers"])
+        now["done"]["answers"] = now["told"].is_set() and (not now["late"] or len(came) == len(names))
         now["at"] = time.time()                          # what is made from here on is new
         now["done"]["log"] = _clear_log()                # last: the steps above write to it
     except Exception as e:                               # noqa: BLE001 - what is not done is said below
@@ -15075,7 +15162,7 @@ def _erase_all(now: dict) -> None:
             now["said"] = _erase_said(now, done)
         except Exception as e:                           # noqa: BLE001
             fixer_update._log("erase: the report failed (" + type(e).__name__ + ")")
-        _erase_note(now, left)
+        _erase_within(ERASE_S / 15, _erase_note, now, left)
         _erase_told(f"{len(ERASE_STEPS) - len(left)} steps done, {len(left)} left{' (' + ', '.join(left) + ')' if left else ''}, "
                     f"{time.monotonic() - now['began']:.1f} s")
         now["over"].set()
@@ -15100,6 +15187,7 @@ def _erase_said(now: dict, done: dict) -> dict:
         left.append("the picture helper is still running")
     if not engine:
         left.append("the picture engine is still running")
+    told(done.get("speaker"), still="the speaker is still running")
     told(not (COMFY_PRIVATE.exists() and any(COMFY_PRIVATE.rglob("*"))), "its private temporary folder", still="files in the private temporary folder")
     told(not QUEUE.has_work(), "the line of pictures and videos, and any finished results it was holding", still="work still in the line")       # (QUEUE.clear() ran on the loop just before this)
     told(done.get("projects"), "work that went on by itself: its plans, notes and reports",
@@ -15124,17 +15212,18 @@ def _erase_said(now: dict, done: dict) -> dict:
 
 
 def _erase_rest(now: dict, left: list[str]) -> None:
-    """After the answer: the steps that were not done are tried again, for a quarter of an hour. The next start takes up what is left then."""
+    """After the answer: the steps that were not done are tried again, for a quarter of an hour. The next start takes up what is left then;
+    an answer that still runs is waited for as long as it does."""
     if not left:
         return
     began, pause, left = time.monotonic(), ERASE_S / 5, list(left)
-    while left and time.monotonic() - began < 900:
+    while left and (time.monotonic() - began < 900 or "answers" in left):
         time.sleep(pause)
         pause = min(60.0, pause * 2)
         if ERASE.get("now") is not now:                  # a new erase does all of it
             return
         until = time.monotonic() + 30
-        _erase_wait(_erase_begin(now, left, until, again=True), until)
+        _erase_wait(_erase_begin(now, left if until - began < 930 else ["answers"], until, again=True), until)
         if ERASE.get("now") is not now:
             return
         if len(rest := [n for n in left if not now["done"].get(n)]) < len(left):
@@ -15144,12 +15233,15 @@ def _erase_rest(now: dict, left: list[str]) -> None:
 
 
 def _erase_owed() -> None:
-    """At the start of the server, before anything is served: what the last erase had not finished."""
+    """At the start of the server, before anything is served: what the last erase had not finished, and beside it the renamed folders of
+    deleted projects that could not be deleted."""
+    threading.Thread(target=lambda: _quietly(fixer_work._clear_aside), daemon=True, name="leftovers").start()
     if not ERASE_NOTE.exists():
         return
     try:
         d = sec.load_json_object(ERASE_NOTE)
-        now = _erase_new(at=float(d["at"]), slots=set(d["slots"]), pids=set(d["pids"]))
+        now = _erase_new(at=float(d["at"]), slots=set(d["slots"]), pids=set(d["pids"]), owed=set(d.get("late") or []))
+        now["told"].set()
         left = [n for n in d["steps"] if n in ERASE_STEPS and ERASE_STEPS[n][1]]
     except Exception as e:                               # noqa: BLE001
         fixer_update._log("erase: the note of what is left can't be read: " + type(e).__name__)

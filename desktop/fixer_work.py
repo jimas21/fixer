@@ -481,12 +481,21 @@ def _gone_file() -> Path:
     return fu.SELF / "gone.json"
 
 
-def _aside(p: Path) -> bool:
-    """The folder gets a random name, which is noted first: whatever still has the old one finds nothing there. A program that is just
-    ending can hold it for a moment."""
+def _leftovers() -> list[dict]:
+    """Whose the renamed folders are that could not be deleted yet: {"pid", "slots", "sealed"}, or {} when that was not noted."""
+    if not _gone_file().exists():
+        return []
+    d = sec.load_json_object(_gone_file())
+    return [(d.get("of") or {}).get(x) or {} for x in d.get("gone") or [] if os.path.lexists(fu.ROOT / x)]
+
+
+def _aside(p: Path, of: dict) -> bool:
+    """The folder gets a random name, which is noted first with whose it is (_leftovers): whatever still has the old one finds nothing
+    there. A program that is just ending can hold it for a moment."""
     to = (box.place() if p.parent.name == "Projects" else p.parent) / ("gone-" + os.urandom(8).hex())
     with _ASIDE:
-        sec.update_json(_gone_file(), lambda g: g.update(gone=[*(g.get("gone") or []), to.relative_to(fu.ROOT).as_posix()]), indent=None)
+        name = to.relative_to(fu.ROOT).as_posix()
+        sec.update_json(_gone_file(), lambda g: g.update(gone=[*(g.get("gone") or []), name], of={**(g.get("of") or {}), name: of}), indent=None)
         end = time.monotonic() + 2
         while True:
             try:
@@ -510,21 +519,28 @@ def _clear_aside(until: float | None = None) -> bool:
         if os.path.islink(p) or os.path.isjunction(p):   # the link alone, never where it leads
             with contextlib.suppress(OSError):
                 os.rmdir(p)
-        elif p.exists():
-            _wipe(p, until)
+        elif p.exists():                                 # (written out in full, Windows takes a name that ends in a dot, or a long one)
+            _wipe(Path("\\\\?\\" + os.path.abspath(p)) if os.name == "nt" else p, until)
     left = [x for x in names if os.path.lexists(fu.ROOT / x)]
     if names:
+        def put(g):
+            g["gone"] = [x for x in g.get("gone") or [] if x in left or x not in names]
+            g["of"] = {x: o for x, o in (g.get("of") or {}).items() if x in g["gone"]}
         with _ASIDE:
-            sec.update_json(_gone_file(), lambda g: g.update(gone=[x for x in g.get("gone") or [] if x in left or x not in names]), indent=None)
+            sec.update_json(_gone_file(), put, indent=None)
+    if left:
+        fu._log(f"{len(left)} folders of deleted projects are not deleted yet")
     return not left
 
 
-def _put_away(d: dict, pid: str, until: float | None = None) -> bool:
-    """One project leaves the list, and its folders their names. False: something holds one of them; what can be deleted of that is."""
+def _put_away(d: dict, pid: str, until: float | None = None, slots=()) -> bool:
+    """One project leaves the list, and its folders their names. False: something holds one of them; what can be deleted of that is.
+    `slots`: the deleted chats it goes with."""
+    of = {"pid": pid, "slots": [s.casefold() for s in slots], "sealed": d["projects"][pid]["mode"] != DEFAULT}
     for end in ENDS:
         end(pid)
     for p in (*([_at(pid)] if _at(pid).parent.name == "Projects" else []), _home(pid), _kept(pid)):
-        if p.exists() and not _aside(p):
+        if p.exists() and not _aside(p, of):
             _wipe(p, until)
             if p.exists():
                 return False
@@ -536,8 +552,16 @@ def _put_away(d: dict, pid: str, until: float | None = None) -> bool:
 
 
 def _drop(d: dict, pid: str) -> bool:
-    """One project, with everything kept of it. True when it is gone. (`d` is saved by the caller.)"""
-    return _put_away(d, pid) and _clear_aside()
+    """One project, with everything kept of it. True when it is off the list, which is saved before anything is deleted. What could not
+    be deleted, of this one or an earlier one, is another matter (_leftovers) and is tried again at the next start."""
+    if not _put_away(d, pid):
+        return False
+    _store(d)
+    try:
+        _clear_aside()
+    except Exception as e:                               # noqa: BLE001
+        fu._log("the folders of a deleted project were not deleted: " + type(e).__name__)
+    return True
 
 
 def forget_chats(slots: set[str]) -> bool:
@@ -552,11 +576,12 @@ def forget_chats(slots: set[str]) -> bool:
             for pid, p in list(d["projects"].items()):
                 mine = [s for s in p["slots"] if s.casefold() in slots]
                 p["slots"] = [s for s in p["slots"] if s not in mine]
-                if mine and not p["slots"] and p["mode"] != DEFAULT:
-                    fine = _drop(d, pid) and fine
+                if mine and not p["slots"] and p["mode"] != DEFAULT and not _put_away(d, pid, slots=mine):
+                    p["slots"], fine = mine, False       # (the next try finds it by them)
             d["chats"] = {s: p for s, p in d["chats"].items() if s.casefold() not in slots}
             _store(d)
-            return _clear_aside() and fine and done      # (also what an earlier try could not delete)
+        _clear_aside()                                   # (also what an earlier try could not delete; only that of these chats counts)
+        return fine and done and not any(slots & set(o.get("slots") or ()) for o in _leftovers())
     except Exception as e:                               # noqa: BLE001
         fu._log("a chat's projects were not cleared: " + type(e).__name__)
         return False
@@ -585,7 +610,8 @@ def forget_all(seconds: float | None = None, only: tuple[set[str], set[str]] | N
                 stay = sum(p["mode"] == DEFAULT for p in d["projects"].values())
             finally:
                 _LOCK.release()
-        return _clear_aside(until) and done, stay
+        _clear_aside(until)                              # (what is left of one he deleted in the ordinary mode is not of these)
+        return done and not any(o.get("sealed", True) for o in _leftovers()), stay
     except Exception as e:                               # noqa: BLE001
         fu._log("the projects were not cleared: " + type(e).__name__)
         return False, 0
@@ -990,9 +1016,10 @@ class Work:
             raise Trouble("that project is gone already")
         if not _drop(d, pid):
             raise Trouble("something still holds its files; try again in a moment")
-        _store(d)
         if self.turn.pid == pid:
             self.turn.pid, self.turn.name, self.turn._seen = "", "", None
+        if any(o.get("pid") == pid for o in _leftovers()):
+            return f"{name} is gone. Some of its files could not be deleted yet; that is tried again at the next start."
         return f"{name} is gone, with every earlier state of it."
 
     def _begin(self, args: dict, fill: bool) -> str:

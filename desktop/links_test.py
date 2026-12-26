@@ -236,7 +236,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(401, b"")
         if HTTP["session"] and q.get("method") != "initialize" and self.headers.get("Mcp-Session-Id") != HTTP["session"]:
             return self.send(404, b"")
-        if "id" not in q:
+        if "id" not in q or "method" not in q:
             return self.send(202, b"")
         now, new = self.headers.get("MCP-Protocol-Version"), json.loads((NPM / "mode.json").read_text()).get("modern")
         if q.get("method") == "server/discover" and not new:
@@ -780,6 +780,7 @@ def case_the_real_openers_socket():
             check(False, "not stopped")
         except fl.Stopped:
             check(till(lambda: HTTP.get("left")), "the server sees it go")
+            check(till(lambda: [1 for q, _ in HTTP["seen"] if q.get("method") == "notifications/cancelled"]), "and is told")
         n = len(HTTP["seen"])
 
         def no(sock):

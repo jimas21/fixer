@@ -3139,9 +3139,13 @@ def _prove_here(videos) -> int:
     import fixer_secure
     home = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
     os.environ.update(HF_HOME=str(fixer_secure.at(home, "models")), HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
-    from huggingface_hub import snapshot_download
-    finder = os.environ.get("FIXER_SCAN_FINDER") or snapshot_download("IDEA-Research/grounding-dino-base",
-                                                                      local_files_only=True)
+    # The newest folder of the finder as it is on this computer: Fixer fetches only the files it uses, so the hub's
+    # own "is it all here" check refuses it (12-25, the first real run).
+    snaps = Path(os.environ["HF_HOME"]) / "hub" / "models--IDEA-Research--grounding-dino-base" / "snapshots"
+    here = sorted((d for d in snaps.glob("*") if d.is_dir()), key=lambda d: d.stat().st_mtime)
+    finder = os.environ.get("FIXER_SCAN_FINDER") or (str(here[-1]) if here else "")
+    if not finder:
+        sys.exit("The object finder is not on this computer yet: run one video search first.")
     PROOF = home / "card_frames.json"
     return 0 if card_prove(videos, GroundingDino(finder, 0.30, 0.25, "cuda")) else 1
 

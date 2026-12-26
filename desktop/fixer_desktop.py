@@ -6275,7 +6275,8 @@ class _HandsEnv:
 
     tune = staticmethod(lambda name, default: _tune(name, default))
     open = staticmethod(lambda link, headers: _open_checked(link, headers=headers))
-    post = staticmethod(lambda link, data, headers, timeout, method="POST": _open_checked(link, timeout, headers=headers, data=data, method=method))      # fixer_links.py
+    post = staticmethod(lambda link, data, headers, timeout, method="POST", watch=None: _open_checked(
+        link, timeout, headers=headers, data=data, method=method, watch=watch))      # fixer_links.py
     free = staticmethod(lambda: shutil.disk_usage(ROOT).free)
 
     # ---- keeping a skill (fixer_learn.py)
@@ -14409,12 +14410,15 @@ def _public_host(host: str) -> None:
             raise UserFacing("That link points inside a private network and was refused.")
 
 
-def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers: dict | None = None, data: bytes | None = None, method: str = ""):
+def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers: dict | None = None, data: bytes | None = None, method: str = "",
+                  watch=None):
     """An https GET with every redirect re-checked: scheme https only, host must be public (looked up here for the words, and
     again at the connection itself, so the address that was checked is the one connected to), a key only on its own
     site. `headers`: more of them (Range). `method`: a request of a connection he added (fixer_links.py), with `data`: never
     redirected, with no key but the one in `headers`, and a refusal has what the site said in `body`. Returns the response for the
-    caller to read. Raises UserFacing on any refusal, with the site's number for it in `code`."""
+    caller to read. `watch`: called with the socket once it is connected, before anything is sent; it may raise. Raises UserFacing on
+    any refusal, with the site's number for it in `code`."""
+    import http.client
     import urllib.error
     import urllib.parse
     import urllib.request
@@ -14422,7 +14426,16 @@ def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *a, **k):            # don't auto-follow: a 3xx surfaces as HTTPError below
             return None
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+    class _Watched(http.client.HTTPSConnection):
+        def connect(self):
+            super().connect()
+            watch(self.sock)
+
+    class _Handler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(_Watched, req, context=self._context)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, *([_Handler] if watch else []))
     seen = 0
     while True:
         p = urllib.parse.urlsplit(url)

@@ -96,6 +96,16 @@ def drop(kind: str, start: str) -> None:
         _change(put)
 
 
+def take_back(start: str) -> None:
+    """Every job forgets the yeses whose name starts so: what they were given to is another thing now."""
+    start = start.casefold()
+    if any(x.startswith(start) for j in (_book().get("jobs") or {}).values() for x in j.get("ok") or []):
+        def put(d):
+            for j in (d.get("jobs") or {}).values():
+                j["ok"] = [x for x in j.get("ok") or [] if not x.startswith(start)]
+        _change(put)
+
+
 def _asks_again(said: str) -> str:
     """"Ask again for <site, folder, connection or kind>": takes an "always" back. Returns what it was for, "" = the message says something else."""
     m = re.fullmatch(r"(?:please )?(?:ask(?: me)? again|start asking(?: me)?) (?:for|about|before) (.{1,300}?)(?: please)?", said)

@@ -4,11 +4,16 @@ two tools: `connections` (list, add, on, off, remove, tools) and `use_connection
 A local one is a program in the install's tools folder. It runs behind the write wall (fixer_wall.py), one rank above the
 terminal's programs, so that they can't look into its memory, where its key is. Another connection's program that runs at the same
 time has the same rank and could; the question says so. Its environment holds no key but those he gave to it, and its working,
-data, temporary and package folders are its own, for each mode. A remote one is an https address on the public internet, through
+data, temporary, package and settings folders are its own, for each mode. What a connection was said yes to is its command and the
+code named in it: the program, a script, and all code files of a folder that uv or npx runs from (up to TREE_FILES and TREE_BYTES).
+When one changes, it asks again; data, logs and databases don't count. NOT closed: a library that a server loads from the tools
+folder, or from beside its script, is not looked at, and the terminal's programs can write there. Such a change runs with the key.
+A remote one is an https address on the public internet, through
 the server's own checked opener, and is never redirected.
 
 What needs his yes: adding one, a list of tools or a program that is not what he said yes to, and every tool that changes things:
-once for each job and tool until he says "always" to that connection, and every single time for one that says it destroys. That a
+once for each job and tool, whatever its arguments (his rule for every hand), until he says "always" to that connection, and every
+single time for one that says it destroys. A tool that is defined anew has neither his yes for the job nor his "always". That a
 tool only reads is the server's own word. It counts because the question for adding shows him which tools say so, and his yes is to
 that list; another word there is another list. Once the chat has read outside things every tool asks (Ask After Web, once for the
 job), those that only read too: their arguments can carry words out. The computer writes the questions. What a server says, its
@@ -65,6 +70,7 @@ MESSAGE_MOST = 8 * 2 ** 20                               # one message of a serv
 TEXT_MOST, PAGE = 1_000_000, 12_000                      # characters of a result: kept, and shown at once
 TOOLS_MOST, SHOWN = 500, 60                              # tools of one server; those with a line of their own in a question
 COMMAND_MOST = 1000                                      # a longer one could not be shown whole
+TREE_FILES, TREE_BYTES = 10_000, 200 * 2 ** 20           # code files of one connection's folders
 PENDING_S = 7 * 86400                                    # one that was never said yes to is dropped
 Trouble, Stopped = ff.Trouble, ff.Stopped
 _LOCK = threading.RLock()
@@ -76,15 +82,20 @@ _RESULTS: dict[tuple, dict] = {}                         # (chat, connection) ->
 _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,80}")
 _TOOL = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 _LOADS = re.compile(r"NODE_(?!ENV$)\w+|PYTHON(?!UTF8$|UNBUFFERED$|IOENCODING$)\w*|(?:NPM_CONFIG|UV|PIP|DENO|BUN|GIT|LD|DYLD|DOTNET|COMPLUS|COR|CORECLR)_\w+|"
-                    r"RUBY(?:OPT|LIB)|PERL5\w+|_?JAVA\w*OPTIONS|CLASSPATH|PATH(?:EXT)?|COMSPEC|SYSTEM(?:ROOT|DRIVE)|WINDIR|TE?MP|(?:LOCAL)?APPDATA|USERPROFILE|HOME", re.I)
+                    r"RUBY(?:OPT|LIB)|PERL5\w+|(?:JDK_)?_?JAVA\w*OPTIONS|OPENSSL_\w+|CLASSPATH|PATH(?:EXT)?|COMSPEC|SYSTEM(?:ROOT|DRIVE)|WINDIR|TE?MP|(?:LOCAL)?APPDATA|USERPROFILE|HOME", re.I)
 _SHELLS = {"cmd", "powershell", "pwsh", "bash", "sh", "zsh", "wscript", "cscript", "mshta", "wsl"}
-_STARTERS = {                                            # programs that run other code: the options they may have before it ("+" = with a value)
+_STARTERS = {                                            # programs that run other code: the options they may have before it, and those with a value
     "node": (r"--(?:no-warnings|no-deprecation|enable-source-maps|experimental-strip-types|max-old-space-size=\d+)", ""),
-    "python": (r"-(?:u|I|s|S|E|B|P|q|O{1,2})", ""), "ruby": ("", ""), "perl": ("", ""), "java": ("-jar", ""),
+    "python": (r"-(?:u|I|s|S|E|B|P|q|O{1,2})", ""), "tsx": ("", ""), "ts-node": ("-T|--transpile-only|--esm", ""), "ruby": ("", ""), "perl": ("", ""), "java": ("-jar", ""),
     "deno": (r"run|-A|--no-prompt|--allow-[a-z]+(?:=.*)?", ""), "bun": ("run", ""),
-    "npx": (r"-y|--yes|--|--package=.+", "-p|--package"), "bunx": ("--bun", ""), "pnpx": ("", ""),
-    "npm": (r"exec|x|-y|--yes|--|--package=.+", "-p|--package"), "pnpm": ("exec|dlx", ""), "yarn": ("exec|dlx", ""),
-    "uvx": ("", "--from|--with|--python"), "uv": ("tool|run|x|--no-project", "--from|--with|--python"), "pipx": ("run", "--spec")}
+    "npx": ("-y|--yes", "-p|--package"), "bunx": ("--bun", ""), "pnpx": ("", ""),
+    "npm": ("exec|x|-y|--yes", "-p|--package"), "pnpm": ("exec|dlx", ""), "yarn": ("exec|dlx", ""),
+    "uvx": ("", "--from|--with|--python"), "uv": ("tool|run|x|--no-project|--quiet|-q|--frozen|--locked|--no-dev|--isolated", "--from|--with|--python|--directory|--project"), "pipx": ("run", "--spec")}
+_SCRIPTED = {"node", "python", "tsx", "ts-node", "ruby", "perl", "java", "deno", "bun"}      # what follows is the script
+_NO_MODULE = {"timeit", "pdb", "bdb", "code", "codeop", "cprofile", "profile", "trace", "runpy", "doctest", "unittest", "pytest", "coverage", "debugpy", "ipython", "bpython",
+              "ptpython", "idlelib", "pip", "ensurepip", "venv", "uv", "pipx", "asyncio"}         # python -m: those that run what stands in their arguments
+_CODE = {"." + x for x in ("js mjs cjs jsx ts mts cts tsx py pyw pyz pyd pth rb pl php lua jar class exe dll node wasm so com cmd bat ps1 psm1 vbs sh whl tgz").split()}
+_NAMED = {"package.json", "package-lock.json", "npm-shrinkwrap.json", ".npmrc", "pyproject.toml", "uv.lock", "uv.toml", "setup.cfg", ".python-version", "deno.json", "deno.jsonc"}
 _NET = re.compile(r"(?:npm|jsr|https):", re.I)
 _WAITS = ("Waits for my yes: the computer shows me the question under your answer. Don't ask it yourself. Tell me in a sentence what it is for, "
           "and stop.")
@@ -199,23 +210,37 @@ def _remove(c: dict) -> None:
     _change(lambda rows: [x for x in rows if x["id"] != c["id"]])
     for d in (c.get("rooms") or {}).values():
         shutil.rmtree(_rooms() / d, ignore_errors=True)
+    fixer_yes.take_back(f"link:{c['id']}:")
     fixer_yes.drop("link", f"{c['name']}@{c['id']}:")
 
 
 # ---------------------------------------------------------------- his keys: only from the window on this PC
 
-def pick(name: str) -> dict:
-    """The connection a name typed in the window means. Several of that name, in one mode or in more: the one that waits for a key."""
-    said = _name(name)
-    rows = [c for c in _all() if c["name"] == said]
-    if len(rows) > 1:
-        waits = [c for c in rows if [k for k in c["needs"] if k not in _keys(c["id"])]]
-        if len(waits) != 1:
-            raise Trouble(f"{len(rows)} connections have that name, and it is not clear which is meant. Remove one, or add it under another name")
-        rows = waits
+def rows_for_window() -> list[tuple[str, str]]:
+    """What the window lists: [(what stands there, the connection's id)]. The ordinary mode's connections; another mode's is not on the
+    screen, he types its name, but where one of the ordinary mode has the same name each is there, with its mode."""
+    rows = sorted(_all(), key=lambda c: (c["state"] != "new", c["name"], c["mode"] != DEFAULT))
+    here = {c["name"] for c in rows if c["mode"] == DEFAULT}
+    return [(_label(c, rows), c["id"]) for c in rows if c["name"] in here]
+
+
+def _label(c: dict, rows: list[dict]) -> str:
+    same = [x for x in rows if x["name"] == c["name"]]
+    if len(same) < 2:
+        return c["name"]
+    twin = [x for x in same if x["mode"] == c["mode"]]
+    return f"{c['name']} ({c['mode'].title()}{', new' if len(twin) > 1 and c['state'] == 'new' else ''})"
+
+
+def pick(name: str) -> tuple[dict | None, list[str]]:
+    """The connection that an entry of the list or a typed name means, or (None, the entries it could mean): never a guess."""
+    rows = _all()
+    if c := next((c for c in rows if _label(c, rows).casefold() == name.strip().casefold()), None):
+        return c, []
+    rows = [c for c in rows if c["name"] == _name(name)]
     if not rows:
         raise Trouble("no connection has that name")
-    return rows[0]
+    return (rows[0], []) if len(rows) == 1 else (None, [_label(c, _all()) for c in rows])
 
 
 def give_key(ident: str, value: str, key: str = "") -> str:
@@ -240,11 +265,6 @@ def give_key(ident: str, value: str, key: str = "") -> str:
     return f"{'Saved' if value else 'Removed'}: {key} for {c['name']}, {_where(c)[:60]}"
 
 
-def rows_for_window() -> list[str]:
-    """The names of the ordinary mode's connections: another mode's is not on the screen, he types it."""
-    return list(dict.fromkeys(c["name"] for c in sorted(_all(), key=lambda c: (c["state"] != "new", c["name"])) if c["mode"] == DEFAULT))
-
-
 def window() -> None:
     """The tray's "Add Key…"."""
     import tkinter as tk
@@ -255,7 +275,7 @@ def window() -> None:
     box = ttk.Frame(root, padding=18)
     box.grid()
     try:
-        rows = rows_for_window()
+        rows = [x for x, _ in rows_for_window()]
     except Trouble as e:
         rows, trouble = [], str(e)
     else:
@@ -274,7 +294,10 @@ def window() -> None:
     def picked(*_):
         chosen.clear()
         try:
-            c = pick(name.get()) if name.get().strip() else None
+            c, several = pick(name.get()) if name.get().strip() else (None, [])
+            if several:
+                names.config(values=list(dict.fromkeys([*several, *rows])))
+                raise Trouble("several have that name. Choose one in the list: " + ", ".join(several))
             have = _keys(c["id"]) if c else {}
         except Trouble as e:
             where.set(str(e)[:1].upper() + str(e)[1:])
@@ -282,7 +305,7 @@ def window() -> None:
             return key.set("")
         if c:
             chosen.append(c["id"])
-        where.set((_where(c)[:300] + ("" if c["mode"] == DEFAULT else " (another mode)")) if c else "")
+        where.set((_where(c)[:300] + ("" if c["mode"] == DEFAULT else f" ({c['mode'].title()} mode)")) if c else "")
         keys.config(values=c["needs"] if c else [])
         return key.set(next((k for k in c["needs"] if k not in have), next(iter(c["needs"]), "")) if c else "")
 
@@ -343,9 +366,8 @@ def _spec(said: str) -> dict:
         if bad := next((k for k in (*env, *needs) if _LOADS.fullmatch(k)), ""):
             raise Trouble(f"{bad} changes what code runs or where it looks, so a connection can't set it")
         top = fu.ROOT / "tools"                          # (it runs in a folder of its own: a file of the tools folder gets its whole path)
-        parts[1:] = [str(top / x) if not os.path.isabs(x) and _is_file(top / x) else x for x in parts[1:]]
         _program({"argv": parts})                        # is it here?
-        _plain_start(parts)
+        parts, _ = _start(parts, top)
         return {"argv": parts, "env": env, "needs": needs}
     if len(parts) > 1 or env:
         raise Trouble("an address stands alone; only the name of its key may go in front")
@@ -372,36 +394,90 @@ def _is_file(p) -> bool:
 
 
 def _stem(program: str) -> str:
+    program = re.sub(r"^npm:", "", program, flags=re.I)
+    if program[:1] == "@":                               # a package with an owner is no interpreter
+        return program.casefold()
+    program = re.sub(r"(?<=[^\\/])@[^\\/]*$", "", program)      # node@20
     name = Path(program).stem.casefold()
     return "python" if re.fullmatch(r"py|pythonw?[\d.]*", name) else name
 
 
-def _plain_start(argv: list[str]) -> None:
-    """Refuses a command that brings its code in the command itself, or has more loaded before it: such code is in no file that could
-    be looked at, or noticed when it changes."""
-    name = _stem(argv[0])
+def _here(x: str, base: Path | None, folders: bool = False) -> str:
+    """The whole name of a file (or folder) that is here, else ""."""
+    try:
+        p = os.path.normpath(x if os.path.isabs(x) else os.path.join(base, x)) if x and (base or os.path.isabs(x)) else ""
+        return p if p and (os.path.isfile(p) or folders and os.path.isdir(p)) else ""
+    except ValueError:
+        return ""
+
+
+def _package(x: str, base: Path | None) -> str:
+    """The file or folder here that npx, uvx and the like would take their code from; "" = a name they look up on the web."""
+    looks = x[:1] != "@" and (x[:1] in ".~" or "\\" in x or "/" in x or Path(x).suffix.casefold() in _CODE)
+    if looks and (got := _here(x, base, True)):
+        return got
+    if re.search(r"file:|\\\\|(?<![a-z])[a-z]:[\\/]|@npm:", x, re.I) or x[:1] == "~":       # else it would run something nobody looks at
+        raise Trouble(f"{x[:60]} is no file or folder that is here; give its plain whole name")
+    return ""
+
+
+def _start(argv: list[str], base: Path | None = None) -> tuple[list[str], list[str]]:
+    """(the command, with whole names for the files that are here; the files and folders its code is in). Refuses one that brings its
+    code in the command itself, or has more loaded before it: such code is in no file that could be looked at, or noticed when it changes."""
+    name, full = _stem(argv[0]), lambda rest: [_here(x, base) or x for x in rest]
     if name in _SHELLS:
         raise Trouble(f"{name} would run whatever stands behind it. Name the server's own program")
     if name not in _STARTERS:
-        return
+        return [argv[0], *full(argv[1:])], []
     plain, valued = _STARTERS[name]
-    rest = argv[1:]
+    out, rest, code = argv[:1], argv[1:], []
     while rest and (rest[0][:1] == "-" or re.fullmatch(plain, rest[0])):
         x = rest.pop(0)
         if name == "python" and x == "-m":
             if not rest or not re.fullmatch(r"\w+(?:\.\w+)*", rest[0]):
                 raise Trouble("-m takes the plain name of a module")
-            return
-        if re.fullmatch(plain, x) or (valued and re.fullmatch(f"(?:{valued})=.+", x)):
+            if rest[0].partition(".")[0].casefold() in _NO_MODULE:
+                raise Trouble(f"-m {rest[0]} could run code that nobody sees, so a connection can't have it")
+            return [*out, x, rest[0], *full(rest[1:])], code
+        out.append(x)
+        if x == "--" and name not in _SCRIPTED:
+            break
+        if re.fullmatch(plain, x):
             continue
-        if not (valued and re.fullmatch(valued, x) and rest):
+        key, eq, value = x.partition("=")
+        if not (valued and re.fullmatch(valued, key) and (value if eq else rest)):
             raise Trouble(f"{name} {x[:40]} could run code that nobody sees, so a connection can't have it. Put the code in a script file and name that")
-        rest.pop(0)
-    if name in ("node", "python", "ruby", "perl", "java", "deno", "bun"):
-        if not rest or not (os.path.isabs(rest[0]) and _is_file(rest[0]) or name in ("deno", "bun") and _NET.match(rest[0])):
+        value = value if eq else rest.pop(0)
+        if key in ("--directory", "--project"):
+            got = _here(value, base, True)
+            if not os.path.isdir(got):
+                raise Trouble(f"{key} needs the name of a folder that is here")
+            base = Path(got)
+        else:
+            got = _package(value, base)
+        code += [got] if got else []
+        out[-1:] = [f"{key}={got or value}"] if eq else [key, got or value]
+    if name in _SCRIPTED:
+        script = _here(rest[0], base) if rest else ""
+        if not script and not (rest and name in ("deno", "bun") and _NET.match(rest[0])):
             raise Trouble(f"{name} needs the whole name of a script file that is here")       # (a folder or half a name: what runs would not be looked at)
-    elif rest:
-        _plain_start(rest)                               # (npx node -e ...)
+        return [*out, script or rest[0], *full(rest[1:])], code + ([script] if script else [])
+    if not rest:
+        return out, code
+    got, gap = _package(rest[0], base), None
+    rest[0] = got or rest[0]
+    if name == "npm" and out[-1] != "--":                # it takes options after the package for its own, up to a --
+        gap = rest.index("--") if "--" in rest else len(rest)
+        if any(x[:1] == "-" for x in rest[1:gap]):
+            raise Trouble("npm takes an option after the package for its own. Put -- before the server's arguments")
+        gap, rest = gap if gap < len(rest) else None, rest[:gap] + rest[gap + 1:]
+    if got and not (os.path.isfile(got) and Path(got).suffix.casefold() in (".exe", ".cmd", ".bat", ".com", "")):
+        sub, more = [got, *full(rest[1:])], []
+    else:
+        sub, more = _start(rest, base)                   # (npx node -e ...)
+    if gap is not None:
+        sub.insert(gap, "--")
+    return [*out, *sub], [*code, *([got] if got else []), *more]
 
 
 def _where(c: dict, settings: bool = True) -> str:
@@ -427,18 +503,47 @@ def _program(c: dict) -> str:
     return os.path.realpath(got)
 
 
+def _code(c: dict) -> list[str]:
+    """The files and folders with the code of a local one, as far as its command names them. Nothing that a server writes for itself
+    (data, logs, a database): it would ask again after each use."""
+    _, code = _start(c["argv"])
+    named = [y for x in (*c["argv"][1:], *c["env"].values()) for y in (x, x.partition("=")[2]) if os.path.isabs(y) and Path(y).suffix.casefold() in _CODE and _is_file(y)]
+    return list(dict.fromkeys([_program(c), *code, *named]))
+
+
+def _tree(top: str):
+    """The code files under a folder, and what says which packages it takes. Links to other folders count by where they lead."""
+    for d, dirs, files in os.walk(top):
+        dirs[:] = sorted(x for x in dirs if x.casefold() not in (".git", "__pycache__", ".venv"))       # (uv gets a .venv in the server's own room)
+        for x in dirs:
+            p = os.path.join(d, x)
+            if os.path.islink(p) or os.path.isjunction(p):
+                yield p, os.readlink(p)
+        for x in sorted(files):
+            if Path(x).suffix.casefold() in _CODE or x.casefold() in _NAMED:
+                yield os.path.join(d, x), None
+
+
 def _sum(c: dict) -> str:
-    """What the program is now: its own file, and every file named in its arguments, wherever it lies (but a database: that changes
-    with its use)."""
+    """What its code is now."""
     if c.get("url"):
         return ""
-    h = hashlib.sha256()
-    for x in [_program(c), *(y for x in c["argv"][1:] for y in (x, x.partition("=")[2]) if os.path.isabs(y) and _is_file(y))]:
-        if Path(x).suffix.casefold() in (".db", ".db3", ".sqlite", ".sqlite3"):
-            continue
-        h.update(os.path.normcase(x).encode("utf-8", "replace") + b"\0")
-        with open(x, "rb") as f:
-            h.update(hashlib.file_digest(f, "sha256").digest())
+    h, n, size = hashlib.sha256(), 0, 0
+    try:
+        for x in _code(c):
+            for p, leads in _tree(x) if os.path.isdir(x) else ((x, None),):
+                h.update(os.path.normcase(p).encode("utf-8", "replace") + b"\0")
+                if leads is None:
+                    n, size = n + 1, size + (os.path.getsize(p) if os.path.isdir(x) else 0)
+                    if n > TREE_FILES or size > TREE_BYTES:
+                        raise Trouble(f"{x} has more code than can be looked at before each use ({TREE_FILES:,} files or {TREE_BYTES // 2 ** 20} MB). "
+                                      "Name the server's own program or script instead")
+                    with open(p, "rb") as f:
+                        h.update(hashlib.file_digest(f, "sha256").digest())
+                else:
+                    h.update(leads.encode("utf-8", "replace") + b"\0")
+    except OSError as e:
+        raise Trouble(f"a file of its code can't be read ({type(e).__name__}: {e.filename or ''})") from None
     return h.hexdigest()
 
 
@@ -446,6 +551,8 @@ def _from(c: dict) -> str:
     """Where it comes from, "" = not known."""
     if c.get("url"):
         return ""
+    if dirs := [x for x in _code(c) if os.path.isdir(x)]:
+        return f"Its code is in `{dirs[0]}`: a change there asks again. The packages it needs come from the web and can be others at a later start, without a question."
     if _by_net(c):
         return "Its code comes from the web and can be another at a later start, without a question."
     exe = os.path.normcase(_program(c))
@@ -556,9 +663,9 @@ class _Session:
         for _ in range(PAGES):
             if cancel.is_set():
                 raise Stopped()
-            got = self.ask("tools/list", {"cursor": cursor} if cursor else {}, max(1.0, end - time.monotonic()), cancel)
+            got = self.ask("tools/list", {"cursor": cursor} if cursor is not None else {}, max(1.0, end - time.monotonic()), cancel)
             for t in got.get("tools") if isinstance(got.get("tools"), list) else []:
-                if not isinstance(t, dict) or not isinstance(t.get("name"), str) or not _TOOL.fullmatch(t["name"]):
+                if not isinstance(t, dict) or not isinstance(t.get("name"), str) or not _TOOL.fullmatch(t["name"]) or self.clean(t["name"]) != t["name"]:
                     left += 1
                     continue
                 hints, inputs = (t[k] if isinstance(t.get(k), dict) else {} for k in ("annotations", "inputSchema"))
@@ -574,11 +681,11 @@ class _Session:
                                   "changes": hints.get("readOnlyHint") is not True, "wipes": wipes if isinstance(wipes, bool) else None,
                                   "sum": hashlib.sha256(json.dumps(told, sort_keys=True).encode()).hexdigest()[:16]}
             cursor = got.get("nextCursor")
-            if not isinstance(cursor, str) or not cursor or cursor in seen or len(out) >= TOOLS_MOST:
+            if not isinstance(cursor, str) or cursor in seen or len(out) >= TOOLS_MOST:
                 break
             seen.add(cursor)
         rows = _Listed(list(out.values())[:TOOLS_MOST])
-        rows.left, rows.more = left, len(out) > TOOLS_MOST or (isinstance(cursor, str) and bool(cursor) and cursor not in seen) or len(seen) >= PAGES
+        rows.left, rows.more = left, len(out) > TOOLS_MOST or (isinstance(cursor, str) and cursor not in seen) or len(seen) >= PAGES
         return rows
 
     def _reply(self, m: dict) -> dict | None:
@@ -623,8 +730,8 @@ def _mirrored(heads: dict[str, tuple], given: dict) -> dict[str, str]:
             v = v.get(k) if isinstance(v, dict) else None
         if isinstance(v, bool):
             v = "true" if v else "false"
-        elif isinstance(v, int):
-            v = str(v)
+        elif isinstance(v, int) or isinstance(v, float) and v.is_integer():
+            v = str(int(v))
         if isinstance(v, str):
             if not re.fullmatch(r"(?:[!-~](?:[ -~]*[!-~])?)?", v) or re.fullmatch(r"=\?base64\?.*\?=", v):
                 v = f"=?base64?{base64.b64encode(v.encode('utf-8', 'replace')).decode()}?="
@@ -691,15 +798,17 @@ class _Local(_Session):
         self.room = _room(c, mode)
         win = os.environ.get("SystemRoot", r"C:\Windows")
         path = os.pathsep.join([*term.tool_dirs(), str(top / "npm"), f"{win}\\System32", win, f"{win}\\System32\\WindowsPowerShell\\v1.0"])
-        if why := wall.ready():
+        if why := wall.ready_above():
             raise Trouble(why)
         pipes = [os.pipe() for _ in range(3)]            # its input, its output, its errors
         ours = [pipes[0][1], pipes[1][0], pipes[2][0]]
         env, own = term.environment(top), {k: self.room / k for k in ("work", "data", "tmp", "cache")}
-        env.update(APPDATA=str(own["data"] / "Roaming"), LOCALAPPDATA=str(own["data"] / "Local"), TEMP=str(own["tmp"]), TMP=str(own["tmp"]),
-                   npm_config_cache=str(own["cache"] / "npm"), npm_config_userconfig=str(own["data"] / "npmrc"), UV_CACHE_DIR=str(own["cache"] / "uv"),
-                   UV_TOOL_DIR=str(own["cache"] / "uvtools"), PIP_CACHE_DIR=str(own["cache"] / "pip"), DENO_DIR=str(own["cache"] / "deno"),
-                   BUN_INSTALL_CACHE_DIR=str(own["cache"] / "bun"), HF_HOME=str(own["cache"] / "hf"))
+        shared = os.path.normcase(str(top / "cache")) + os.sep       # what the chat's programs share there is for each server its own
+        env = {k: str(own["cache"] / v[len(shared):]) if os.path.normcase(v).startswith(shared) else v for k, v in env.items()}
+        (own["cache"] / "global").mkdir(exist_ok=True)   # (npx fails without it)
+        env.update(npm_config_prefix=str(own["cache"] / "global"), PYTHONUSERBASE=str(own["cache"] / "python"), UV_PROJECT_ENVIRONMENT=str(own["cache"] / "venv"),
+                   UV_PYTHON_INSTALL_DIR=str(own["cache"] / "uvpython"), APPDATA=str(own["data"] / "Roaming"), LOCALAPPDATA=str(own["data"] / "Local"), TEMP=str(own["tmp"]), TMP=str(own["tmp"]),
+                   UV_TOOL_DIR=str(own["cache"] / "uvtools"), DENO_DIR=str(own["cache"] / "deno"), BUN_INSTALL_CACHE_DIR=str(own["cache"] / "bun"))
         for k, v in {"PATH": path, **c["env"], **keys}.items():      # (Windows takes Path and PATH for one name)
             env = {**{x: y for x, y in env.items() if x.casefold() != k.casefold()}, k: v}
         try:
@@ -781,9 +890,9 @@ class _Local(_Session):
                         self.tell("notifications/cancelled", back)
                     raise Stopped() from None
                 if time.monotonic() > end:
-                    if method != "initialize":
-                        self.tell("notifications/cancelled", back)
-                    if method != "server/discover":
+                    if method != "server/discover":      # (its answer may still come, and is waited for: hello)
+                        if method != "initialize":
+                            self.tell("notifications/cancelled", back)
                         self.stop()
                     raise _Late("the server did not answer in time, so it was stopped") from None
                 continue
@@ -830,9 +939,16 @@ class _Remote(_Session):
         """In a thread of its own: a server that sends a byte now and then can't hold the answer longer than it may."""
         box, over = {}, threading.Event()
 
+        def watch(sock):                                 # connected, and nothing sent yet
+            box["sock"] = sock
+            if over.is_set():
+                raise OSError("stopped")
+        box["watch"] = watch
+
         def go():
             try:
-                box["r"] = r = self.post(self.c["url"], json.dumps(msg).encode(), self._headers(msg, heads), max(1.0, end - time.monotonic()))
+                box["r"] = r = self.post(self.c["url"], json.dumps(msg).encode(), self._headers(msg, heads), max(1.0, end - time.monotonic()), watch=watch)
+                box["open"] = True
                 try:
                     s = r.headers.get("Mcp-Session-Id") or ""
                     if msg["method"] == "initialize" and re.fullmatch(r"[\x21-\x7e]{1,1000}", s):
@@ -849,24 +965,27 @@ class _Remote(_Session):
             t.join(0.2)
             if t.is_alive() and (cancel.is_set() or time.monotonic() > end):
                 over.set()
-                _cut(box.get("r"))                       # (the newest revision: a closed stream is the word to stop)
+                _cut(box)                                # (the newest revision: a closed stream is the word to stop)
                 if "id" in msg and msg["method"] != "initialize" and self.revision != MODERN:
                     self._aside({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": msg["id"], "reason": "stopped"}})
                 if cancel.is_set():
                     raise Stopped()
                 raise _Late("the server did not answer in time")
         if e := box.get("e"):
-            code = getattr(e, "code", None)
+            code = None if box.get("open") else getattr(e, "code", None)       # (only what answers this request itself, never what came later)
             if isinstance(e, Trouble) or not code:
-                raise e if isinstance(e, Trouble) else ff._say(e, self.c["url"]) from None
+                raise e if isinstance(e, Trouble) else _Odd("the server's answer broke off") if box.get("open") else ff._say(e, self.c["url"]) from None
             if code in (401, 403):
                 raise _Refused("the server refused it (" + str(code) + "): " + ("the key was not accepted" if self.keys else "it wants a key")) from None
             if code == 404 and self.session and msg["method"] != "initialize":
                 raise _Gone("the server no longer knows this session")
-            if m := next((m for m in _messages(getattr(e, "body", b"") or b"") if isinstance(m.get("error"), dict)), None):
+            m = next((m for m in _messages(getattr(e, "body", b"") or b"") if isinstance(m.get("error"), dict)), None)
+            if m and code < 500:
                 return m
-            said = ff._say(e, self.c["url"])
-            raise (_No(str(said)) if 400 <= code < 500 else said) from None
+            said = str(ff._say(e, self.c["url"]))
+            if code < 500:
+                raise _No(said) from None
+            raise _Odd(said + (f": {self.clean(m['error'].get('message') or '')[:1500]}" if m else "")) from None       # (it, or one before it, gave up: no answer)
         return box.get("m")
 
     def _aside(self, msg: dict | None) -> None:
@@ -882,7 +1001,7 @@ class _Remote(_Session):
 
     def _read(self, box: dict, n: int, end: float, over) -> dict | None:
         """The answer to request n. A stream that ends before it is taken up again where it stopped, if the server numbers its events."""
-        had, data, last, wait, r = 0, [], "", 1.0, box["r"]
+        had, data, last, new, wait, r = 0, [], "", "", 1.0, box["r"]
         if "event-stream" not in str(r.headers.get("Content-Type") or "").lower():
             raw = r.read(MESSAGE_MOST + 1)
             if len(raw) > MESSAGE_MOST:
@@ -901,23 +1020,25 @@ class _Remote(_Session):
                 data.append(line[5:].removeprefix(b" "))
             elif line.startswith(b"id:"):
                 x = line[3:].strip().decode("latin-1")
-                last = x if re.fullmatch(r"[\x21-\x7e]{1,1000}", x) else last
+                new = x if re.fullmatch(r"[\x21-\x7e]{1,1000}", x) else new
             elif line.startswith(b"retry:") and line[6:].strip().isdigit():
                 wait = max(0.2, int(line[6:]) / 1000)
             elif not line and data:                      # the end of one event
                 for m in _messages(b"\n".join(data)):
                     if back := self._reply(m):
-                        self.post(self.c["url"], json.dumps(back).encode(), self._headers(back), 30).close()
+                        self._aside(back)                # (whatever becomes of it, this request was taken)
                     elif m.get("id") == n and "method" not in m:
                         return m
                 data = []
+            if raw and not line:
+                last = new                               # (only now that event has come whole)
             if not raw:
                 if not last or self.revision == MODERN or over.wait(min(wait, max(0.0, end - time.monotonic()))):
                     return None
                 r.close()
-                data = []
+                data, new = [], last
                 try:
-                    box["r"] = r = self.post(self.c["url"], None, {**self._headers(), "Last-Event-ID": last}, max(1.0, end - time.monotonic()), "GET")
+                    box["r"] = r = self.post(self.c["url"], None, {**self._headers(), "Last-Event-ID": last}, max(1.0, end - time.monotonic()), "GET", box["watch"])
                 except Exception:                        # noqa: BLE001 - it does not do that
                     return None
         return None
@@ -949,12 +1070,13 @@ class _Remote(_Session):
             self.session = ""
 
 
-def _cut(r) -> None:
-    """Closes a connection that another thread still reads from."""
-    try:
-        r.fp.raw._sock.shutdown(socket.SHUT_RDWR)
-    except (AttributeError, OSError, ValueError):        # over already, or not there yet
-        pass
+def _cut(box: dict) -> None:
+    """Closes a connection that another thread still waits for or reads from."""
+    for sock in (lambda: box["r"].fp.raw._sock, lambda: box["sock"]):
+        try:
+            sock().shutdown(socket.SHUT_RDWR)
+        except (KeyError, AttributeError, OSError, ValueError):      # over already, or not there yet
+            pass
 
 
 # ---------------------------------------------------------------- what runs
@@ -1187,7 +1309,7 @@ def _add(name: str, said: str, ctx) -> tuple[str, bool]:
         return _connections({"action": "on", "name": name}, ctx)
     if gone := [k for k in c["needs"] if k not in _keys(c["id"])]:
         return _needs_key(c, gone, ctx)
-    now, listed = _sum(c), None
+    listed = None
     if not (ctx.web() or (c.get("url") and not (ctx.said(c["url"]) or ctx.source(c["url"])))):     # else nothing is started before his yes
         try:
             listed = _with(c, ctx, lambda s: s.tools(ctx.cancel))
@@ -1200,7 +1322,7 @@ def _add(name: str, said: str, ctx) -> tuple[str, bool]:
             _stop(c["id"])                               # nothing of it runs while the question waits
         if not listed:
             raise Trouble("the server has no tools" + (_left(listed) and f". {_left(listed)}"))
-    _ask(c, listed, now, ctx, "add")
+    _ask(c, listed, _sum(c), ctx, "add")                 # (after its first start, which may lay down its packages)
     return _WAITS, listed is not None                    # (the question holds the server's words)
 
 
@@ -1247,8 +1369,11 @@ def describe(part: dict, ctx) -> list[str]:
         out += [x for x in (_from(c),) if x]
         if c["needs"]:
             out.append(f"Gets your key {', '.join(c['needs'])}, and no other.")
-            if here:
-                out.append("Another connection's program could read it while both run; the chat's other programs can't.")
+        if here and c["needs"]:
+            out.append("Another connection's program could read it while both run.")
+            out.append("A program the chat runs could change a library it loads from the tools folder, and so reach the key.")
+        elif here and any(not x.get("url") and x["mode"] in (c["mode"], DEFAULT) and _keys(x["id"]) for x in _all() if x["id"] != c["id"]):
+            out.append("It could read another connection's key while both run.")
         out.append("It runs as you: it can read your files and use the internet." if here else "What the chat sends it leaves this PC.")
     if part["ok"] is None:
         return [*out, "Its tools are not known yet. They are shown before the first one is used."]
@@ -1294,7 +1419,8 @@ def approved(part: dict, ctx) -> str:
         if act == "add" and x["name"] == name and x["mode"] == c["mode"] and x["id"] != c["id"]:
             _remove(x)
     if act == "tools":
-        fixer_yes.drop("link", f"{name}@{c['id']}:")     # "always" was said to the tools before
+        fixer_yes.drop("link", f"{name}@{c['id']}:")     # "always" and the yes for a job were said to the tools before
+        fixer_yes.take_back(f"link:{c['id']}:")
         return f"The changed tools of {name} can be used."
     fu._log("a connection was added")
     return f"The connection {name} is added. Nothing was done with it yet; connections tools lists what it can do."
@@ -1325,7 +1451,7 @@ def _same(c: dict, listed: list[dict], ctx, ask: bool = True) -> bool:
     if c["ok"] == {t["name"]: t["sum"] for t in listed}:
         return True
     if ask:
-        _ask(c, listed, c["sum"], ctx, "tools")
+        _ask(c, listed, c["sum"] if c["ok"] else _sum(c), ctx, "tools")      # (this was its first start)
     return False
 
 
@@ -1395,7 +1521,7 @@ def _use(args: dict, ctx) -> tuple[str, bool]:
     part = {"do": "link_use", "path": c["id"], "name": c["name"], "tool": t["name"], "wipes": t["changes"] and t["wipes"], "reads": not t["changes"], "args": given}
     saw = fs._SAW.get(ctx.slot) if ctx.web() else None
     text = "Read in this chat: " + ", ".join(saw) + "." if saw else ""
-    ok = f"link:{c['id']}:{t['name']}"
+    ok = f"link:{c['id']}:{t['name']}:{t['sum']}"
     if t["changes"] and t["wipes"]:                      # every time, as where an old file goes: no yes for the job, no always
         ctx.need(part, "replace", text)
     elif t["changes"] and not (fixer_yes.always("link", _always(c, ctx)) or fixer_yes.agreed(ctx.slot, ok, ctx.pid)):
@@ -1403,7 +1529,7 @@ def _use(args: dict, ctx) -> tuple[str, bool]:
     elif ctx.web():                                      # what only reads too: its arguments can carry his words out
         ctx.need(part, "web", saves=[["after_web", ""]])
     else:
-        return _go(c, t["name"], given, ctx)
+        return _go(c, t["name"], given, ctx, looked=True)
     return _WAITS, False
 
 
@@ -1424,9 +1550,9 @@ def _describe_use(part: dict) -> list[str]:
         else ". It may delete or overwrite: the server does not say" if part["wipes"] is None else "") + "."]
 
 
-def _go(c: dict, tool: str, given: dict, ctx) -> tuple[str, bool]:
+def _go(c: dict, tool: str, given: dict, ctx, looked: bool = False) -> tuple[str, bool]:
     """Does it. What he said yes to is looked at once more: his yes may come a day later."""
-    if c["state"] != "on" or _sum(c) != c["sum"]:
+    if c["state"] != "on" or not looked and _sum(c) != c["sum"]:
         raise Trouble(f"{c['name']} is switched off or was changed since the question")
 
     def do(s):

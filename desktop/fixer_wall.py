@@ -47,6 +47,7 @@ ABOVE = 0x1F80                                           # for a program that ho
 _LOW = f"S:(ML;OICI;NW;;;S-1-16-{RANK})"
 _SHUT = "S:(ML;OICI;NWNRNX;;;ME)"                        # ordinary rank, and nothing lower may read it either
 _PROVED: list = []                                       # what ready() found: once for each start
+_PROVED_ABOVE: list = []                                 # the same of ready_above()
 
 P, D = ctypes.c_void_p, ctypes.c_uint32
 _k, _a = (ctypes.WinDLL(x, use_last_error=True) for x in ("kernel32", "advapi32"))
@@ -538,6 +539,76 @@ def prove() -> dict[str, bool]:
             os.close(w)
         for x in (d, mine):
             shutil.rmtree(x, ignore_errors=True)
+
+
+HOLDER = r"""
+import os, sys, time
+with open("x.txt", "w") as f: f.write("x")
+os.rename("x.txt", "kept.txt")
+print("ready", flush=True); time.sleep(60)
+"""
+LOOK = r"""
+import ctypes, json, os, sys
+k = ctypes.WinDLL("kernel32"); k.OpenProcess.restype = ctypes.c_void_p
+def can(f):
+    try: return f() is not False
+    except OSError: return False
+pid, room = int(sys.argv[1]), sys.argv[2]
+print(json.dumps({"read its memory": can(lambda: bool(k.OpenProcess(0x10, 0, pid))),
+  "change it": any(k.OpenProcess(m, 0, pid) for m in (0x2, 0x8, 0x20, 0x40, 0x80, 0x200, 0x400, 0x40000, 0x80000)),
+  "list its folder": can(lambda: os.listdir(room)), "read its files": can(lambda: open(os.path.join(room, "kept.txt")).read()),
+  "write its files": can(lambda: open(os.path.join(room, "kept.txt"), "a").close()), "make files there": can(lambda: open(os.path.join(room, "new.txt"), "w").close())}))
+"""
+
+
+def prove_above() -> dict[str, bool]:
+    """The same for a program with rank ABOVE: does it work in a folder of its own, and what could an ordinary one behind the wall do
+    to it? "works" must be true, the rest false."""
+    open_places()
+    room = Path(tempfile.mkdtemp(prefix="above-", dir=_made(HOME / "wall")))
+    base = [sys.executable, "-I", "-S", "-c"]
+    (r, w), (r2, w2) = os.pipe(), os.pipe()
+    nul = os.open(os.devnull, os.O_RDWR)
+    holder = look = None
+    try:
+        open_above(room)
+        holder = _launch([*base, HOLDER], room, environment(), (nul, w, nul), 0x08000000, ABOVE)
+        os.close(w)
+        w = None
+        if not os.read(r, 100).startswith(b"ready"):     # (it ends with the program at the latest)
+            return {"works": False}
+        look = _launch([*base, LOOK, str(holder.pid), str(room)], HOME / "tmp", environment(), (nul, w2, nul), 0x08000000)
+        look.wait(30)
+        look.stop()
+        os.close(w2)
+        w2 = None
+        try:
+            return {"works": (room / "kept.txt").is_file(), **json.loads(os.read(r2, 65536))}
+        except ValueError:
+            return {"works": False}
+    finally:
+        for x in (look, holder):
+            if x:
+                x.stop()
+        for f in (r, w, r2, w2, nul):
+            if f is not None:
+                os.close(f)
+        shutil.rmtree(room, ignore_errors=True)
+
+
+def ready_above() -> str | None:
+    """None, or why no program that holds a key can be run. Tried once for each start."""
+    if why := ready():
+        return why
+    if not _PROVED_ABOVE:
+        try:
+            got = prove_above()
+            bad = [k for k, v in got.items() if v and k != "works"]
+            _PROVED_ABOVE.append("a connection's program would not be out of reach: another one could " + ", ".join(bad) if bad else
+                                 None if got.get("works") else "a connection's program could not do its own work")
+        except (Off, OSError) as e:
+            _PROVED_ABOVE.append(str(e) if isinstance(e, Off) else f"the wall could not be made ({type(e).__name__})")
+    return _PROVED_ABOVE[0]
 
 
 def _made(d: Path) -> Path:

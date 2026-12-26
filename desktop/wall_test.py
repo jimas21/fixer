@@ -276,6 +276,35 @@ def case_guard():
     check(wall.guard_me() and py(end, str(os.getpid()))[1].strip() == "False", "guard_me: no program behind the wall can end this one")
 
 
+def case_above():
+    """A program that holds a key (a connection's): what works in a folder of its own, and what an ordinary one can do to it."""
+    got = wall.prove_above()
+    check(got.pop("works") and len(got) == 6 and not any(got.values()), f"out of reach: {got}")
+    check(wall.ready_above() is None, "so it may run")
+    real, wall.ABOVE = wall.ABOVE, wall.RANK
+    try:
+        got = wall.prove_above()
+        check(got["read its memory"] and got["change it"] and got["read its files"], f"(with the same rank it is not: the look finds it) {got}")
+    finally:
+        wall.ABOVE = real
+    room = HOME / "self" / "rooms" / "one"               # where they work: no folder above it is open
+    room.mkdir(parents=True, exist_ok=True)
+    wall.open_above(room)
+    write = "require('fs').writeFileSync('n.txt', process.cwd())"
+    for name, argv in (("python", [Path(sys.base_prefix) / "python.exe", "-c", "import os, asyncio, subprocess, sys; open('n.txt', 'w').write(os.getcwd()); asyncio.run(asyncio.sleep(0)); "
+                                   "sys.exit(subprocess.run([sys.executable, '-c', '1']).returncode)"]),
+                       ("node", [shutil.which("node"), "-e", write]), ("cmd", ["cmd.exe", "/d", "/c", "cd> n.txt"]),
+                       ("uv", [shutil.which("uv"), "run", "--no-project", "--offline", "--python", Path(sys.base_prefix) / "python.exe", "python", "-c", "import os; open('n.txt', 'w').write(os.getcwd())"])):
+        if not argv[0]:
+            continue                                     # not on this PC
+        (room / "n.txt").unlink(missing_ok=True)
+        env = wall.environment(UV_CACHE_DIR=str(room / "uv"), TEMP=str(room), TMP=str(room), APPDATA=str(room), LOCALAPPDATA=str(room))
+        with wall.start([str(x) for x in argv], room, env, rank=wall.ABOVE) as p:
+            code = p.wait(60)
+        check(code == 0 and os.path.normcase((room / "n.txt").read_text().strip()) == os.path.normcase(str(room)), f"{name} starts there and writes: {code}")
+        print(f"  above: {name} works")
+
+
 def main() -> int:
     if sys.platform != "win32":
         print("ok (Windows only)")
@@ -285,7 +314,7 @@ def main() -> int:
             d.mkdir(parents=True)
         wall.open_places()
         for case in (case_nothing_without_it, case_it_holds, case_writes, case_grant, case_cut_off, case_real_work, case_launcher, case_reading,
-                     case_moved, case_guard):
+                     case_moved, case_guard, case_above):
             t = time.monotonic()
             case()
             print(f"{case.__name__}: {time.monotonic() - t:.1f} s")

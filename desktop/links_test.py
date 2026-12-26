@@ -6,6 +6,8 @@ for the internet. No network, no model, no card; everything in a throwaway folde
 """
 from __future__ import annotations
 
+import contextlib
+import http.client
 import http.server
 import io
 import json
@@ -62,6 +64,7 @@ def answer(q, env):
     if m == "tools/list":
         all_ = listed()
         at = int(p.get("cursor") or 0)
+        if mode().get("blank") and not p.get("cursor"): return {"tools": all_[:1], "nextCursor": ""} if "cursor" not in p else {"tools": all_[1:]}
         if mode().get("endless"): return {"tools": all_ if not at else [], "nextCursor": str(at + 1)}
         return {"tools": all_[at:at + 2], **({"nextCursor": str(at + 2)} if at + 2 < len(all_) else {})}
     text = (p.get("arguments") or {}).get("text", "")
@@ -99,8 +102,13 @@ if __name__ == "__main__":
             how = mode().get("probe", "error")
             if how == "die": os._exit(9)
             if how == "silent" or how == "late": held = q["id"]; continue
+            if how == "strict": held = q["id"]; time.sleep(2.5); continue
             if how == "newer": print(json.dumps({"jsonrpc": "2.0", "id": q["id"], "error": {"code": -32022, "message": "no", "data": {"supported": mode()["has"]}}}), flush=True); continue
             if how == "error": print(json.dumps({"jsonrpc": "2.0", "id": q["id"], "error": {"code": -32601, "message": "what?"}}), flush=True); continue
+        if mode().get("probe") == "strict" and q.get("method") == "notifications/cancelled" and q["params"]["requestId"] == held: held = None
+        if mode().get("probe") == "strict" and q.get("method") == "initialize":
+            if held: print(json.dumps({"jsonrpc": "2.0", "id": held, "result": {"supportedVersions": ["2026-07-28"], "capabilities": {}}}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": q["id"], "error": {"code": -32601, "message": "what?"}}), flush=True); continue
         if q.get("method") == "initialize" and mode().get("probe") == "late":
             print(json.dumps({"jsonrpc": "2.0", "id": held, "result": {"supportedVersions": ["2026-07-28"], "capabilities": {}}}), flush=True)
         if q.get("method") == "initialize" and mode().get("greeting"):
@@ -140,7 +148,9 @@ def heard() -> list[dict]:
 
 
 def give(name, value, key=""):
-    return fl.give_key(fl.pick(name)["id"], value, key)
+    c, several = fl.pick(name)
+    assert c, several
+    return fl.give_key(c["id"], value, key)
 
 
 def till(ok, seconds=5.0) -> bool:
@@ -224,16 +234,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         HTTP["seen"].append((q, {k.lower(): v for k, v in self.headers.items()}))
         if HTTP["need"] and self.headers.get("Authorization") != "Bearer " + HTTP["need"]:
             return self.send(401, b"")
-        if HTTP["session"] and q["method"] != "initialize" and self.headers.get("Mcp-Session-Id") != HTTP["session"]:
+        if HTTP["session"] and q.get("method") != "initialize" and self.headers.get("Mcp-Session-Id") != HTTP["session"]:
             return self.send(404, b"")
         if "id" not in q:
             return self.send(202, b"")
         now, new = self.headers.get("MCP-Protocol-Version"), json.loads((NPM / "mode.json").read_text()).get("modern")
-        if q["method"] == "server/discover" and not new:
+        if q.get("method") == "server/discover" and not new:
             return self.send(400, b"Bad Request: Server not initialized")
-        if new and (now not in new or q["method"] != self.headers.get("Mcp-Method") or q["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] != now):
+        if new and (now not in new or q.get("method") != self.headers.get("Mcp-Method") or q["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] != now):
             return self.send(400, json.dumps({"jsonrpc": "2.0", "id": q["id"], "error": {"code": -32022, "message": "Unsupported protocol version", "data": {"supported": new}}}).encode())
-        if HTTP["fail"] and q["method"] == "tools/call":
+        if HTTP["fail"] and q.get("method") == "tools/call":
             return self.send(*HTTP["fail"])
         text = ((q.get("params") or {}).get("arguments") or {}).get("text")
         if text == "slow":
@@ -249,13 +259,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 pass
             HTTP["cut"] = True
             return None
+        if text == "quiet":                              # no word at all until the other side has gone
+            self.connection.settimeout(20)
+            try:
+                HTTP["left"] = self.connection.recv(1) == b""
+            except OSError:
+                HTTP["left"] = isinstance(sys.exc_info()[1], ConnectionError)
+            self.close_connection = True
+            return None
+        if text == "asks":                               # asks something in the stream, and is gone when the answer comes
+            HTTP["late"], HTTP["session"] = {"jsonrpc": "2.0", "id": q["id"], "result": {"content": [{"type": "text", "text": "in the end"}]}}, "s-gone"
+            ping = json.dumps({"jsonrpc": "2.0", "id": "srv", "method": "ping"})
+            if (q["params"]["arguments"].get("n")):
+                time.sleep(0.1)
+                last = json.dumps(HTTP["late"])
+                return self.send(200, f"data: {ping}\n\ndata: {last}\n\n".encode(), "text/event-stream")
+            return self.send(200, f"data: {ping}\n\n".encode(), "text/event-stream")
+        if text == "half":                               # cut off in the middle of its second event
+            HTTP["late"] = {"jsonrpc": "2.0", "id": q["id"], "result": {"content": [{"type": "text", "text": "whole"}]}}
+            return self.send(200, b"id: ev-1\nretry: 100\ndata:\n\nid: ev-2\ndata: {\"jsonrpc\": \"2.", "text/event-stream")
         if text == "broken":
             HTTP["late"] = HTTP["late"] and {**HTTP["late"], "id": q["id"]}
             return self.send(200, b"id: ev-7\nretry: 100\ndata:\n\n", "text/event-stream")
         ns: dict = {"__name__": "server", "__file__": str(NPM / "server.py")}
         exec(compile(SERVER, "server", "exec"), ns)
         m = {"jsonrpc": "2.0", "id": q["id"], "result": ns["answer"](q, {"MY_KEY": self.headers.get("Authorization")})}
-        more = {"Mcp-Session-Id": HTTP["session"]} if HTTP["session"] and q["method"] == "initialize" else {}
+        more = {"Mcp-Session-Id": HTTP["session"]} if HTTP["session"] and q.get("method") == "initialize" else {}
         if HTTP["sse"]:
             note = json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {}})
             whole = json.dumps(m, indent=1).replace("\n", "\ndata: ")
@@ -274,10 +303,19 @@ WEB = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 threading.Thread(target=WEB.serve_forever, daemon=True).start()
 
 
-def post(url, data, headers, timeout, method="POST"):
+def post(url, data, headers, timeout, method="POST", watch=None):
     assert url == URL, url
+
+    class Conn(http.client.HTTPConnection):
+        def connect(self):
+            super().connect()
+            watch and watch(self.sock)
+
+    class Handler_(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(Conn, req)
     try:
-        return urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{WEB.server_port}/mcp", data=data, headers=headers, method=method), timeout=timeout)
+        return urllib.request.build_opener(Handler_).open(urllib.request.Request(f"http://127.0.0.1:{WEB.server_port}/mcp", data=data, headers=headers, method=method), timeout=timeout)
     except urllib.error.HTTPError as e:
         x = fd.UserFacing(f"That link returned an error ({e.code}).")
         x.code, x.body = e.code, e.read()
@@ -430,6 +468,22 @@ def case_changed_tools():
     use(h, "look", "x")
     check("Gone: fresh_one." in h.question(), "and one that is gone")
     say()
+    h = hand(chat="j")
+    use(h, "make_it", "one")
+    h.question()
+    say(chat="j")
+    check(use(hand(chat="j"), "make_it", "two")[0].startswith("From"), "a yes for the job")
+    mode(about="Yet another thing")
+    h = hand(chat="j")
+    use(h, "look", "x")
+    h.question()
+    say(chat="j")
+    check(use(hand(chat="j"), "make_it", "three")[0].startswith("Waits") and "make_it:three" not in did(), "ends when the tools change")
+    mode()
+    h = hand()
+    use(h, "look", "x")
+    h.question()
+    say()
     # between the question and the yes
     h = hand()
     use(h, "make_it", "later")
@@ -479,7 +533,7 @@ def case_keys():
                 check(False, f"taken: {name}")
             except fl.Trouble as e:
                 check(KEY not in str(e), "not taken")
-        check(fl.rows_for_window() == ["fake"], f"the window's list: {fl.rows_for_window()}")
+        check([x for x, _ in fl.rows_for_window()] == ["fake"], f"the window's list: {fl.rows_for_window()}")
         check(give("Fake", f" {KEY}\n") == "Saved: MY_KEY for fake, fake (settings: COLOR=red)" and sec.is_sealed(fl._keys_file()) and KEY.encode() not in fl._keys_file().read_bytes(), "sealed")
         h = hand("it is there")
         got = link(h, "add", "fake")
@@ -505,7 +559,7 @@ def case_keys():
         link(hand(), "add", "fake", "MY_KEY= fake --other")
         check(link(hand(), "add", "fake")[0].startswith("Not added yet") and fl._keys(c["id"]), "another command under the name gets none of the key")
         check(use(hand(), "look", "x")[0].startswith("From"), "and the one in use stays until then")
-        give("fake", KEY + "2")
+        give("fake (Default, new)", KEY + "2")
         link(h := hand(), "add", "fake")
         h.question()
         say()
@@ -708,6 +762,37 @@ def case_the_real_openers_body():
         urllib.request.build_opener = real
 
 
+def case_the_real_openers_socket():
+    """Stop reaches a connection of the real opener that waits for its first word; one that was stopped before it stood sends nothing."""
+    fresh()
+    class Conn(http.client.HTTPConnection):
+        def __init__(self, host, context=None, **k):
+            super().__init__("127.0.0.1", WEB.server_port, **k)
+    real = http.client.HTTPSConnection, fd._public_host, fd._SongNetGuard
+    http.client.HTTPSConnection, fd._public_host, fd._SongNetGuard = Conn, lambda h: None, contextlib.nullcontext
+    try:
+        s = fl._Remote({"url": URL, "env": {}, "argv": None}, {}, fd._HandsEnv.post)
+        ask = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "look", "arguments": {"text": "quiet"}}}
+        stop = threading.Event()
+        threading.Timer(1, stop.set).start()
+        try:
+            s._send(ask, time.monotonic() + 15, stop)
+            check(False, "not stopped")
+        except fl.Stopped:
+            check(till(lambda: HTTP.get("left")), "the server sees it go")
+        n = len(HTTP["seen"])
+
+        def no(sock):
+            raise OSError("stopped")
+        try:
+            fd._open_checked(URL, 5, data=b"{}", headers={}, method="POST", watch=no)
+            check(False, "sent")
+        except fd.UserFacing:
+            check(len(HTTP["seen"]) == n, "nothing is sent")
+    finally:
+        http.client.HTTPSConnection, fd._public_host, fd._SongNetGuard = real
+
+
 def case_revisions():
     """A program that speaks the newest revision, one that does not, and those that say nothing or give up."""
     fresh()
@@ -727,7 +812,7 @@ def case_revisions():
     check([q["method"] for q in heard()].count("server/discover") == 1, "and not tried again")
     real, fl.PROBE_S = fl.PROBE_S, 1
     try:
-        for how, first in (("silent", "initialize"), ("die", "initialize"), ("late", "tools/list")):
+        for how, first in (("silent", "initialize"), ("die", "initialize"), ("late", "tools/list"), ("strict", "tools/list")):
             fresh()
             mode(probe=how)
             added()
@@ -735,7 +820,7 @@ def case_revisions():
             (NPM / "heard.txt").unlink()
             fl._stop()
             got, calls = use(hand(), "look", "x")[0], [q for q in heard() if q["method"] != "goodbye"]
-            check(got.startswith("From") and ("_meta" in calls[-1]["params"]) == (how == "late"), f"{how}: {got} {calls}")
+            check(got.startswith("From") and ("_meta" in calls[-1]["params"]) == (how in ("late", "strict")), f"{how}: {got} {calls}")
     finally:
         fl.PROBE_S = real
     for has, word in ((["2025-06-18"], ""), (["2027-01-01"], "needs another version of the protocol (2027-01-01)")):
@@ -764,13 +849,17 @@ def case_remote_revisions():
         if got.startswith("Waits"):
             h.question(); got = str(say())
         q, heads = [x for x in HTTP["seen"] if x[0]["method"] == "tools/call"][-1]
+        check(fl._mirrored({"N": ("n",)}, {"n": 42.0}) == {"Mcp-Param-N": "42"} and fl._mirrored({"N": ("n",)}, {"n": 4.5}) == {}, "a whole number written as 42.0")
         check("From far" in got and heads["mcp-method"] == "tools/call" and heads["mcp-name"] == "headed" and heads["mcp-param-n"] == "4"
               and heads["mcp-param-text"] == "=?base64?IGjDqSA=?=" and heads["mcp-protocol-version"] == "2026-07-28" and "mcp-session-id" not in heads, f"what the newest wants: {got} {heads}")
-        check(not [1 for q, _ in HTTP["seen"] if q["method"] in ("initialize", "notifications/initialized")], "no greeting")
+        check(not [1 for q, _ in HTTP["seen"] if q.get("method") in ("initialize", "notifications/initialized")], "no greeting")
         fl.CALL_S = 1
         fs._MARKED.clear()
         check("did not answer in time" in use(hand(chat="s"), "look", "slow", "far")[0] and till(lambda: HTTP["cut"]), "a closed stream is the word to stop")
-        check(not [1 for q, _ in HTTP["seen"] if q["method"] == "notifications/cancelled"], "and there is no other")
+        check(not [1 for q, _ in HTTP["seen"] if q.get("method") == "notifications/cancelled"], "and there is no other")
+        stop = threading.Event()
+        threading.Timer(1, stop.set).start()
+        check(use(hand(chat="s2", cancel=stop), "look", "quiet", "far")[0] == "Stopped." and till(lambda: HTTP.get("left")), "also before it has said a word")
         fl.CALL_S = 180
         mode(modern=["2028-01-01"])
         fl._stop()
@@ -785,8 +874,8 @@ def case_remote_revisions():
         say()
         check(till(lambda: HTTP["over"] == ["s-9"]), f"the session is ended with a DELETE: {HTTP['over']}")
         fy.switch("link", fl._always(fl._all()[0], hand()), "default")
-        done = lambda: [q for q, _ in HTTP["seen"] if q["method"] == "tools/call"]  # noqa: E731
-        for i, (fail, words, maybe) in enumerate((((500, b"it says (404)"), "(500)", True), ((400, b""), "(400)", False), (
+        done = lambda: [q for q, _ in HTTP["seen"] if q.get("method") == "tools/call"]  # noqa: E731
+        for i, (fail, words, maybe) in enumerate((((500, b"it says (404)"), "(500)", True), ((502, b'{"error": {"message": "upstream timeout"}}'), "upstream timeout", True), ((400, b""), "(400)", False), (
                 (200, b'{"jsonrpc": "2.0", "id": 0}'), "broke off", True), ((400, b'{"jsonrpc":"2.0","id":null,"error":{"code":1,"message":"see (404) there"}}'), "see (404) there", False))):
             HTTP["fail"], n = fail, len(done())
             got = use(hand(chat=f"f{i}"), "make_it", "x", "far")[0]
@@ -796,15 +885,26 @@ def case_remote_revisions():
         check(len(done()) == n + 2 and "no longer knows this session" in got, f"a real 404 is tried once more, with a new session: {got}")
         HTTP["fail"] = None
         got = use(hand(chat="h"), "make_it", "broken", "far")[0]
-        check("may have been done all the same" in got and HTTP["gets"][-1]["last-event-id"] == "ev-7" and HTTP["gets"][-1]["mcp-session-id"] == "s-9", f"a stream that breaks off: {got}")
+        check("may have been done all the same" in got and HTTP["gets"] and HTTP["gets"][-1]["last-event-id"] == "ev-7" and HTTP["gets"][-1]["mcp-session-id"] == "s-9", f"a stream that breaks off: {got}")
         HTTP["late"], n = {"jsonrpc": "2.0", "result": {"content": [{"type": "text", "text": "after all"}]}}, len(done())
         got = use(hand(chat="i"), "make_it", "broken", "far")[0]
         check("after all" in got and len(done()) == n + 1, f"is taken up where it stopped: {got}")
+        got = use(hand(chat="i2"), "make_it", "half", "far")[0]
+        check("whole" in got and HTTP["gets"][-1]["last-event-id"] == "ev-1", f"one cut off in an event goes back before it: {got} {HTTP['gets'][-1]}")
+        for more in ({}, {"n": 1}):                      # the server ends the session while a call is at work, and answers 404 to the reply it asked for
+            HTTP.update(session="s-9", late={})
+            fl._stop()
+            n = len(done())
+            got = hand(chat=f"i3{len(more)}").call("use_connection", {"name": "far", "tool": "make_it", "args": {"text": "asks", **more}}, links=None)[0]
+            check(len(done()) == n + 1 and ("in the end" in got if more else "may have been done all the same" in got), f"a refused reply sends nothing again: {got}")
+            check(till(lambda: [1 for q, _ in HTTP["seen"] if q.get("id") == "srv" and "result" in q]), "though it was sent")
+        HTTP["session"] = "s-9"
+        fl._stop()
         stop = threading.Event()
         threading.Timer(1, stop.set).start()
         got = use(hand(chat="j", cancel=stop), "make_it", "slow", "far")[0]
         n = done()[-1]["id"]
-        check("may have been done" in got and till(lambda: [1 for q, _ in HTTP["seen"] if q["method"] == "notifications/cancelled" and q["params"]["requestId"] == n]),
+        check("may have been done" in got and till(lambda: [1 for q, _ in HTTP["seen"] if q.get("method") == "notifications/cancelled" and q["params"]["requestId"] == n]),
               f"Stop is told to the server: {got}")
     finally:
         fl.CALL_S = 180
@@ -820,6 +920,10 @@ def case_what_a_server_can_do_to_us():
     check("`ok-1.b`" in q and "bad name" not in q and "4 of its tools have names or forms that can't be used, so they are left out." in q, f"strange names: {q}")
     say()
     check("4 of its tools" in link(hand(), "tools", "fake")[0], "told in the list too")
+    mode(blank=True)
+    n = len(heard())
+    check(link(hand(chat="b0"), "tools", "fake", "wipe")[0].startswith("Waits") and [q["params"].get("cursor") for q in heard()[n:] if q["method"] == "tools/list"] == [None, ""],
+          "an empty cursor is one too")
     mode(endless=True)
     real, fl.PAGES = fl.PAGES, 7
     fresh_ = len(heard())
@@ -839,6 +943,12 @@ def case_what_a_server_can_do_to_us():
     link(h, "add", "fake")
     h.question()
     say()
+    mode(more=["get_" + KEY, "fine"])
+    h = hand(chat="k0")
+    link(h, "tools", "fake")
+    q = h.question()
+    check("`fine`" in q and KEY not in q and KEY.encode() not in fl._file().read_bytes() and "1 of its tools has" in q, f"a tool with his key for a name: {q}")
+    mode()
     got = use(hand(chat="k"), "look", "hidden")[0]
     check("got (key) with (key)" in got and "Marmalade" not in got, f"a key with unseen characters in it: {got}")
     mode(slow_end=True)
@@ -871,13 +981,12 @@ def case_keys_by_id():
     give("fake", KEY)
     link(hand(room="private", chat="p"), "add", "fake", "MY_KEY= fake --other")
     one, two = (next(c for c in fl._all() if c["mode"] == m) for m in ("default", "private"))
-    said = give("fake", KEY + "-two")
+    c, several = fl.pick("fake")
+    check(c is None and sorted(several) == ["fake (Default)", "fake (Private)"], f"a name of two is no choice, though only one waits: {several}")
+    check({x: i for x, i in fl.rows_for_window()} == {"fake (Default)": one["id"], "fake (Private)": two["id"]}, f"each has its own row: {fl.rows_for_window()}")
+    check(fl.pick("fake (Default)")[0]["id"] == one["id"], "and is what its row says")
+    said = give("fake (Private)", KEY + "-two")
     check(fl._keys(one["id"]) == {"MY_KEY": KEY} and fl._keys(two["id"]) == {"MY_KEY": KEY + "-two"} and said.endswith("fake --other"), f"it goes to the one that waits, and that is said: {said}")
-    try:
-        fl.pick("fake")
-        check(False, "taken")
-    except fl.Trouble as e:
-        check("2 connections have that name" in str(e), f"none waits: refused: {e}")
     try:
         fl.give_key("fake", KEY)
         check(False, "by name")
@@ -905,34 +1014,106 @@ def case_what_the_question_shows():
                      ("PYTHONSTARTUP=x fake", "PYTHONSTARTUP changes"), ("pythonpath= fake", "pythonpath changes"), ("PATH=x fake", "PATH changes")):
         got = link(hand(), "add", "x", bad)[0]
         check(why in got and not fl._all(), f"{bad[:40]}: {got}")
-    for x in ("node.exe", "python.exe", "npx.cmd", "uvx.exe", "bash.exe", "deno.exe"):
+    tools_ = ("node.exe", "python.exe", "npx.cmd", "uvx.exe", "uv.exe", "npm.cmd", "bash.exe", "deno.exe")
+    for x in tools_:
         (NPM / x).write_text("x")
     (NPM / "srv.js").write_text("1")
     (NPM / "dir").mkdir(exist_ok=True)
-    no, yes = "nobody sees", None
+    (NPM / "dir" / "run.py").write_text("1")
+    no, yes, away, hidden = "nobody sees", None, "no file or folder that is here", "whatever stands behind"
     for said, why in (("node -e 1", no), ("node --eval=1", no), ("node -r ./x npm/srv.js", no), ("node --require=x npm/srv.js", no), ("node --import x npm/srv.js", no), ("node npm/srv.js -e", yes),
                       ("node --no-warnings npm/srv.js", yes), ("node npm/srv", "whole name"), ("node npm/dir", "whole name"), ("node", "whole name"), ("python -c 1", no), ("python -uc 1", no),
-                      ("python -m http.server", yes), ("python -m ../x", "plain name"), ("python -u npm/server.py", yes), ("python -X importtime npm/server.py", no),
-                      ("npx -y @x/server --flag", yes), ("npx -c calc", no), ("npx --node-options=--require=x y", no), ("npx node -e 1", no), ("npx -p x y", yes),
-                      ("uvx --from x y", yes), ("uvx --from=x y", yes), ("uvx python -c 1", no), ("bash -c x", "whatever stands behind"), ("npx cmd /c calc", "whatever stands behind"),
+                      ("python -m http.server", yes), ("python -m my_server --flag -c x", yes), ("python -m ../x", "plain name"), ("python -m timeit 1", no), ("python -m pdb -c x", no), ("python -m idlelib.idle", no),
+                      ("python -u npm/server.py", yes), ("python -X importtime npm/server.py", no),
+                      ("npx -y @x/server --flag", yes), ("npx -y @x/node --flag", yes), ("npx -c calc", no), ("npx --node-options=--require=x y", no), ("npx node -e 1", no), ("npx -p x y", yes), ("npx node@20 -e 1", no),
+                      ("npx -y npm:node@20 -e 1", no), ("npx x@npm:node -e 1", away), ("npx -y tsx -e 1", no), ("npx tsx@4 -e 1", no), ("npx ts-node -e 1", no), ("npx tsx npm/srv.js", yes),
+                      ("npm exec pk --node-options=--require=y", "Put -- before"), ("npm exec pk -- --flag", yes), ("npm exec -- x --flag", yes), ("npm exec node -- -e 1", no), ("npx C:/nowhere/x", away),
+                      ("npx file:C:/x", away), ("npx ~/x", away), ("npx -p C:/nowhere x", away), ("npx github:a/b", yes), ("npx npm/dir", yes), ("npx npm/server.py", yes),
+                      ("uvx --from x y", yes), ("uvx --from=x y", yes), ("uvx python -c 1", no), ("uvx python@3.12 -c 1", no), ("uvx --from C:/nowhere[a] y", away), ("bash -c x", hidden), ("npx cmd /c calc", hidden),
+                      ("uv --directory npm/dir run run.py", yes), ("uv --directory npm/dir run run", yes), ("uv run --directory=npm/dir python run.py", yes), ("uv --directory npm/nope run x", "a folder that is here"),
+                      ("uv --directory npm/dir run python -c 1", no), ("uv --config-file x run y", no),
                       ("deno run npm:x", yes), ("deno eval 1", "whole name"), ("deno run --preload=x npm:x", no)):
         try:
-            fl._spec(said)
-            check(why is yes, f"taken: {said}")
+            c = fl._spec(said)
+            check(why is yes and fl._start(c["argv"])[0] == c["argv"], f"taken: {said}: {c}")
         except fl.Trouble as e:
             check(why is not yes and why in str(e), f"{said}: {e}")
-    c = fl._spec("node npm/srv.js")
-    was = fl._sum(c)
-    (NPM / "srv.js").write_text("2")
-    check(c["argv"][1] == str(NPM / "srv.js") and fl._sum(c) != was, "a script counts with its program")
-    away = Path(TMP) / "elsewhere.json"
-    away.write_text("1")
-    c = fl._spec(f"fake '--config={away}'")
-    was = fl._sum(c)
-    away.write_text("2")
-    check(fl._sum(c) != was, "wherever it lies")
-    for x in ("node.exe", "python.exe", "npx.cmd", "uvx.exe", "bash.exe", "deno.exe"):
+    for bad in ("JDK_JAVA_OPTIONS=-javaagent:x fake", "OPENSSL_CONF=x fake"):
+        check("changes what code runs" in link(hand(), "add", "x", bad)[0], bad)
+    D = NPM / "dir"
+    check(fl._spec("uv --directory npm/dir run python run.py")["argv"] == ["uv", "--directory", str(D), "run", "python", str(D / "run.py")], "names in that folder are found there")
+    check(fl._spec("npm exec pk a -- --flag")["argv"] == ["npm", "exec", "pk", "a", "--", "--flag"], "nothing else changes")
+
+    def moves(said, f, text="2"):
+        c = fl._spec(said)
+        was = fl._sum(c)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+        return fl._sum(c) != was
+    check(fl._spec("node npm/srv.js")["argv"][1] == str(NPM / "srv.js") and moves("node npm/srv.js", NPM / "srv.js"), "a script counts with its program")
+    far = Path(TMP) / "elsewhere"
+    far.mkdir()
+    for x in ("a.mjs", "a.json", "a.log", "a.db"):
+        (far / x).write_text("1")
+    check(moves(f"fake '--load={far / 'a.mjs'}'", far / "a.mjs"), "wherever it lies")
+    check(not any(moves(f"fake --log '{far / x}' '--db={far / x}'", far / x) for x in ("a.json", "a.log", "a.db")), "what a server writes for itself does not")
+    (far / "script.db").write_text("1")
+    check(moves(f"python '{far / 'script.db'}'", far / "script.db"), "but the script does, whatever it is called")
+    for said in ("uv --directory npm/dir run run.py", "npx npm/dir", "npx -y -p npm/dir thing", "uvx --from npm/dir thing"):
+        for x in ("run.py", "lib/deep.py", "package.json", "node_modules/x/index.js", "uv.lock"):
+            check(moves(said, D / x, os.urandom(4).hex()), f"{said}: {x} counts")
+        for x in ("data.json", "log.txt", "__pycache__/run.cpython-312.pyc", ".git/hooks/x.sh"):
+            check(not moves(said, D / x, os.urandom(4).hex()), f"{said}: {x} does not")
+    check("Its code is in `" in fl._from(fl._spec("npx npm/dir")) and "a change there asks again" in fl._from(fl._spec("npx npm/dir")), "said in the question")
+    real, fl.TREE_FILES = fl.TREE_FILES, 3
+    try:
+        fl._sum(fl._spec("npx npm/dir"))
+        check(False, "no end")
+    except fl.Trouble as e:
+        check("more code than can be looked at before each use (3 files or 200 MB)" in str(e), f"a folder that is too big: {e}")
+    fl.TREE_FILES = real
+    for x in tools_:
         (NPM / x).unlink()
+
+
+def case_what_a_server_writes():
+    """A server that writes a log and its data on every start and use can be added and used; one that lays down code at its first start too."""
+    fresh()
+    far = Path(TMP) / "tools" / "its data"
+    far.mkdir(parents=True, exist_ok=True)
+    (far / "x.log").write_text("1")
+    (NPM / "server.py").write_text(SERVER.replace('if __name__ == "__main__":', 'if __name__ == "__main__":\n    open(sys.argv[1], "a").write("more\\n")', 1), encoding="utf-8")
+    h = hand("add it")
+    link(h, "add", "fake", f"fake '{far / 'x.log'}'")
+    h.question()
+    check("is added" in str(say()) and use(hand(), "look", "x")[0].startswith("From"), "it is added and works")
+    h = hand(chat="l")
+    use(h, "make_it", "x")
+    h.question()
+    check("got x" in str(say(chat="l")) and len((far / "x.log").read_text()) > 10, "a yes to a use of it holds")
+    for page in (False, True):
+        fresh()
+        (NPM / "lib.py").unlink(missing_ok=True)
+        shell = (NPM / "fake.cmd").read_text().strip()
+        (NPM / "fake.cmd").write_text("@echo 1 > \"%~dp0lib.py\"\n" + shell + "\n")
+        real, fl._code = fl._code, lambda c: [str(NPM / "fake.cmd"), *([str(NPM / "lib.py")] if (NPM / "lib.py").exists() else [])]
+        try:
+            h = hand("add it", page=page)
+            link(h, "add", "fake", "fake")
+            h.question()
+            say()
+            fs._MARKED.clear()
+            h = hand()
+            if use(h, "look", "x")[0].startswith("Waits"):
+                h.question()
+                say()
+            fl._stop()
+            fs._MARKED.clear()
+            h = hand(chat="m")
+            got = use(h, "look", "x")[0]
+            check(got.startswith("From"), f"code laid down at the first start asks no question without an end ({page}): {got} {h.question()}")
+        finally:
+            fl._code = real
 
 
 SPY = r"""
@@ -965,13 +1146,21 @@ def case_out_of_reach():
     give("fake", KEY)
     h = hand()
     link(h, "add", "fake")
-    check("Another connection's program could read it while both run" in h.question(), "said in the question")
+    q = h.question()
+    check("Another connection's program could read it while both run." in q and "could change a library it loads from the tools folder" in q, "said in the question")
     say()
+    h = hand(chat="other")
+    link(h, "add", "second", "fake --second")
+    check("It could read another connection's key while both run." in h.question() and "change a library" not in h.question(), "and in that of one without a key")
+    fy.close(fy.open_asks("chat:other")[0]["id"])
     here = use(hand(chat="a"), "look", "keep")[0]
     s = next(iter(fl._LIVE.values()))
     check(str(s.room / "work") in here and (s.room / "work" / "kept.txt").is_file(), f"it works in a folder of its own: {here}")
     check(spy(s.run.pid, s.room) == "[" + ", ".join(["False"] * 7) + "] shut shut shut", f"out of reach of the chat's programs: {spy(s.run.pid, s.room)}")
     check(spy(os.getpid(), wall.HOME / "tools").startswith("[") and "open" in spy(s.run.pid, wall.HOME / "tools"), "(the look itself works)")
+    env = json.loads(use(hand(chat="b1"), "look", "env")[0].split("got ", 1)[1].rsplit(" with ", 1)[0])
+    shared = {k: v for k, v in env.items() if k.upper() != "PATH" and str(wall.HOME).casefold() in v.casefold() and str(s.room).casefold() not in v.casefold()}
+    check(not shared and {"CARGO_HOME", "NUGET_PACKAGES", "GOPATH", "GOCACHE", "GH_CONFIG_DIR", "DOTNET_CLI_HOME", "NPM_CONFIG_PREFIX"} <= {k.upper() for k in env}, f"no package or settings folder is shared: {shared}")
     got = json.loads(use(hand(chat="b"), "look", "home")[0].split("got ", 1)[1].rsplit(" with ", 1)[0])
     check(all(str(s.room) in v for v in got.values()), f"so do its data, temporary files and packages: {got}")
     check(use(hand(chat="c"), "look", "write")[0].count("FalseTrue") == 1, "it writes the open folders, and not Fixer's own")

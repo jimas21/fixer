@@ -662,10 +662,12 @@ FAMILIES = {
               "start": {"kv": "nvfp4", "context": BASALT_CTX, "elastic": True, "ram_reserve_mib": 1024}},
     "museglimmer": {"maker": "Meta", "efforts": ["low", "medium", "high", "xhigh"], "effort": "xhigh",
                     "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
-                    # a dense 30B that sits on the card whole: int8 keeps this kind of pack truest, a 64K KV cache doesn't
-                    # fit, the 14.9 GB packs miss the card by ~750 MiB with the engine's own 1 GiB spare, and without the
-                    # drafter (~1.7 GB) a picture can be made beside the chat
-                    "start": {"kv": "int8", "context": 32768, "spec": 0, "spare_mib": 256, "whole_card": True},
+                    # a dense 30B that sits on the card whole. 12-25, running here: 192,144 tokens with the drafter (16),
+                    # 300 MiB of the card kept free, and 6 GB of RAM for conversations it has put aside. When that doesn't
+                    # load, the second try leaves the drafter out
+                    "start": {"kv": "int8", "context": 192144, "spec": 16, "spare_mib": 300,
+                              "conversation_cache_mib": 6144, "whole_card": True},
+                    "context_most": 192144,
                     "knobs": {"context": "glimmer_ctx", "spec": "glimmer_spec", "spare_mib": "glimmer_spare_mib"}},
     # the engine refuses nvfp4 for it, and it can't resize without elastic, so it steps aside for pictures. 12-24, measured
     # here (64 GB RAM, SATA disk): the first read of the chat's 3,100-token instructions took 77 s, and the engine's own
@@ -689,6 +691,14 @@ RANGES = {"temperature": (0, 2, float), "top_p": (0.01, 1, float), "top_k": (0, 
           "presence_penalty": (-2, 2, float), "frequency_penalty": (-2, 2, float), "repetition_penalty": (0.5, 2, float),
           "penalty_last_n": (0, 4096, int), "context": (16384, 131072, int)}
 SAMPLING = tuple(k for k in RANGES if k != "context")
+
+
+def _ranges(cfg: dict) -> dict:
+    """What each setting can be for this model: the same for all but how much it can hold."""
+    lo, hi, kind = RANGES["context"]
+    return {**RANGES, "context": (lo, FAMILIES[cfg["family"]].get("context_most", hi), kind)}
+
+
 _START_TYPES = {"kv": str, "context": int, "spec": int, "spare_mib": int, "elastic": bool, "whole_card": bool, "stall_s": int,
                 "vision": bool, "ram_reserve_mib": int, "conversation_cache_mib": int,
                 "from_memory": bool}
@@ -928,9 +938,9 @@ def _slot_name(said, brain: str | None) -> str:
     return next((slot["name"] for slot in s["slots"] if slot["model"] == brain), "")
 
 
-def _in_range(key: str, v):
+def _in_range(key: str, v, ranges: dict = RANGES):
     """The value as it is kept, or None when it isn't one this setting can take."""
-    lo, hi, kind = RANGES[key]
+    lo, hi, kind = ranges[key]
     if type(v) not in (int, float) or not lo <= v <= hi or (kind is int and v != int(v)):
         return None
     return kind(v)
@@ -953,7 +963,7 @@ def _owner(pack: Path, developer: dict) -> dict:
         allowed = ("context",) if block == "start" else SAMPLING
         if not isinstance(said.get(block), dict) or (block == "not_thinking" and "off" not in developer["efforts"]):
             continue
-        kept = {k: _in_range(k, v) for k, v in said[block].items() if k in allowed}
+        kept = {k: _in_range(k, v, _ranges(developer)) for k, v in said[block].items() if k in allowed}
         if kept := {k: v for k, v in kept.items() if v is not None}:
             out[block] = kept
     return out
@@ -1012,13 +1022,14 @@ def _settings_entry(model_id: str, packs: dict[str, Path]) -> dict:
             **({"from_memory": True} if _from_memory(pack=pack) else {}),
             "efforts": current["efforts"], "developer": view(developer),
             "current": view(current), "changed": changed,
-            "keys": {k: {"min": lo, "max": hi} for k, (lo, hi, _) in RANGES.items()}}
+            "keys": {k: {"min": lo, "max": hi} for k, (lo, hi, _) in _ranges(developer).items()}}
 
 
 def _change_settings(pack: Path, values: dict | None) -> None:
     """Keeps the owner's changes for one model: all of `values` or none of it; None as a value = the developer's again,
     no `values` at all (reset) = everything the developer's."""
     developer, key = _developer(pack), _settings_key(pack)
+    ranges = _ranges(developer)
     with SETTINGS_LOCK:
         everything = _settings_to_change()
         kept = everything.get(key)
@@ -1047,8 +1058,8 @@ def _change_settings(pack: Path, values: dict | None) -> None:
                     raise UserFacing(f"There is no setting called {name}.{k}.")
                 if v is None:
                     block.pop(k, None)
-                elif (good := _in_range(k, v)) is None:
-                    lo, hi, kind = RANGES[k]
+                elif (good := _in_range(k, v, ranges)) is None:
+                    lo, hi, kind = ranges[k]
                     raise UserFacing(f"{k} has to be {'a whole number ' if kind is int else ''}between {lo} and {hi}.")
                 else:
                     block[k] = good
@@ -2635,6 +2646,25 @@ def _fit_request(body: dict, ctx: int, count, comfortable: int) -> int:
     return gone
 
 
+# 12-25: every family writes the effort level at the start of what it reads, so a new level in a long chat meant reading all
+# of it again (55 s at 120,000 tokens). The engine's own way round it (docs/configuration/sampling.md): the level the chat was
+# read with stays, and less thinking is a limit in tokens, which is not in the text. More thinking than that level can't be had
+# this way.
+EFFORT_READ: collections.OrderedDict = collections.OrderedDict()     # chat -> {"engine", "level", "tokens"}: no words
+THINK_MOST = {"off": 1, "low": 2048, "medium": 8192, "high": 10240}   # tokens; the engine's own scale. Knobs "think_most_<level>"
+
+
+def _level_read(p: dict, cfg: dict, level: str) -> str | None:
+    """The level this chat's opening already says, when it can stay for an answer at `level`; None: `level` is written there."""
+    had = EFFORT_READ.get(_chat_of(p.get("slot")).casefold()) if p.get("_slot") == CHAT_SLOT else None
+    order = cfg["efforts"]
+    if (not had or not cfg["family"] or had["engine"] != getattr(LLAMA, "key", None) or level not in THINK_MOST
+            or had["level"] not in order or order.index(had["level"]) <= order.index(level)
+            or had["tokens"] < _tune("effort_keep_from", 16000)):
+        return None
+    return had["level"]
+
+
 def _chat_body(p: dict, port: int, cancel=None) -> tuple[dict, dict, bool, bool]:
     """The exact request the engine gets for this turn: messages, tools, effort level, thinking switch and date. One
     function for counting it and for sending it. Returns (body, the model's settings, thinking off, thinking shown)."""
@@ -2655,6 +2685,7 @@ def _chat_body(p: dict, port: int, cancel=None) -> tuple[dict, dict, bool, bool]
     asks = _turn_asks(p)
     level = _effort(asks, cfg)
     off = level == "off"
+    stays = _level_read(p, cfg, level)               # a level already written at the start of this long chat
     # Whether the phone is shown the thinking: only when it asked for some. A model that always thinks still does so at
     # its lowest level, unseen.
     show = not off and bool(asks.get("think") or asks.get("effort") in cfg["efforts"][1:])
@@ -2667,10 +2698,15 @@ def _chat_body(p: dict, port: int, cancel=None) -> tuple[dict, dict, bool, bool]
         body.update({k: p[k] for k in ("temperature", "top_p", "top_k", "presence_penalty") if k in p})
     elif off and "temperature" in p and "temperature" not in cfg["owner"].get("not_thinking", {}):
         body["temperature"] = float(p["temperature"])                # the phone's slider
-    if level not in ("off", "on"):
-        body["reasoning_effort"] = level
+    if (stays or level) not in ("off", "on"):
+        body["reasoning_effort"] = stays or level
     if "off" in cfg["efforts"]:
-        body["chat_template_kwargs"] = {"enable_thinking": not off}
+        body["chat_template_kwargs"] = {"enable_thinking": bool(stays) or not off}
+    if stays:
+        body["reasoning_budget_tokens"] = max(1, int(_tune("think_most_" + level, THINK_MOST[level])))
+        log.info("effort %s inside a chat read at %s: at most %d tokens of thinking", level, stays,
+                 body["reasoning_budget_tokens"])
+    p["_level_said"] = stays or level              # for _chat_llama_try: the level the opening now says
     if p.get("_tools"):
         body["tools"] = p["_tools"]
         if p.get("_closed"):
@@ -2702,6 +2738,12 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
     log.info("chat size: %d tokens (%s) of %d, reply room %d of %d asked, %d oldest messages left out",
              how[-1][0] if how else -1, "counted by the engine" if how and all(e for _, e in how) else "size guessed",
              ctx, body["max_tokens"], asked_room, gone)
+    if p.get("_slot") == CHAT_SLOT and how:
+        chat = _chat_of(p.get("slot")).casefold()
+        EFFORT_READ.pop(chat, None)
+        EFFORT_READ[chat] = {"engine": getattr(LLAMA, "key", None), "level": p.get("_level_said"), "tokens": how[-1][0]}
+        while len(EFFORT_READ) > 200:
+            EFFORT_READ.popitem(last=False)
     session = "fixer-prompt" if p.get("_slot") == PROMPT_SLOT else "fixer-chat"   # each keeps its own cached conversation
     conn = None
     said = False
@@ -4028,7 +4070,7 @@ def _speed_add(p: dict, model_s: float = 0.0, first_at: float | None = None, rou
         log.warning("answer not timed: %s", e.__class__.__name__)
 
 
-def _speed_facts(slot: str, room=None) -> str:
+def _speed_facts(slot: str, room=None, new: bool = False) -> str:
     """This chat's last five answers, newest first, then what this session's picture and video jobs took."""
     rows = [r for r in list(SPEED) if r["slot"] == slot][-5:]
     L = ["SPEED (answers in this chat, newest first)"]
@@ -4051,14 +4093,19 @@ def _speed_facts(slot: str, room=None) -> str:
         bits.append("tools: " + (", ".join(r["tools"]) or "none"))
         L.append(f"- at {r['at']}: " + "; ".join(bits))
     if not rows:
-        L.append("No answer in this chat has been timed since I started.")
+        L.append("My message now is the first one in this chat: there is no earlier answer here, so none was slow or fast. "
+                 "Answers in my other chats are not known here." if new else
+                 "No answer in this chat has been timed since I started.")
     L.append("Not recorded: the phone, the network, anything before I was last started.")
     return "\n".join(L + _measured_speed_facts(room))
 
 
 def lookup_facts(topics: list[str], p: dict) -> str:
     """The facts for a look-up, gathered live and kept nowhere. A topic that fails says so instead of guessing."""
-    get = {"yourself": lambda: "YOURSELF\n" + _about(p.get("_for") or ""), "speed": lambda: _speed_facts(str(p.get("slot") or "chat"), (_phone_of(p), _mode_of(p))),
+    sent = p.get("messages")                             # not said (None): not known, so not claimed
+    new = isinstance(sent, list) and not any(isinstance(m, dict) and m.get("role") == "assistant" for m in sent)
+    get = {"yourself": lambda: "YOURSELF\n" + _about(p.get("_for") or ""),
+           "speed": lambda: _speed_facts(str(p.get("slot") or "chat"), (_phone_of(p), _mode_of(p)), new),
            "models": lambda: _models_facts(p.get("_for") or ""), "computer": lambda: _computer_facts(),
            "phone": lambda: _phone_facts(p.get("device")), "clock": _clock_facts, "jobs": lambda: _jobs_facts(p)}
     parts = []
@@ -4262,6 +4309,9 @@ def _chat_carry(p: dict, emit, cancel) -> None:
     new.pop("_timed", None)                              # its own count: not the time the picture took
     new["_began"], new["_ready"] = began, time.monotonic()
     new["_for"], new["_approved"] = _slot_name(named, repo), False
+    if _says_mode(p):                                    # the chat may have gone up since: from here all of it is the new mode's
+        new.update({k: p[k] for k in ("mode", "mode_level") if k in p}, _room=_mode_of(p))
+        ctx["notes"].move(new["_room"])
     exact = new.get("exact_words") is True or p.get("exact_words") is True
     legs = ctx["legs"] + 1
     final = legs > _tune("look_legs", 3)                 # this look can't make anything, so every picture has been seen
@@ -4857,6 +4907,30 @@ def _with_reading(base: list, note: str, had: bool) -> list:
 LOOKED = "(Taken just now. Only SPEED says how an earlier answer went.)\n"
 
 
+class _Opening:
+    """12-25: the first words of a round, held for a moment. When it turns out to be a look-up they were only a run-up to it,
+    and the answer opens after it; shown at once, it opened twice."""
+
+    def __init__(self, emit):
+        self.emit, self.buf, self.since = emit, "", None
+        self.most, self.wait = _tune("opening_chars", 200), _tune("opening_s", 1.5)
+        self.out = self.most <= 0 or self.wait <= 0
+
+    def frame(self, f: dict) -> None:
+        if self.out or f.get("t") != "text":
+            return self.emit(f)
+        now = time.monotonic()
+        self.since = now if self.since is None else self.since
+        self.buf += f.get("v") or ""
+        if len(self.buf) >= self.most or now - self.since >= self.wait:
+            self.release()
+
+    def release(self) -> None:
+        self.out, held, self.buf = True, self.buf, ""
+        if held:
+            self.emit({"t": "text", "v": held})
+
+
 def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -> None:
     """The model's side of one answer, on what _chat_agent put together, or of a parked one going on (`resume`)."""
     p, msgs, tools, slot, now, open_photo, several, desk, notes, skills, cap_on, room, me = (ctx[k] for k in (
@@ -4915,12 +4989,21 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         mind: list[str] = []                             # this round's thinking, to go back with its tool calls
         # quiet (a job with lines unread): its words are not the answer, so they don't reach the phone
         out = (lambda f: None if f.get("t") == "text" else emit(f)) if quiet else emit
+        opening = None if quiet or closed or not offered else _Opening(out)
         began = time.monotonic()
         try:
             text, calls = _chat_llama_once({**p, "_raw": messages, "_tools": offered, "_closed": closed, "_slot": CHAT_SLOT,
-                                            "_thought": mind, "_dropped": dropped}, out, cancel, port)
+                                            "_thought": mind, "_dropped": dropped}, opening.frame if opening else out, cancel, port)
+        except BaseException:
+            if opening:
+                opening.release()                        # what it had written is shown, as before
+            raise
         finally:
             in_model[0] += time.monotonic() - began
+        if opening and calls and not opening.out and not any(c["name"] in brain_agent.WORDS_STAY for c in calls):
+            text = ""                                    # a run-up to a look-up: not shown, so it wasn't said
+        elif opening:
+            opening.release()
         thought.extend(mind)
         rounds[0] += 1
         if not quiet:
@@ -6056,7 +6139,7 @@ def _timing_recent(n: int = 20, room=None) -> list[dict]:
     now = time.monotonic()
     out = []
     for r in [r for r in list(TIMINGS)[::-1] if _in_room(r, room)][:n]:
-        d = {k: v for k, v in r.items() if k not in ("at", "room")}
+        d = {k: v for k, v in r.items() if k not in ("at", "room", "chat")}
         for k in ("load_s", "draw_s", "total_s", "engine_start_s", "enhance_s", "mp"):
             if isinstance(d.get(k), float):
                 d[k] = round(d[k], 2)
@@ -7205,6 +7288,7 @@ def _keep_thought(slot: str, reply: str, thought: str) -> None:
 KEEP_S = 24 * 3600                                       # how long what chats left behind is held in memory
 ROOMS: dict[str, dict] = {}                              # chat -> {"phone", "mode", "at"}: one chat, one mode
 ROOM_LOCK = threading.Lock()
+MODE_LEVELS: dict[tuple[str, str], int] = {}             # (phone, mode) -> the level the phone last said for it
 SERVED: dict[str, str] = {}                              # chat -> the engine start (its key) that has read it
 DREW: set[str] = set()                                   # chats whose pictures the picture engine may still hold
 
@@ -7237,9 +7321,61 @@ def _phone_of(p: dict) -> str:
     return str(p.get("_phone") or "") if p.get("_loop") is not None else ""
 
 
+def _hear_level(p: dict, phone: str, mode: str) -> bool:
+    """Notes how sensitive the phone says this mode is ("mode_level": 0 the ordinary one, 1 any other, 2 marked 18+). True when
+    it said so in a way that can be: only then may the request move a chat up."""
+    said = p.get("mode_level")
+    if type(said) is not int or said not in ((0,) if mode == brain_memory.DEFAULT else (1, 2)):
+        return False
+    if said:
+        MODE_LEVELS[(phone, mode)] = said
+    return True
+
+
+def _above(phone: str, mode: str, other_phone: str, other: str) -> bool:
+    """Is `mode` more sensitive than `other`? He can change a mode's 18+ mark at any time, so what the phone said last counts:
+    an older level must not hold back a chat the phone has already taken up."""
+    level = lambda who, m: 0 if m == brain_memory.DEFAULT else MODE_LEVELS.get((who, m))  # noqa: E731
+    a, b = level(phone, mode), level(other_phone, other)
+    return a is not None and b is not None and a > b
+
+
+def _move_up(chat: str, mode: str) -> None:
+    """The chat belongs to `mode` from here on (ROOM_LOCK is held). What is kept by the chat's id goes with it by itself; its
+    jobs and its jobs' timings carry the mode they were made in, so those are rewritten."""
+    for j in QUEUE.all():
+        if _chat_of(j.slot).casefold() == chat:
+            j.mode = mode
+            if j.op != "chat" and isinstance(j.payload, dict) and "mode" in j.payload:
+                j.payload["mode"] = mode                 # one still waiting starts in the new mode
+    for r in list(TIMINGS):
+        if r.get("chat") == chat:
+            r["room"] = (r["room"][0], mode)
+
+
+def _job_mode(p, phone: str) -> str:
+    """The mode a job is filed in. A chat's job can take the chat up as its next message would, and never leaves it lower."""
+    mode = _mode_of(p)
+    chat = _chat_of(p.get("slot")).casefold() if isinstance(p, dict) else ""
+    if not chat.startswith("chat:") or not _says_mode(p):
+        return mode
+    with ROOM_LOCK:
+        told, was = _hear_level(p, phone, mode), ROOMS.get(chat)
+        if not was or was["mode"] == mode:
+            return mode
+        mine = was["mode"] == brain_memory.DEFAULT or was["phone"] == phone or KEYSTORE.get(was["phone"]) is None
+        if told and mine and _above(phone, mode, was["phone"], was["mode"]):
+            _move_up(chat, mode)
+            was.update(phone=phone, mode=mode, at=time.time())
+        elif _above(was["phone"], was["mode"], phone, mode):
+            return was["mode"]
+    return mode
+
+
 def _enter_room(p: dict) -> None:
-    """First thing in every chat request: its mode is settled, and a chat never changes mode. A sealed room also stays with its
-    phone for as long as that pairing exists; pairing again gives the phone a new id."""
+    """First thing in every chat request: its mode is settled, and a chat only ever goes up in sensitivity, never down or
+    sideways. A sealed room also stays with its phone for as long as that pairing exists; pairing again gives the phone a new
+    id."""
     p.pop("_room", None)
     p["_room"] = _mode_of(p)
     chat = _chat_of(p.get("slot")).casefold()
@@ -7247,11 +7383,14 @@ def _enter_room(p: dict) -> None:
         return
     here = {"phone": _phone_of(p), "mode": p["_room"]}
     with ROOM_LOCK:
+        told = _hear_level(p, here["phone"], here["mode"])
         was = ROOMS.setdefault(chat, {**here, "at": time.time()})
-        if was["mode"] != here["mode"]:
+        if was["mode"] != here["mode"] and not (told and _above(here["phone"], here["mode"], was["phone"], was["mode"])):
             raise UserFacing("This chat belongs to another mode.")
-        if was["phone"] != here["phone"] and here["mode"] != brain_memory.DEFAULT and KEYSTORE.get(was["phone"]) is not None:
+        if was["phone"] != here["phone"] and was["mode"] != brain_memory.DEFAULT and KEYSTORE.get(was["phone"]) is not None:
             raise UserFacing("This chat belongs to another phone.")
+        if was["mode"] != here["mode"]:
+            _move_up(chat, here["mode"])
         was.update(here, at=time.time())
 
 
@@ -9984,6 +10123,7 @@ def _phone_config_for_send() -> dict:
     cfg["modes"] = 1                                     # 12-25: this computer keeps the modes apart (and knows forget_chat)
     if not cfg.get("history_chars"):                     # his own value in the file wins
         cfg["history_chars"] = _history_chars()
+    cfg["mode_up"] = 1                                   # 12-25: a chat may go on in a more sensitive mode
     return cfg
 
 
@@ -11177,6 +11317,8 @@ def job_forget(p: dict, emit, cancel):
     THOUGHTS.clear()                                   # and the chat model's thinking behind earlier answers
     with ROOM_LOCK:
         ROOMS.clear()                                  # which mode each chat was in
+        MODE_LEVELS.clear()
+    EFFORT_READ.clear()
     SERVED.clear()
     DREW.clear()
     unread_kept = not fixer_self.forget_reading()      # 12-25: what chats read of its own code, and their notes
@@ -12797,7 +12939,8 @@ class Job:
         self.id = secrets.token_hex(3)                       # 6 hex; re-rolled on a clash in submit
         self.op, self.payload, self.phone = op, payload, phone
         self.slot = payload.get("slot") or (None if op in ("warm", "remove_model") else f"legacy:{phone}")
-        self.mode = _mode_of(payload)                        # the room it was asked for in
+        # the room it was asked for in, or its chat's (a chat message's own _enter_room decides, and can refuse)
+        self.mode = _mode_of(payload) if op == "chat" else _job_mode(payload, phone)
         self.kind = _job_kind(op, payload)
         self.label = _job_label(op, payload)                 # memory only
         self.words = _job_prompt(payload)                    # full prompt; sent back only to the same phone
@@ -12882,6 +13025,8 @@ class JobQueue:
     def start_side(self, job: Job, loop) -> None:
         """Runs at once, beside the line. A new one from the same place replaces that place's unfinished one."""
         job.loop = loop
+        if job.op == "hunt":
+            job.mode = _job_mode(job.payload, job.phone)     # its chat may have moved since the job was made
         for j in list(self.side):
             if j.phone == job.phone and j.slot == job.slot and j.op == job.op and j.state == "running":
                 self.cancel(j, "replaced", _announce=False)
@@ -13364,7 +13509,7 @@ def _chat_change(op: str, p):
         v.update(prompt=str(p.get("prompt") or ""), base_prompt=base, image_mode="edit", refine="auto",
                  from_photo=p.get("from_photo") is not False)
     out = {"recipe": rid, "values": v}
-    for k in ("slot", "safe", "label", "ack", "mode"):
+    for k in ("slot", "safe", "label", "ack", "mode", "mode_level"):
         if k in p:
             out[k] = p[k]
     return "comfy_run", out
@@ -13427,8 +13572,12 @@ def _record_timing(job, rec: dict, err) -> None:
     rec["ok"] = err is None
     rec["at"] = time.monotonic()
     rec["enhance"], rec["enhance_s"] = job.enhance_state, job.enhance_s
-    rec["room"] = (getattr(job, "phone", ""), getattr(job, "mode", brain_memory.DEFAULT))
-    TIMINGS.append(rec)
+    chat = _chat_of(getattr(job, "slot", None)).casefold()
+    with ROOM_LOCK:                                      # a chat going up at this moment takes this along or finds it
+        rec["room"] = (getattr(job, "phone", ""), getattr(job, "mode", brain_memory.DEFAULT))
+        if chat.startswith("chat:"):
+            rec["chat"] = chat
+        TIMINGS.append(rec)
 
 
 def _after_job(kind: str, next_kind: str | None) -> None:
@@ -13958,6 +14107,10 @@ def _forget_chats(chats: dict[str, str]) -> dict[str, list[str]]:
     with ROOM_LOCK:
         for k in chats:
             ROOMS.pop(k, None)
+            EFFORT_READ.pop(k, None)
+        for r in list(TIMINGS):
+            if r.get("chat") in chats:
+                r.pop("chat")
     if not fixer_self.forget_chats(set(chats)):
         for i in chats.values():
             left.setdefault(i, []).append("the record of the code it read")
@@ -14378,7 +14531,7 @@ async def local_state(request: web.Request) -> web.Response:
                               "pid": os.getpid(), "comfy": COMFY.running(), "llama": LLAMA.running(),   # 11-18
                               "pictures_ram_gb": round(COMFY.ram_gb, 1),
                               # 12-23: for the updater (fixer_update.py); held = finished, not collected by the phone yet
-                              "gen": GEN, "chatting": CHATS_ACTIVE, "held": len(QUEUE.held()),
+                              "gen": _code_gen(), "chatting": CHATS_ACTIVE, "held": len(QUEUE.held()),
                               "free_after_min": FREE_AFTER_MIN,
                               # 11-18: true = proven at start, false = started without (knob 0), null = not running
                               "comfy_guarded": COMFY.guard_state(), "llama_keyed": LLAMA.key_state()})
@@ -14478,7 +14631,32 @@ async def local_quit(request: web.Request) -> web.Response:
 _QUIT_TASK: list = []
 
 
-GEN = fixer_update.current()            # 12-23: the generation of its own code this process started on (read once)
+def _own_code() -> dict:
+    """The prints of the scripts this process started on (the suites in checks/ are not run by it, and are saved after a
+    deploy's restart)."""
+    try:
+        return {rel: fixer_update._sha(fixer_update.ROOT / rel) for rel in fixer_update.managed() if "/" not in rel}
+    except Exception:                                    # noqa: BLE001
+        return {}
+
+
+GEN, STARTED_CODE = fixer_update.current(), _own_code()  # 12-23: the generation this process started on
+
+
+def _code_gen() -> str | None:
+    """The generation of its own code this process runs. A deploy saves it only after the restart, so one saved later
+    counts when it is exactly the code this process started on; a server left over from before an update never takes the
+    new one's name."""
+    global GEN
+    try:
+        now = fixer_update.current()
+        if now and now != GEN and STARTED_CODE:
+            files = (fixer_update.manifest(now) or {}).get("files", {})
+            if {k: v for k, v in files.items() if "/" not in k} == STARTED_CODE:
+                GEN = now
+    except Exception:                                    # noqa: BLE001 - the state answers whatever happens here
+        pass
+    return GEN
 
 
 async def local_health(request: web.Request) -> web.Response:

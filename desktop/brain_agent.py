@@ -89,8 +89,9 @@ RESEARCH = [
         {"url": _s("the full link")}, ["url"]),
     _fn("look_up", "Readings from this computer, taken when you ask. For when I want to know how you're running or what you run on, "
         "when fixing a problem needs it, or when the exact time matters. yourself: the model you run on, its maker, what "
-        "you're made of. speed: how long your last answers in this chat took and where the time went. models: every AI "
-        "model here and what is loaded. computer: hardware and software. phone: my iPhone. jobs: the work lined up. "
+        "you're made of. speed: how long your earlier answers in this one chat took and where the "
+        "time went; it knows no other chat, and in a new chat there is no earlier answer. models: every AI model here and what is "
+        "loaded. computer: hardware and software. phone: my iPhone. jobs: the work lined up. "
         "clock: date and time.",
         {"what": {"type": "array", "items": {"type": "string", "enum": ["yourself", "speed", "models", "computer", "phone",
                                                                   "jobs", "clock"]}}}, ["what"]),
@@ -231,6 +232,9 @@ MANAGE = {"scan_control", "cancel_jobs", "move_job", "stop_everything", "free_me
 # 12-24: seeing what it made and carrying on. A making call may ask to "come back"; the turn is parked on the computer and
 # goes on when the phone says how it went (fixer_desktop.CARRY). Offered only to an app that can do that.
 MAKING = frozenset({"make_image", "make_video", "edit_photo", "remove_from_photo", "cut_out", "upscale_photo", "another_take"})
+WORDS_STAY = frozenset(PLAN) | {SHOW}                    # what is said along with these is the answer, not a run-up to a look-up
+GO_ON = ("(Added automatically: what you wrote before this look-up is already on my screen as the start of your answer. Carry on "
+         "from its last words; don't open again and don't repeat it.)")
 COME_BACK = ("true when you want to see the finished result and go on: to check it against what I asked, or because I asked "
              "for something after it. Your turn then continues by itself. Leave it out when the result is all I need.")
 COME_BACK_BLIND = "true only when I asked for something more after it; you can't see pictures."
@@ -778,6 +782,9 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             msgs.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": results[c["id"]]})
             spent += len(results[c["id"]])
             known += results[c["id"]]
+        if text.strip() and not quiet:                   # those words are on the phone: the next round goes on from them
+            msgs[-1]["content"] += "\n\n" + GO_ON
+            spent += len(GO_ON)
         if looks:
             spent += 3000 * len(looks)
             msgs.append({"role": "user", "content": [

@@ -1152,12 +1152,22 @@ def case_speed():
         clock.now = 102.0                                # two seconds since the message came: the model was loading
         talk(script, "walrus", search=search, slot="chat:a", _began=100.0)
     r = fd.SPEED[-1]
-    check((r["ready_s"], r["first_word_s"], r["model_s"], r["whole_s"], r["rounds"]) == (2.0, 3.0, 2.0, 7.0, 2)
+    check((r["ready_s"], r["first_word_s"], r["model_s"], r["whole_s"], r["rounds"]) == (2.0, 7.0, 2.0, 7.0, 2)   # "Pelicans" is held
           and r["tools"] == ["web_search"] and not r["stopped"] and not r["failed"], f"the figures: {r}")
     said = fd.lookup_facts(["speed"], {"slot": "chat:a"})
-    check("7.0 s in all" in said and "first word after 3.0 s" in said and "getting the model ready 2.0 s" in said
+    check("7.0 s in all" in said and "first word after 7.0 s" in said and "getting the model ready 2.0 s" in said
           and "writing and thinking 2.0 s" in said and "tools and waiting) 3.0 s" in said and "Not recorded" in said, said)
     check("No answer in this chat has been timed" in fd.lookup_facts(["speed"], {"slot": "chat:b"}), "chats don't see each other")
+    me_, it_ = {"role": "user", "text": "why so slow?"}, {"role": "assistant", "text": "hm"}
+    new = lambda slot, msgs: fd.lookup_facts(["speed"], {"slot": slot, "messages": msgs})  # noqa: E731
+    check("there is no earlier answer here" in new("chat:b", [me_]), "a first message is told there was no earlier answer")
+    check("No answer in this chat has been timed" in new("chat:b", [me_, it_, me_]), "one with an answer before is not")
+    check("there is no earlier answer" not in new("chat:a", [me_]) and "7.0 s in all" in new("chat:a", [me_]), "timed: the rows")
+    SPECS.clear()
+    got = talk([[("look_up", {"what": ["speed"]})], "ok"], "why were you so slow on that last one?", slot="chat:fresh")[1]
+    check("there is no earlier answer here" in results(got), "and the model is given that line")
+    check("knows no other chat" in SPECS[0], "and the tool says it knows only this chat")
+    fd.SPEED.pop()
     check(not any(w in str(list(fd.SPEED)).lower() for w in ("walrus", "pelican", "zebrafish")), "none of the chat's words")
 
     def dies(msgs, closed):
@@ -1180,6 +1190,66 @@ def case_speed():
     check(not fd.SPEED, "clearing everything empties it")
 
 
+def case_carry_goes_up():
+    notes = {"auto": True, "notes": [{"id": "d", "text": "Lives in Zanzibar", "mode": "default"}]}
+    searched, hunts = [], []
+    with engine():
+        fd.ROOMS.clear()
+        fd.MODE_LEVELS.clear()
+        _, back = first(None, "a fox. Remember that I like jazz and forget the first note", slot="chat:up", mode="default", mode_level=0, memory=notes, _loop=object())
+        script = ([("remember", {"text": "Likes jazz"})], [("forget", {"numbers": [1]})],
+                  [("web_search", {"query": "Zanzibar weather"})], "Done.")
+        with swapped((fd, "_start_hunt", lambda p, args, emit: hunts.append(fd._mode_of(p)))):
+            frames, saw = carry(back, script, slot="chat:up", mode="private", mode_level=2, _loop=object())
+        check(not gone(frames) and saw and fd.ROOMS["chat:up"]["mode"] == "private", "a parked turn goes on after its chat went up")
+        memory = [f for f in frames if f["t"] == "memory"]
+        check([(f["action"], f["mode"]) for f in memory] == [("add", "private")], f"a new note is the new mode's: {memory}")
+        told = "\n".join(m["content"] for m in saw[-1] if m["role"] == "tool")
+        check("There is no note with that number" in told, "an old mode's note can't be changed from the new one")
+        check("Zanzibar weather" not in told and "Not " in told, "and its details still don't leave")
+        fd.ROOMS.clear()
+        fd.MODE_LEVELS.clear()
+    n = fd.brain_memory.Notes(notes, "x", False, lambda f: None)
+    n.move("private")
+    check(n.mode == "private" and n.notes[0]["id"] == "" and n.leaks({"query": "Zanzibar"}), "moved notes: no id, still kept in")
+
+
+def case_one_opening():
+    look = [("web_search", {"query": "x"})]
+    frames, saw, _ = talk([("Let me check that.", look), "It is 5."])
+    check("".join(f["v"] for f in frames if f["t"] == "text") == "It is 5.", "a short run-up to a look-up is not shown")
+    said = next(m for m in saw[1] if m["role"] == "assistant")
+    got = next(m for m in saw[1] if m["role"] == "tool")
+    check(said["content"] == "" and ba.GO_ON not in got["content"], "nor was it said")
+    long = "A real start. " * 25
+    frames, saw, _ = talk([(long, look), " more"])
+    text = [f["v"] for f in frames if f["t"] == "text"]
+    check(text == [long, "\n\n", " more"], f"a long start is shown and carried on from: {len(text)}")
+    check([m for m in saw[1] if m["role"] == "tool"][-1]["content"].endswith(ba.GO_ON), "and the model is told so")
+    frames, _, _ = talk([("A fox, coming up.", [make(False)])], "a fox")
+    check(words(frames) == "" and plan(frames)["say"] == "A fox, coming up." or words(frames) == "A fox, coming up.",
+          "words with a making call are the answer")
+    frames, _, _ = talk(["Just this."])
+    check([f["v"] for f in frames if f["t"] == "text"] == ["Just this."], "a plain answer is one piece")
+    with swapped((fd, "_tune", lambda k, d: 0 if k == "opening_chars" else d)):
+        frames, _, _ = talk([("Let me check.", look), "It is 5."])
+    check([f["v"] for f in frames if f["t"] == "text"] == ["Let me check.", "\n\n", "It is 5."], "knob 0: as it was")
+
+    class Dies(Exception):
+        pass
+    shown = []
+
+    def model(p, emit, cancel, port):
+        emit({"t": "text", "v": "Half a "})
+        raise Dies()
+    with swapped((fd, "_chat_llama_once", model)):
+        try:
+            fd._chat_agent({"instructions": "me", "messages": [{"role": "user", "text": "hi"}]}, shown.append, threading.Event(), 1)
+        except Dies:
+            pass
+    check({"t": "text", "v": "Half a "} in shown, "a model that dies after held words: they are shown")
+
+
 def case_speed_of_a_carried_turn():
     clock = Clock()
     with engine(), swapped((fd, "time", clock)):
@@ -1195,7 +1265,7 @@ for case in (case_one_voice_and_readings, case_no_figures_in_my_message, case_sp
              case_several_photos, case_stop, case_show_prompt, case_own_words, case_engine_gives_up, case_room_for_chat, case_fits_the_model, case_switch_waits_for_an_answer, case_thinking_kept, case_pictures_in_history,
              case_boilerplate_and_repeats, case_turn_log, case_carry_is_off_without_an_app_that_can, case_carry_goes_on,
              case_carry_without_a_look, case_carry_count, case_carry_one_try_at_a_time, case_carry_is_dropped, case_carry_waits, case_carry_holds_the_rules,
-             case_carry_history, case_parts_go_on, case_no_early_answer, case_parts_end, case_parts_hold_the_rules,
+             case_carry_history, case_carry_goes_up, case_one_opening, case_parts_go_on, case_no_early_answer, case_parts_end, case_parts_hold_the_rules,
              case_forget):
     try:
         case()

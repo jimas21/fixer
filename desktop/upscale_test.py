@@ -175,6 +175,10 @@ def case_job():
     check(done.get("note") == "Full 4x would be 2400×2080.", f"the job says what was reduced: {done.get('note')!r}")
     check(Image.open(io.BytesIO(base64.b64decode(done["v"]))).size == (1200, 1040), "a JPEG of that size")
     check([f["v"] for f in frames if f["t"] == "progress"][-1] == 1.0, "progress reaches the end")
+    held = fd.Job("upscale", {"slot": "make:upscale"}, "p1")
+    held.loop = object()                                  # publish is called here, as the loop would
+    held.publish(done)
+    check(held.results[0].get("note") == done["note"], "and the kept result still says it")
     frames, _ = job(100, 80)
     check("note" not in frames[-1] and frames[-1]["width"] == 400, "a small photo: full 4x, no note")
     frames, pieces = job(100, 80, stop=True)

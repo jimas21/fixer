@@ -115,15 +115,16 @@ check(out == [{"t": "memory", "action": "forget", "id": "p", "mode": "private"}]
 
 
 # ---------------------------------------------------------------- one chat, one mode, one phone
-def enter(mode, phone="p1", slot="chat:AAA", trusted=True):
-    p = {"slot": slot, "_phone": phone, **({"mode": mode} if mode else {}), **({"_loop": object()} if trusted else {})}
+def enter(mode, phone="p1", slot="chat:AAA", trusted=True, level=None):
+    p = {"slot": slot, "_phone": phone, **({"mode": mode} if mode else {}), **({"_loop": object()} if trusted else {}),
+         **({} if level is None else {"mode_level": level})}
     fd._enter_room(p)
     return p
 
 
 fd.ROOMS.clear()
 enter("default")
-check("another mode" in refused(lambda: enter("private")), "a chat never changes mode")
+check("another mode" in refused(lambda: enter("private")), "no level (an older app): a chat does not change mode")
 with swapped((fd, "KEYSTORE", {"p1": b"k", "p2": b"k"})):
     check(not refused(lambda: enter("default", phone="p2")), "Default follows him to another phone")
     enter("private", slot="chat:CCC")
@@ -136,6 +137,74 @@ check(not refused(lambda: enter("default", slot="chat:aaa:hunt")), "its own side
 check(not refused(lambda: enter(None)), "an older app is not held to it")
 check(enter("Private", slot="chat:BBB")["_room"] == "private", "the mark is compared in lower case")
 check(fd._mode_of({"_room": "open", "mode": "private"}) == "open" and fd._mode_of({"model": "slot:nsfw"}) == "private", "old names")
+
+
+# ---------------------------------------------------------------- a chat only goes up in sensitivity
+def fresh():
+    fd.ROOMS.clear()
+    fd.MODE_LEVELS.clear()
+
+
+def moves(start, then, chat_="chat:up") -> str:
+    """"" when a chat that began as `start` (mode, level) goes on as `then`, else what was said."""
+    enter(start[0], slot=chat_, level=start[1])
+    return refused(lambda: enter(then[0], slot=chat_, level=then[1]))
+
+
+D, O, P = ("default", 0), ("open", 1), ("private", 2)
+for low, high in ((D, O), (D, P), (O, P)):
+    fresh()
+    check(moves(low, high) == "" and fd.ROOMS["chat:up"]["mode"] == high[0], f"{low[0]} goes up to {high[0]}")
+    for mode, level in (low, (low[0], None)):
+        check("another mode" in refused(lambda: enter(mode, slot="chat:up", level=level)), f"and never back to {mode} ({level})")
+    check(fd.ROOMS["chat:up"]["mode"] == high[0], "the higher one holds")
+for a, b in ((("open", 1), ("mode2", 1)), (("private", 2), ("other", 2))):
+    fresh()
+    check("another mode" in moves(a, b), f"never sideways: {a[0]} -> {b[0]}")
+check(not fd._hear_level({"mode_level": 2}, "p1", "default") and ("p1", "default") not in fd.MODE_LEVELS, "Default is never 18+")
+for a, b in ((D, ("open", 0)), (D, ("open", True)), (D, ("open", "2")), (D, ("open", 2.0))):
+    fresh()
+    check("another mode" in moves(a, b), f"a level that can't be is no level: {b}")
+fresh()
+enter("open", slot="chat:x1", level=1)
+enter("open", slot="chat:x2", level=2)
+check(moves(D, ("open", 2)) == "", "a changed 18+ mark leaves the way up from Default")
+check("another mode" in refused(lambda: (enter("private", slot="chat:x3", level=2),
+                                         enter("private", slot="chat:x1", level=2))),
+      "the level last heard counts: no way across to another mode of the same level")
+check(not refused(lambda: enter("open", slot="chat:x1", level=2)), "a chat staying in its mode is not held up")
+fresh()
+enter("private", slot="chat:y1", level=2)
+enter("private", slot="chat:y2", level=1)
+check("another mode" in moves(O, ("private", 1)), "a mode no longer marked 18+ is no way up from an unmarked one")
+fresh()
+enter("work", slot="chat:w1", level=1)
+enter("work", slot="chat:w2", level=2)                                   # marked 18+ after it was used
+check(moves(O, ("work", 2)) == "" and fd.ROOMS["chat:up"]["mode"] == "work", "a mode marked 18+ after use takes a chat up")
+check(not refused(lambda: enter("work", slot="chat:up", level=2)), "and the chat goes on there")
+check("another mode" in refused(lambda: enter("open", slot="chat:up", level=1)), "and not back")
+fresh()
+enter("work", slot="chat:w1", level=2)
+enter("open", slot="chat:up", level=1)
+check(not refused(lambda: enter("work", slot="chat:w2", level=1)), "the mark taken off")
+check("another mode" in refused(lambda: enter("work", slot="chat:up", level=1)), "leaves no way across")
+fresh()
+with swapped((fd, "KEYSTORE", {"p1": b"k", "p2": b"k"})):
+    enter("open", slot="chat:own", level=1)
+    check("another" in refused(lambda: enter("private", phone="p2", slot="chat:own", level=2)), "another phone can't move it")
+    enter("default", slot="chat:def", level=0)
+    check(not refused(lambda: enter("private", phone="p2", slot="chat:def", level=2)), "a Default one it can")
+for _ in range(20):
+    fresh()
+    enter("default", slot="chat:race", level=0)
+    both = [threading.Thread(target=lambda m=m, n=n: refused(lambda: enter(m, slot="chat:race", level=n))) for m, n in (O, P)]
+    for t in both:
+        t.start()
+    for t in both:
+        t.join()
+    if fd.ROOMS["chat:race"]["mode"] != "private":
+        break
+check(fd.ROOMS["chat:race"]["mode"] == "private", "two at once: it ends at the higher one")
 
 
 # ---------------------------------------------------------------- the line
@@ -181,6 +250,89 @@ async def others_job():
 
 
 asyncio.run(others_job())
+
+
+# ---------------------------------------------------------------- the line and the timings go up with their chat
+def lined(slot, label, state="waiting", id_="j1", mode="default", level=None, phone="p1"):
+    j = fd.Job("image", {"slot": slot, "mode": mode, "prompt": label, **({} if level is None else {"mode_level": level})}, phone)
+    j.id, j.state, j.label = id_, state, label
+    return j
+
+
+fresh()
+fd.TIMINGS.clear()
+enter("default", slot="chat:m", level=0)
+with swapped((fd.QUEUE, "jobs", [])):
+    fd.QUEUE.jobs = [lined("chat:m", f"{MARK} waiting"), lined("chat:m:abc", f"{MARK} ready", "ready", "j2"),
+                     lined("chat:n", "other words", "waiting", "j3")]
+    done_job = fd.Job("image", {"slot": "chat:m", "mode": "default"}, "p1")
+    done_job.started = time.monotonic()
+    fd._record_timing(done_job, {"kind": "picture"}, None)
+    enter("private", slot="chat:m", level=2)
+    low = {r["id"]: r for r in fd.QUEUE.snapshot("p1", "default")}
+    high = {r["id"]: r for r in fd.QUEUE.snapshot("p1", "private")}
+    check(low["j1"]["label"] == low["j2"]["label"] == "" and high["j1"]["label"] == f"{MARK} waiting", "its rows went up with it")
+    check(low["j3"]["label"] == "other words", "another chat's stay")
+    check(fd.QUEUE.jobs[0].payload["mode"] == "private", "one still waiting starts in the new mode")
+    check(fd._timing_recent(9, ("p1", "default")) == [], "the old mode's look-ups no longer see its timings")
+    seen_ = fd._timing_recent(9, ("p1", "private"))
+    check(len(seen_) == 1 and not {"chat", "room"} & set(seen_[0]), f"the new one's do: {seen_}")
+    got = fd._jobs_for({"slot": "chat:z", "mode": "default", "_phone": "p1", "_loop": object(), "_queue": fd.QUEUE.snapshot()})
+    check(MARK not in json.dumps(got) and got[0].get("other"), "another Default chat sees only that the computer is busy")
+    fd._forget_chats({"chat:m": "chat:m"})
+    check(all("chat" not in r for r in fd.TIMINGS), "a deleted chat is named by no timing")
+fd.TIMINGS.clear()
+
+fresh()
+enter("default", slot="chat:j", level=0)
+moved = lined("chat:j", "a", mode="private", level=2)
+check(moved.mode == "private" and fd.ROOMS["chat:j"]["mode"] == "private", "a picture job takes its chat up")
+low_job = lined("chat:j", "b", mode="default", level=0)
+check(low_job.mode == "private" and fd.ROOMS["chat:j"]["mode"] == "private", "a job asked lower is filed in the chat's mode")
+check(lined("chat:new", "c", mode="open", level=1).mode == "open" and "chat:new" not in fd.ROOMS, "a job enters no new chat")
+
+# what is kept by the chat's id stays with it, and nothing is copied
+fresh()
+up = "chat:" + "C" * 8
+enter("default", slot=up, level=0)
+fd.SHELF.chat(up)["files"]["f.txt"] = b"x"
+fd.MADE.append({"slot": up, "asked": "a", "tool": "make_image", "prompt": "p", "exact": False, "at": time.time()})
+fd.SPEED.append({"slot": up})
+fd._keep_thought(up, "reply", "thought")
+fixer_self._keep_book(up, {"files": {}, "notes": [{"n": 1, "text": "x"}]})
+enter("private", slot=up, level=2)
+check(up in fd.SHELF.chats and any(e["slot"] == up for e in fd.MADE) and any(e["slot"] == up for e in fd.SPEED)
+      and any(k.startswith(up) for k in fd.THOUGHTS) and bool(fixer_self._book(up)), "kept things are found after the move")
+fd.MADE.clear()
+fd.SPEED.clear()
+fd.THOUGHTS.clear()
+cfg_ = fd._phone_config_for_send()
+check(cfg_["modes"] == 1 and cfg_["mode_up"] == 1, "the phone is told a chat may go up")
+
+# ---------------------------------------------------------------- which code this process runs (B6)
+had_current = fu.CURRENT.read_bytes() if fu.CURRENT.exists() else None
+
+
+def says(files, gen="g-new"):
+    fu._save(fu.GENS / gen / "manifest.json", {"files": files})
+    fu._save(fu.CURRENT, {"gen": gen})
+
+
+mine = {"a.py": "1", "b.py": "2"}
+with swapped((fd, "STARTED_CODE", mine), (fd, "GEN", "g-old")):
+    for files, what in (({"a.py": "1", "b.py": "3"}, "one script differs"), ({**mine, "c.py": "4"}, "a script more"),
+                        ({"a.py": "1"}, "a script fewer")):
+        says(files)
+        check(fd._code_gen() == "g-old", what)
+    says({**mine, "checks/x_test.py": "5"}, "g-later")
+    check(fd._code_gen() == "g-later", "saved after the start, the same scripts: that generation")
+    fd.GEN = "g-old"
+    fu.CURRENT.write_bytes(b"not json")
+    check(fd._code_gen() == "g-old", "an unreadable record changes nothing")
+with swapped((fd, "STARTED_CODE", {}), (fd, "GEN", "g-old")):
+    says(mine, "g-other")
+    check(fd._code_gen() == "g-old", "nothing known of its own start: it takes no other name")
+fu.CURRENT.unlink() if had_current is None else fu.CURRENT.write_bytes(had_current)
 
 # ---------------------------------------------------------------- look-ups, kept prompts
 fd.TIMINGS.clear()
@@ -317,6 +469,8 @@ check(fd.sec.is_sealed(fu.SELF / "chats.json") and MARK.encode() not in (fu.SELF
 
 
 def clear() -> dict:
+    fd.MODE_LEVELS[("p1", "open")] = 1
+    fd.EFFORT_READ["chat:x"] = {}
     frames = []
     with swapped((fd.LLAMA, "stop", lambda: None), (fd.ENGINE, "unload", lambda: None), (fd.COMFY, "stop", lambda: None)):
         fd.job_forget({}, frames.append, threading.Event())
@@ -331,6 +485,7 @@ check("the request text in update records" in got["left"] and not any("request t
 other.release()
 got = clear()
 left = [str(f) for f in Path(HOME).rglob("*") if f.is_file() and MARK in (fd.sec.read_text(f) if fd.sec.is_sealed(f) else f.read_text("utf-8", "replace"))]
+check(not fd.MODE_LEVELS and not fd.EFFORT_READ, "the levels heard go too")
 check(got["left"] == [] and "the log" in got["erased"] and not left, f"nothing of it stays: {got['left']} {left}")
 check(all(f.is_file() for f in records), "the records themselves stay")
 

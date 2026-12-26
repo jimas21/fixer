@@ -253,6 +253,14 @@ class Notes:
         return (head + "\nThe notes:\n" + "\n".join(f"{i}. {n['text']}" for i, n in enumerate(listed, 1))
                 + ("\n" + HIDDEN_NOTES.format(count=self.hidden) if self.hidden else ""))
 
+    def move(self, mode: str) -> None:
+        """The answer goes on in another mode. The notes it was given stay notes of the old one: they can't be changed from here
+        (their ids are dropped), and are kept only so that their details still never leave (`leaks`)."""
+        if mode != self.mode:
+            self.mode = mode
+            for n in self.notes:
+                n["id"] = ""
+
     def tools(self) -> list[dict]:
         if not self.on:
             return []

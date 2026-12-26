@@ -288,8 +288,10 @@ refused(lambda: L.ensure(UNBOUND, None, lambda s: None), "a chat during a pictur
 fd.QUEUE.busy = busy
 
 first, second = (fd._basalt_args(e, g, 1, k, None, t) for t in (False, True))
-check(first[first.index("--spec") + 1] == "0" and second[second.index("--spec") + 1] == "0", "no drafter: its room is the pictures'")
-check(first == second and "--vram-reserve-mib" in first, "and changes nothing else")
+check(first[first.index("--spec") + 1] == "16" and second[second.index("--spec") + 1] == "0",
+      "the second try leaves the drafter out")
+at = first.index("--spec") + 1
+check(first[:at] + first[at + 1:] == second[:at] + second[at + 1:] and "--vram-reserve-mib" in first, "and changes nothing else")
 new = fd._basalt_args(*fd._basalt_files(NEW), 1, k)
 check(fd._dense(OPEN) and fd._dense(NEW) and "--kv" not in new and "--vram-elastic" not in new,
       "an unknown model sits on the card whole and gets no flags it may not take")
@@ -300,12 +302,12 @@ for reserve in (None, 8192):
 for tight in (False, True):
     same(fd._basalt_args(e, g, 1, k, 8192, tight),
          ["e", "serve", "--model", str(g), "--alias", "fixer", "--host", "127.0.0.1", "--port", "1",
-          "--api-key-file", "k", "--health-loading", "503", "--kv", "int8", "--max-context", "32768",
-          "--max-running", "1", "--spec", "0", "--vision", "dynamic", "--conversation-cache-disk-mib", "0",
-          "--vram-reserve-mib", "256", "--totals-file", "none"],
+          "--api-key-file", "k", "--health-loading", "503", "--kv", "int8", "--max-context", "192144",
+          "--max-running", "1", "--spec", "0" if tight else "16", "--vision", "dynamic", "--conversation-cache-mib", "6144",
+          "--conversation-cache-disk-mib", "0", "--vram-reserve-mib", "300", "--totals-file", "none"],
          f"Glimmer's flags, tight {tight}")
 # several conversations parked in RAM: only when a model's settings ask for it
-check("--conversation-cache-mib" not in fd._basalt_args(e, g, 1, k), "no conversation cache flag unless asked for")
+check("--conversation-cache-mib" not in fd._basalt_args(e, qwen, 1, k), "no conversation cache flag unless asked for")
 _ms = fd._model_settings
 fd._model_settings = lambda **kw: {**_ms(**kw), "start": {**_ms(**kw)["start"], "conversation_cache_mib": 4096}}
 check(flags(fd._basalt_args(e, g, 1, k))[0].get("--conversation-cache-mib") == "4096", "a settings file can park conversations in RAM")
@@ -374,6 +376,19 @@ op(action="set", model=ODD, values={"start": {"context": 49152}})
 check(stops == [4] and fd._chat_ctx(ODD) == 49152, "a context change restarts the loaded one")
 op(action="reset", model=ODD)
 op(action="reset", model=UNBOUND)
+
+# how much a model can hold is its own: Glimmer more than the rest
+most = {i: op(action="get", model=i)[0]["keys"]["context"]["max"] for i in (UNBOUND, ODD, MISTRAL)}
+check(most == {UNBOUND: 192144, ODD: 131072, MISTRAL: 131072}, f"each model's own range: {most}")
+got = op(action="set", model=UNBOUND, values={"start": {"context": 192144}})[0]
+check(got["current"]["start"]["context"] == 192144 and fd._chat_ctx(UNBOUND) == 192144, "set at the top, kept and used")
+refused(lambda: op(action="set", model=UNBOUND, values={"start": {"context": 192145}}), "over Glimmer's", "between 16384 and 192144")
+refused(lambda: op(action="set", model=QWEN, values={"start": {"context": 131073}}), "over the others'", "131072")
+op(action="reset", model=UNBOUND)
+g_side = g.parent / (g.name + ".settings.json")
+g_side.write_text('{"start":{"context":65536}}', encoding="utf-8")
+check(fd._chat_ctx(UNBOUND) == 65536, "a settings file beside the pack still wins")
+g_side.unlink()
 
 every = {x["id"]: x for x in op(action="get")}
 check(set(every) == set(fd._chat_packs()), "get without a model: every chat model")
@@ -461,6 +476,58 @@ check(b["reasoning_effort"] == "high" and (b["temperature"], b["top_p"], b["min_
 b, _ = sent(NEW, think=True)
 check("reasoning_effort" not in b and b["chat_template_kwargs"] == {"enable_thinking": True}
       and not {"temperature", "top_p", "top_k", "presence_penalty"} & set(b), f"unknown: the pack's own: {b}")
+
+# a new effort level in a long chat: the opening stays, less thinking is a limit (B2)
+real_count, size = fd._prompt_tokens, [50000]
+fd._prompt_tokens = lambda port, body, cancel=None, written=None: (size[0], True)
+
+
+def chat_(model, effort, chat="chat:k", slot=fd.CHAT_SLOT, **p):
+    b, shown = sent(model, effort=effort, _slot=slot, slot=chat, _raw=[dict(m) for m in RAW_], **p)
+    return b.get("reasoning_effort"), b.get("chat_template_kwargs"), b.get("reasoning_budget_tokens"), shown, b
+
+
+RAW_ = [{"role": "system", "content": "me"}, {"role": "user", "content": "hi"}]
+L.key = "start-1"
+fd.EFFORT_READ.clear()
+a = chat_(UNBOUND, "xhigh")
+b_, c_, d_ = chat_(UNBOUND, "low"), chat_(UNBOUND, "medium"), chat_(UNBOUND, "xhigh")
+check(a[:4] == ("xhigh", None, None, True) and b_[:3] == ("xhigh", None, 2048) and c_[:3] == ("xhigh", None, 8192)
+      and d_[:3] == ("xhigh", None, None), f"Glimmer: the level read stays: {[x[:3] for x in (a, b_, c_, d_)]}")
+check(chat_(UNBOUND, "low", chat="chat:other")[:3] == ("low", None, None), "another chat: plain")
+check(chat_(UNBOUND, "low", slot=fd.PROMPT_SLOT)[:3] == ("low", None, None), "the writer's slot: plain")
+chat_(UNBOUND, "xhigh")
+L.key = "start-2"
+check(chat_(UNBOUND, "low")[:3] == ("low", None, None), "another engine start: plain")
+fd.EFFORT_READ.clear()
+chat_(UNBOUND, "low")
+a, b_ = chat_(UNBOUND, "high"), chat_(UNBOUND, "low")
+check(a[:3] == ("high", None, None) and b_[:3] == ("high", None, 2048), "more thinking is written in; less is then free")
+fd.EFFORT_READ.clear()
+size[0] = 5000
+chat_(UNBOUND, "xhigh")
+check(chat_(UNBOUND, "low")[:3] == ("low", None, None), "a short chat: as before")
+size[0] = 50000
+fd.EFFORT_READ.clear()
+chat_(QWEN, "high")
+a = chat_(QWEN, "off")
+check(a[:4] == ("high", {"enable_thinking": True}, 1, False) and a[4]["temperature"] == 0.7, f"Qwen then off: {a[:4]}")
+fd.EFFORT_READ.clear()
+chat_(QWEN, "off")
+check(chat_(QWEN, "high")[:3] == ("high", {"enable_thinking": True}, None), "off first, then high: plain high")
+fd.EFFORT_READ.clear()
+size[0] = 20000                                          # its context is 32,768
+chat_(NEW, "on")
+check(chat_(NEW, "off")[:3] == (None, {"enable_thinking": False}, None), "an unknown model: as before")
+fd.EFFORT_READ.clear()
+chat_(UNBOUND, "xhigh")
+tune = fd._tune
+fd._tune = lambda key, d: 0 if key == "think_most_low" else tune(key, d)
+check(chat_(UNBOUND, "low")[2] == 1, "a limit of 0 would mean no limit: at least 1")
+fd._tune = tune
+fd.EFFORT_READ.clear()
+fd._prompt_tokens = real_count
+del L.key
 
 # the date: in the template's own place for a model that has one, seen to be there
 DAY, SHORT, FULL = "2026-12-25", "me\n\nToday is Friday.", "me\n\nToday is Friday 25 December 2026."

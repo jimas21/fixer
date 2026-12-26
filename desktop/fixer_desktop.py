@@ -8565,7 +8565,7 @@ def _macro_vocab(safe: bool) -> str:
                      f"may stack up to {cap}, but 2 to 4 is usually best:")
         lines.extend(cat)
     else:
-        roles = list((_macros().get("roles") or {}).keys())
+        roles = [r for r in (_macros().get("roles") or {}) if r not in RETIRED_ROLES]
         lines.append(f"Add-on role names you may use for loras (or an empty list): {', '.join(roles) or 'none'}.")
     return "\n".join(lines)
 
@@ -8647,7 +8647,7 @@ def _clean_patch(ap: dict, safe: bool, ctx: dict | None = None) -> dict:
                 rn = str(it["role"])
                 if safe:                                 # 11-22: a safe session takes no explicit role (name or its file)
                     rf = str((role_map.get(rn) or {}).get("file") or "")
-                    if rn in ("undress-helper", "qwen-explicit-addon") or (rf and _lora_is_explicit(rf, lib.get(rf))):
+                    if rn in EXPLICIT_ROLES or (rf and _lora_is_explicit(rf, lib.get(rf))):
                         continue
                 kept.append({"role": rn})
             elif it.get("file") and str(it["file"]) in lib:
@@ -10292,15 +10292,24 @@ def _is_explicit(text: str) -> bool:
 
 def _words_explicit(text: str) -> bool:
     """The explicit-words check itself, with no regard to the job's safe flag (add-on names, 11-19)."""
-    import re
+    return bool(re.search(_explicit_rule()[0], text or "", re.IGNORECASE))
+
+
+def _explicit_rule() -> tuple[str, bool]:
+    """(the explicit-words pattern, whether it is the owner's own). One that can't be read counts as missing."""
     try:
-        cfg = sec.load_settings(PHONE_CONFIG)
-    except Exception:
-        cfg = {}
-    try:
-        return bool(re.search(cfg.get("explicit_pattern") or EXPLICIT_PATTERN_DEFAULT, text or "", re.IGNORECASE))
-    except re.error:
-        return False
+        own = sec.load_settings(PHONE_CONFIG).get("explicit_pattern")
+        if own:
+            re.compile(own)
+            return own, True
+    except Exception:                                    # noqa: BLE001
+        pass
+    return EXPLICIT_PATTERN_DEFAULT, EXPLICIT_PATTERN_DEFAULT != _EXPLICIT_WORDS
+
+
+def _name_is_explicit(text: str) -> bool:
+    """For names nobody has marked: without the owner's own words no name is known to be fine, so it counts as 18+."""
+    return _words_explicit(text) or not _explicit_rule()[1]
 
 
 # The chat picks models by itself (11-17: the chat is only an alternative route; the Make tab is where the choosing happens). Editable
@@ -13306,24 +13315,19 @@ def _lora_lib_write(lib: dict) -> None:
 
 
 # ----- Roles & macros (11-21) ------------------------------------------------------------------------------------
-# A phone-editable macros.json maps named ROLES (realism, skin-detail, undress-helper, qwen-explicit-addon, ...) to a
+# A phone-editable macros.json maps named ROLES (realism, skin-detail, undress-helper, ...) to a
 # LoRA file + strength, and user MACROS bundle prompt/negative/LoRAs/settings. A feature asks for a ROLE instead of
 # naming a file, so the owner can reassign any add-on from Settings with no code change. Read fresh like library.json;
 # a missing or corrupt file falls back to a built-in default so startup never breaks and nothing is ever auto-written.
 MACROS_FILE = ROOT / "macros.json"
-BUILTIN_ROLES = ("realism", "skin-detail", "undress-helper", "qwen-explicit-addon")
+BUILTIN_ROLES = ("realism", "skin-detail", "undress-helper")
+RETIRED_ROLES = ("qwen-explicit-addon",)                 # no longer offered; one in a saved file still works (_qwen21_lora)
+EXPLICIT_ROLES = ("undress-helper", "qwen-explicit-addon")
 
 
 def _macros_defaults() -> dict:
-    """What a fresh install sees before anything is saved: the explicit add-on already assigned to its live-tunable
-    file/strength (so the Settings role editor shows it filled in), every other built-in role present but unset."""
-    roles = {r: {"file": "", "strength": 1.0, "enabled": False} for r in BUILTIN_ROLES}
-    qf = _tune_text("qwen21_explicit_lora", QWEN21_LORA_FILE)
-    if qf and (qf in (_lora_lib() or {}) or sec.addon_file(COMFY_LORAS, qf).is_file()):   # 11-21: only pre-fill when it's actually installed
-        roles["qwen-explicit-addon"] = {"file": qf,
-                                        "strength": max(0.0, min(2.0, _tune("qwen21_explicit_strength", 1.0))),
-                                        "enabled": True}
-    return {"roles": roles, "macros": []}
+    """What a fresh install sees before anything is saved: every built-in role present but unset."""
+    return {"roles": {r: {"file": "", "strength": 1.0, "enabled": False} for r in BUILTIN_ROLES}, "macros": []}
 
 
 def _macros() -> dict:
@@ -13398,7 +13402,29 @@ def _lora_is_explicit(fn: str, e: dict | None) -> bool:
     if e.get("source") == "civitai" and "nsfw" not in e:
         return True                                      # not looked up yet: counted as 18+ until it is (fail safe)
     words = " ".join([str(e.get("name") or ""), fn, *[str(t) for t in (e.get("triggers") or [])]])
-    return _words_explicit(re.sub(r"[_\-.]+", " ", words))
+    words = re.sub(r"[_\-.]+", " ", words)
+    return _words_explicit(words) if e.get("nsfw") is False else _name_is_explicit(words)
+
+
+def _macro_is_explicit(m: dict, lib: dict, roles: dict) -> bool:
+    """Is this macro 18+? Its own switch, else an 18+ add-on or role in it, or the words of its name and prompt."""
+    if m.get("explicit"):
+        return True
+    for it in (m.get("loras") or []):
+        if not isinstance(it, dict):
+            continue
+        role = str(it.get("role") or "")
+        fn = str(((roles.get(role) or {}) if role else it).get("file") or "")
+        if role in EXPLICIT_ROLES or (fn and _lora_is_explicit(fn, lib.get(fn))):
+            return True
+    return _name_is_explicit(re.sub(r"[_\-.]+", " ", f"{m.get('name') or ''} {m.get('prompt_add') or ''}"))
+
+
+def _macros_for_phone() -> dict:
+    """The roles and macros, each macro with "adult": the phone lists those only where 18+ is on."""
+    doc, lib = _macros(), _lora_lib() or {}
+    doc["macros"] = [{**m, "adult": _macro_is_explicit(m, lib, doc["roles"])} for m in doc["macros"]]
+    return doc
 
 
 def _lora_entries() -> list[dict]:
@@ -14006,7 +14032,7 @@ def job_lora_set(p: dict, emit, cancel):
 
 def job_macros_get(p: dict, emit, cancel):
     """The role map + macros (read fresh), plus the LoRA library so the phone can offer choices."""
-    emit({"t": "info", "macros": _macros(), "library": _lora_entries()})
+    emit({"t": "info", "macros": _macros_for_phone(), "library": _lora_entries()})
 
 
 def job_macros_set(p: dict, emit, cancel):
@@ -14063,7 +14089,7 @@ def job_macros_set(p: dict, emit, cancel):
                        "model": (str(m["model"]) if m.get("model") else None), "explicit": bool(m.get("explicit")),
                        "pinned": bool(m.get("pinned"))})   # 11-22: one-tap favourite in Make
     _macros_write({"roles": roles, "macros": macros})
-    emit({"t": "info", "macros": _macros(), "library": _lora_entries()})
+    emit({"t": "info", "macros": _macros_for_phone(), "library": _lora_entries()})
 
 
 def job_describe_photo(p: dict, emit, cancel):

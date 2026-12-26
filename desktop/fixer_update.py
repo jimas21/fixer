@@ -94,7 +94,7 @@ NOT_SUITES = {"client_test.py", "trace_test.py", "video_scan_e2e.py"}      # too
 # parts of otherwise changeable files that stay exactly as the owner left them (compared without running anything)
 STATIC = {"brain_agent.py": ("MY_WORD", "owner_text", "_read_wording", "MANAGE", "_blocked"),
           "fixer_desktop.py": ("handle", "_deny", "seal", "unseal", "Keys", "ReplayGuard", "confirm_pairing", "_from_this_pc", "_local_ok",
-                               "_local_host_ok", "_url_host_local", "local_quit", "_safe_payload", "_words_explicit",
+                               "_local_host_ok", "_url_host_local", "local_quit", "_safe_payload", "_words_explicit", "_explicit_rule",
                                "_song_host_public", "_SongNetGuard", "_install_song_net_guard", "_seal_configs_at_rest",
                                "_ip_not_public", "_checked_peer", "_PrivatePeer")}
 SEALED = ("keys.json", "macros.json", ".fixer-private/library.json", "civitai_token", "hf_token")

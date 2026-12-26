@@ -14,7 +14,8 @@ from pathlib import Path
 TMP = tempfile.mkdtemp(prefix="fixer_explicit_safe_test_")
 os.environ["FIXER_HOME"] = TMP
 os.environ["FIXER_COMFY"] = "0"
-(Path(TMP) / "wording.json").write_text('{"adult_toggles": ["w_listed"]}', encoding="utf-8")
+(Path(TMP) / "wording.json").write_text(
+    '{"adult_toggles": ["w_listed"], "explicit_pattern": "\\\\b(nsfw|nude|naked|topless|sex\\\\w*|explicit)\\\\b"}', encoding="utf-8")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixer_desktop as fd  # noqa: E402
 
@@ -80,6 +81,45 @@ try:
           "Civitai says not NSFW: everyday")
     check(not fd._lora_is_explicit("film_grain.safetensors", {"name": "Film grain", "triggers": ["grainy"]}),
           "ordinary add-on: not 18+")
+    # Without the owner's own words nothing unmarked is known to be fine; a list that can't be read counts as missing.
+    plain = {"name": "Film grain", "triggers": ["grainy"]}
+    own, fd.EXPLICIT_PATTERN_DEFAULT = fd.EXPLICIT_PATTERN_DEFAULT, fd._EXPLICIT_WORDS
+    try:
+        check(fd._lora_is_explicit("film_grain.safetensors", plain), "no word list: an unmarked add-on counts as 18+")
+        check(not fd._lora_is_explicit("film_grain.safetensors", {**plain, "explicit": False}), "no word list: own mark wins")
+        check(not fd._lora_is_explicit("z.safetensors", {**plain, "source": "civitai", "nsfw": False}),
+              "no word list: Civitai's word counts")
+        check(fd._macro_is_explicit({"name": "Film"}, {}, {}), "no word list: an unmarked macro counts as 18+")
+    finally:
+        fd.EXPLICIT_PATTERN_DEFAULT = own
+    settings = fd.sec.load_settings
+    fd.sec.load_settings = lambda *a, **k: {"explicit_pattern": "("}
+    try:
+        check(fd._words_explicit("nude"), "a word list that can't be read falls back to the built-in one")
+    finally:
+        fd.sec.load_settings = settings
+
+    # What the phone is told about each macro.
+    marks = {"hot.safetensors": {"name": "h", "explicit": True}, "ok.safetensors": {"name": "o", "explicit": False}}
+    roles = {"realism": {"file": "hot.safetensors"}, "skin-detail": {"file": "ok.safetensors"}}
+    for want, m in ((True, {"name": "Film", "explicit": True}), (True, {"name": "Nude study"}),
+                    (True, {"name": "Film", "prompt_add": "naked"}), (True, {"name": "Film", "loras": [{"role": "realism"}]}),
+                    (True, {"name": "Film", "loras": [{"file": "hot.safetensors"}]}),
+                    (True, {"name": "Film", "loras": [{"role": "undress-helper"}]}),
+                    (False, {"name": "Film", "negative_add": "nsfw", "loras": [{"role": "skin-detail"}, {"file": "ok.safetensors"}]})):
+        check(fd._macro_is_explicit(m, marks, roles) is want, f"macro 18+ is {want}: {m}")
+    check("qwen-explicit-addon" not in fd._macros()["roles"], "the retired role is not offered")
+    fd._macros_write({"roles": {"qwen-explicit-addon": {"file": "q.safetensors", "strength": 0.5, "enabled": True}},
+                      "macros": [{"id": "1", "name": "Film", "explicit": True}]})
+    path, fd._lora_path = fd._lora_path, lambda fn: Path(__file__)
+    try:
+        check(fd._qwen21_lora() == ("q.safetensors", 0.5), "the retired role in a saved file still works")
+        sent = []
+        fd.job_macros_get({}, sent.append, None)
+        check([m["adult"] for m in sent[0]["macros"]["macros"]] == [True], "the phone gets the mark")
+    finally:
+        fd._lora_path = path
+        fd.MACROS_FILE.unlink()
     lib_rows = [{"file": "a.safetensors", "family": "sdxl", "explicit": True, "always_on": True, "strength": 1.0},
                 {"file": "b.safetensors", "family": "sdxl", "explicit": False, "always_on": True, "strength": 1.0},
                 {"file": "c.safetensors", "family": "sdxl", "explicit": True, "always_on": False, "strength": 1.0}]

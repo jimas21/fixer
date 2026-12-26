@@ -171,16 +171,13 @@ private struct CivitaiKeyPage: View {
     }
 }
 
-/// The picture, video and chat models downloaded on the computer and the add-ons, each removable.
+/// The picture, video and chat models downloaded on the computer, each removable. Add-ons have their own page.
 struct ModelsOnComputer: View {
     @ObservedObject private var desktop = Desktop.shared
     @State private var models: [InstalledModel] = []
-    @State private var loras: [LoraEntry] = []
-    @State private var lorasKnown = false          // false on an older computer that has no LoRA library
     @State private var loading = true
     @State private var failed: String?
     @State private var removing: InstalledModel?
-    @State private var removingLora: LoraEntry?
     @State private var notice: String?
 
     private static let kinds = ["picture", "video", "chat"]
@@ -193,11 +190,10 @@ struct ModelsOnComputer: View {
         }
     }
 
-    private var removingName: String { removing?.name ?? removingLora?.name ?? "this model" }
+    private var removingName: String { removing?.name ?? "this model" }
 
     private var askingToRemove: Binding<Bool> {
-        Binding(get: { removing != nil || removingLora != nil },
-                set: { if !$0 { removing = nil; removingLora = nil } })
+        Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })
     }
 
     var body: some View {
@@ -213,7 +209,7 @@ struct ModelsOnComputer: View {
             ForEach(Self.kinds, id: \.self) { kind in
                 modelGroup(kind)
             }
-            if lorasKnown { loraList }
+            FxGroup { FxLinkRow("Add-ons") { LoraManager() } }
         }
         .task { await load() }
         .refreshable { await load() }
@@ -221,13 +217,10 @@ struct ModelsOnComputer: View {
                             titleVisibility: .visible) {
             if let m = removing {
                 Button("Remove from Computer", role: .destructive) { remove(model: m) }
-            } else if let l = removingLora {
-                Button("Remove from Computer", role: .destructive) { remove(lora: l) }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(removingLora != nil ? "Adding it again downloads it again."
-                 : removing?.removeWarning ?? "Choosing it again downloads it again.")
+            Text(removing?.removeWarning ?? "Choosing it again downloads it again.")
         }
         .alert("Fixer", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("OK", role: .cancel) {}
@@ -239,28 +232,6 @@ struct ModelsOnComputer: View {
         if !items.isEmpty {
             FxGroup(Self.title(kind)) {
                 ForEach(items) { m in row(m) }
-            }
-        }
-    }
-
-    /// The downloaded LoRAs grouped by the model they are for, so each shows under its own model; anything the
-    /// computer could not sort falls into a "Not Sorted" group at the end.
-    private var loraGroups: [(family: String, name: String, items: [LoraEntry])] {
-        let byFamily = Dictionary(grouping: loras) { LoraEntry.families.contains($0.family) ? $0.family : "unknown" }
-        return (LoraEntry.families + ["unknown"]).compactMap { fam in
-            guard let items = byFamily[fam], !items.isEmpty else { return nil }
-            return (fam, fam == "unknown" ? "Not Sorted" : LoraEntry.familyName(fam), items)
-        }
-    }
-
-    @ViewBuilder private var loraList: some View {
-        if loras.isEmpty {
-            FxGroup("Add-ons") { FxRow("None", tint: Fx.text3) }
-        } else {
-            ForEach(loraGroups, id: \.family) { g in
-                FxGroup("Add-ons · \(g.name)") {
-                    ForEach(g.items) { l in loraRow(l) }
-                }
             }
         }
     }
@@ -284,19 +255,6 @@ struct ModelsOnComputer: View {
         }
     }
 
-    private func loraRow(_ l: LoraEntry) -> some View {
-        FxRow(l.name, value: LoraEntry.sizeText(l.size)) {       // the group's label already names the model
-            if l.alwaysOn { FxBadge("Always On") }
-            if l.explicit { Text("18+").font(FxFont.tinyBold).foregroundStyle(Fx.adult) }
-        }
-        .contextMenu {
-            Button(role: .destructive) { removingLora = l } label: {
-                Label("Remove from Computer", systemImage: "trash")
-            }
-        }
-        .swipeToDelete(l.name) { removingLora = l }
-    }
-
     private func sizeText(_ gb: Double) -> String { gb >= 0.1 ? String(format: "%.1f GB", gb) : "Under 0.1 GB" }
 
     private func remove(model m: InstalledModel) {
@@ -308,23 +266,11 @@ struct ModelsOnComputer: View {
         }
     }
 
-    private func remove(lora l: LoraEntry) {
-        Task {
-            do { try await desktop.loraRemove(l.file) }
-            catch { notice = error.localizedDescription }
-            await load()
-        }
-    }
-
     private func load() async {
         guard desktop.isPaired else { failed = "Computer not connected."; loading = false; return }
         loading = true; failed = nil
         do { models = try await desktop.installedInventory() }
         catch { failed = "Can’t reach the computer." }
-        if let library = try? await desktop.loraList() {
-            loras = library.loras
-            lorasKnown = true
-        }
         loading = false
     }
 }

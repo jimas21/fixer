@@ -1246,6 +1246,7 @@ final class Desktop: ObservableObject {
         var steps: Double?
         var model: String?
         var explicit = false
+        var adult = false                             // 18+ by its switch or by what is in it, as the computer says
         var pinned = false                            // 11-22: shown as a one-tap favorite chip in Make
         private var extra: [String: Any] = [:]       // keys this version doesn't know are passed back unchanged
         private var extraSettings: [String: Any] = [:]   // settings keys beyond cfg/steps (e.g. shift), passed back too
@@ -1265,6 +1266,7 @@ final class Desktop: ObservableObject {
             let m = d["model"] as? String
             model = (m?.isEmpty ?? true) ? nil : m
             explicit = d["explicit"] as? Bool ?? false
+            adult = explicit || (d["adult"] as? Bool ?? true)     // not said: hidden while 18+ is off
             pinned = d["pinned"] as? Bool ?? false
         }
         var raw: [String: Any] {

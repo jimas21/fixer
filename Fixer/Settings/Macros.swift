@@ -3,13 +3,17 @@ import SwiftUI
 // MARK: - Macro list
 
 /// Settings → Macros: saved presets (prompt add-on, negative, add-on stack, settings, optional model).
-/// Swipe a row to delete it (after a confirm); hold it for the rest. Saved on the computer.
+/// Swipe a row to delete it (after a confirm); hold it for the rest. Saved on the computer. 18+ ones are on a page of
+/// their own, behind the "18+" row, which is only there while 18+ is on.
 struct MacroList: View {
     private let adultOnly: Bool
+    private let pushed: Bool
     @ObservedObject private var desktop = Desktop.shared
     @ObservedObject private var rules = Rules.shared
+    @ObservedObject private var modes = Modes.shared
     @EnvironmentObject private var router: AppRouter
     @Environment(\.fxInSheet) private var inSheet
+    @Environment(\.dismiss) private var dismiss
     @State private var macros: [Desktop.Macro] = []
     @State private var roles: [Desktop.Role] = []
     @State private var library: [LoraEntry] = []
@@ -19,18 +23,25 @@ struct MacroList: View {
     @State private var editing: Desktop.Macro?
     @State private var notice: String?
 
-    init(adultOnly: Bool = false) { self.adultOnly = adultOnly }
+    /// `pushed`: opened from the row of another list, so it goes back instead of closing.
+    init(adultOnly: Bool = false, pushed: Bool = false) { self.adultOnly = adultOnly; self.pushed = pushed }
 
-    /// 18+ macros are only listed while the mode is 18+.
-    private var shown: [Desktop.Macro] {
-        macros.filter { (rules.explicitNow || !$0.explicit) && (!adultOnly || $0.explicit) }
-    }
+    /// A sheet is Make's own and follows its 18+; Settings never names an 18+ macro in the ordinary mode.
+    private var adultAllowed: Bool { inSheet ? rules.explicitNow : modes.settingsShowAdult }
+    private var shown: [Desktop.Macro] { macros.filter { $0.adult == adultOnly && (adultAllowed || !$0.adult) } }
+    private var hasAdult: Bool { !adultOnly && adultAllowed && macros.contains { $0.adult } }
 
     var body: some View {
-        FxPage("Macros", leading: inSheet ? .close : .back) {
+        FxPage(adultOnly ? "Macros · 18+" : "Macros", leading: inSheet && !pushed ? .close : .back) {
             content
         }
         .task { await load() }
+        .onChange(of: adultAllowed) { _, on in
+            guard !on else { return }
+            if editing?.adult == true { editing = nil }
+            if removing?.adult == true { removing = nil }
+            if pushed { dismiss() }
+        }
         .navigationDestination(isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
             if let m = editing {
                 MacroEditor(macro: m, library: library, roles: roles, onSaved: { macros = $0 })
@@ -57,6 +68,9 @@ struct MacroList: View {
             }
         } else {
             startRows
+            if hasAdult {
+                FxGroup { FxLinkRow("18+") { MacroList(adultOnly: true, pushed: true) } }
+            }
             if !shown.isEmpty {
                 FxGroup("Saved") {
                     ForEach(shown) { m in row(m) }
@@ -85,7 +99,7 @@ struct MacroList: View {
                     FxIcon("pin", .s).foregroundStyle(Fx.text2)
                         .accessibilityHidden(false).accessibilityLabel("Pinned")
                 }
-                if m.explicit { Text("18+").font(FxFont.tinyBold).foregroundStyle(Fx.adult) }
+                if m.adult { Text("18+").font(FxFont.tinyBold).foregroundStyle(Fx.adult) }
             }
         }
         .buttonStyle(FxPressStyle())
@@ -145,6 +159,7 @@ struct MacroEditor: View {
     @EnvironmentObject private var router: AppRouter
     @ObservedObject private var desktop = Desktop.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.fxInSheet) private var inSheet
     @State private var saving = false
     @State private var notice: String?
     @State private var analyzing = false
@@ -225,7 +240,7 @@ struct MacroEditor: View {
 
     /// Installed add-ons that can be added (18+ ones only while 18+ is on).
     private var choices: [LoraEntry] {
-        library.filter { !$0.explicit || Rules.shared.explicitNow }
+        library.filter { !$0.explicit || (inSheet ? Rules.shared.explicitNow : Modes.shared.settingsShowAdult) }
     }
 
     private var modelChoices: [(id: String, label: String)] {
@@ -380,6 +395,7 @@ struct MacroRecommend: View {
     var library: [LoraEntry] = []
     var roles: [Desktop.Role] = []
     @ObservedObject private var desktop = Desktop.shared
+    @ObservedObject private var rules = Rules.shared
     @State private var context = ""
     @State private var results: [Desktop.Macro] = []
     @State private var wishlist: [Desktop.Wish] = []
@@ -413,6 +429,9 @@ struct MacroRecommend: View {
                     ForEach(wishlist) { w in wishRow(w) }
                 }
             }
+        }
+        .onChange(of: rules.explicitNow) { _, on in
+            if !on { results = []; wishlist = []; browseWish = nil }      // they were suggested with 18+ on
         }
         .sheet(item: $browseWish) { w in
             LoraBrowser(family: w.family, modelName: w.modelLabel,

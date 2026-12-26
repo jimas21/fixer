@@ -166,7 +166,7 @@ extension CreateScreen {
 
     @ViewBuilder private var macrosRow: some View {
         if newPicture {
-            let count = savedMacros.filter { makeExplicit || !$0.explicit }.count
+            let count = savedMacros.filter { makeExplicit || !$0.adult }.count
             pageRow("Macros", icon: "wand.and.stars", value: count == 0 ? "None" : String(count), page: .macros)
         }
     }

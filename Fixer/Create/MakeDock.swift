@@ -11,7 +11,7 @@ extension CreateScreen {
 
     /// The macros pinned to Make. An 18+ one is only there in an 18+ mode.
     private var pinnedMacros: [Desktop.Macro] {
-        savedMacros.filter { $0.pinned && (makeExplicit || !$0.explicit) }
+        savedMacros.filter { $0.pinned && (makeExplicit || !$0.adult) }
     }
 
     var hasRecipeRow: Bool {

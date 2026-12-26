@@ -4,9 +4,6 @@ import SwiftUI
 struct PicturesPage: View {
     @ObservedObject private var rules = Rules.shared
     @ObservedObject private var desktop = Desktop.shared
-    @State private var addons: Int?
-    @State private var roles: Int?
-    @State private var macros: Int?
 
     /// Standard: what the chosen picture model (or this iPhone) starts with.
     private var quality: String {
@@ -32,20 +29,12 @@ struct PicturesPage: View {
             }
             if desktop.isOn {
                 FxGroup("Add-ons") {
-                    FxLinkRow("Add-ons", value: addons.map { "\($0)" }) { LoraManager() }
-                    FxLinkRow("Add-on Roles", value: roles.map { "\($0)" }) { RolesMacros() }
-                    FxLinkRow("Macros", value: macros.map { "\($0)" }) { MacroList() }
+                    FxLinkRow("Add-ons") { LoraManager() }
+                    FxLinkRow("Add-on Roles") { RolesMacros() }
+                    FxLinkRow("Macros") { MacroList() }
                 }
             }
         }
-        .task { await count() }
-    }
-
-    private func count() async {
-        guard desktop.isOn, let found = try? await desktop.macrosGet() else { return }
-        addons = found.library.count
-        roles = found.roles.count
-        macros = found.macros.count
     }
 }
 

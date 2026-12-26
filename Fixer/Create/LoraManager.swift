@@ -2,16 +2,20 @@ import SwiftUI
 
 /// 12-19: removing add-ons has to be easy and fast: every add-on on the computer in one
 /// list, grouped by the model it fits, with sizes. Tap rows (or "Select all" on a group) and remove the lot with one
-/// button and one confirmation; the computer removes them in a single request. 18+ add-ons stay hidden while 18+ is
-/// off, like everywhere else.
+/// button and one confirmation; the computer removes them in a single request. 18+ add-ons are on a page of their own,
+/// behind the "18+" row, which is only there while 18+ is on.
 struct LoraManager: View {
     /// True when shown as a sheet (it then has a close circle).
     var asSheet = false
+    /// The page of the 18+ add-ons.
+    var adultOnly = false
     /// Called with the library left after a removal, so the screen that opened this can drop removed picks.
     var onChanged: (([LoraEntry]) -> Void)? = nil
 
     @Environment(\.fxInSheet) private var inSheet
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject private var rules = Rules.shared
+    @ObservedObject private var modes = Modes.shared
     @State private var all: [LoraEntry] = []
     @State private var picked: Set<String> = []
     @State private var loading = true
@@ -25,7 +29,10 @@ struct LoraManager: View {
         let rows: [LoraEntry]
     }
 
-    private var shown: [LoraEntry] { all.filter { rules.explicitNow || !$0.explicit } }
+    /// A sheet is Make's own and follows its 18+; Settings never names an 18+ add-on in the ordinary mode.
+    private var adultAllowed: Bool { inSheet ? rules.explicitNow : modes.settingsShowAdult }
+    private var shown: [LoraEntry] { all.filter { $0.explicit == adultOnly && (adultAllowed || !$0.explicit) } }
+    private var hasAdult: Bool { !adultOnly && adultAllowed && all.contains { $0.explicit } }
 
     private var groups: [AddonGroup] {
         let known = LoraEntry.families
@@ -43,7 +50,7 @@ struct LoraManager: View {
     private var pickedSize: Double { shown.filter { picked.contains($0.file) }.reduce(0) { $0 + $1.size } }
 
     var body: some View {
-        FxPage("Add-ons", leading: asSheet || inSheet ? .close : .back) {
+        FxPage(adultOnly ? "Add-ons · 18+" : "Add-ons", leading: !adultOnly && (asSheet || inSheet) ? .close : .back) {
             content
         }
         .overlay(alignment: .bottom) { removeButton }
@@ -55,7 +62,8 @@ struct LoraManager: View {
             Text("Adding one again downloads it again.")
         }
         .task { await load() }
-        .onChange(of: rules.explicitNow) { _, _ in
+        .onChange(of: adultAllowed) { _, on in
+            if adultOnly, !on { asking = false; dismiss() }
             picked = picked.filter { f in shown.contains { $0.file == f } }   // nothing hidden stays selected
         }
     }
@@ -63,11 +71,21 @@ struct LoraManager: View {
     @ViewBuilder private var content: some View {
         if loading {
             FxLoading().frame(maxWidth: .infinity)
-        } else if shown.isEmpty, note == nil {
+        } else if shown.isEmpty, note == nil, !hasAdult {
             FxEmpty("No Add-ons", icon: "shippingbox")
         }
         if let note {
             Text(note).font(FxFont.sub).foregroundStyle(Fx.text2)
+        }
+        if hasAdult {
+            FxGroup {
+                FxLinkRow("18+") {
+                    LoraManager(adultOnly: true, onChanged: { left in
+                        all = left
+                        onChanged?(left)
+                    })
+                }
+            }
         }
         ForEach(groups) { g in section(g) }
         if !picked.isEmpty {
@@ -116,7 +134,7 @@ struct LoraManager: View {
     }
 
     private func load() async {
-        loading = true
+        loading = all.isEmpty
         defer { loading = false }
         do {
             all = try await Desktop.shared.loraList().loras

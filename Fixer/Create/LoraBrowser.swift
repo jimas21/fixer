@@ -39,7 +39,7 @@ struct LoraEntry: Identifiable, Hashable {
         triggers = d["triggers"] as? [String] ?? []
         strength = (d["strength"] as? NSNumber)?.doubleValue ?? 1
         alwaysOn = d["always_on"] as? Bool ?? false
-        explicit = d["explicit"] as? Bool ?? false
+        explicit = d["explicit"] as? Bool ?? true        // not said: hidden while 18+ is off
         source = d["source"] as? String ?? ""
         if let pairID = d["pair"] as? String {
             pair = !pairID.isEmpty
@@ -58,7 +58,7 @@ struct LoraEntry: Identifiable, Hashable {
         triggers = []
         strength = 1
         alwaysOn = false
-        explicit = false
+        explicit = true                  // nothing is known about it: hidden while 18+ is off
         source = ""
         pair = false
         role = nil

@@ -91,6 +91,8 @@ final class Modes: ObservableObject {
     }
 
     var isAdult: Bool { current.adult }
+    /// Whether Settings may name anything 18+: an 18+ mode, and never the ordinary one, even when that is marked 18+.
+    var settingsShowAdult: Bool { current.level == 2 }
     var canAdd: Bool { !isLocal && list.count < ChatModels.shared.max }
 
     // MARK: Choosing

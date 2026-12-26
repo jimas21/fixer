@@ -103,8 +103,9 @@ HUNT = _fn("hunt_pictures", "The deep search. It reads forums, galleries and sit
                "sites": _strings("sites or forums to search in as well, such as 'badmintoncentral.com', or links to start from"),
                "count": {"type": "integer", "description": "how many to find: 12 unless I say; 0 = keep going until I stop it"},
                "like": _NUMBERS, "unlike": _NUMBERS}, ["looking_for", "queries"])
-LOOK = _fn("look_again", "See pictures from this chat again by number, for example to work out what I liked or disliked about them.",
-           {"items": _NUMBERS}, ["items"])
+LOOK = _fn("look_again", "See pictures large, by number: those listed on a web page you read, one or several at once, or pictures from "
+           "this chat again, for example to work out what I liked or disliked about them.",
+           {"items": _strings("numbers of pictures from this chat or a page's list, or a picture's own link")}, ["items"])
 OPEN = _fn("work_on_picture", "Make a picture from this chat, by its number, the photo to work on. Do this before editing one that came "
            "from a hunt.", {"item": _s("its number")}, ["item"])
 TOOLS = [FIND, HUNT, SEND, VIDEO, MAKE, SCANNED, READ, LOOK, OPEN]
@@ -283,6 +284,15 @@ def sheets(pics: list[tuple[int, bytes]], cols: int, rows: int, cell: int) -> li
     return out
 
 
+def large(data: bytes, px: int = 1024) -> str:
+    """One picture for the model to look at, as a base64 JPEG."""
+    im = _flat(open_picture(data))
+    im.thumbnail((px, px))
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=88)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
 _JUNK = re.compile(r"(avatar|logo|sprite|icon|smil(ey|ie)|emoji|spacer|pixel|badge|banner|button|captcha|gravatar|tracking|\.svg)", re.I)
 _ONWARD = re.compile(r"(next|page[-=/]?\d|[?&](p|page|start|offset)=\d|/p\d+|thread|topic|gallery|album|showthread|viewtopic|/t/|photos)", re.I)
 
@@ -369,7 +379,7 @@ class Desk:
         if every:
             return list(TOOLS)
         c = self.shelf.chat(self.slot)
-        return [FIND, HUNT, SEND, VIDEO, MAKE] + ([LOOK, OPEN] if c["items"] else []) + ([SCANNED] if c["scan"] else []) + ([READ] if c["files"] else [])
+        return [FIND, HUNT, SEND, VIDEO, MAKE, LOOK] + ([OPEN] if c["items"] else []) + ([SCANNED] if c["scan"] else []) + ([READ] if c["files"] else [])
 
     def take(self, files: list) -> str:
         """Files that came with the message go on the shelf; returns what to tell the model about them."""
@@ -498,7 +508,9 @@ class Desk:
     def _find(self, args: dict):
         page = str(args.get("page") or "").strip()
         if page:
-            raw, kind, final = self._get(page, 5_000_000)
+            raw, kind, final = self._get(page, FILE_MAX)
+            if kind.startswith("image/"):
+                return self._again({"items": [page]})
             if "html" not in kind:
                 raise Trouble("that link is a file, not a page: hand it over with send_to_me")
             p = _Pictures(final)
@@ -525,10 +537,12 @@ class Desk:
             raise Trouble("no pictures were found; try other words" if not page else "no pictures are on that page")
 
         thumbs = self._each(pool, lambda f: self._small(f, 90 if page else 50), 14)
-        lines, pics = [], []
+        lines, pics, held = [], [], self.shelf.chat(self.slot)["items"]
+        have = {it["url"]: n for n, it in reversed(held.items()) if it["url"]} if page else {}      # listed before: it keeps its number
         for f, t in zip(pool, thumbs):
             if t and len(pics) < POOL:
-                n = self.shelf.add(self.slot, title=f["title"][:160], page=f["page"], url=f["url"], thumb=t)
+                n = have.get(f["url"]) or self.shelf.add(self.slot, title=f["title"][:160], page=f["page"], url=f["url"], thumb=t)
+                held[n]["thumb"] = held[n]["thumb"] or t
                 pics.append((n, t))
                 lines.append(f"{n}. {f['title'][:110]} | {f['size']} | {f['page']}")
         if not pics:
@@ -556,8 +570,13 @@ class Desk:
             elif w in c["files"]:
                 out.append(self.shelf.add(self.slot, title=w, name=w, data=c["files"][w], seen=True))
             else:
-                bad.append(f"{w}: not a number I gave or a link")
+                bad.append(f"{w[:80]}: not a number I gave or a link")
         return list(dict.fromkeys(out)), bad
+
+    def on_page(self, rows: list, page: str) -> list[int]:
+        """Numbers for the pictures a page lists: [(address, what the page says about it, size)]. One that has a number keeps it."""
+        have = {it["url"]: n for n, it in reversed(self.shelf.chat(self.slot)["items"].items()) if it["url"]}
+        return [have.get(url) or self.shelf.add(self.slot, url=url, title=words[:160], page=page) for url, words, _ in rows]
 
     def _load(self, n: int) -> str:
         """Gets the item's file itself. Returns '' or what to say about it."""
@@ -668,10 +687,29 @@ class Desk:
     def _again(self, args: dict):
         numbers, notes = self._items(args.get("items"))
         c = self.shelf.chat(self.slot)
-        have = [(n, c["items"][n]["thumb"] or c["items"][n]["data"]) for n in numbers if c["items"][n]["thumb"] or c["items"][n]["data"]]
+        # what only an address is known of is fetched now; one or two are shown larger, so the small copy of those won't do
+        get = [n for n in numbers if c["items"][n]["data"] is None and c["items"][n]["url"] and (len(numbers) < 3 or not c["items"][n]["thumb"])]
+        said = self._each(get, self._load, 40)
+        have = []
+        for n in numbers:
+            it = c["items"][n]
+            why = said[get.index(n)] if n in get else ""
+            data = it["data"] or it["thumb"]
+            try:
+                if data is None:
+                    raise Trouble((why or "too slow to download").removeprefix(f"{n}: "))
+                size = open_picture(data).size
+            except Trouble as e:
+                notes.append(f"{n}: {e}" + ("; page_screenshot shows its link" if it["name"].endswith(".svg") else ""))
+                continue
+            it["seen"] = it["seen"] or it["data"] is not None
+            have.append((n, data, " | ".join(x for x in (it["title"], "small copy" if it["data"] is None or it.get("small") else f"{size[0]}x{size[1]}",
+                                                         it["page"]) if x)))
         if not have:
             raise Trouble("; ".join(notes) or "none of those is held any more")
-        return "\n".join([f"{n}. {c['items'][n]['title']}" for n, _ in have] + notes), sheets(have, 3, 2, 448)
+        shown = [(n, data) for n, data, _ in have]
+        return "\n".join([f"{n}. {words}" for n, _, words in have] + notes), (
+            [large(shown[0][1])] if len(shown) == 1 else sheets(shown, 2, 1, 768) if len(shown) == 2 else sheets(shown, 3, 2, 448))
 
     # ---- the deep search
     def _allowed(self, hunt: dict, url: str) -> bool:

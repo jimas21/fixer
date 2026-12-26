@@ -7307,14 +7307,25 @@ def _repository(link: str) -> bytes:
 def _read_page(url: str, cancel=None) -> str:
     """The words of a public web page, for the chat agent. Never an address inside this network: the socket guard checks
     every connection, redirects included. Nothing is kept."""
+    import urllib.error
     import urllib.request
-    if not re.match(r"https?://", url, re.I):
+    url = brain_agent.whole(url, url)
+    if not url:
         raise UserFacing("that isn't a web link")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with _SongNetGuard():
-        with opener.open(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; FixerDesktop/1)",
-                                                              "Accept": "text/html,text/plain"}), timeout=12) as r:
+        try:
+            r = opener.open(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; FixerDesktop/1)",
+                                                                 "Accept": "text/html,text/plain"}), timeout=12)
+        except urllib.error.HTTPError as e:
+            e.close()
+            raise UserFacing(f"the site answered with error {e.code}") from None
+        with r:
             kind = (r.headers.get_content_type() or "").lower()
+            if kind.startswith("image/"):                # the chat looks at it (brain_agent.run); anything else is told what it is
+                page = brain_agent.Page(f"That didn't work: that link is a file ({kind}), not a page: fetch gets files.")
+                page.picture = True
+                return page
             if not (kind.startswith("text/") or "xhtml" in kind or "json" in kind):
                 raise UserFacing(f"that link is a file ({kind}), not a page: fetch gets files")
             data, end = b"", time.monotonic() + 15          # the timeout above is per read; this is for the whole page
@@ -7325,7 +7336,7 @@ def _read_page(url: str, cancel=None) -> str:
                 data += more
             raw = data.decode(r.headers.get_content_charset() or "utf-8", "replace")
             at = r.geturl()
-    return brain_agent.page_text(raw) + brain_agent.page_links(raw, at) if "html" in kind else raw[:brain_agent.PAGE_CHARS]
+    return brain_agent.Page.of(at, brain_agent.page_words(raw), raw) if "html" in kind else brain_agent.Page.of(at, raw)
 
 
 # ---------------------------------------------------------------- browser capability (12-23)

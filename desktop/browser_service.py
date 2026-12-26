@@ -327,12 +327,25 @@ def _goto(browser, url: str, wait: str, timeout_ms: int):
         raise
 
 
+def _scroll(page) -> None:
+    """Down the page and back, a few screens at most: many pages put a picture in only when its place comes into view."""
+    try:
+        for i in range(1, 11):
+            if not page.evaluate("y => { window.scrollTo(0, y); return y < document.documentElement.scrollHeight }", i * 800):
+                break
+            page.wait_for_timeout(100)
+        page.evaluate("window.scrollTo(0, 0)")
+    except Exception:                                    # noqa: BLE001
+        pass                                             # what rendered is enough
+
+
 def render(url: str, wait: str = "domcontentloaded", timeout_ms: int = NAV_TIMEOUT_MS) -> dict:
     # 'domcontentloaded' not 'load': many pages (e.g. duckduckgo.com) hold connections open so the load event never
     # fires; the networkidle settle below then gives their JavaScript time to fill the page in.
     def job(browser):
         page, ctx, resp = _goto(browser, url, wait, timeout_ms)
         try:
+            _scroll(page)
             html = page.content()
             try:
                 text = page.inner_text("body")
@@ -374,9 +387,10 @@ def dom(url: str, selector: str, want_all: bool = False, attr: str = "", timeout
                 if el is None:
                     continue
                 out.append(el.get_attribute(attr) if attr else (el.inner_text() or "").strip())
+            html = page.content()[:HTML_CAP]             # what the addresses in it are held against
             host_public(page.url)
             return {"ok": True, "status": resp.status if resp else None, "final_url": page.url,
-                    "selector": selector, "count": len(out), "matches": [x for x in out if x is not None][:200]}
+                    "selector": selector, "count": len(out), "matches": [x for x in out if x is not None][:200], "html": html}
         finally:
             ctx.close()
     return BROWSER.do(job, timeout=timeout_ms / 1000 + 20)

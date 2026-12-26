@@ -48,17 +48,20 @@ class Capability:
         return {t["function"]["name"] for t in self.specs}
 
 
+PART = {"type": "integer", "description": "of a long page: 2 for the second, and so on"}
+
+
 # ---------------------------------------------------------------- the browser capability
 _BROWSER_SPECS = [
     _fn("render_page", "Open a web page in a real browser so its JavaScript runs, then read the finished page. Use it "
         "when read_page gives back a page that looks empty, cut off, or says it needs JavaScript -- read_page is faster, "
-        "so reach for this only when it wasn't enough. Returns the page's rendered text.",
-        {"url": _s("the full link, from a search result or from me")}, ["url"]),
+        "so reach for this only when it wasn't enough. Gives the same as read_page: text, links and pictures.",
+        {"url": _s("the full link, from a search result, a page or from me"), "part": PART}, ["url"]),
     _fn("page_screenshot", "A picture of how a web page actually looks, rendered in the browser. Use it when how the "
         "page looks matters, or to see something the text alone can't show.",
         {"url": _s("the full link"), "full_page": {"type": "boolean", "description": "true for the whole long page, not just the top"}}, ["url"]),
     _fn("page_dom", "Read just certain parts of a rendered web page by CSS selector, instead of the whole thing. Good "
-        "for pulling out a list, a table's cells, prices, headings, or a link's address.",
+        "for pulling out a list, a table's cells, prices, headings, or the addresses of links and pictures.",
         {"url": _s("the full link"), "selector": _s("a CSS selector, e.g. 'h2 a', '.price', 'table td'"),
          "all": {"type": "boolean", "description": "true for every match, false for only the first"},
          "attr": _s("read this attribute instead of the text, e.g. 'href' or 'src'")}, ["url", "selector"]),
@@ -66,31 +69,35 @@ _BROWSER_SPECS = [
 
 
 def _browser(name: str, args: dict, ctx) -> object:
+    from brain_agent import Page, addresses              # (it imports this file)
     url = str(args.get("url") or "").strip()
+    # (what the browser says may hold the model's own words: it stands in the head, where no address becomes a known one)
+    failed = lambda r: Page.of("", "", head=f"The browser couldn't load that: {r.get('error') or 'no page'}.", lists=False)  # noqa: E731
     if name == "render_page":
         r = ctx.post("/render", {"url": url, "wait": "domcontentloaded"})
         if not r.get("ok"):
-            return f"The browser couldn't load that: {r.get('error') or 'no page'}."
+            return failed(r)
         head = (f"Rendered {r.get('final_url') or url} (status {r.get('status')}). "
                 f"Title: {r.get('title') or '(none)'}. {r.get('html_chars', 0)} characters of HTML.\n\n")
-        return head + (r.get("text") or "(the page rendered but had no readable text)")
+        return Page.of(r.get("final_url") or url, r.get("text") or "(the page rendered but had no readable text)", r.get("html") or "", head)
     if name == "page_screenshot":
         r = ctx.post("/screenshot", {"url": url, "full_page": bool(args.get("full_page"))}, timeout=70)
         if not r.get("ok"):
-            return f"The browser couldn't load that: {r.get('error') or 'no page'}."
+            return failed(r)
         note = f"Screenshot of {r.get('final_url') or url} (status {r.get('status')})."
         img = r.get("image_base64")
+        note = Page.of(r.get("final_url") or url, "", head=note, lists=False)
         return (note, [img]) if img else note
     if name == "page_dom":
         r = ctx.post("/dom", {"url": url, "selector": str(args.get("selector") or ""),
                               "all": bool(args.get("all")), "attr": str(args.get("attr") or "")})
         if not r.get("ok"):
-            return f"The browser couldn't load that: {r.get('error') or 'no page'}."
-        matches = r.get("matches") or []
-        if not matches:
-            return f"Nothing on {r.get('final_url') or url} matched {args.get('selector')!r}."
-        body = "\n".join(f"{i}. {m}" for i, m in enumerate(matches, 1))
-        return f"{len(matches)} match(es) for {args.get('selector')!r} on {r.get('final_url') or url}:\n{body}"
+            return failed(r)
+        at, html = r.get("final_url") or url, r.get("html") or ""
+        matches = addresses(html, at, str(args["attr"]), r.get("matches") or []) if args.get("attr") else r.get("matches") or []
+        # (the selector is not said back: the model wrote it, and an address in it would read as one of the page)
+        head = f"{len(matches)} match(es) on {at}:\n" if matches else f"Nothing on {at} matched that selector."
+        return Page.of(at, "\n".join(f"{i}. {m}" for i, m in enumerate(matches, 1)), html, head, lists=False)
     return f"There is no capability tool called {name}."
 
 

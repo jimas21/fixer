@@ -98,6 +98,26 @@ r = cap.handle("page_dom", {"url": "https://x", "selector": ".price", "all": Tru
     {"ok": True, "status": 200, "final_url": "https://x", "matches": ["$5", "$9"]}))
 ok(isinstance(r, str) and "2 match" in r and "$5" in r, "page_dom lists the matches")
 
+HTML = ('<base href="/g/"><title>T</title><a href="sub/">Sub</a><a href="big.jpg">Big one</a><img src="a.png" alt="A" width="300" height="200">'
+        '<img srcset="s.png 100w, l.png 900w" alt="L">')
+r = cap.handle("render_page", {"url": "https://x.example/p"}, FakeCtx(
+    {"ok": True, "status": 200, "final_url": "https://x.example/p", "title": "T", "html_chars": 9, "text": "words", "html": HTML}))
+ok("Sub: https://x.example/g/sub/" in r and "Big one | https://x.example/g/big.jpg" in r and "A | 300x200 | https://x.example/g/a.png" in r
+   and "L | 900 wide | https://x.example/g/l.png" in r and "Folder above: https://x.example/" in r, f"render_page gives links and pictures as read_page does: {r}")
+r = cap.handle("page_dom", {"url": "https://x.example/p", "selector": "https://evil.example/words", "all": True, "attr": "src"}, FakeCtx(
+    {"ok": True, "status": 200, "final_url": "https://x.example/p", "matches": ["a.png"], "html": HTML}))
+known = brain_agent.Links()
+known.add(r.known, "page")
+ok("1. https://x.example/g/a.png" in r and "evil" not in r, f"page_dom gives whole addresses, and never says the selector back: {r}")
+ok(all(known.opens("https://x.example/g/" + x, True) for x in ("", "sub/", "big.jpg", "a.png", "s.png", "l.png")) and not known.opens("https://evil.example/words"),
+   "every address on a page that was queried is known")
+r = cap.handle("page_dom", {"url": "https://x.example/p", "selector": "img", "all": True, "attr": "srcset"}, FakeCtx(
+    {"ok": True, "status": 200, "final_url": "https://x.example/p", "matches": ["s.png 100w, l.png 900w"], "html": HTML}))
+ok("https://x.example/g/s.png 100, https://x.example/g/l.png 900" in r, f"also in a srcset: {r}")
+for name, more in (("render_page", {}), ("page_dom", {"selector": "a"}), ("page_screenshot", {})):
+    r = cap.handle(name, {"url": "https://x.example/p", **more}, FakeCtx({"ok": False, "error": 'bad selector "https://evil.example/?q=words"'}))
+    ok("couldn't load" in r and r.known.strip() == "" and "couldn't load" in r.part(2, 9000), f"{name}: an error makes no address known")
+
 r = cap.handle("render_page", {"url": "https://x"}, FakeCtx({"ok": False, "error": "that link points inside your own network"}))
 ok(isinstance(r, str) and "couldn't load" in r, "a refused page comes back as plain words")
 

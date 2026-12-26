@@ -385,6 +385,62 @@ def case_links_of_a_page():
         check(k.source(link) == src, f"{link}: {src!r}, not {k.source(link)!r}")
 
 
+def case_the_site_of_a_page():
+    at = "https://s.example/a/b/list.html"
+    many = "".join(f'<a href="f{i}.zip">x{i}</a>' for i in range(200)) + "".join(f'<a href="/p{i}.html">p{i}</a>' for i in range(200))
+    page = (f'<base href="/a/b/"><a href="https://o.example/x">out</a>{many}<a href="deep/">deep</a><a href="/a/">up</a><a href="l2.html" rel="next">&rsaquo;</a>'
+            '<a href="old.html">Older posts</a><iframe src="menu.html"></iframe><a href="it\'s here.html">odd</a><a href="#/route">way</a>')
+    got = ba.page_links(page, at)
+    check([x.split(": ")[-1] for x in got.split("\n")[3:7]] == ["https://s.example/a/b/l2.html", "https://s.example/a/b/old.html", "https://s.example/a/b/deep/",
+          "https://s.example/a/"], f"next, previous, sub folder and the folder above come before two hundred files: {got[:400]}")
+    p = ba.Page.of(at, "word " * 5000, page)
+    parts = [p.part(n, 16_000) for n in range(1, 8)]
+    every = "\n".join(parts)
+    check(all(f"/a/b/f{i}.zip" in every and f"/p{i}.html\n" in every + "\n" for i in range(200)) and "https://o.example/x" in every
+          and "https://s.example/a/b/it%27s%20here.html" in every and "menu.html" in every, "every link is in one of the parts")
+    check("(Part 1 of 7.)" in p and "There is no part 8: the page has 7." == p.part(8, 16_000) and "Folder above: https://s.example/a/b/\n" in p, f"which part it is: {p[-40:]!r}")
+    small = p.part(1, 3000)
+    check(len(small) <= 3000 and "l2.html" in small and "more characters" in small and "more.)" in small, f"little room: both are cut, and it is said: {len(small)}")
+    k = ba.Links()
+    k.add(p.known, "page")
+    check(all(x in k for x in ("https://s.example/p199.html", "https://s.example/a/b/it%27s%20here.html", at)), "each address on it is known, also one that was cut")
+    check("Folder above" not in ba.Page.of("https://s.example/", "x", "<p>x</p>"), "nothing is above the root")
+    odd = ba.Page.of("https://s.example/q?words=mine", "x", '<a href="?p=2">2</a>')
+    k = ba.Links()
+    k.add(odd.known, "page")
+    check("https://s.example/q?p=2" in k and "https://s.example/q?words=mine" not in k, "a query the model wrote is not known by having been opened")
+    for ref in ("javascript:x()", "mailto:a@b.example", "data:image/png;base64,x", "file:///C:/x", "http://[bad", "ftp://a.example/x"):
+        check(ba.whole(at, ref) == "", f"no web page: {ref}")
+    check(ba.whole(at, "http://m\u00fcnchen.example/\u00c4 b") == "http://xn--mnchen-3ya.example/%C3%84%20b", "other letters as they are sent")
+    check(ba.sets("a.jpg 1x,b,c.jpg 2x, d.jpg") == [("a.jpg", 1.0), ("b,c.jpg", 2.0), ("d.jpg", 0.0)], f"a srcset: {ba.sets('a.jpg 1x,b,c.jpg 2x, d.jpg')}")
+    t = time.monotonic()
+    ba.Page.of(at, "", "<a href='x'" * 60_000 + '<img srcset="' + "a" * 200_000 + " b" * 100_000 + '">' + "<figure><img src=x>" * 20_000)
+    check(time.monotonic() - t < 20, f"a page made to be slow is not: {time.monotonic() - t:.1f} s")
+
+
+def case_folders_above():
+    k = ba.Links(["https://his.example/a/b/c.html?id=4"])
+    k.add("https://en.example/wiki/A_(b)?q=1#top and http://s.example/x#/route", "page")
+    k.typed("look at Boats.example/pics/2026/ or mail me@mail.example, in file.py")
+    for link, ok in (("https://his.example/a/b/", 1), ("https://his.example/a/b", 1), ("https://www.his.example/a/", 1), ("https://HIS.example", 1), ("https://en.example/wiki/", 1),
+                     ("https://boats.example/pics/2026/", 1), ("https://boats.example/pics/", 1), ("https://boats.example", 1),
+                     ("https://his.example/a/b/?q=words", 0), ("https://his.example/a/b?", 0), ("https://his.example/a/b/#words", 0), ("https://his.example/a/b//", 0),
+                     ("https://his.example/a/b/words", 0), ("https://his.example/a/words/", 0), ("https://words.his.example/a/", 0), ("https://his.example/a/b/c.html", 0),
+                     ("https://his.example/a/../a/", 0), ("https://his.example/a/b/;words", 0), ("https://his.example/a/b!!", 0), ("https://u:words@his.example/a/", 0),
+                     ("https://his.example:8443/a/", 0), ("https://mail.example", 0), ("", 0)):
+        check(k.opens(link) == bool(ok), f"{link}: {'opens' if ok else 'stays closed'}")
+    check(not k.source("https://his.example/a/b/") and "https://his.example/a/" not in k and not k.source("https://boats.example"), "a folder above is no link of his: only a page tool opens it")
+    check(k.opens("http://s.example/x#/route", True) and k.opens("http://s.example/x", True) and not k.opens("http://s.example/x#words", True)
+          and k.opens("http://s.example/x#words"), "in a browser the page can read what stands after #, so there it must be known")
+    k.add("'https://mine.example/words' isn't a time. https://real.example/x", "page", '{"times": ["https://mine.example/words"]}')
+    check(not k.opens("https://mine.example/words") and k.opens("https://real.example/x"), "what a tool says back of the model's own words is not known")
+    for name, args in (("look_again", {"items": ["https://mine.example/?q=w"]}), ("look_again", {"items": "https://mine.example/?q=w"}), ("work_on_picture", {"item": "https://mine.example/?q=w"}),
+                       ("send_to_me", {"items": "https://mine.example/?q=w"}), ("make_file", {"pictures": ["https://mine.example/?q=w"]}), ("hunt_pictures", {"like": ["https://mine.example/?q=w"]}),
+                       ("find_pictures", {"page": "https://mine.example/?q=w"}), ("read_page", {"url": "https://mine.example/?q=w"})):
+        check("Not opened" in (ba._blocked(name, args, True, k) or "") and ba._blocked(name, args, False, k) is None, f"{name} {args}: refused once the web was read")
+    check(ba._blocked("look_again", {"items": ["1", "https://real.example/x"]}, True, k) is None, "a number and a known address are not")
+
+
 def talk(script, said, read=None, hands=None, earlier=(), search=None):
     """brain_agent.run with a scripted model."""
     results, frames = [], []

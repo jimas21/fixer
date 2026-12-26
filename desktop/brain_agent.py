@@ -135,7 +135,8 @@ DRAFT = "**Prompt**"                                     # heads a shown prompt 
 RESEARCH = [
     _fn("web_search", "Search the web. Returns titles, links and excerpts. Search again from another angle when the first "
         "results leave a gap.", {"query": _s("a specific query")}, ["query"]),
-    _fn("read_page", "Open a web page and read its text, for detail an excerpt doesn't have.",
+    _fn("read_page", "Open a web page: its text, its links (the site's own first) and its pictures. Go through a site by the "
+        "links it lists, or open the folder above.",
         {"url": _s("the full link")}, ["url"]),
     _fn("look_up", "Readings from this computer, taken when you ask. You can see your own settings here: a question about your model, "
         "effort, thinking, settings, speed or what you run on is answered from this, never from memory and never by sending me to "
@@ -409,15 +410,22 @@ def toolbox(photo: bool, scan: bool, jobs: bool, unseen: bool = False, exact: bo
     `every`: all of them, always, in one order (a chat with a record: the list in front of it then never changes, and
     run()'s `rest` says why a tool can't work). `original`: the app can go back to my own photo."""
     make, edit, mine = MAKE, PHOTO, ORIGINAL if original else []
+    look_up = [READ_PAGE if t["function"]["name"] == "read_page" else t for t in RESEARCH]
     if exact:
         make, edit = copy.deepcopy(MAKE), copy.deepcopy(PHOTO)
         for t in make:
             t["function"]["parameters"]["properties"]["prompt"]["description"] = PROMPT_OWN_WORDS
         edit[0]["function"]["parameters"]["properties"]["change"]["description"] = EDIT_OWN_WORDS
     if every:
-        return _with_back(RESEARCH + make + LOOK + edit + mine + WATCH + SCAN + QUEUE, back)
-    return _with_back(RESEARCH + make + (LOOK if unseen else []) + (edit + mine if photo else []) + (SCAN if scan else WATCH)
+        return _with_back(look_up + make + LOOK + edit + mine + WATCH + SCAN + QUEUE, back)
+    return _with_back(look_up + make + (LOOK if unseen else []) + (edit + mine if photo else []) + (SCAN if scan else WATCH)
                       + (QUEUE if jobs else []), back)
+
+
+# the same in a chat, where a long page goes on in parts and its pictures have numbers
+READ_PAGE = copy.deepcopy(next(t for t in RESEARCH if t["function"]["name"] == "read_page"))
+READ_PAGE["function"]["description"] += " look_again shows its pictures by number."
+READ_PAGE["function"]["parameters"]["properties"]["part"] = capabilities.PART
 
 
 class _Text(HTMLParser):
@@ -445,7 +453,12 @@ class _Text(HTMLParser):
 
 
 def page_text(raw: str) -> str:
-    """The readable words of an HTML page."""
+    """The readable words of an HTML page, as many as one part holds."""
+    return page_words(raw)[:PAGE_CHARS]
+
+
+def page_words(raw: str) -> str:
+    """All of them."""
     named = re.search(r"<title[^>]*>([^<]{1,400})", raw[:200_000], re.I)
     PAGE.title = html.unescape(named.group(1)) if named else ""
     low = raw.lower()
@@ -466,71 +479,306 @@ def page_text(raw: str) -> str:
         text = "\n".join(x for x in lines if x)
         if len(text) > 200:
             break
-    return text[:PAGE_CHARS]
+    return text
 
 
 LINKS_HEAD = "\n\nLinks on this page:\n"
 LINKS_MOST, LINKS_CHARS = 60, 4500
+PICTURES_HEAD = "\n\nPictures on this page:\n"
+PICTURES_MOST, PICTURES_CHARS = 40, 3500
 _FILE = re.compile(r"\.(?:basalt|safetensors|gguf|onnx|pt|pth|bin|ckpt|zip|7z|rar|gz|tgz|xz|zst|tar|exe|msi|msix|appx|dmg|deb|rpm|apk|iso|img|jar|whl|"
                    r"pdf|epub|docx?|xlsx?|pptx?|csv|json|xml|ya?ml|txt|md|mp3|wav|flac|ogg|m4a|mp4|mkv|webm|mov|png|jpe?g|webp|gif|svg|psd|blend|stl|"
                    r"obj|glb|ttf|otf|woff2?|py|js|ps1|bat|cmd|sh|lua|vbs)$", re.I)
 
 
+_PICTURE = re.compile(r"\.(?:png|jpe?g|webp|gif|bmp|tiff?|avif|svg)$", re.I)
+_SRC = re.compile(r"[\s,]*(\S+)")
+_BESIDE = re.compile(r"\W*(?:next|prev|previous|older|newer)\b", re.I)
+
+
+def whole(base: str, ref: str, at_mark: bool = False) -> str:
+    """An address as it stands on a page, whole and as it is sent ("" = none for a web page). What follows "#" is left out, but for a
+    page that is chosen by it, or when `at_mark`."""
+    try:
+        u = urllib.parse.urljoin(base, re.sub(r"[\t\r\n]", "", ref or "").strip())
+        parts = urllib.parse.urlsplit(u)
+        host = parts.netloc if parts.netloc.isascii() else parts.netloc.encode("idna").decode()
+    except ValueError:                                   # (UnicodeError is one)
+        return ""
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return ""
+    mark = parts.fragment if at_mark or parts.fragment.startswith(("/", "!")) else ""
+    u = urllib.parse.quote(urllib.parse.urlunsplit((parts.scheme, host, parts.path, parts.query, mark)), safe="%/:=&?~#+!$,;@()*[]|")
+    return u if len(u) <= 1500 else ""
+
+
+def sets(srcset: str) -> list[tuple[str, float]]:
+    """The addresses of a srcset, each with its width or how sharp it is."""
+    out, s, i = [], (srcset or "")[:20_000], 0
+    while (m := _SRC.match(s, i)) and len(out) < 50:
+        url, i, size = m[1], m.end(), 0.0
+        if not url.endswith(","):
+            end = s.find(",", i)
+            end = len(s) if end < 0 else end
+            n = re.match(r"\s*([\d.]{1,9})[wx]", s[i:end])
+            try:
+                size = float(n[1]) if n else 0.0
+            except ValueError:
+                pass
+            i = end
+        out.append((url.rstrip(","), size))
+    return out
+
+
 class _Links(HTMLParser):
+    """Everything on a page that has an address: links, pictures with what is said about them, and `all` of the addresses, whole."""
     SKIP = {"nav", "footer", "script", "style", "template", "noscript"}
+    ONES = ("href", "src", "data-src", "data-original", "data-lazy-src", "data-full", "poster")
+    MANY = ("srcset", "data-srcset", "imagesrcset")
 
     def __init__(self, base: str):
         super().__init__(convert_charrefs=True)
         self.base, self.skip, self.out, self.open = base, 0, [], None
+        self.pics: dict[str, dict] = {}
+        self.all: dict[str, None] = {}
+        self.figure, self.caption, self.sources = None, None, []
+
+    def _picture(self, ref: str, words: str = "", size: str = "", link=None, last: bool = False) -> dict | None:
+        url = whole(self.base, ref)
+        if not url:
+            return None
+        p = self.pics.setdefault(url, {"url": url, "words": "", "size": "", "link": link, "caption": [], "last": last})
+        p["words"], p["size"], p["link"] = p["words"] or " ".join(words.split()), p["size"] or size, p["link"] or link
+        p["last"] = p["last"] and last
+        if self.figure is not None and p not in self.figure:
+            self.figure.append(p)
+        return p
 
     def handle_starttag(self, tag, attrs):
-        a = dict(attrs)
+        a = {k: v or "" for k, v in attrs}
         if tag in self.SKIP:
             self.skip += 1
-        elif tag == "base" and a.get("href"):
+        if tag == "base" and a.get("href"):
             self.base = urllib.parse.urljoin(self.base, a["href"])
-        elif tag == "a" and a.get("href"):
-            try:
-                url = urllib.parse.urljoin(self.base, a["href"].strip()).split("#")[0]
-            except ValueError:
+        for k, v in a.items():
+            if k in self.ONES or k in self.MANY:
+                for u in ([u for u, _ in sets(v)] if k in self.MANY else [v]):
+                    if len(self.all) < 5000 and (u := whole(self.base, u, True)):
+                        self.all[u] = None
+        rel = a.get("rel", "").lower().split()
+        beside = "next" in rel or "prev" in rel
+        if tag in ("a", "area") and a.get("href") or tag in ("iframe", "frame") and a.get("src") or tag == "link" and beside and a.get("href"):
+            url = whole(self.base, a.get("href") or a.get("src"))
+            if not url:
+                self.open = None if tag == "a" else self.open
                 return
-            if re.match(r"https?://[^\s<>\"]+$", url, re.I) and len(url) <= 400:
-                self.open = [url, "", bool(self.skip), "download" in a]
-                self.out.append(self.open)
+            named = a.get("aria-label") or a.get("title") or a.get("alt") or ("frame" if "frame" in tag else "next" if "next" in rel else "previous" if beside else "")
+            row = [url, "", bool(self.skip), "download" in a, named, beside]
+            self.out.append(row)
+            if tag == "a":
+                self.open = row
+                if _PICTURE.search(urllib.parse.urlsplit(url).path):       # a small picture or a name that leads to the large one
+                    self._picture(url, link=row)
+        elif tag == "meta" and (a.get("property") or a.get("name") or "").lower() in ("og:image", "og:image:url", "twitter:image") and a.get("content"):
+            if p := self._picture(a["content"], last=True):
+                p["preview"] = True
+                self.all[p["url"]] = None
+        elif tag == "figure":
+            self.figure = []
+        elif tag == "figcaption":
+            self.caption = []
+        elif tag == "picture":
+            self.sources = []
+        elif tag == "source" and (a.get("srcset") or a.get("data-srcset")):
+            self.sources += sets(a.get("srcset") or a.get("data-srcset"))
+        elif tag == "img" or tag == "image" and a.get("href"):
+            self._img(a)
+        elif tag == "video" and a.get("poster"):
+            self._picture(a["poster"], "video")
+        for ref in re.findall(r"url\(\s*['\"]?([^'\")]{1,1500})", a.get("style", "")[:5000]):
+            if tag != "img" and not ref.startswith("data:") and (p := self._picture(ref, a.get("aria-label") or a.get("title") or "")):
+                self.all[p["url"]] = None
+
+    def _img(self, a: dict) -> None:
+        named = a.get("alt") or a.get("title") or a.get("aria-label") or ""
+        if self.open and not self.open[4]:
+            self.open[4] = named
+        if self.open and self.open[0] in self.pics:      # the link leads to the large one: that is the picture
+            self.pics[self.open[0]]["words"] = self.pics[self.open[0]]["words"] or " ".join(named.split())
+            return
+        every = sets(a.get("srcset") or a.get("data-srcset") or "") or self.sources
+        ref, wide = max(every, key=lambda x: x[1]) if every else ("", 0.0)
+        if not ref or ref.startswith("data:"):
+            ref, wide = next((a[k] for k in ("data-full", "data-src", "data-original", "data-lazy-src", "src", "href")
+                              if a.get(k) and not a[k].startswith("data:")), ""), 0.0
+        w, h = (re.match(r"\s*(\d{1,5})(?:px)?\s*$", a.get(k, "")) for k in ("width", "height"))
+        w, h = int(w[1]) if w else 0, int(h[1]) if h else 0
+        if ref:
+            self._picture(ref, named, f"{wide:.0f} wide" if wide > 10 else f"{w}x{h}" if w and h else "",
+                          self.open, bool(self.skip) or 0 < max(w, h) <= 48)
 
     def handle_endtag(self, tag):
         if tag in self.SKIP:
             self.skip = max(0, self.skip - 1)
         elif tag == "a":
             self.open = None
+        elif tag == "picture":
+            self.sources = []
+        elif tag == "figcaption" and self.caption is not None:
+            self.caption = " ".join("".join(self.caption).split())
+        elif tag == "figure":
+            for p in self.figure or []:
+                p["caption"] = p["caption"] or (self.caption if isinstance(self.caption, str) else "")
+            self.figure = self.caption = None
 
     def handle_data(self, data):
         if self.open and len(self.open[1]) < 200:
             self.open[1] += " " + data
+        if isinstance(self.caption, list) and len(self.caption) < 50:
+            self.caption.append(data)
 
 
-def page_links(raw: str, base: str) -> str:
-    """The links of a page, numbered, files and downloads first ("" = none). The words of a page hold no addresses."""
+def _parsed(raw: str, base: str) -> _Links:
     p = _Links(base)
     try:
         p.feed(raw)
     except Exception:                                    # noqa: BLE001 - what was read so far counts
         pass
+    return p
+
+
+def addresses(raw: str, base: str, attr: str, values: list) -> list[str]:
+    """What an attribute of a page's elements holds: addresses are made whole, anything else stays as it is."""
+    p, attr = _parsed(raw, base), attr.strip().lower()
+    if attr in p.MANY:
+        return [", ".join(f"{whole(p.base, u) or u}" + (f" {size:g}" if size else "") for u, size in sets(v)) for v in values]
+    return [(whole(p.base, v) if attr in p.ONES or re.match(r"(?:https?:|/)", v.strip(), re.I) else "") or v for v in values]
+
+
+def _packs(rows: list, most: int, chars: int, long) -> list[list]:
+    """The rows in parts of at most `most` rows and `chars` characters."""
+    out, size = [], chars + 1
+    for x in rows:
+        size += long(x)
+        if size > chars or len(out[-1]) >= most:
+            out.append([])
+            size = long(x)
+        out[-1].append(x)
+    return out
+
+
+def _link_rows(p: _Links, base: str) -> list[str]:
+    """The links of a page: the next and the previous page and the folders of the site first, then files and downloads, then the site's
+    other pages, then the rest."""
     rows: dict[str, tuple] = {}
-    for i, (url, text, aside, load) in enumerate(p.out):
+    here = urllib.parse.urlsplit(base)
+    folder = here.path.rpartition("/")[0] + "/"
+    for i, (url, text, aside, load, named, beside) in enumerate(p.out):
         u = urllib.parse.urlsplit(url)
-        words = " ".join(text.split())[:80]
-        first = 0 if load or _FILE.search(u.path) else 1 if re.search(r"download|release|/resolve/|/files?\b", url + " " + words, re.I) else 3 if aside else 2
-        if url not in rows and url.rstrip("/") != base.split("#")[0].rstrip("/"):
+        words, own = " ".join((text if re.search(r"\w", text) or not named else named).split())[:80], u.netloc.lower() == here.netloc.lower()
+        if own and (beside or _BESIDE.match(words)):
+            first = 0
+        elif own and u.path.endswith("/") and not u.query and (u.path.startswith(folder) or folder.startswith(u.path)):
+            first = 1
+        elif load or _FILE.search(u.path):
+            first = 2
+        elif re.search(r"download|release|/resolve/|/files?\b", url + " " + words, re.I):
+            first = 3
+        else:
+            first = 4 + (not own) + 2 * aside
+        if url.rstrip("/") != base.split("#")[0].rstrip("/") and (url not in rows or first < rows[url][0]):
             rows[url] = (first, i, words)
-    out, size = [], 0
-    for url, (_, _, words) in sorted(rows.items(), key=lambda x: x[1][:2])[:LINKS_MOST]:
-        line = f"{len(out) + 1}. {words + ': ' if words else ''}{url}"
-        size += len(line) + 1
-        if size > LINKS_CHARS:
-            break
-        out.append(line)
-    return LINKS_HEAD + "\n".join(out) if out else ""
+    return [f"{n}. {words + ': ' if words else ''}{url}" for n, (url, (_, _, words)) in enumerate(sorted(rows.items(), key=lambda x: x[1][:2]), 1)]
+
+
+def page_links(raw: str, base: str) -> str:
+    """The links of a page, numbered, as many as one part holds ("" = none). The words of a page hold no addresses."""
+    packs = _packs(_link_rows(_parsed(raw, base), base), LINKS_MOST, LINKS_CHARS, lambda x: len(x) + 1)
+    return LINKS_HEAD + "\n".join(packs[0]) if packs else ""
+
+
+def _picture_rows(p: _Links) -> list[tuple[str, str, str]]:
+    """The pictures of a page: (address, what the page says about it, its size). Small ones and those of its frame come last."""
+    out = []
+    for x in sorted(p.pics.values(), key=lambda x: x["last"]):
+        link = x["link"] or ["", "", False, False, "", False]
+        said = list(dict.fromkeys(" ".join(w.split()) for w in (x["words"], x["caption"] or "", link[1], "" if x["words"] else link[4])
+                                 if w and w.strip() and not urllib.parse.unquote(x["url"]).endswith("/" + w.strip())))
+        words = "; ".join(said) or ("preview picture" if x.get("preview") else "")
+        out.append((x["url"], words[:160], x["size"]))
+    return out
+
+
+class Page(str):
+    """What a tool read on the web: as text its first part. A long page goes on in parts, its words, links and pictures alike.
+    `known`: every address on it, whole, and its own words. `picture`: the link is a picture, not a page."""
+    known, picture, at, words, head, above, links, pics = "", False, "", "", "", "", (), ()
+    step = PAGE_CHARS
+
+    @classmethod
+    def of(cls, at: str, words: str, raw: str = "", head: str = "", lists: bool = True) -> "Page":
+        """`at`: where it was found, `raw`: its HTML, `head`: a line in front of the words. `lists` off: only `words`, whole."""
+        at = whole(at, at) or at
+        p = _parsed(raw, at)
+        me = cls._made(p, at, words, head, lists)
+        page = cls(me.part(1, 10 ** 9))
+        page.__dict__.update(me.__dict__)
+        # Where it was read counts as well, but never with a query: the model may have written that.
+        page.known = "\n".join([*([] if "?" in at else [at]), *p.all, words])
+        return page
+
+    @classmethod
+    def _made(cls, p: _Links, at: str, words: str, head: str, lists: bool) -> "Page":
+        me = cls()
+        me.at, me.words, me.head = at, words, head
+        if not lists:
+            me.step = 10 ** 9
+            return me
+        path = urllib.parse.urlsplit(at).path
+        me.above = whole(at, "..") if path.endswith("/") else whole(at, ".")
+        if path in ("", "/"):
+            me.above = ""
+        found = _picture_rows(p)
+        pictures = {x[0] for x in found}
+        p.out = [x for x in p.out if x[0] not in pictures]
+        me.links = _packs(_link_rows(p, at), LINKS_MOST, LINKS_CHARS, lambda x: len(x) + 1)
+        me.pics = _packs(found, PICTURES_MOST, PICTURES_CHARS, lambda x: sum(map(len, x)) + 12)
+        return me
+
+    def part(self, n, room: int, number=None) -> str:
+        """Part `n` in at most `room` characters. `number(rows, at)`: the numbers its pictures go by (None = they have none)."""
+        if not (self.words or self.links or self.pics or self.above):
+            return self.head
+        try:
+            n = max(1, int(n or 1))
+        except (TypeError, ValueError):
+            n = 1
+        parts = max(1, -(-len(self.words) // self.step), len(self.links), len(self.pics))
+        if n > parts:
+            return f"There is no part {n}: the page has {parts}."
+        body = self.words[(n - 1) * self.step:n * self.step]
+        head = self.head if n == 1 else ""
+        end = (f"\n\nFolder above: {self.above}" if self.above and n == 1 else "")
+        tail = f"\n\n(Part {n} of {parts}.)" if parts > 1 else ""
+        links, pics = (list(x[n - 1]) if n <= len(x) else [] for x in (self.links, self.pics))
+        left = max(room // 2, room - len(body) - len(head)) - len(end) - len(tail) - 160
+        size = sum(len(x) + 1 for x in links), sum(sum(map(len, x)) + 12 for x in pics)
+        few = [0, 0]
+        while sum(size) > left and (links or pics):      # too little room for all: from the end of the longer list
+            k = 0 if links and (size[0] >= size[1] or not pics) else 1
+            gone = (links, pics)[k].pop()
+            size = (size[0] - len(gone) - 1, size[1]) if k == 0 else (size[0], size[1] - sum(map(len, gone)) - 12)
+            few[k] += 1
+        more = lambda k: f"\n({few[k]} more.)" if few[k] else ""  # noqa: E731
+        numbers = number(pics, self.at) if number and pics else []
+        lists = (LINKS_HEAD + "\n".join(links) + more(0) if links or few[0] else "") + (PICTURES_HEAD + "\n".join(
+            (f"{numbers[i]}. " if numbers else "- ") + " | ".join(x for x in (words, size_, url) if x) for i, (url, words, size_) in enumerate(pics)) + more(1) if pics or few[1] else "")
+        lists = end + lists + tail
+        if len(head) + len(body) + len(lists) > room:    # said, never cut without a word
+            cut = "\n(Cut here: {:,} more characters.)"
+            kept = max(0, room - len(head) - len(lists) - len(cut.format(len(body))))
+            body = body[:kept] + cut.format(len(body) - kept)
+        return head + body + lists
 
 
 class Links:
@@ -540,8 +788,10 @@ class Links:
 
     def __init__(self, his=()):
         self.by: dict[str, str] = {}
+        self.over: set[str] = set()                      # the folders above them, up to the site's root: they may be opened, no more
+        self.marks: set[str] = set()                     # those with a part after "#", as they stood
         for u in his:
-            self.by.setdefault(self._key(u), "him")
+            self._keep(u, "him")
 
     @staticmethod
     def _key(link: str) -> str:
@@ -551,9 +801,38 @@ class Links:
         host, slash, rest = re.sub(r"^(?:https?://)?(?:www\.)?", "", link, flags=re.I).partition("/")
         return (host.lower() + slash + rest).rstrip("/")
 
-    def add(self, text: str, source: str) -> None:
+    def add(self, text: str, source: str, wrote: str = "") -> None:
+        """`wrote`: the model's own words. What stands in them is not known because a tool said it back."""
+        own = {self._key(u) for u in self.FIND.findall(wrote)}
         for u in self.FIND.findall(text or ""):
-            self.by.setdefault(self._key(u), source)
+            if self._key(u) not in own:
+                self._keep(u, source)
+
+    def _keep(self, link: str, source: str) -> None:
+        key = self._key(link)
+        self.by.setdefault(key, source)
+        if "#" in link:
+            self.marks.add(key + "#" + link.partition("#")[2].rstrip(".,;:!?*)"))
+        self._above(key.split("?")[0])
+
+    def _above(self, key: str) -> None:
+        while (key := key.rpartition("/")[0]) and key not in self.over:
+            self.over.add(key)
+
+    def typed(self, words: str) -> None:
+        """Addresses in a message of mine without http in front: they may be opened, no more."""
+        for u in re.findall(r"(?<![\w@/.:-])(?:[a-z0-9-]+\.)+[a-z]{2,24}(?![\w@-])(?:/[^\s<>\"']*)?", words or "", re.I):
+            self.over.add(self._key(u))
+            self._above(self._key(u))
+
+    def opens(self, link: str, browser: bool = False) -> bool:
+        """May a page tool open it? A link that is known, or a folder above one with nothing added to it. In a browser the page itself
+        can read what stands after "#", so there that has to be known too."""
+        link = str(link or "").strip()
+        if browser and link.partition("#")[2] and self._key(link) + "#" + link.partition("#")[2].rstrip(".,;:!?*)") not in self.marks:
+            return False
+        host, slash, rest = re.sub(r"^https?://(?:www\.)?", "", link, flags=re.I).partition("/")
+        return link in self or whole(link, link, True) in self or (host.lower() + slash + rest).removesuffix("/") in self.over
 
     def source(self, link: str) -> str:
         return self.by.get(self._key(link), "") if str(link or "").strip() else ""
@@ -618,18 +897,25 @@ def _pictures(shown: list) -> dict:
     return {"role": "user", "content": [*parts, {"type": "text", "text": "(Added automatically: the picture.)"}]}
 
 
+NOT_OPENED = ("Not opened: only whole links from me, a search or a page read in this chat, and the folders above those. Take one from the "
+              "page's own list, open the folder above, or search for it.")
+LINKED = ("find_pictures", "get_from_video", "send_to_me", "hunt_pictures", "look_again", "work_on_picture", "make_file")
+
+
+def _linked(name: str, args: dict) -> list[str]:
+    """The links in what a picture or file tool is given."""
+    given = [x for k in ("page", "url", "item", "items", "sites", "like", "unlike", "pictures") for x in (args[k] if isinstance(args.get(k), list) else [args.get(k)])]
+    return [str(x).strip() for x in given if re.match(r"https?://", str(x or "").strip(), re.I)] if name in LINKED else []
+
+
 def _blocked(name: str, args: dict, read_web: bool, known: str, web_readers: frozenset = frozenset()) -> str | None:
-    if name == "read_page" and read_web and str(args.get("url") or "").strip() not in known:
-        return "Not opened: only whole links from me, a search or a page read in this chat. Search for it instead."
-    # a capability that opens the web (the browser) obeys the same rule as read_page: once the turn has read the web, it
-    # may only open a link that came from a search result or from me, never one a page handed it.
-    if name in web_readers and read_web and str(args.get("url") or "").strip() not in known:
-        return "Not opened: only whole links from me, a search or a page read in this chat. Search for it instead."
-    if name in ("find_pictures", "get_from_video", "send_to_me", "hunt_pictures") and read_web:
-        links = [args.get("page"), args.get("url"), *(args.get("items") or []), *(args.get("sites") or [])] if all(
-            isinstance(args.get(k) or [], list) for k in ("items", "sites")) else [""]
-        if any(re.match(r"https?://", str(x or "").strip(), re.I) and str(x).strip() not in known for x in links):
-            return "Not opened: only links from the search results or from me. Use the picture's number, or search for it."
+    # a capability that opens the web (the browser) obeys the same rule as read_page: once the turn has read the web, it may only
+    # open an address that stood somewhere (Links), never one the model put together itself.
+    may = lambda x, browser=False: known.opens(x, browser) if isinstance(known, Links) else x in known  # noqa: E731
+    if (name == "read_page" or name in web_readers) and read_web and not may(str(args.get("url") or "").strip(), name in web_readers):
+        return NOT_OPENED
+    if read_web and not all(may(x) for x in _linked(name, args)):
+        return "Not opened: only links from me, a search or a page read in this chat. Use the picture's number, or search for it."
     if name == "watch_video" and read_web:
         link = str(args.get("url") or "").strip()
         if re.match(r"(https?://|www\.)", link, re.I) and link not in known:
@@ -759,6 +1045,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         words = m["content"] if isinstance(m["content"], str) else "\n".join(x.get("text") or "" for x in m["content"] or [] if x.get("type") == "text")
         if m["role"] == "user":
             known.add(words.replace(hidden, "") if hidden else words, "him" if his is None else "page")
+            known.typed(words.replace(hidden, "") if hidden else words)
         elif m["role"] == "tool" and m.get("name") not in OWN_WORDS_BACK:
             known.add(words, "search" if m.get("name") == "web_search" else "page")
     closed_making = False                                # the last look: judged in words, nothing more is made
@@ -899,7 +1186,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 minds.append(msgs[-1])
                 spent += len(thought)
         # A tool that can't work now is refused before anything else: nothing was read, so it marks nothing.
-        refused = {c["id"]: why for c in calls if rest and c["name"] in names and (why := rest(c["name"]))}
+        refused = {c["id"]: why for c in calls if rest and c["name"] in names and not _linked(c["name"], parsed[c["id"]] or {})
+                   and (why := rest(c["name"]))}
         ran: set[str] = set()                            # calls that did something: they go into the record
         strange: set[str] = set()                        # calls of the casebook that brought words from outside back
         foreign: set[str] = set()                        # ...and brought back outside text, whatever the tool
@@ -943,7 +1231,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             elif no := _blocked(name, args, read_web or (bool(notes and (notes.notes or notes.book)) and (notes.outside or seen_outside)),
                                       known, cap_web):
                 results[c["id"]] = no
-            elif notes and (no := notes.stops(name, args, read_web or seen_outside, cap_web)):
+            elif notes and (no := notes.stops(name, args, read_web or seen_outside, cap_web | {name} if _linked(name, args) else cap_web)):
                 results[c["id"]] = no
             elif notes and name in brain_memory.NAMES:
                 results[c["id"]] = notes.handle(name, args, read_web or seen_outside)
@@ -1081,6 +1369,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             else:
                 if name == "my_code":
                     rounds = max(rounds, 20)
+                if name == "read_page" or name in cap_web:       # a site is gone through page by page
+                    rounds = max(rounds, DESK_ROUNDS)
                 key = name + json.dumps(args, sort_keys=True)
                 if desk and name in brain_files.NAMES:   # never "you have that already": the second call is the one that sends
                     rounds = max(rounds, DESK_ROUNDS)
@@ -1155,10 +1445,16 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                         return search(str(args.get("query") or "").strip())
                     if name == "my_code":
                         return own({**args, "_room": share})
+                    if name == "look_again" and not sees:
+                        return CANT_SEE
                     if desk and name in brain_files.NAMES:
                         return desk.call(name, args)
                     if name == "read_page":
-                        return read(str(args.get("url") or "").strip())
+                        url = str(args.get("url") or "").strip()
+                        got = read(url)
+                        if desk and getattr(got, "picture", False):
+                            return desk.call("look_again", {"items": [url]}) if sees else CANT_SEE
+                        return got
                     if caps and name in cap_names:       # a registered capability (e.g. the browser); see capabilities.py
                         return caps(name, args)
                     return lookup(args.get("what") or [])
@@ -1177,7 +1473,14 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 got = f.result() or "Nothing found."
                 if isinstance(got, tuple):
                     got, pictures = got
+                    if pictures and not sees:
+                        got, pictures = got + "\n" + CANT_SEE, []
                     looks += pictures
+                if isinstance(got, Page):                # every address on it is known, also one that found no room here
+                    known.add(got.known, "page")
+                    got = got.part(w[2].get("part"), share, desk.on_page if desk else None)
+                else:
+                    brought.add(w[0])
                 body, head, links = got.partition(LINKS_HEAD) if w[1] == "read_page" else (got, "", "")
                 if len(got) > share and links and len(links) < share // 2:      # the links at the end stay whole
                     got, end_, share_ = body, head + links, share - len(head + links)
@@ -1190,9 +1493,10 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 if got.startswith("That didn't work"):
                     steps.fails(w[1], w[2], got)
                 results[w[0]] = got + end_
-                if w[1] in FROM_OUTSIDE or w[1] in cap_web:
-                    brought.add(w[0])
+                if w[1] == "look_again" or w[1] not in FROM_OUTSIDE and w[1] not in cap_web:     # (a picture names no new address)
+                    brought.discard(w[0])
                 seen_outside = seen_outside or w[1] in ("read_file", "look_again", "scan_pictures", "work_on_picture")
+                read_web = read_web or bool(_linked(w[1], w[2]))
                 read_web = read_web or w[1] in ("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video") or w[1] in cap_web
             record_them({w[0] for w in work})
             told |= {w[0] for w in work}
@@ -1205,7 +1509,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             msgs.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": results[c["id"]]})
             spent += len(results[c["id"]])
             if c["id"] in brought:
-                known.add(results[c["id"]], "search" if c["name"] == "web_search" else "page")
+                wrote = "" if c["name"] == "web_search" else json.dumps(parsed[c["id"]] or {}, ensure_ascii=False)
+                known.add(results[c["id"]], "search" if c["name"] == "web_search" else "page", wrote)
         if text.strip() and not quiet:                   # those words are on the phone: the next round goes on from them
             msgs[-1]["content"] += "\n\n" + GO_ON
             spent += len(GO_ON)

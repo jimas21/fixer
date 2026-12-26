@@ -320,7 +320,7 @@ def _book(cancel=None):
                 break
             except OSError:
                 if not left:
-                    raise Off("another program holds the list of open folders") from None
+                    raise Off("Fixer is still shutting a folder from an earlier command: nothing of this chat holds it and there is nothing to stop; try again in a minute") from None   # (said to the model: it must not go looking for a program of its own)
                 time.sleep(0.1)
         _told("waited for the list of open folders", since)
         since, book = time.monotonic(), {}

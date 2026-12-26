@@ -783,13 +783,23 @@ def tidy() -> None:
         pass
 
 
-def forget_records() -> list[str]:
-    """Clear everything: what self/ holds of the owner's words. Returns what is still there."""
+def forget_records(before: float | None = None) -> list[str]:
+    """Clear everything: what self/ holds of the owner's words. Returns what is still there. `before`: only what is older than that, for
+    the rest of an erase that was not done in its time (a mark or a request of a new chat stays)."""
+    def old_file(p: Path) -> bool:
+        try:
+            return before is None or p.stat().st_mtime <= before
+        except OSError:
+            return False
     left = []
     held = fu.SELF / "handover"
-    shutil.rmtree(held, ignore_errors=True)
-    if held.exists() and any(held.rglob("*")):
-        left.append("hand-over files")
+    if before is None:
+        shutil.rmtree(held, ignore_errors=True)
+    for p in [p for p in held.rglob("*") if p.is_file() and old_file(p)] if held.exists() else []:
+        try:
+            p.unlink()
+        except OSError:
+            left = ["hand-over files"]
     records = [fu.WORK / "meta.json", *fu.CANDS.glob("*/checked.json"), *fu.GENS.glob("*/manifest.json")]
     old = [p for p in records if isinstance(d := fu._load(p), dict) and d.get("ask")]
     o = fu.outcome()
@@ -809,13 +819,20 @@ def forget_records() -> list[str]:
         else:
             left.append("the request text in update records")
     try:
-        fu.drop_request()
+        if before is None or old_file(fu.SELF / "ask.json"):
+            fu.drop_request()
     except OSError:
         left.append("an open approval request")
-    _MARKED.clear()
     try:
-        _marks_file().unlink(missing_ok=True)
-    except OSError:
+        if before is None:
+            _MARKED.clear()
+            _marks_file().unlink(missing_ok=True)
+        elif _marks_file().exists():
+            def put(d):
+                for k in [k for k, at in d.items() if at <= before]:
+                    del d[k]
+            sec.update_json(_marks_file(), put, indent=None)
+    except (OSError, sec.ConfigUnreadable, sec.LockTimeout):
         left.append("the list of chats that read outside things")
     return left
 

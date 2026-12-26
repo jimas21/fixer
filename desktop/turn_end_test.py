@@ -432,10 +432,10 @@ def case_starting():
     with swapped((wall, "Grant", Grant), (wall, "ready", lambda: None), (wall, "start", begin), (wall, "close_reading", lambda d: None)):
         check(start() == "not here" and opened == [("f", cancel, True)] and ended == [1], f"folders are opened without the lock, and heard Stop: {opened}")
         with swapped((term, "MOST", 1)):
-            check(start(background=True) == "not here" and not term._COMING, "a start that fails holds no place")
-            term._COMING.add("other")
+            check(start(background=True) == "not here" and not term.JOBS, "a start that fails holds no place")
+            term.JOBS["other"] = term.Job("x", "chat:a", "default", "", ROOT, True)
             check("run in the background already" in start(background=True) and len(opened) == 2, "one that is being started counts")
-            term._COMING.clear()
+            term.JOBS.clear()
         cancel.set()
         check(start() == "stopped" and len(started) == 2 and len(ended) == len(opened), f"after Stop nothing starts, and its folders are shut: {len(started)} {ended}")
     check(not term.JOBS, "none of them is a job")
@@ -498,9 +498,9 @@ def case_states_are_kept_under_the_lock():
     had = []
     real = fw.snapshot
 
-    def snapshot(pid, why, pin=False):
+    def snapshot(pid, why, pin=False, cancel=None):
         had.append((why.partition(" ")[0], not free(fw._LOCK)))
-        return real(pid, why, pin)
+        return real(pid, why, pin, cancel)
 
     def ran(work, argv, minutes, feed, label):
         (fw._at(work.turn.pid) / "made.txt").write_text("x", encoding="utf-8")
@@ -542,9 +542,9 @@ def case_opening_and_shutting():
     real, seen, lines = wall.left_open, [], []
 
     def while_looking(do):
-        def look(folder, but=(), looked=None):
+        def look(folder, but=(), looked=None, stop=None):
             seen.append(sorted(book()))
-            got = real(folder, but, looked)
+            got = real(folder, but, looked, stop)
             wall.left_open = real
             do()
             return got

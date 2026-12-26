@@ -43,7 +43,6 @@ ENDED_KEPT = 40                                          # finished jobs whose o
 BOOT = os.urandom(6).hex()                               # this start of the server
 JOBS: dict[str, "Job"] = {}
 _LOCK = threading.RLock()                                # held for no longer than a look at JOBS takes
-_COMING: set[str] = set()                                # background jobs that are being started
 wall.LOG[:] = [lambda line: fu._log(line)]
 _SCRATCH: dict[str, Path] = {}                           # a chat without a project runs its commands in a folder of its own
 
@@ -114,28 +113,50 @@ class Job:
                 "stopped": f"Stopped after {self.secs:.0f} s.",
                 "disk": f"Stopped after {self.secs:.0f} s: the disk is nearly full."}[self.ended]
 
-    def end(self, how: str) -> None:
-        """Ends it and all it started. Gone when this returns."""
-        with self.lock:
-            if self.ended:
-                return
-            code = self.run.code
-            self.run.stop()
-            self.ear.join(10)
-            self.code, self.secs = code if how == "exit" else self.run.code, time.time() - self.at
-            self.ended = how
-            for g in self.grants:
+    def end(self, how: str, seconds: float | None = None) -> bool:
+        """Ends it and all it started; True: all of it is over. The lock is held only while the program is stopped. What can take long (the
+        rest of its output, shutting the folders it was given) goes on beside it. `seconds`: the longest this waits, None: until it is over."""
+        until = None if seconds is None else time.monotonic() + seconds
+        if not self.lock.acquire(timeout=-1 if seconds is None else max(0.0, seconds)):
+            return False
+        try:
+            if mine := not self.ended:
                 try:
-                    g.end()
-                except wall.Off as e:
-                    fu._log(f"a folder stays open to programs until the next start: {e}")
+                    if self.run is not None:
+                        code = self.run.code
+                        self.run.stop()
+                        self.code = code if how == "exit" else self.run.code
+                except Exception as e:                   # noqa: BLE001
+                    fu._log("a program was not stopped: " + type(e).__name__)
+                self.secs, self.ended = time.time() - self.at, how
+        finally:
+            self.lock.release()
+        if mine and self.run is not None:                # (one that has not begun: start() sees that it is ended, and clears up)
+            threading.Thread(target=self._over, daemon=True).start()
+        return self.done.wait(None if until is None else max(0.0, until - time.monotonic()))
+
+    def _over(self) -> None:
+        try:
+            self.ear.join(10)
             if self.inw is not None:
                 self.inw, w = None, self.inw
                 os.close(w)
-            for p in self.leave:
-                p.unlink(missing_ok=True)
-        _note_down()
-        self.done.set()
+            self.let_go()
+        except Exception as e:                           # noqa: BLE001
+            fu._log("a job was not cleared up: " + type(e).__name__)
+        finally:
+            _note_down()
+            self.done.set()
+
+    def let_go(self) -> None:
+        """The folders it was given are shut again, and its own small files go."""
+        for g in self.grants:
+            try:
+                g.end()
+            except wall.Off as e:
+                fu._log(f"a folder stays open to programs until the next start: {e}")
+        for p in self.leave:
+            p.unlink(missing_ok=True)
 
 
 def _code(c) -> str:
@@ -236,9 +257,9 @@ def _shell(command: str, shell: str, ident: str, env: dict) -> tuple[list[str] |
 
 @contextmanager
 def held(lock, name: str, cancel=None):
-    """The lock, waited for in short steps: Stop ends the wait. The log is told of a long wait and of a long hold, in numbers only.
+    """The lock, waited for in short steps: Stop ends the wait, and so does an erase of everything. The log is told of a long wait and of a long hold, in numbers only.
     Gives a dict whose "files" may say how many files it was about: a number the caller has already, as nothing is counted here."""
-    more, since = {}, time.monotonic()
+    more, since, stop = {}, time.monotonic(), wall._Either(cancel, wall.ERASING)
 
     def told(what: str) -> None:
         try:
@@ -248,12 +269,12 @@ def held(lock, name: str, cancel=None):
         except Exception:                                # noqa: BLE001 - a line for the log never takes the place of what the call gives
             pass
     while not lock.acquire(timeout=0.2):
-        if cancel is not None and cancel.is_set():
+        if stop.is_set():
             raise Trouble("stopped")
     try:
         told("waited for")
         since = time.monotonic()
-        if cancel is not None and cancel.is_set():
+        if stop.is_set():
             raise Trouble("stopped")
         yield more
     finally:
@@ -265,51 +286,14 @@ def start(argv, label: str, *, slot: str, mode: str, pid: str, cwd: Path, env: d
           background: bool = False, folders=(), leave=(), ident: str = "", cancel=None, window: bool = False) -> Job:
     """Starts it behind the wall. `minutes` None: no limit. `folders`: those of the project and of his that it may write.
     `window`: its windows open on his screen; otherwise nobody sees them.
-    `cancel`: once it is set, what has not begun never does."""
+    `cancel`: once it is set, what has not begun never does; nor while everything is erased. The job is in JOBS from the first, so that
+    whoever ends jobs finds it."""
     job = Job(label, slot, mode, pid, cwd, background, ident)
     job.leave = list(leave)
     in_r = in_w = out_r = out_w = None
-    try:
-        if background:
-            with _LOCK:
-                if sum(j.background and not j.ended for j in JOBS.values()) + len(_COMING) >= MOST:
-                    raise Trouble(f"{MOST} jobs run in the background already; stop one first")
-                _COMING.add(job.id)
-        if why := wall.ready():
-            raise Trouble(why)
-        for d in folders:                                # (opening one can take long: nobody waits for a lock of ours meanwhile)
-            job.grants.append(wall.Grant(d, cancel))
-        out_r, out_w = os.pipe()
-        if background or feed is not None:
-            in_r, in_w = os.pipe()
-        job.file.write_bytes(b"")
-        if cancel is not None and cancel.is_set():
-            raise Trouble("stopped")
-        job.at = time.time()
-        job.run = wall.start(argv, cwd, env, stdin=in_r, stdout=out_w, shown=window)
-        with _LOCK:
-            JOBS[job.id] = job
-            _COMING.discard(job.id)
-    except BaseException as e:
-        with _LOCK:
-            _COMING.discard(job.id)
-        for g in job.grants:
-            try:
-                g.end()
-            except wall.Off as off:
-                fu._log(f"a folder stays open to programs until the next start: {off}")
-        for f in (in_w, out_r):
-            if f is not None:
-                os.close(f)
-        for p in job.leave:
-            p.unlink(missing_ok=True)
-        if isinstance(e, wall.Off):
-            raise Trouble(str(e)) from e
-        raise
-    finally:
-        for f in (in_r, out_w):
-            if f is not None:
-                os.close(f)
+
+    def stopped() -> bool:
+        return bool(job.ended) or wall.ERASING.is_set() or (cancel is not None and cancel.is_set())
 
     def listen():
         try:
@@ -325,6 +309,53 @@ def start(argv, label: str, *, slot: str, mode: str, pid: str, cwd: Path, env: d
                 pass
         finally:
             os.close(out_r)
+    try:
+        with _LOCK:
+            if background and sum(j.background and not j.ended for j in JOBS.values()) >= MOST:
+                raise Trouble(f"{MOST} jobs run in the background already; stop one first")
+            JOBS[job.id] = job
+        if stopped():
+            raise Trouble("stopped")
+        if why := wall.ready():
+            raise Trouble(why)
+        for d in folders:                                # (opening one can take long: nobody waits for a lock of ours meanwhile)
+            job.grants.append(wall.Grant(d, cancel))
+        out_r, out_w = os.pipe()
+        if background or feed is not None:
+            in_r, in_w = os.pipe()
+        job.file.write_bytes(b"")
+        if stopped():
+            raise Trouble("stopped")
+        job.at = time.time()
+        run = wall.start(argv, cwd, env, stdin=in_r, stdout=out_w, shown=window)
+        with job.lock:
+            if not stopped():
+                job.ear = threading.Thread(target=listen, daemon=True)
+                job.ear.start()
+                job.run, job.inw = run, in_w if background else None
+        if job.run is None:                              # ended while it began
+            run.stop()
+            raise Trouble("stopped")
+    except BaseException as e:
+        try:
+            job.ended = job.ended or "stopped"
+            for f in (in_w, out_r):
+                if f is not None:
+                    os.close(f)
+            job.let_go()
+        finally:
+            job.done.set()
+            try:
+                _gone(job)
+            except wall.Off:                             # (the place of the outputs could not be made: there is no file)
+                pass
+        if isinstance(e, wall.Off):
+            raise Trouble(str(e)) from e
+        raise
+    finally:
+        for f in (in_r, out_w):
+            if f is not None:
+                os.close(f)
 
     def tell():
         try:
@@ -347,10 +378,7 @@ def start(argv, label: str, *, slot: str, mode: str, pid: str, cwd: Path, env: d
                     how = "disk"
                     break
         job.end(how)
-    job.ear = threading.Thread(target=listen, daemon=True)
-    job.ear.start()
     if background:
-        job.inw = in_w
         if feed:
             _type(job, feed)
         _note_down()
@@ -437,26 +465,46 @@ def note(slot) -> str:
 
 def end_project(pid: str) -> None:
     """Its programs end before its folder goes or moves."""
-    for j in [j for j in list(JOBS.values()) if j.pid == pid]:
-        j.end("stopped")
-        _gone(j)
+    mine = [j for j in list(JOBS.values()) if j.pid == pid]
+    kill(mine)
+    for j in mine:
+        if j.end("stopped", 20):                         # (the caller holds the projects: never for ever)
+            _gone(j)
 
 
 fw.ENDS[:] = [end_project]
 
 
-def forget(slots: set[str] | None) -> bool:
-    """Deleted chats (lower case; None: every chat): their jobs end, and what those printed goes."""
+def kill(jobs: list[Job] | None = None) -> int:
+    """Stops the programs of these jobs (None: of all), each beside the others and without waiting for any lock of a job. How many."""
+    on = [j.run for j in (list(JOBS.values()) if jobs is None else jobs) if not j.ended and j.run is not None]
+    for run in on:
+        threading.Thread(target=run.stop, daemon=True).start()
+    return len(on)
+
+
+def forget(slots: set[str] | None, seconds: float | None = None) -> bool:
+    """Deleted chats (lower case; None: every chat): their jobs end, and what those printed goes. `seconds`: the longest it waits for
+    them; one that is not over by then stays in the list, and the answer is False."""
+    fine, until = True, None if seconds is None else time.monotonic() + seconds
     try:
-        for j in [j for j in list(JOBS.values()) if slots is None or j.slot.casefold() in slots]:
-            j.end("stopped")
-            _gone(j)
-        for s in [s for s in _SCRATCH if slots is None or s.casefold() in slots]:
-            shutil.rmtree(_SCRATCH.pop(s), ignore_errors=True)
+        mine = [j for j in list(JOBS.values()) if slots is None or j.slot.casefold() in slots]
+        kill(mine)
+        for j in mine:
+            if j.end("stopped", None if until is None else max(0.0, until - time.monotonic())):
+                _gone(j)
+            else:
+                fine = False
+        for s in [s for s in list(_SCRATCH) if slots is None or s.casefold() in slots]:
+            shutil.rmtree(_SCRATCH[s], ignore_errors=True)
+            if _SCRATCH[s].exists():
+                fine = False
+            else:
+                _SCRATCH.pop(s, None)
         if _list_file().exists():
             sec.update_json(_list_file(), lambda d: d.update(jobs=[x for x in d.get("jobs") or [] if slots is not None and x["slot"].casefold() not in slots]),
                             indent=None)
-        return True
+        return fine
     except Exception as e:                               # noqa: BLE001
         fu._log("the jobs of a deleted chat were not all cleared: " + type(e).__name__)
         return False
@@ -723,7 +771,7 @@ def _go(part: dict, ctx) -> tuple[str, bool]:
             lock["files"] = lambda: len(fw.files(pid))
             work._taint()
             fw.unbox(pid)
-            was = fw.snapshot(pid, "before " + words(command)[:80])
+            was = fw.snapshot(pid, "before " + words(command)[:80], cancel=ctx.cancel)
         if re.search(r"\bpip3?\b[^;&|\n]*\binstall\b", command, re.I) and "venv" not in command:
             said = venv(work, ctx.emit, ctx.cancel, ctx.me)
         before = _look(pid)

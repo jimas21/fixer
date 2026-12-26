@@ -14770,93 +14770,330 @@ def _clear_log() -> bool:
     return False
 
 
+# 12-26: the phone waits 20 s for the answer to "forget". Every step runs beside the others and gets the time that is left; one that is
+# not done by then is named in "left", goes on after the answer, and is taken up again at the next start of the server.
+ERASE_S = 15.0
+ERASE_LOCK = threading.Lock()
+ERASE: dict = {}                                         # {"now": the erase that goes on, or the last one (_erase_new)}
+ERASE_BUSY: dict[str, threading.Lock] = {}               # step -> held while it runs: never two of the same at once
+ERASE_NOTE = fixer_update.SELF / "erase.json"            # sealed: what is still to be erased from the disk, and which chats and projects that was
+
+
 def job_forget(p: dict, emit, cancel):
-    """The phone wiped its history: drop everything this PC holds in memory about it. The chat model keeps the last
-    conversation in its prompt cache for as long as it runs, and the helper holds the last photo's job; stopping
-    both releases it. What was written to disk (sealed records of code work, marks, the log) goes too. Runs at once, even
-    mid-job (ending that job is the point)."""
-    answers = _stop_answers()                          # 12-25: every record is dead, every answer told to stop
-    LLAMA.stop()
-    end = time.monotonic() + 20                        # their threads end before the erasing: none writes again after it
-    for _, e in answers:
-        e["done"].wait(max(0.0, end - time.monotonic()))
-    MEMORY.empty("stopped")
-    ENGINE.unload()                                    # also ends the helper process
-    COMFY.stop()                                       # and ComfyUI, with its private folder; it restarts on next use
-    SHELF.clear()                                      # pictures, frames and files the chat could refer back to
+    """The phone wiped its history: drop everything this PC holds about it (_erase_all). Runs at once, even mid-job (ending that job is
+    the point). One at a time: a second "forget" gets the answer of the one that is going on."""
+    with ERASE_LOCK:
+        now = ERASE.get("now")
+        mine = now is None or now["over"].is_set()
+        if mine:
+            now = ERASE["now"] = _erase_new()
+    if mine:
+        threading.Thread(target=_erase_all, args=(now,), daemon=True, name="erase").start()
+    now["over"].wait(max(0.0, now["until"] + 1 - time.monotonic()))
+    emit(now["said"] or {"t": "info", "forgot": True, "erased": [], "left": ["everything that is still being erased"]})
+
+
+def _erase_new(**more) -> dict:
+    return {"over": threading.Event(), "said": None, "began": time.monotonic(), "until": time.monotonic() + ERASE_S, "at": time.time(), "slots": set(),
+            "pids": set(), "answers": [], "done": {}, "records": [], "stay": 0,
+            "had": {k: getattr(globals().get(k), "proc", None) for k in ("LLAMA", "WORKER", "COMFY")}, **more}
+
+
+def _erase_engine(now: dict, name: str, stop, again: bool) -> None:
+    """Stops an engine. When it is tried again: only the one that ran at the erase, not one that was started since."""
+    if not again or (now["had"][name] is not None and globals()[name].proc is now["had"][name]):
+        stop()
+
+
+def _erase_pictures(now: dict, seconds: float, again: bool) -> bool:
+    proc = now["had"]["COMFY"]
+    if proc is not None and proc.poll() is None:
+        proc.kill()                                      # first: a start that is under way holds the lock for minutes
+    if not COMFY.lock.acquire(timeout=max(0.0, seconds)):
+        return False
+    COMFY.lock.release()
+    _erase_engine(now, "COMFY", COMFY.stop, again)       # and ComfyUI, with its private folder; it restarts on next use
+    return again or not COMFY.running()
+
+
+def _erase_held() -> bool:
+    SHELF.clear()                                        # pictures, frames and files the chat could refer back to
     with CARRY_LOCK:
-        CARRY.clear()                                  # answers waiting to go on, with their conversation
-    MADE.clear()                                       # what pictures were described as
-    SPEED.clear()                                      # how long answers took
-    THOUGHTS.clear()                                   # and the chat model's thinking behind earlier answers
+        CARRY.clear()                                    # answers waiting to go on, with their conversation
+    MADE.clear()                                         # what pictures were described as
+    SPEED.clear()                                        # how long answers took
+    THOUGHTS.clear()                                     # and the chat model's thinking behind earlier answers
     with ROOM_LOCK:
-        ROOMS.clear()                                  # which mode each chat was in
+        ROOMS.clear()                                    # which mode each chat was in
         MODE_LEVELS.clear()
     EFFORT_READ.clear()
     SERVED.clear()
     DREW.clear()
-    sealed_gone = brain_memory.RECORDS.disk.forget_all()   # and what is on disk of them, under the phone's key
-    voices_gone = _forget_voices()                     # made voices, their masters and recordings, takes that wait
-    unread_kept = not fixer_self.forget_reading()      # 12-25: what chats read of its own code, and their notes
-    records = fixer_self.forget_records()             # 12-25: hand-over files, request text, marks, approval requests
-    projects_gone, projects_stay = fixer_work.forget_all()   # the sealed modes' code projects; the ordinary mode's stay
+    TIMINGS.clear()                                      # the speed numbers hold no words, but "nothing is held" means nothing
     fixer_code.forget(None)
-    fetched_gone = fixer_links.forget(None) & fixer_term.forget(None) & fixer_fetch.forget(None) & fixer_place.forget(None) & fixer_yes.forget(None)      # files from the web that were not put anywhere, open questions
-    TIMINGS.clear()                                    # the speed numbers hold no words, but "nothing is held" means nothing
+    return True
+
+
+def _erase_old(folder: Path | None, at: float) -> bool:
+    """What is in this folder since before `at` goes. True: nothing of that is left."""
+    fine = True
+    for f in [f for f in folder.rglob("*") if f.is_file()] if folder and folder.exists() else []:
+        try:
+            if f.stat().st_mtime <= at:
+                f.unlink()
+        except OSError:
+            fine = fine and not f.exists()
+    return fine
+
+
+def _erase_voices(now: dict, seconds: float, again: bool) -> bool:
+    if not again:
+        return _forget_voices()
+    if not VOICE_LOCK.acquire(timeout=max(0.0, seconds)):
+        return False
+    try:
+        return _erase_old(VOICES, now["at"])
+    finally:
+        VOICE_LOCK.release()
+
+
+def _erase_requests(now: dict, again: bool) -> bool:
+    now["records"] = fixer_self.forget_records(now["at"] if again else None)
+    return not now["records"]
+
+
+def _erase_projects(now: dict, seconds: float, again: bool) -> bool:
+    fine, now["stay"] = fixer_work.forget_all(seconds, (now["pids"], now["slots"]) if again else None)
+    return fine
+
+
+def _erase_fetched(now: dict, again: bool) -> bool:
+    """Files from the web that were not put anywhere, open questions."""
+    slots = now["slots"] if again else None
+    fine = fixer_links.forget(slots) & fixer_fetch.forget(slots) & fixer_place.forget(slots) & fixer_yes.forget(slots)
+    return (not again or _erase_old(fixer_update.SELF / "undo", now["at"])) and fine
+
+
+def _erase_answers(now: dict, seconds: float) -> bool:
+    """Answers that did not stop in time: once they have, what they left behind meanwhile goes too."""
+    end = time.monotonic() + seconds
+    if not all(e["done"].wait(max(0.0, end - time.monotonic())) for _, e in now["answers"]):
+        return False
+    return not _forget_chats({c.casefold(): c for c, _ in now["answers"]})
+
+
+# name -> (does it: (the erase, seconds, again) -> bool, is it on the disk). `again`: a later try, which leaves alone what was made since.
+ERASE_STEPS = {
+    "chat model": (lambda now, s, again: _erase_engine(now, "LLAMA", lambda: (LLAMA.stop(), MEMORY.empty("stopped")), again) or again or not LLAMA.alive(), False),
+    "picture helper": (lambda now, s, again: _erase_engine(now, "WORKER", ENGINE.unload, again) or again or not _worker_alive(), False),
+    "picture engine": (_erase_pictures, False),
+    "memory": (lambda now, s, again: _erase_held(), False),
+    "jobs": (lambda now, s, again: fixer_term.forget(now["slots"] if again else None, s), True),
+    "records": (lambda now, s, again: _erase_old(brain_memory.RECORDS.disk.folder, now["at"]) if again else brain_memory.RECORDS.disk.forget_all(), True),
+    "voices": (_erase_voices, True),
+    "reading": (lambda now, s, again: fixer_self.forget_reading(), True),
+    "requests": (lambda now, s, again: _erase_requests(now, again), True),
+    "projects": (_erase_projects, True),
+    "fetched": (lambda now, s, again: _erase_fetched(now, again), True),
+    "skills": (lambda now, s, again: KEPT.forget_chats(now["slots"] if again else None), True),
+    "scans": (lambda now, s, again: _erase_scans(now, again), True),
+    "folders": (lambda now, s, again: fixer_wall.shut_rest(), True),
+    "answers": (lambda now, s, again: _erase_answers(now, s), False),
+    "log": (lambda now, s, again: _clear_log(), True),
+}
+ERASE_FIRST = ("chat model", "picture helper", "picture engine")          # beside the wait for the answers
+ERASE_LAST = ("folders", "answers", "log")                                # these have a place of their own in _erase_all
+
+
+def _erase_scans(now: dict, again: bool) -> bool:
+    fine = True
     for f in (SCAN_MEMORY, SCAN_MEMORY.with_suffix(".tmp")):   # 12-21: what video scans learned from corrections
         try:
-            f.unlink(missing_ok=True)
+            if not again or (f.exists() and f.stat().st_mtime <= now["at"]):
+                f.unlink(missing_ok=True)
         except OSError:
-            pass
-    erased = ["the chat model's memory of your conversations",
-              "the computer's record of your chats",
-              "the casebook",
-              "what video scans learned from your corrections",
-              "pictures, frames and files the chat was holding for you",
-              "the picture and video engine, with any photo, prompt or result it held",
-              "its private temporary folder",
-              "the line of pictures and videos, and any finished results it was holding",
-              "work that went on by itself: its plans, notes and reports"]
-    reading = "what the chat read of its own code, and its notes about it"
-    erased.append(reading)
-    held = "hand-over files and request text of changes to Fixer's code"
-    marks = "the list of chats that read outside things, and an open approval request"
-    erased += [x for x in (held, marks) if x not in records and not (x == held and "the request text in update records" in records)]
-    # Then check, rather than assume: nothing running that could hold a conversation, the private folder gone.
-    left = ([reading] if unread_kept else []) + records
-    if any(not e["done"].is_set() for _, e in answers):
-        left.append("an answer that is still stopping")
-    if not sealed_gone:
-        for x in ("the computer's record of your chats", "the casebook"):
-            erased.remove(x)
-            left.append(x)
-    (erased if voices_gone else left).append("voices you made, with their recordings")
-    (erased if KEPT.forget_chats(None) else left).append("skills saved in your other modes")
-    (erased if fetched_gone else left).append("files fetched from the web that were not put anywhere yet")
-    if not projects_gone:
-        left.append("code projects of your other modes, or records of work that went on by itself")
-        erased.remove("work that went on by itself: its plans, notes and reports")
-    elif projects_stay:                                  # (not "left": he deletes a project by name)
-        erased.append(f"code projects of your other modes ({projects_stay} in Default stay)")
-    if LLAMA.alive():
-        left.append("the chat model is still running")
-    if _worker_alive():
+            fine = False
+    return fine
+
+
+def _erase_begin(now: dict, names, until: float, again: bool = False) -> list[threading.Thread]:
+    """Starts these steps, each in a thread of its own. What one came to is in now["done"]; nothing there: it is not over."""
+    def run(name: str) -> None:
+        busy = ERASE_BUSY.setdefault(name, threading.Lock())
+        if not busy.acquire(timeout=max(0.0, until - time.monotonic())):
+            return                                       # an earlier try of it still hangs
+        try:
+            if again and now["done"].get(name):
+                return                                   # that try has done it meanwhile
+            now["done"][name] = bool(ERASE_STEPS[name][0](now, max(0.0, until - time.monotonic()), again))
+        except Exception as e:                           # noqa: BLE001
+            now["done"][name] = False
+            fixer_update._log(f"erase: {name} failed ({type(e).__name__})")
+        finally:
+            busy.release()
+    out = [threading.Thread(target=run, args=(n,), daemon=True, name="erase-" + n.replace(" ", "-")) for n in names]
+    for t in out:
+        t.start()
+    return out
+
+
+def _erase_wait(threads, until: float) -> None:
+    for t in threads:
+        t.join(max(0.0, until - time.monotonic()))
+
+
+def _erase_known(now: dict) -> None:
+    """Which chats and projects there are, for steps that are tried again when there are new ones. (Read without any lock.)"""
+    def work():
+        d = fixer_work._load()
+        now["pids"] |= {i for i, p in d["projects"].items() if p["mode"] != fixer_work.DEFAULT}
+        return [*d["chats"], *(s for p in d["projects"].values() for s in p["slots"])]
+    asks = fixer_yes._book
+    for get in (work, lambda: [h["slot"] for h in list(fixer_work._HEADS.values())], lambda: [j.slot for j in list(fixer_term.JOBS.values())],
+                lambda: list(fixer_term._SCRATCH), lambda: [c for c, _ in now["answers"]], lambda: [c["slot"] for c in fixer_fetch.cards()],
+                lambda: [x["slot"] for x in fixer_place._notes()], lambda: [*(asks().get("jobs") or {}), *(a["slot"] for a in asks().get("asks") or [])],
+                lambda: [c for rows in (sec.load_json_object(KEPT.book).get("rooms") or {}).values() for x in rows for c in x["chats"]]):
+        try:
+            now["slots"] |= {str(s).casefold() for s in get()}
+        except Exception as e:                           # noqa: BLE001 - one list that can't be read
+            fixer_update._log("erase: a list of chats can't be read: " + type(e).__name__)
+
+
+def _erase_note(now: dict, names) -> None:
+    """What the next start of the server has to take up."""
+    try:
+        if names := [n for n in names if ERASE_STEPS[n][1]]:
+            sec.write_text(ERASE_NOTE, json.dumps({"at": now["at"], "steps": names, "slots": sorted(now["slots"]), "pids": sorted(now["pids"])}))
+        else:
+            ERASE_NOTE.unlink(missing_ok=True)
+    except Exception as e:                               # noqa: BLE001
+        fixer_update._log("erase: what is left could not be noted: " + type(e).__name__)
+
+
+def _erase_told(line: str) -> None:
+    log.info("erase: %s", line)
+    fixer_update._log("erase: " + line)
+
+
+def _erase_all(now: dict) -> None:
+    """What the chat model holds, and the helper with the last photo's job: both are stopped. What was written to disk (sealed records of
+    code work, marks, the log) goes too. Kill first, wait later: from here on no program, folder or state begins (fixer_wall.ERASING)."""
+    until, names = now["until"] - 2.5, [n for n in ERASE_STEPS if n not in ERASE_LAST]
+    fixer_wall.ERASING.set()
+    try:
+        now["answers"] = _stop_answers()                 # 12-25: every record is dead, every answer told to stop
+        jobs = fixer_term.kill()
+        SPEAKER.stop()
+        going = _erase_begin(now, ERASE_FIRST, until)
+        _erase_known(now)
+        _erase_told(f"begins: {len(now['answers'])} answers, {jobs} jobs, {len(now['pids'])} projects")
+        _erase_note(now, ERASE_STEPS)
+        end = min(until, now["began"] + ERASE_S / 3)     # their threads end before the erasing: none writes again after it
+        for _, e in now["answers"]:
+            e["done"].wait(max(0.0, end - time.monotonic()))
+        going += _erase_begin(now, [n for n in names if n not in ERASE_FIRST], until)
+        _erase_wait(going, until)
+        _erase_wait(_erase_begin(now, ["folders"], until + 0.5), until + 0.5)
+        now["done"]["answers"] = all(e["done"].is_set() for _, e in now["answers"])
+        now["at"] = time.time()                          # what is made from here on is new
+        now["done"]["log"] = _clear_log()                # last: the steps above write to it
+    except Exception as e:                               # noqa: BLE001 - what is not done is said below
+        fixer_update._log("erase: stopped early (" + type(e).__name__ + ")")
+    finally:
+        fixer_wall.ERASING.clear()
+        done = dict(now["done"])
+        left = [n for n in ERASE_STEPS if not done.get(n)]
+        try:
+            now["said"] = _erase_said(now, done)
+        except Exception as e:                           # noqa: BLE001
+            fixer_update._log("erase: the report failed (" + type(e).__name__ + ")")
+        _erase_note(now, left)
+        _erase_told(f"{len(ERASE_STEPS) - len(left)} steps done, {len(left)} left{' (' + ', '.join(left) + ')' if left else ''}, "
+                    f"{time.monotonic() - now['began']:.1f} s")
+        now["over"].set()
+    _erase_rest(now, left)
+
+
+def _erase_said(now: dict, done: dict) -> dict:
+    """The answer to the phone. What is not finished is in "left" and never in "erased"."""
+    erased, left = [], []
+
+    def told(fine, *what: str, still: str = "") -> None:
+        (erased if fine else left).extend(what if fine or not still else (still,))
+    held, marks = "hand-over files and request text of changes to Fixer's code", "the list of chats that read outside things, and an open approval request"
+    helper, engine = done.get("picture helper") and not _worker_alive(), done.get("picture engine") and not COMFY.running()
+    told(done.get("chat model") and not LLAMA.alive(), "the chat model's memory of your conversations", still="the chat model is still running")
+    told(done.get("records"), "the computer's record of your chats", "the casebook")
+    told(done.get("scans") and not SCAN_MEMORY.exists(), "what video scans learned from your corrections")
+    told(done.get("memory"), "pictures, frames and files the chat was holding for you")
+    if helper and engine:
+        erased.append("the picture and video engine, with any photo, prompt or result it held")
+    if not helper:
         left.append("the picture helper is still running")
-    if COMFY.running():
+    if not engine:
         left.append("the picture engine is still running")
-    if COMFY_PRIVATE.exists() and any(COMFY_PRIVATE.rglob("*")):
-        left.append("files in the private temporary folder")
-    if SCAN_MEMORY.exists():
-        left.append("what video scans learned from your corrections")
-    if QUEUE.has_work():                               # (QUEUE.clear() ran on the loop just before this)
-        left.append("work still in the line")
-    if unread_kept:
-        erased.remove(reading)
-    if _clear_log():                                   # last: the steps above write to it
-        erased.append("the log")
+    told(not (COMFY_PRIVATE.exists() and any(COMFY_PRIVATE.rglob("*"))), "its private temporary folder", still="files in the private temporary folder")
+    told(not QUEUE.has_work(), "the line of pictures and videos, and any finished results it was holding", still="work still in the line")       # (QUEUE.clear() ran on the loop just before this)
+    told(done.get("projects"), "work that went on by itself: its plans, notes and reports",
+         still="code projects of your other modes, or records of work that went on by itself")
+    told(done.get("reading"), "what the chat read of its own code, and its notes about it")
+    if done.get("requests") or now["records"]:
+        records = now["records"]
+        erased += [x for x in (held, marks) if x not in records and not (x == held and "the request text in update records" in records)]
+        left += records
     else:
-        left.append("the log")
-    emit({"t": "info", "forgot": True, "erased": erased, "left": left})
+        left += [held, marks]
+    told(done.get("answers"), still="an answer that is still stopping")
+    told(done.get("jobs"), still="a program that is still stopping")
+    told(done.get("folders"), still="a folder that is still open to programs")
+    told(done.get("voices"), "voices you made, with their recordings")
+    told(done.get("skills"), "skills saved in your other modes")
+    told(done.get("fetched"), "files fetched from the web that were not put anywhere yet")
+    if done.get("projects") and now["stay"]:             # (not "left": he deletes a project by name)
+        erased.append(f"code projects of your other modes ({now['stay']} in Default stay)")
+    told(done.get("log"), "the log")
+    return {"t": "info", "forgot": True, "erased": erased, "left": left}
+
+
+def _erase_rest(now: dict, left: list[str]) -> None:
+    """After the answer: the steps that were not done are tried again, for a quarter of an hour. The next start takes up what is left then."""
+    if not left:
+        return
+    began, pause, left = time.monotonic(), ERASE_S / 5, list(left)
+    while left and time.monotonic() - began < 900:
+        time.sleep(pause)
+        pause = min(60.0, pause * 2)
+        if ERASE.get("now") is not now:                  # a new erase does all of it
+            return
+        until = time.monotonic() + 30
+        _erase_wait(_erase_begin(now, left, until, again=True), until)
+        if ERASE.get("now") is not now:
+            return
+        if len(rest := [n for n in left if not now["done"].get(n)]) < len(left):
+            left = rest
+            _erase_note(now, left)
+    _erase_told(f"afterwards: {len(left)} steps left{' (' + ', '.join(left) + ')' if left else ''}, {time.monotonic() - now['began']:.0f} s")
+
+
+def _erase_owed() -> None:
+    """At the start of the server, before anything is served: what the last erase had not finished."""
+    if not ERASE_NOTE.exists():
+        return
+    try:
+        d = sec.load_json_object(ERASE_NOTE)
+        now = _erase_new(at=float(d["at"]), slots=set(d["slots"]), pids=set(d["pids"]))
+        left = [n for n in d["steps"] if n in ERASE_STEPS and ERASE_STEPS[n][1]]
+    except Exception as e:                               # noqa: BLE001
+        fixer_update._log("erase: the note of what is left can't be read: " + type(e).__name__)
+        return
+    now["over"].set()
+    ERASE["now"] = now
+    until = time.monotonic() + 10
+    _erase_wait(_erase_begin(now, left, until, again=True), until)
+    left = [n for n in left if not now["done"].get(n)]
+    _erase_note(now, left)
+    _erase_told(f"taken up at the start: {len(left)} steps left")
+    threading.Thread(target=_erase_rest, args=(now, left), daemon=True, name="erase").start()
 
 
 # ---------------------------------------------------------------- LoRA library (add-ons)
@@ -18407,6 +18644,7 @@ async def _say_why(request: web.Request, handler):
 
 
 def app() -> web.Application:
+    _erase_owed()                                      # 12-26: before work of that time could go on
     a = web.Application(client_max_size=MAX_BODY, middlewares=[_say_why])
     a.cleanup_ctx.append(idle_unloader)
     a.cleanup_ctx.append(queue_runner)

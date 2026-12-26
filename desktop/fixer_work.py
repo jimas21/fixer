@@ -1163,9 +1163,10 @@ class Work:
         if real and self.hands and fixer_term.asks({"do": "terminal", "path": t.pid, "kind": "code", "args": {k: v for k, v in args.items() if k[0] != "_"}}, self.hands):
             return fixer_term.WAITS
         self.emit({"t": "status", "v": f"Running {'the tests of ' + t.name if what == 'tests' else label}"})
-        with _LOCK:                                      # before it runs: what it writes may be read while it is still running
+        with fixer_term.held(_LOCK, "projects", self.cancel) as lock:      # before it runs: what it writes may be read while it is still running
             self._taint()
             a_ = snapshot(t.pid, f"before {label}") if real else 0
+            lock["files"] = lambda: len(files(t.pid))
         before = {r: (s.st_size, s.st_mtime_ns) for r, s in files(t.pid).items()}
         if real:
             r = fixer_term.run_python(self, argv, float(minutes), feed, f"{t.name}: {label}")
@@ -1209,7 +1210,9 @@ class Work:
         self.ran.append([t.name, (label + ": " if what != "tests" else "") + words, True])
         self.failing = "" if self.last["ok"] else f"{label}: {words}\n{said[-1500:]}"
         if real and made:
-            self.did = {**(self.did or {}), "pid": t.pid, "a": a_, "b": snapshot(t.pid, f"after {label}"), "n": len(made)}
+            with fixer_term.held(_LOCK, "projects") as lock:
+                lock["files"] = lambda: len(files(t.pid))
+                self.did = {**(self.did or {}), "pid": t.pid, "a": a_, "b": snapshot(t.pid, f"after {label}"), "n": len(made)}
         elif not real and not shut:
             head += " It ran shut in, on a copy: what it wrote is not kept."
         return head + (f"\nIt wrote: {', '.join(made[:20])}" + (f" and {len(made) - 20} more" if len(made) > 20 else "") + "." if made else "") \

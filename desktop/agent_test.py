@@ -99,7 +99,8 @@ def case_plain_and_research():
     frames, saw, _ = talk([[("web_search", {"query": "a"})], [("web_search", {"query": "a"})], "ok"])
     check("already have this result" in results(saw), "the same search is not run twice")
     frames, saw, offered = talk([[("web_search", {"query": "x"})]] + [[("web_search", {"query": str(i)})] for i in range(30)])
-    check(len(saw) == ba.ROUNDS and offered[-1][1] and not offered[0][1], "endless searching ends in a round without tools")
+    check(len(saw) == ba.ROUNDS + 1 and offered[-1][1] and offered[-2][1] and not offered[-3][1], "endless searching ends in a round without tools, asked once more for words")
+    check(ba.NO_ANSWER in frames[-1]["v"] or "round in circles" in frames[-1]["v"], f"and in words, whatever the model does: {frames[-1]}")
 
 
 def case_failures_are_plain():
@@ -973,7 +974,7 @@ def case_parts_go_on():
                   "each fresh part holds the instructions, my request and the notes, no old file text")
         check(all(r[:-1] == saw[0][:-1] and r[-1]["content"].startswith("review all of big_helper.py") for r in parts),
               "the messages before my newest one are the same in every part")
-        check(text_of(frames) == "All of it: 1,767 lines.", f"the answer is shown once, nothing in between: {text_of(frames)!r}")
+        check(text_of(frames) == "rows look fine\n\nAll of it: 1,767 lines.", f"the answer is shown once, before it where the work is, not twice the same: {text_of(frames)!r}")
         status = [f["v"] for f in frames if f["t"] == "status"]
         check(any(re.fullmatch(r"Reading big_helper\.py: [\d,]+ of 1,767 lines", v) for v in status), f"the status: {status[:6]}")
     with big(600):
@@ -994,7 +995,7 @@ def case_parts_go_on():
         kept = parts_of(saw)
         check(kept and "Words, not calls: rows are fine." in kept[0][-1]["content"], "words instead of calls are kept as a note")
         check(f"don't make the same change again: {BIG}." in kept[0][-1]["content"], "a fresh part is told what was already changed")
-        check(sum(f["t"] == "file" for f in frames) == 1 and text_of(frames).count("Changed.") == 1 and "Words, not calls" not in text_of(frames),
+        check(sum(f["t"] == "file" for f in frames) == 1 and text_of(frames).count("Changed.") == 1 and text_of(frames).count("Words, not calls: rows are fine.") == 1,
               f"files changed in two parts are handed over once: {[f['t'] for f in frames]}")
         fu.work_clear()
 
@@ -1022,7 +1023,7 @@ def case_parts_end():
         frames, saw, _ = talk(reader("I stopped part way."), "all of it", slot="chat:e")
         last = saw[-1][-1]["content"]
         check(len(parts_of(saw)) == 1 and "Not read: lines " in last and "no more reading" in last
-              and text_of(frames) == "I stopped part way.", f"two parts, then the closing message: {last[:300]}")
+              and text_of(frames) == "rows look fine\n\nI stopped part way.", f"two parts, then the closing message: {last[:300]}")
         check("The job is not finished. Not read yet" in fixer_self.reading_note("chat:e"), "the job is still open")
     with big(code_minutes=0.0000001):
         frames, saw, _ = talk(reader("Out of time."), "all of it", slot="chat:t")
@@ -1036,7 +1037,7 @@ def case_parts_end():
                 cancel.set()
             return act(msgs, closed)
         frames, saw, _ = talk(stopping, "all of it", slot="chat:s", cancel=cancel)
-        check(sum("This is part 2 " in str(r) for r in saw) == 1 and not text_of(frames), "Stop: no more rounds, no answer")
+        check(sum("This is part 2 " in str(r) for r in saw) == 1 and text_of(frames) == "rows look fine\n\n", "Stop: no more rounds, no answer")
         check("Read in earlier answers" in fixer_self.reading_note("chat:s"), "and the record is kept")
     with big():
         def stuck(msgs, closed):
@@ -1051,7 +1052,7 @@ def case_parts_end():
                 return [("my_code", {"action": "read", "path": BIG, "line": 200 * done})]
             return [("my_code", {"action": "search", "text": f"row_000{done:02d}"})]
         frames, saw, _ = talk(stuck, "all of it", slot="chat:k")
-        check(len(parts_of(saw)) >= 1 and text_of(frames) == "Stuck." and len(saw) < ba.CODE_ROUNDS * 3,
+        check(len(parts_of(saw)) >= 1 and text_of(frames) == "rows look fine\n\nStuck." and len(saw) < ba.CODE_ROUNDS * 3,
               f"parts that read nothing new end: {len(parts_of(saw))} {len(saw)}")
     with big(code_parts=1):
         frames, saw, _ = talk(reader("One part."), "all of it", slot="chat:1")
@@ -1620,9 +1621,16 @@ def case_steps_carry_their_detail():
     line.over()
     sent = "".join(f["v"] for f in out if f["t"] == "thought")
     check(len(sent) == ba.STEP_TEXT + 1 and sent.endswith("…"), f"the thinking one answer sends has an end: {len(sent)}")
+    line.frame({"t": "thought", "v": "y" * 1000})
+    line.frame({"t": "thought", "v": "y" * 1000})
+    line.over()
+    sent = "".join(f["v"] for f in out if f["t"] == "thought" and "y" in f["v"])
+    check(sent == "y" * ba.STEP_OPEN + "…", f"after it each piece of thinking still shows how it opens: {len(sent)}")
+    check([f["v"] for f in out if f["t"] == "status"][-1] == "Working · 2 steps", f"and the line counts: {out[-1]}")
     for i in range(300):
-        s.did({"kind": "other", "title": "t", "what": ""}, 0)
-    check(len({x["id"] for x in step_frames(out)}) == ba.STEP_MOST, "and so have its steps")
+        s.did({"kind": "other", "title": f"t{i}", "what": ""}, 0)
+    check(len({x["id"] for x in step_frames(out)}) == ba.STEP_MOST, "the list has an end")
+    check(step_frames(out)[-1]["title"] == "t299" and step_frames(out)[-1]["id"].endswith(f"-{ba.STEP_MOST}"), "and its last row says what is going on now")
 
 
 for case in (case_the_line_is_true, case_steps_carry_their_detail, case_one_voice_and_readings, case_settings_reading, case_no_figures_in_my_message, case_speed, case_speed_of_a_carried_turn, case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,

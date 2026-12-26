@@ -64,7 +64,7 @@ RUNS: dict = {}                                          # command -> (exit code
 WINDOW = [60_000]
 
 
-def start(argv, label, *, slot, mode, pid, cwd, env, minutes, feed=None, background=False, folders=(), leave=(), ident=""):
+def start(argv, label, *, slot, mode, pid, cwd, env, minutes, feed=None, background=False, folders=(), leave=(), ident="", cancel=None):
     code, out, does = RUNS.get(label, (0, "", None))
     job = term.Job(label, slot, mode, pid, cwd, background, ident)
     job.run, job.ear = types.SimpleNamespace(code=code, stop=lambda: None), types.SimpleNamespace(join=lambda t: None)
@@ -82,7 +82,7 @@ def start(argv, label, *, slot, mode, pid, cwd, env, minutes, feed=None, backgro
 
 
 term.start, wall.ready, wall.open_places, wall.close_reading = start, lambda: "", lambda: None, lambda d: None
-wall.Grant = lambda d: types.SimpleNamespace(end=lambda: None)
+wall.Grant = lambda d, cancel=None: types.SimpleNamespace(end=lambda: None)
 fd._chat_packs = lambda: PACKS
 fd._chat_ctx = lambda repo=None: WINDOW[0]
 fd._prompt_tokens = lambda port, body, cancel=None, written=None: (len(json.dumps([body["messages"], body.get("tools")])) // 4, True)

@@ -251,15 +251,20 @@ class Hands:
                 fixer_yes.switch(kind, False if kind == "after_web" else what, self.mode)
         fixer_yes.agree(self.slot, ask["ok"], ask.get("pid") or self.pid)
         said, done, got = [], [], {p["item"] for p in parts if p["do"] == "get"}
+        slow = brain_agent.Slow(self.emit, self.cancel, self, self.work, getattr(self.work, "turn", None), self.me)
         for p in sorted(parts, key=lambda p: 0 if _switch(p) else 2 if p.get("kind") in ("install", "undo") else 1):       # (an install comes last)
             if p["do"] != "get" and p.get("item") in got:
                 continue                                 # goes with its download
             also = next((x for x in parts if x["do"] != "get" and x.get("item") == p.get("item")), None) if p["do"] == "get" else None
             shown = self.shows(*_call_of(p)) if self.shows else lambda got: None
-            try:
-                said.append(_hand(p["do"]).approved(p, self, also) if also else _hand(p["do"]).approved(p, self))
+            try:                                         # (like any tool that can take long: he sees it run, and Stop ends the wait)
+                got_ = slow(lambda: _hand(p["do"]).approved(p, self, also) if also else _hand(p["do"]).approved(p, self),
+                            brain_agent.step_of(*_call_of(p))["title"])
             except Exception as e:                       # noqa: BLE001
-                said.append(self._trouble(e)[0])
+                got_ = self._trouble(e)[0]
+            if self.cancel.is_set():                     # nothing after it begins, and no answer carries on
+                return True
+            said.append(got_)
             shown(str(said[-1]))
             done += [] if _switch(p) else [isinstance(said[-1], Done)]
         if any(p["do"] != "terminal" and getattr(_hand(p["do"]), "OUTSIDE", True) for p in parts):        # (the terminal marks the chat itself, when something came in)

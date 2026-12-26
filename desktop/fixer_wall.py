@@ -44,6 +44,8 @@ OPEN = ("Projects", "tools", "tmp")                      # in HOME: programs may
 GRANTED = ("work", "run")                                # in HOME: folders of one job in it can be granted. Nothing else of HOME
 _PROVED: list = []                                       # what ready() found: once for each start
 _PROVED_ABOVE: list = []                                 # the same of ready_above()
+SLOW_S = 5.0                                             # a wait longer than this is told to LOG, in numbers only
+LOG: list = []                                           # who keeps a log for this module: [f(line)] (fixer_term.py)
 
 P, D = ctypes.c_void_p, ctypes.c_uint32
 _k, _a = (ctypes.WinDLL(x, use_last_error=True) for x in ("kernel32", "advapi32"))
@@ -134,11 +136,14 @@ def _low(mark: str) -> bool:
     return who == "LW" or who.startswith("S-1-16-") and int(who[7:]) <= RANK
 
 
-def left_open(folder: str | Path, but: tuple | list = ()) -> list[str]:
-    """What in this folder a program behind the wall can write, one by one: things that were moved here from an open folder."""
+def left_open(folder: str | Path, but: tuple | list = (), looked: list | None = None) -> list[str]:
+    """What in this folder a program behind the wall can write, one by one: things that were moved here from an open folder.
+    `looked`: gets the number of files in each folder that was looked through."""
     got = []
     for d, dirs, files in os.walk(folder):
         dirs[:] = [x for x in dirs if os.path.normcase(os.path.join(d, x)) not in but]
+        if looked is not None:
+            looked.append(len(files))
         for p in (d, *(os.path.join(d, f) for f in files)):
             try:
                 if not os.path.islink(p) and _low(_marked(p)):
@@ -251,18 +256,31 @@ def _born(pid: int) -> int:
     return t[0] if ok and code.value == 259 else 0
 
 
+def _told(what: str, since: float, more: str = "") -> None:
+    if (took := time.monotonic() - since) > SLOW_S:
+        for f in LOG:
+            f(f"wall: {what} {took:.0f} s{more}")
+
+
+def _stop(cancel) -> None:
+    if cancel is not None and cancel.is_set():
+        raise Off("stopped")
+
+
 @contextmanager
-def _book():
+def _book(cancel=None):
     """The list of open folders, held by one process at a time: {folder: {"was": its mark before, "by": [[pid, born, n], ...]}}.
-    What a process left that was cut off is shut again here."""
+    What a process left that was cut off is shut again here. `cancel`: an event that ends the wait for it."""
     d = HOME / "wall"
     try:
         d.mkdir(parents=True, exist_ok=True)
         lock = open(d / "lock", "a+b")
     except OSError as e:
         raise Off(f"the list of open folders can't be written ({type(e).__name__})") from None
+    since = time.monotonic()
     with lock:
         for left in range(600, -1, -1):
+            _stop(cancel)
             try:
                 lock.seek(0)
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
@@ -271,6 +289,8 @@ def _book():
                 if not left:
                     raise Off("another program holds the list of open folders") from None
                 time.sleep(0.1)
+        _told("waited for the list of open folders", since)
+        since, book = time.monotonic(), {}
         try:
             f = d / "open.json"
             book = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {}
@@ -289,13 +309,19 @@ def _book():
         finally:
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            _told("held the list of open folders", since, f", {len(book)} open")
+
+
+def _held(book: dict, p: str) -> list[str]:
+    """The other folders that are open now: not those that are being shut."""
+    return [q for q, e in book.items() if e["by"] and q != p and not e.get("ending")]
 
 
 def _shut(p: str, book: dict) -> bool:
     """Takes the mark off, also where a program set it by itself on something it made. What another yes holds open stays so."""
     if not os.path.isdir(p):
         return True                                      # deleted meanwhile
-    held = [q for q, e in book.items() if e["by"] and q != p]
+    held = _held(book, p)
     if not _mark(p, book[p]["was"] or "S:"):
         return False
     return any(_under(p, q) for q in held) or (all(_mark(x, "S:") for x in left_open(p, held)) and not _low(_marked(p)))
@@ -303,9 +329,10 @@ def _shut(p: str, book: dict) -> bool:
 
 class Grant:
     """His yes for one folder, held while the job runs: `with Grant(folder): ...`, or end() when the job is over. End the job first:
-    a file that a program still has open stays open to it. While it is held, every program behind the wall can write there."""
+    a file that a program still has open stays open to it. While it is held, every program behind the wall can write there.
+    `cancel`: an event that ends the wait for the list."""
 
-    def __init__(self, folder: str | Path):
+    def __init__(self, folder: str | Path, cancel=None):
         self.path = p = _allowed(folder)
         self.me = [os.getpid(), _born(os.getpid()), os.urandom(8).hex()]
         self.held = False
@@ -314,13 +341,15 @@ class Grant:
         if h in (None, _BAD):
             raise Off(f"{folder} is in use by another program")
         try:
-            with _book() as (book, save):
+            with _book(cancel) as (book, save):
+                _stop(cancel)
                 _allowed(p)
                 mark, inside = _marked(p), any(_under(p, q) for q in book if q != p)
                 if p not in book and _low(mark) and not inside:
                     return                               # it is always open: nothing to give, nothing to take away
                 e = book.setdefault(p, {"was": "" if inside else mark, "by": []})
                 e["by"].append(self.me)
+                e.pop("ending", None)
                 save()                                   # first the list: a mark that is not on it would stay for ever
                 if not _mark(p, _LOW):
                     e["by"].remove(self.me)
@@ -331,17 +360,53 @@ class Grant:
             _k.CloseHandle(P(h))
 
     def end(self) -> None:
-        if not self.held:
-            return
+        while self.held and not self._shut_once():       # (somebody was given it meanwhile, and is done with it already)
+            pass
+
+    def _shut_once(self) -> bool:
+        """In three steps, so that nobody waits for the list while a big folder is looked through: the mark comes off; what was marked by
+        itself in it is looked for, without the list; that is shut, and the folder leaves the list. Until then it stands there as
+        this one's and as ending, so nobody counts on it as open, and whoever comes after a cut shuts it."""
+        p, looked, own = self.path, [], []
         with _book() as (book, save):
-            if e := book.get(self.path):
-                e["by"] = [x for x in e["by"] if x != self.me]
-                if not e["by"]:
-                    if not _shut(self.path, book):
-                        save()
-                        raise Off(f"Windows did not shut {self.path} again; it is tried once more at the next start")
-                    del book[self.path]
-        self.held = False
+            e = book.get(p)
+            if self._left_to_others(e):
+                return True
+            if os.path.isdir(p) and not _mark(p, e["was"] or "S:"):
+                self._not_shut(e, save)
+            e["ending"], held = True, _held(book, p)
+        if not any(_under(p, q) for q in held):
+            since = time.monotonic()
+            own = left_open(p, held, looked)
+            _told("looked through a folder for", since, f", {sum(looked)} files")
+        with _book() as (book, save):
+            e = book.get(p)
+            if self._left_to_others(e):
+                return True
+            if not e.get("ending"):
+                return False
+            held = _held(book, p)
+            if os.path.isdir(p) and not any(_under(p, q) for q in held):
+                own = [x for x in own if not any(_under(os.path.normcase(x), q) for q in held) and os.path.lexists(x)]
+                if not all(_mark(x, "S:") or not os.path.lexists(x) for x in own) or _low(_marked(p)):
+                    self._not_shut(e, save)
+            del book[p]
+            self.held = False
+        return True
+
+    def _left_to_others(self, e: dict | None) -> bool:
+        """Is there somebody else who holds it, and shuts it then?"""
+        by = [x for x in e["by"] if x != self.me] if e else []
+        if by:
+            e["by"] = by
+        if by or not e:
+            self.held = False
+        return not self.held
+
+    def _not_shut(self, e: dict, save) -> None:
+        e["by"] = []
+        save()
+        raise Off(f"Windows did not shut {self.path} again; it is tried once more at the next start")
 
     def __enter__(self):
         return self

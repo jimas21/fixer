@@ -22,6 +22,7 @@ import shutil
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import brain_agent
@@ -41,7 +42,9 @@ FREE_GB = 10                                             # a run ends before the
 ENDED_KEPT = 40                                          # finished jobs whose output can still be read
 BOOT = os.urandom(6).hex()                               # this start of the server
 JOBS: dict[str, "Job"] = {}
-_LOCK = threading.RLock()
+_LOCK = threading.RLock()                                # held for no longer than a look at JOBS takes
+_COMING: set[str] = set()                                # background jobs that are being started
+wall.LOG[:] = [lambda line: fu._log(line)]
 _SCRATCH: dict[str, Path] = {}                           # a chat without a project runs its commands in a folder of its own
 
 LINK = re.compile(r"https?://[^\s\"'<>)\]]+", re.I)
@@ -219,30 +222,65 @@ def _shell(command: str, shell: str, ident: str, env: dict) -> tuple[list[str] |
     return [pwsh or "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(f)], [f]
 
 
+@contextmanager
+def held(lock, name: str, cancel=None):
+    """The lock, waited for in short steps: Stop ends the wait. The log is told of a long wait and of a long hold, in numbers only.
+    Gives a dict whose "files" (a function) says how many files it was about."""
+    more, since = {}, time.monotonic()
+
+    def told(what: str) -> None:
+        if (took := time.monotonic() - since) > wall.SLOW_S:
+            fu._log(f"terminal: {what} the {name} lock {took:.0f} s" + (f", {more['files']()} files" if "files" in more else ""))
+    while not lock.acquire(timeout=0.2):
+        if cancel is not None and cancel.is_set():
+            raise Trouble("stopped")
+    try:
+        told("waited for")
+        since = time.monotonic()
+        if cancel is not None and cancel.is_set():
+            raise Trouble("stopped")
+        yield more
+    finally:
+        lock.release()
+        told("held")
+
+
 def start(argv, label: str, *, slot: str, mode: str, pid: str, cwd: Path, env: dict, minutes: float | None, feed: bytes | None = None,
-          background: bool = False, folders=(), leave=(), ident: str = "") -> Job:
-    """Starts it behind the wall. `minutes` None: no limit. `folders`: those of the project and of his that it may write."""
+          background: bool = False, folders=(), leave=(), ident: str = "", cancel=None) -> Job:
+    """Starts it behind the wall. `minutes` None: no limit. `folders`: those of the project and of his that it may write.
+    `cancel`: once it is set, what has not begun never does."""
     job = Job(label, slot, mode, pid, cwd, background, ident)
     job.leave = list(leave)
     in_r = in_w = out_r = out_w = None
     try:
+        if background:
+            with _LOCK:
+                if sum(j.background and not j.ended for j in JOBS.values()) + len(_COMING) >= MOST:
+                    raise Trouble(f"{MOST} jobs run in the background already; stop one first")
+                _COMING.add(job.id)
+        if why := wall.ready():
+            raise Trouble(why)
+        for d in folders:                                # (opening one can take long: nobody waits for a lock of ours meanwhile)
+            job.grants.append(wall.Grant(d, cancel))
+        out_r, out_w = os.pipe()
+        if background or feed is not None:
+            in_r, in_w = os.pipe()
+        job.file.write_bytes(b"")
+        if cancel is not None and cancel.is_set():
+            raise Trouble("stopped")
+        job.at = time.time()
+        job.run = wall.start(argv, cwd, env, stdin=in_r, stdout=out_w)
         with _LOCK:
-            if background and sum(j.background and not j.ended for j in JOBS.values()) >= MOST:
-                raise Trouble(f"{MOST} jobs run in the background already; stop one first")
-            if why := wall.ready():
-                raise Trouble(why)
-            for d in folders:
-                job.grants.append(wall.Grant(d))
-            out_r, out_w = os.pipe()
-            if background or feed is not None:
-                in_r, in_w = os.pipe()
-            job.file.write_bytes(b"")
-            job.at = time.time()
-            job.run = wall.start(argv, cwd, env, stdin=in_r, stdout=out_w)
             JOBS[job.id] = job
+            _COMING.discard(job.id)
     except BaseException as e:
+        with _LOCK:
+            _COMING.discard(job.id)
         for g in job.grants:
-            g.end()
+            try:
+                g.end()
+            except wall.Off as off:
+                fu._log(f"a folder stays open to programs until the next start: {off}")
         for f in (in_w, out_r):
             if f is not None:
                 os.close(f)
@@ -597,7 +635,7 @@ def _project(ctx) -> str:
         raise Trouble("running code is switched off on this computer (run_code in its settings)")
     if not work or not work.turn.pid:
         return ""
-    with fw._LOCK:
+    with held(fw._LOCK, "projects", ctx.cancel):
         work._named()
         work._busy_with()
         if work.isolated():
@@ -648,7 +686,8 @@ def _go(part: dict, ctx) -> tuple[str, bool]:
     top, cwd, _ = _place(work, pid, ctx.slot, str(a.get("where") or ""))
     minutes = a.get("minutes") if isinstance(a.get("minutes"), (int, float)) else FORE
     if pid:
-        with fw._LOCK:                                   # before it runs: what it writes may be read while it is still running
+        with held(fw._LOCK, "projects", ctx.cancel) as lock:       # before it runs: what it writes may be read while it is still running
+            lock["files"] = lambda: len(fw.files(pid))
             work._taint()
             fw.unbox(pid)
             was = fw.snapshot(pid, "before " + words(command)[:80])
@@ -666,7 +705,7 @@ def _go(part: dict, ctx) -> tuple[str, bool]:
     env = environment(top, ident)
     argv, leave = _shell(command, str(a.get("shell") or ""), ident, env)
     job = start(argv, words(command), slot=ctx.slot, mode=ctx.mode, pid=pid, cwd=cwd, env=env, feed=feed, background=back, folders=given, leave=leave,
-                minutes=None if back else min(float(LONG), max(0.02, float(minutes))), ident=ident)
+                minutes=None if back else min(float(LONG), max(0.02, float(minutes))), ident=ident, cancel=ctx.cancel)
     if back:
         ctx.emit({"t": "status", "v": "Running: " + brain_agent._plain(job.label, 60)})
         job.done.wait(4)                                 # one that can't start says so here
@@ -707,7 +746,8 @@ def _after(work, pid: str, job: Job, before: dict, me, name: str, was: int = 0) 
     if pid:
         now = _look(pid)
         made = sorted([r for r, s in now.items() if before.get(r) != s] + [r + " (deleted)" for r in before if r not in now])
-        with fw._LOCK:
+        with held(fw._LOCK, "projects") as lock:         # (also after Stop: what it changed can be undone)
+            lock["files"] = lambda: len(now)
             work._taint()
             if made:
                 if len(made) > 200:        # (a new state of 3,000 files took 27 s, 12-25)
@@ -775,10 +815,15 @@ def _run_in(work, argv: list[str], label: str, minutes: float, feed: bytes | Non
     pid = work.turn.pid
     if why := wall.ready():
         raise Trouble(why)
-    with fw._LOCK:
-        fw.unbox(pid)
+    try:
+        with held(fw._LOCK, "projects", work.cancel):
+            fw.unbox(pid)
+    except BaseException:
+        for p in leave:
+            p.unlink(missing_ok=True)
+        raise
     job = start(argv, label, slot=work.slot, mode=fw.mode_of(pid), pid=pid, cwd=fw._at(pid), env=environment(fw._at(pid), ident, **more),
-                minutes=min(float(LONG), max(0.02, float(minutes))), feed=feed, folders=[fw._at(pid)], leave=leave, ident=ident)
+                minutes=min(float(LONG), max(0.02, float(minutes))), feed=feed, folders=[fw._at(pid)], leave=leave, ident=ident, cancel=work.cancel)
     work.did = {"job": job.id}
     follow(job, work.emit, work.cancel, work.me)
     return job

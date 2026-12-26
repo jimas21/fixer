@@ -78,6 +78,9 @@ PAGE_CHARS = 7000             # of one page
 RESULT_CHARS = 16000          # of one tool result
 PART_CHARS = 100_000          # of tool results in one part of work on its own code: leaves room for a long answer
 PART_END = 9000               # what is left of it when the part is wrapped up
+MINDS = 3                     # rounds whose thinking goes back to the model (up to twice as many, so that older ones go together)
+TOLD_S = 5.0                  # seconds between two lines about a tool that is still running
+SPOKE_S = 120.0               # a long answer goes no longer than this without words
 
 
 def _fn(name: str, description: str, props: dict | None = None, required: list[str] | None = None) -> dict:
@@ -630,6 +633,79 @@ def _blocked(name: str, args: dict, read_web: bool, known: str, web_readers: fro
     return None                                          # (the line of jobs may be managed: they are its own, and can be made again)
 
 
+# 12-26: an answer ends in words, and long work says where it is
+SAY_IT = ("(Added automatically: that round had no words for me. No tool runs any more in this answer. Answer me now in words, from what you "
+          "have, and say plainly what is done and what is not.)")
+SAY_REST = ("(Added automatically: no tool runs any more in this answer. What you wrote is on my screen. Go on from its last words and finish "
+            "the answer without one; say plainly what is not done.)")
+PROGRESS = " Beside the calls write one or two short sentences to me: what is done, and what comes next."
+NO_ANSWER = "Finished without an answer."
+
+
+class Slow:
+    """Calls that can take minutes, one at a time and in order, each on a thread of its own while the answer waits in short steps.
+    Stop frees the answer at once. What it leaves behind has heard the same Stop and clears up after itself, and nothing it says
+    goes out any more. Meanwhile the phone hears what runs and for how long, from the first moment on: waiting for another run and
+    keeping the state of the files count as well. `tools`: what says things of its own meanwhile (its `emit`)."""
+
+    def __init__(self, emit, cancel, *tools):
+        self.cancel, self.now, self.emit = cancel, "", self._ear(emit)
+        for x in tools:
+            if callable(real := getattr(x, "emit", None)):
+                x.emit = self._ear(getattr(real, "real", real))
+
+    def _ear(self, real):
+        def emit(frame):
+            if self.cancel.is_set():
+                return
+            if frame.get("t") == "status":
+                self.now = str(frame.get("v") or "")
+            real(frame)
+        emit.real = real
+        return emit
+
+    def __call__(self, call, title: str, count: str = ""):
+        """What the call gives back. After Stop: None, and a call that had not begun never does."""
+        got, over = {}, threading.Event()
+
+        def go():
+            try:
+                if not self.cancel.is_set():
+                    got["back"] = call()
+            except BaseException as e:                   # noqa: BLE001 - raised below, where it was called
+                got["error"] = e
+            finally:
+                over.set()
+        self.emit({"t": "status", "v": title + count})
+        self.now = title
+        began = told = time.monotonic()
+        threading.Thread(target=go, daemon=True).start()
+        while not over.wait(0.1) and not self.cancel.is_set():
+            if (now := time.monotonic()) - told >= TOLD_S:
+                told, words = now, self.now
+                self.emit({"t": "status", "v": f"{words.rstrip('… ')}{count} · {_long(now - began)}"})
+                self.now = words                         # (its own words, without the time)
+        if self.cancel.is_set():
+            return None
+        if "error" in got:
+            raise got["error"]
+        return got.get("back")
+
+
+def _long(seconds: float) -> str:
+    """As the app writes it: "9 sec", "1 min 5 sec"."""
+    n = int(seconds)
+    return f"{n} sec" if n < 60 else f"{n // 60} min" + (f" {n % 60} sec" if n % 60 else "")
+
+
+def _brief(text: str) -> str:
+    """The first two sentences of it, on one line."""
+    text = re.sub(r"^[\s#>*-]+", "", str(text or ""))
+    line = _plain(text, 300)
+    two = re.match(r"(?:.*?[.!?](?=\s|$)){1,2}", line)
+    return two[0].strip() if two else line
+
+
 def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emit, cancel, room: int = 24000,
         photo: list | None = None, own=None, several: int = 0, desk=None,
         caps=None, cap_names: frozenset = frozenset(), cap_web: frozenset = frozenset(), used=None, notes=None,
@@ -658,8 +734,12 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     needed = {t["function"]["name"]: t["function"]["parameters"]["required"] for t in tools}
     actions: list[dict] = []
     drafts: list[str] = []                               # prompts to show, nothing made
-    said: list[str] = []
+    said: list[str] = list(resume.get("said") or ()) if resume else []
     seen: dict[str, str] = {}
+    minds: list[dict] = list(resume.get("minds") or ()) if resume else []    # the messages here that carry the model's thinking
+    done: dict[str, int] = {}                            # what was done since the last words to him: title -> how often
+    spoke, text, calls, called = time.monotonic(), "", [], False
+    slow = Slow(emit, cancel, work_on, getattr(work_on, "turn", None), hands, job)
     read_web, spent, rounds = False, 0, ROUNDS
     asked_which = False
     seen_outside = False                                 # it has read a file or looked at a picture: not my words
@@ -693,14 +773,34 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         """The step of something that can take minutes, shown while it runs."""
         return steps.begin(step_of(name, args)) if name in ("terminal", "run_code") else None
 
+    def slowly(name: str, args: dict, call):
+        return slow(call, step_of(name, args)["title"], steps.count())
+
+    def lighten(keep: int) -> int:
+        """The thinking of all but the last rounds goes, and no longer counts. Returns the characters that frees."""
+        old = minds[:len(minds) - keep] if keep < len(minds) else []
+        del minds[:len(old)]
+        return sum(len(m.pop("reasoning_content", "")) for m in old)
+
+    def tell(words: str) -> None:
+        """Progress, as words of the answer."""
+        if words and words not in said[-1:]:
+            emit({"t": "text", "v": words + "\n\n"})
+            said.append(words)
+        done.clear()
+
+    def so_far() -> str:
+        return "So far: " + ", ".join(t + (f" ({n})" if n > 1 else "") for t, n in list(done.items())[-6:]) + "." if done else ""
+
     def wrap_up() -> dict | None:
         """The part's memory is full: what was found is noted, then the work goes on with a fresh one."""
         emit({"t": "status", "v": job.progress({})})
-        msgs.append({"role": "user", "content": job.wrap()})
+        ask = job.wrap()
+        msgs.append({"role": "user", "content": ask[:-1] + PROGRESS + ")" if ask.endswith(")") else ask + PROGRESS})
         text, calls, *_ = turn(msgs, tools, False, True)
         if cancel.is_set():
             return None
-        noted = False
+        noted = first = ""
         for c in calls:
             try:
                 args = json.loads(c["arguments"] or "{}")
@@ -709,9 +809,11 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             if c["name"] == "my_code" and isinstance(args, dict) and args.get("action") in ("note", "drop"):
                 own(args)
                 noted = noted or args["action"] == "note"
+                first = first or (str(args.get("text") or "") if args["action"] == "note" else "")
         if not noted and text.strip():                   # words instead of calls are kept as a note
             own({"action": "note", "text": text})
-        return {"part": True, "carried": carried, "closed": closed_making, "tools": tools, "photo": photo, "spent": 0,
+        tell(_brief(text) or _brief(first) or so_far())
+        return {"part": True, "said": said, "carried": carried, "closed": closed_making, "tools": tools, "photo": photo, "spent": 0,
                 "read_web": read_web, "seen_outside": seen_outside, "known": known, "asked_which": asked_which,
                 "went_back": went_back, "at_work": at_work}
 
@@ -719,6 +821,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         left = job.left() if job else 0                  # lines of a job not read yet
         on_code = bool(job) and (left > 0 or coding or at_work)
         end = min(room, PART_CHARS) - min(PART_END, room // 4) if on_code else room - 1500
+        if spent > end:                                  # its own older thinking never ends a part
+            spent -= lighten(1)
         full = spent > end
         if job and ((left and (full or stuck or rnd >= rounds - 1 or not job.in_time())) or (full and coding) or (at_work and (full or rnd >= rounds - 1))):
             if not stuck and job.go_on():
@@ -743,6 +847,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             return
         if text.strip() and not quiet:
             said.append(text.strip())
+            spoke = time.monotonic()
+            done.clear()
         if quiet and not calls:
             pushes = 1 if low is None or left < low else pushes + 1
             low = left
@@ -756,6 +862,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             continue
         if not calls or last:
             break
+        called = True
         results: dict[str, str] = {}
         work = []
         parsed: dict[str, dict | None] = {}
@@ -770,10 +877,17 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         msgs.append({"role": "assistant", "content": text or "", "tool_calls": [
             {"id": c["id"], "type": "function", "function": {
                 "name": c["name"], "arguments": json.dumps(parsed[c["id"]] or {}, ensure_ascii=False)}} for c in calls]})
-        # 12-24: without its own thinking the next round starts over, and the same answer comes out again
-        if thought and len(thought) <= room - spent - 6000:
-            msgs[-1]["reasoning_content"] = thought
-            spent += len(thought)
+        # 12-24: without its own thinking the next round starts over, and the same answer comes out again. 12-26: that of the last
+        # few rounds is enough. Older ones go several at a time: each time the engine reads what follows them again.
+        if thought:
+            if len(minds) >= 2 * MINDS:
+                spent -= lighten(MINDS - 1)
+            if len(thought) > room - spent - 6000:
+                spent -= lighten(0)
+            if len(thought) <= room - spent - 6000:
+                msgs[-1]["reasoning_content"] = thought
+                minds.append(msgs[-1])
+                spent += len(thought)
         # A tool that can't work now is refused before anything else: nothing was read, so it marks nothing.
         refused = {c["id"]: why for c in calls if rest and c["name"] in names and (why := rest(c["name"]))}
         ran: set[str] = set()                            # calls that did something: they go into the record
@@ -855,7 +969,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             elif skills and skills.shop and name in skills.shop.tool_names:
                 rounds = max(rounds, DESK_ROUNDS)
                 seen_outside = True                      # what strangers wrote about their skills
-                results[c["id"]] = skills.shop.handle(name, args, skills.slot, emit)
+                results[c["id"]] = slowly(name, args, lambda: skills.shop.handle(name, args, skills.slot, slow.emit))
                 brought.add(c["id"])
                 ran.add(c["id"])
             elif work_on and name in work_on.names:      # my code projects: one after another, in the order asked, never "you have that"
@@ -867,7 +981,10 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 share = max(1500, min(RESULT_CHARS, room - spent - sum(map(len, results.values()))))
                 at_work = at_work or name in ("change_file", "run_code")
                 step = live(name, args)
-                results[c["id"]], outside = work_on.call(name, {**args, "_room": share}, read_web or seen_outside)
+                got = slowly(name, args, lambda: work_on.call(name, {**args, "_room": share}, read_web or seen_outside))
+                if cancel.is_set():
+                    return
+                results[c["id"]], outside = got
                 spent += len(c["arguments"] or "")
                 ran.add(c["id"])
                 if outside:
@@ -878,7 +995,10 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 running = name in ("terminal", "terminal_jobs")
                 at_work, rounds = at_work or running, CODE_ROUNDS if running else max(rounds, DESK_ROUNDS)
                 step = live(name, args)
-                results[c["id"]], outside = hands.call(name, args, read_web or seen_outside, known)
+                got = slowly(name, args, lambda: hands.call(name, args, read_web or seen_outside, known))
+                if cancel.is_set():
+                    return
+                results[c["id"]], outside = got
                 spent += len(c["arguments"] or "")
                 ran.add(c["id"])
                 if outside:                              # (what it lists goes in as names: its links are the computer's to follow)
@@ -934,13 +1054,12 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 results[c["id"]] = "Started."
             elif name == "update_myself":                # the server decides (fixer_self): only my own words become code
                 rounds = CODE_ROUNDS
-                results[c["id"]] = own({**args, "tool": "update_myself"})
+                results[c["id"]] = slowly(name, args, lambda: own({**args, "tool": "update_myself"}))
                 ran.add(c["id"])
                 seen = {k: v for k, v in seen.items() if not k.startswith("my_code")}
             elif name == "change_code":                  # one after another, in the order asked
                 rounds = CODE_ROUNDS
-                emit({"t": "status", "v": "Changing a copy of my code"})
-                results[c["id"]] = own({**args, "action": "change"})
+                results[c["id"]] = slowly(name, args, lambda: own({**args, "action": "change"}))
                 ran.add(c["id"])
                 seen = {k: v for k, v in seen.items() if not k.startswith("my_code")}      # what it read may differ now
             elif name == "my_code" and args.get("action") in ("job", "note", "drop"):   # one after another, always run
@@ -960,6 +1079,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 else:
                     seen[key] = ""
                     work.append((c["id"], name, args))
+            if cancel.is_set():                          # nothing of a stopped answer is recorded, and nothing after it begins
+                return
             if step:                                     # it was shown while it ran
                 steps.end(step, results[c["id"]] if _worked(name, args, results[c["id"]]) else "That didn't work")
             elif c["id"] in told or c["id"] in ran:
@@ -996,7 +1117,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 if shown:
                     msgs.append(_pictures(shown))
                 parked = keep({"msgs": msgs, "tools": tools, "pending": made, "spent": spent, "read_web": read_web,
-                               "seen_outside": seen_outside, "known": known, "asked_which": asked_which})
+                               "seen_outside": seen_outside, "known": known, "asked_which": asked_which, "minds": minds})
             break                                        # the phone takes it from here
         if drafts:
             break                                        # shown: it is my turn to answer
@@ -1058,6 +1179,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 seen_outside = seen_outside or w[1] in ("read_file", "look_again", "scan_pictures", "work_on_picture")
                 read_web = read_web or w[1] in ("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video") or w[1] in cap_web
             record_them({w[0] for w in work})
+            told |= {w[0] for w in work}
             if desk and desk.fresh and "edit_photo" not in names:       # it just gave me a picture: that one can be edited now
                 tools = with_photo(tools)
                 names |= {t["function"]["name"] for t in PHOTO}
@@ -1080,14 +1202,36 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             msgs.append(_pictures(shown))
         if cancel.is_set():
             return
+        for c in calls:
+            if c["id"] in told | ran and _worked(c["name"], parsed[c["id"]], results[c["id"]]) and not results[c["id"]].startswith("Waits for my yes"):
+                title = step_of(c["name"], parsed[c["id"]])["_done"]
+                done[title] = done.pop(title, 0) + 1     # (the last one done stands last)
         if text.strip() and not quiet:
             emit({"t": "text", "v": "\n\n"})              # what comes next is a new paragraph
+        elif done and time.monotonic() - spoke > SPOKE_S:
+            tell(so_far())
+            spoke = time.monotonic()
+    # 12-26: judged by how it ended, not by whether anything was said on the way. (Going on after a result, having nothing to add is fine.)
+    if not (actions or drafts or went_back) and (calls or (not text.strip() and (called or not carried))):
+        half = bool(text.strip())                        # words, and a call that could not run any more
+        if half:
+            emit({"t": "text", "v": "\n\n"})
+        ask, asked = SAY_REST if half else SAY_IT, msgs[-1]
+        if asked["role"] == "user" and isinstance(asked["content"], str):
+            msgs[-1] = {**asked, "content": asked["content"] + "\n\n" + ask}
+        else:
+            msgs.append({"role": "user", "content": ask})
+        text = turn(msgs, tools, True)[0]
+        if cancel.is_set():
+            return
+        if text.strip():
+            said.append(text.strip())
+        elif not half:                                   # (fixer_probe.py knows the first of these by its opening)
+            emit({"t": "text", "v": NO_ANSWER if said else "I went round in circles on that one. Ask me again, maybe a bit differently?"})
     if went_back:                                        # first: the other actions work on it
         actions = [{"tool": "original"}, *actions]
     if actions:
         emit({"t": "plan", "v": {"say": "\n\n".join(said), "actions": actions, **({"back": parked} if parked else {})}})
-    elif not said and not carried:                       # going on after a result, having nothing to add is fine
-        emit({"t": "text", "v": "I went round in circles on that one. Ask me again, maybe a bit differently?"})
 
 
 # ---------------------------------------------------------------- what an answer did, for the phone (12-25)
@@ -1096,7 +1240,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
 # step too: its words are the "thought" frames between its two frames. Only what the chat itself was about goes in, never a
 # text of the program's own.
 STEP_TEXT = 60_000                                       # characters of thinking one answer sends and the phone keeps
-STEP_MOST = 200                                          # steps of one answer
+STEP_OPEN = 300                                          # of each piece of thinking after that: how it opens
+STEP_MOST = 200                                          # steps of one answer that get a row; the last row then shows the one at hand
 PAGE = threading.local()                                 # .title: of the page this thread read last
 _FOUND = re.compile(r"^\d+\. (.+)\n(https?://\S+)", re.M)
 _FOLDERS = re.compile(r"""(?<![A-Za-z])[A-Za-z]:[\\/](?:[^\\/:*?"<>|\n]+[\\/])*|~?/(?:home|root|mnt|etc|var|tmp|Users)/(?:[^\s/]+/)*""")
@@ -1269,7 +1414,7 @@ class Steps:
 
     def __init__(self, emit, on: bool = True, code: bool = False, about=None, keep=None):
         self.emit, self.on, self.code, self.about, self.keep = emit, on, code, about, keep
-        self.tag, self.n, self.left = secrets.token_hex(3), 0, STEP_TEXT
+        self.tag, self.n, self.left, self.open, self.cut = secrets.token_hex(3), 0, STEP_TEXT, STEP_OPEN, False
         self.titles: dict[str, str] = {}                 # of pages a search found, by link
         self.lock = threading.Lock()
 
@@ -1281,19 +1426,30 @@ class Steps:
         if self.keep:
             self.keep({**v, **extra}, ref)
 
+    def _row(self, step: dict) -> dict:
+        """The step with its place in the list. Past STEP_MOST that is the last one again, without the text of the step before."""
+        self.n += 1
+        return {"id": f"{self.tag}-{min(self.n, STEP_MOST)}", **step, "_n": self.n, **({"text": ""} if self.n > STEP_MOST else {})}
+
+    def count(self, more: int = 0) -> str:
+        """For the working line, once the list no longer tells it all."""
+        return f" · {self.n + more} steps" if self.on and (self.n + more > STEP_MOST or self.left <= 0) else ""
+
     def begin(self, step: dict) -> dict | None:
         with self.lock:
-            if not self.on or self.n >= STEP_MOST:
+            if not self.on:
                 return None
-            self.n += 1
-            step = {"id": f"{self.tag}-{self.n}", **step, "_at": time.monotonic()}
+            step = {**self._row(step), "_at": time.monotonic()}
+            if step["kind"] == "think":
+                self.open, self.cut = STEP_OPEN, False
         self._send(step)
         return step
 
     def end(self, step: dict | None, got=None) -> None:
         """It is over. `got`: what the tool gave back, for the names of what was found."""
-        if step is None:
+        if step is None or (step["_n"] >= STEP_MOST and step["_n"] != self.n):       # (the last row shows a later one by now)
             return
+        step = {k: v for k, v in step.items() if k != "text"}                          # (what the row holds by now stays)
         text = got[0] if isinstance(got, tuple) and got else got
         if isinstance(text, str) and text.startswith("That didn't work"):
             return self._send(step, got, failed=True, seconds=self._took(step))
@@ -1316,21 +1472,21 @@ class Steps:
     def did(self, step: dict, seconds: float, failed: bool = False, got=None) -> None:
         """A step that is over already."""
         with self.lock:
-            if not self.on or self.n >= STEP_MOST:
+            if not self.on:
                 return
-            self.n += 1
-            step = {"id": f"{self.tag}-{self.n}", **step}
+            step = self._row(step)
         self._send(step if failed else {**step, "title": step.get("_done") or step["title"]}, got, seconds=round(max(0.0, seconds), 1),
                    **({"failed": True} if failed else {}))
 
     def words(self, text: str) -> str:
-        """What of a piece of thinking still goes to the phone."""
+        """What of a piece of thinking still goes to the phone: once STEP_TEXT is used up, how each begins."""
         if not self.on:
             return text
-        if self.left < 0:
+        if self.cut:
             return ""
-        kept, self.left = text[:self.left], self.left - len(text)
-        return kept + "…" if self.left < 0 else kept
+        room = max(self.left, self.open, 0)
+        self.left, self.open, self.cut = max(0, self.left - len(text)), self.open - len(text), len(text) > room
+        return text[:room] + "…" if self.cut else text
 
     @staticmethod
     def _took(step: dict) -> float:
@@ -1342,7 +1498,7 @@ class Line:
     only while its thinking arrives, "Writing…" while the answer does. `quiet`: a round whose words are not the answer."""
 
     def __init__(self, emit, steps: Steps | None = None, quiet: bool = False):
-        self.emit, self.steps, self.quiet, self.now, self.mind, self.off = emit, steps, quiet, "", None, False
+        self.emit, self.steps, self.quiet, self.now, self.mind, self.thinks = emit, steps, quiet, "", None, False
         if not quiet:                                    # (a job on its own code has a line of its own)
             self.say("Reading…")
 
@@ -1361,17 +1517,19 @@ class Line:
         """The thinking has stopped."""
         if self.mind:
             self.steps.end(self.mind)
-        if self.now == "Thinking…" and self.quiet:
+        if self.thinks and self.quiet:
             self.say("Working…")
-        self.mind = None
+        self.mind, self.thinks = None, False
 
     def frame(self, f: dict) -> None:
         kind, words = f.get("t"), str(f.get("v") or "")
         if kind == "thought":
             if not words:
                 return
-            if self.now != "Thinking…":
-                self.say("Thinking…")
+            if not self.thinks:
+                self.thinks = True
+                count = self.steps.count(1) if self.steps else ""
+                self.say("Working" + count if count else "Thinking…")
             if self.steps and self.steps.on:
                 if not self.mind and words.strip():
                     self.mind = self.steps.begin({"kind": "think", "title": "Thinking", "what": ""})
@@ -1383,7 +1541,7 @@ class Line:
             self.over()
             self.say("Writing…")
         elif kind == "status":
-            self.now = words
+            self.now, self.thinks = words, False
         self.emit(f)
 
 

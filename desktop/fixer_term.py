@@ -81,6 +81,7 @@ class Job:
         self.cwd, self.background, self.outside, self.told = cwd, background, False, False
         self.at, self.secs, self.code, self.ended = time.time(), 0.0, None, ""
         self.size, self.tail = 0, bytearray()
+        self.did: dict | None = None                     # the states of the project before and after it, when it changed files
         self.run = self.inw = self.ear = None
         self.grants, self.leave, self.done, self.lock = [], [], threading.Event(), threading.RLock()
 
@@ -643,14 +644,14 @@ def approved(part: dict, ctx) -> str:
 
 def _go(part: dict, ctx) -> tuple[str, bool]:
     a, work, pid = part["args"], ctx.work, "" if part["path"] == "chat" else part["path"]
-    command, back, said, before = a["command"], a.get("background") is True, "", {}
+    command, back, said, before, was = a["command"], a.get("background") is True, "", {}, 0
     top, cwd, _ = _place(work, pid, ctx.slot, str(a.get("where") or ""))
     minutes = a.get("minutes") if isinstance(a.get("minutes"), (int, float)) else FORE
     if pid:
         with fw._LOCK:                                   # before it runs: what it writes may be read while it is still running
             work._taint()
             fw.unbox(pid)
-            fw.snapshot(pid, "before " + words(command)[:80])
+            was = fw.snapshot(pid, "before " + words(command)[:80])
         if re.search(r"\bpip3?\b[^;&|\n]*\binstall\b", command, re.I) and "venv" not in command:
             said = venv(work, ctx.emit, ctx.cancel, ctx.me)
         before = _look(pid)
@@ -677,7 +678,7 @@ def _go(part: dict, ctx) -> tuple[str, bool]:
     if job.outside:
         fs.mark_outside(ctx.slot)
         ctx.me.took_in = True
-    made = _after(work, pid, job, before, ctx.me, f"`{words(command)[:80]}`")
+    made = _after(work, pid, job, before, ctx.me, f"`{words(command)[:80]}`", was)
     lines = [said + job.first() + f" Job {job.id}" + ("." if job.ended else ": it goes on in the background.")]
     if job.ended == "time":
         lines.append("Use background for what goes on, more minutes for a long build.")
@@ -700,7 +701,7 @@ def _near(text: str, pid: str, top: Path) -> str:
     return text.replace(str(top), ".") if pid and top.parent.name != "Projects" else text
 
 
-def _after(work, pid: str, job: Job, before: dict, me, name: str) -> list[str]:
+def _after(work, pid: str, job: Job, before: dict, me, name: str, was: int = 0) -> list[str]:
     """What a run changed is kept as a state, and the line under the answer says how it ended."""
     made = []
     if pid:
@@ -712,7 +713,7 @@ def _after(work, pid: str, job: Job, before: dict, me, name: str) -> list[str]:
                 if len(made) > 200:        # (a new state of 3,000 files took 27 s, 12-25)
                     work.emit({"t": "status", "v": "Keeping a state for undo"})
                 work.turn._seen = None
-                fw.snapshot(pid, "after " + name.strip("`"))
+                job.did = {"pid": pid, "a": was, "b": fw.snapshot(pid, "after " + name.strip("`")), "n": len(made)}
         work.ran.append([work.turn.name, f"{name}: " + (f"exit code {_code(job.code)}" if job.ended == "exit" else job.first()[:-1].lower()), True])
     end = job.text()[-4000:]
     if work:
@@ -778,6 +779,7 @@ def _run_in(work, argv: list[str], label: str, minutes: float, feed: bytes | Non
         fw.unbox(pid)
     job = start(argv, label, slot=work.slot, mode=fw.mode_of(pid), pid=pid, cwd=fw._at(pid), env=environment(fw._at(pid), ident, **more),
                 minutes=min(float(LONG), max(0.02, float(minutes))), feed=feed, folders=[fw._at(pid)], leave=leave, ident=ident)
+    work.did = {"job": job.id}
     follow(job, work.emit, work.cancel, work.me)
     return job
 

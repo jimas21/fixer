@@ -42,7 +42,7 @@ $TorchIndex = "https://download.pytorch.org/whl/cu128"
 $ComfyTorch = @("torch==2.14.1", "torchvision==0.29.1", "torchaudio==2.11.0")
 $ComfyTorchIndex = "https://download.pytorch.org/whl/cu130"
 $Files = @("fixer_desktop.py", "brain_agent.py", "brain_files.py", "brain_memory.py", "brain_skills.py", "skill_store.py", "capabilities.py", "browser_service.py", "video_scan.py", "fixer_secure.py", "comfy_guard.py", "tray.py", "taehv.py", "pair.py", "fixerctl.py", "client_test.py",
-           "trace_test.py", "browser_test.py", "fixer_update.py", "fixer_self.py", "fixer_box.py", "fixer_work.py", "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_knobs.py", "fixer_learn.py", "fixer_courier.py", "fixer_wall.py", "fixer_term.py", "fixer_tools.py", "tool_starters.py", "fixer_probe.py", "uninstall.ps1", "requirements.txt", "requirements-lock.txt", "comfyui-lock.txt",
+           "trace_test.py", "browser_test.py", "fixer_update.py", "fixer_self.py", "fixer_box.py", "fixer_work.py", "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_knobs.py", "fixer_learn.py", "fixer_courier.py", "fixer_wall.py", "fixer_term.py", "fixer_code.py", "fixer_tools.py", "tool_starters.py", "fixer_probe.py", "uninstall.ps1", "requirements.txt", "requirements-lock.txt", "comfyui-lock.txt",
            "prompt_toggles.json", "phone_config.json", "local.example.json")
 
 function Step($t) { Write-Host ""; Write-Host "== $t" -ForegroundColor Cyan }

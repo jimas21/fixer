@@ -21,7 +21,8 @@ Protocol (version "fixer1"):
                   AAD = "<request AAD>|<frame number>", each a JSON object:
                   {"t":"text","v":...} {"t":"progress","v":0..1} {"t":"status","v":...}
                   (12-25: a chat that sends the cap "steps" also hears {"t":"step","v":{"id","kind","title","what","link"?,"text"?,
-                  "seconds"?,"failed"?}}, brain_agent.Steps)
+                  "seconds"?,"failed"?}}, brain_agent.Steps; one that sends "code" as well hears more in it (fixer_code.About), and an
+                  open question as {"t":"ask","v":{"id","title","text","at","answers"}})
                   {"t":"image","v":<base64 PNG>} {"t":"info",...} {"t":"error","v":...} {"t":"done"}
                   (12-25: an image or mask says "origin": made | redrawn | edited, and "tool": the model that ran)
   11-17 additions (all additive, protocol string unchanged):
@@ -44,6 +45,9 @@ Protocol (version "fixer1"):
   casebook        the linked notes of one mode, for the phone's screen: {"action": list|open|undo|remove,"mode","vault",
                   "id","lines","change"}; every one answers {"t":"info","casebook":{"mode","state","entries","changes",
                   "entry","done"}} (job_casebook).
+  code            the page of the mode Code, for one chat of Default's room: {"action": state|steps|output|diff|files|file|stop|
+                  job_stop|undo|projects|open,"slot","mode","model","vault",...}; each answers {"t":"info","code":{"action",
+                  ...}} (job_code, fixer_code.Page). A slot is Code when chat_slots holds it with "kind":"code".
   free_memory     stop everything and unload every model (ComfyUI, the chat model, the helper); reports the figures.
   chat "caps":["queue"] adds the queue tools and a live note of the line to that chat turn.
   chat "caps":["carry"] (with "agent") lets the model ask to see what it makes: the plan then has "back":<id>. Once the
@@ -209,6 +213,7 @@ import fixer_fetch  # noqa: E402
 import fixer_hands  # noqa: E402
 import fixer_knobs  # noqa: E402
 import fixer_term  # noqa: E402
+import fixer_code  # noqa: E402
 import fixer_wall  # noqa: E402
 import fixer_place  # noqa: E402
 brain_memory.RECORDS.disk = brain_memory.Disk(ROOT / "self" / "memory")   # 12-25: chats, sealed under the phone's key
@@ -961,7 +966,8 @@ def _parse_slots(everything: dict) -> dict | None:
             continue
         names.add(name.strip().casefold())
         model = s.get("model")
-        slots.append({"name": name.strip(), "model": model if isinstance(model, str) else None})
+        slots.append({"name": name.strip(), "model": model if isinstance(model, str) else None,
+                      **({"kind": fixer_code.KIND} if s.get("kind") == fixer_code.KIND and not fixer_code.code_slot(slots) else {})})
     slots = slots[:MAX_SLOTS]
     if not slots:
         return None
@@ -1003,6 +1009,35 @@ def _slot_for(said) -> dict:
     return next(slot for slot in s["slots"] if slot["name"] == s["active"])
 
 
+CODE_ROOMS: tuple = (None, frozenset())                  # (the settings file as it was read, the names of the slots of kind code)
+
+
+def _code_rooms() -> frozenset:
+    global CODE_ROOMS
+    try:
+        st = MODEL_SETTINGS.stat()
+        stamp = (str(MODEL_SETTINGS), st.st_mtime_ns, st.st_size)
+        if CODE_ROOMS[0] != stamp:
+            found = _parse_slots(_read_owner()) or {"slots": []}
+            CODE_ROOMS = (stamp, frozenset(brain_memory.mode_key(s["name"]) for s in found["slots"] if s.get("kind") == fixer_code.KIND))
+        return CODE_ROOMS[1]
+    except (OSError, ValueError):                        # not known: then a name is a sealed mode of his, never the ordinary one
+        return frozenset()
+
+
+def _room_named(said) -> str:
+    """The room a mode's name stands for. The one place that knows that Code shares Default's: everything that reads a mode out of
+    a request, a key's label or a note goes through here. A mode of his own that is only called Code has no such mark."""
+    room = brain_memory.mode_key(said)
+    return brain_memory.DEFAULT if room != brain_memory.DEFAULT and room in _code_rooms() else room
+
+
+def _in_code(p: dict) -> bool:
+    """Is this answer given in Code? The slot it asks for says so, and only in Default's room."""
+    return _mode_of(p) == brain_memory.DEFAULT and str(p.get("model") or "") not in _chat_packs() \
+        and _slot_for(p.get("model")).get("kind") == fixer_code.KIND
+
+
 def _chat_model(said="") -> str | None:
     """The id of the model that answers what the phone asked for, None when there is no model at all. A model on disk
     named by its id is itself; "slot:<name>" is that slot's; anything else (the ids today's app sends for its built-in
@@ -1013,6 +1048,9 @@ def _chat_model(said="") -> str | None:
     if isinstance(said, str) and said in packs:
         return said
     slot = _slot_for(said)
+    if slot.get("kind") == fixer_code.KIND and slot["model"] is None:      # none chosen for Code: Default's
+        others = [s for s in _slots()["slots"] if s.get("kind") != fixer_code.KIND]
+        slot = next((s for s in others if _mode_of({"model": "slot:" + s["name"]}) == brain_memory.DEFAULT), others[0] if others else slot)
     if slot["model"] in packs:
         return slot["model"]
     first = next(iter(packs))
@@ -1241,10 +1279,13 @@ def job_model_settings(p: dict, emit, cancel):
 
 
 def _new_slots(said, now: list[dict], packs: dict[str, Path]) -> list[dict]:
-    """The owner's whole new list of slots, or a plain refusal."""
+    """The owner's whole new list of slots, or a plain refusal. {"kind": "code"} on a row makes it Code; an app that doesn't know kinds
+    leaves it out, and the slot of that name keeps it. A mode there already is never turned into Code: it is a sealed one."""
     if not isinstance(said, list) or not 1 <= len(said) <= MAX_SLOTS or not all(isinstance(s, dict) for s in said):
         raise UserFacing(f"There have to be between 1 and {MAX_SLOTS} slots.")
     kept = {s["model"] for s in now}                     # a file that is away for now can stay assigned
+    code = (fixer_code.code_slot(now) or {"name": ""})["name"].casefold()
+    own = {s["name"].casefold() for s in now} - {code}
     out, names = [], set()
     for s in said:
         name, model = s.get("name"), s.get("model")
@@ -1256,7 +1297,14 @@ def _new_slots(said, now: list[dict], packs: dict[str, Path]) -> list[dict]:
         names.add(name.casefold())
         if model is not None and not (isinstance(model, str) and (model in packs or model in kept)):
             raise UserFacing("That chat model isn't on your computer.")
-        out.append({"name": name, "model": model})
+        marked = s.get("kind") == fixer_code.KIND
+        if marked and name.casefold() in own:
+            raise UserFacing(f"There is a mode called {name} already.")
+        out.append({"name": name, "model": model, **({"kind": fixer_code.KIND} if marked or (code and name.casefold() == code) else {})})
+    if sum("kind" in s for s in out) > 1:
+        raise UserFacing("There can be one Code mode.")
+    if all("kind" in s for s in out):
+        raise UserFacing("There has to be a mode besides Code.")
     return out
 
 
@@ -1283,7 +1331,7 @@ def job_chat_slots(p: dict, emit, cancel):
             if name is None:
                 raise UserFacing("Say which of the slots is the active one.")
             _save_owner({**everything, "chat_slots": {"slots": slots, "active": name}})
-    emit({"t": "info", "chat_slots": {**_slots(), "models": list(packs), "max": MAX_SLOTS}})
+    emit({"t": "info", "chat_slots": {**_slots(), "models": list(packs), "max": MAX_SLOTS, "kinds": [fixer_code.KIND]}})
     pick = _chat_model() if action == "set" else None
     if pick and (said is None or pick != before) and _tune("load_on_pick", 0) >= 1:      # renaming a mode loads nothing
         threading.Thread(target=_load_picked, args=(pick,), daemon=True, name="mode-pick").start()
@@ -4651,8 +4699,9 @@ def _take_keys(p: dict) -> dict[str, bytes]:
             raw = base64.b64decode(key + "=" * (-len(key) % 4), altchars=b"-_", validate=True)
         except (TypeError, ValueError):
             continue
-        if len(raw) == 32:
-            out[brain_memory.mode_key(room)] = raw
+        # Default's room opens with Default's key alone: an app that takes Code for a room of its own has another key for it
+        if len(raw) == 32 and (_room_named(room) != brain_memory.DEFAULT or brain_memory.mode_key(room) == brain_memory.DEFAULT):
+            out[_room_named(room)] = raw
     return out
 
 
@@ -4662,7 +4711,7 @@ def job_casebook(p: dict, emit, cancel):
     action, keys = p.get("action") or "list", _take_keys(p)
     if action not in ("list", "open", "undo", "remove"):
         raise UserFacing("Your computer doesn't know that request.")
-    mode = brain_memory.mode_key(p["mode"]) if _says_mode(p) else ""
+    mode = _room_named(p["mode"]) if _says_mode(p) else ""
     out = {"mode": mode, "state": "locked", "entries": [], "changes": []}
     if mode in keys:
         try:
@@ -4749,6 +4798,7 @@ def _chat_turn(p: dict, emit, cancel):
     voice_last = max((a["at"] for a in asked_by[1].open()), default=0) >= max((a["at"] for s in asked_by for a in s.open()), default=0)
     said = fixer_yes.owner_said(mine, emit, asked_by, lambda _: bool(fixer_self.undo_now(emit)))
     if said is True:
+        _ask_frame(as_sent, emit, cancel, 0)             # another one may be open still
         return
     if not said and not fixer_yes.answers(mine) and voice_last:      # the name of one of several voices, or a longer yes
         _voice_answer(mine, as_sent.get("slot"))
@@ -5402,7 +5452,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         brain_memory.RECORDS.retry(chatrec, numbers[-1])  # sent again: what that message looked up before goes
     jobs = p.get("_queue") or []
     note = _queue_note(jobs, p.get("slot"), None, None)  # no card or memory figures pushed into my message
-    note = "\n\n".join(x for x in (note, fixer_self.outcome_note(p.get("slot")), _takes_note(p), _project_note(p), fixer_work.work_note(p.get("slot")), fixer_term.note(p.get("slot"))) if x)   # what became of an update to its own code
+    note = "\n\n".join(x for x in (note, fixer_self.outcome_note(p.get("slot")), _takes_note(p), _project_note(p), _code_note(p, chatrec), fixer_work.work_note(p.get("slot")), fixer_term.note(p.get("slot"))) if x)   # what became of an update to its own code
     # 12-25: what it read of its own code in this chat, and its notes: last, at the very end of my newest message (and
     # before `foreign` below, so a chat its notes mark as outside counts as outside in this same answer)
     reading = fixer_self.reading_note(p.get("slot"))
@@ -5422,11 +5472,14 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         m.get("role") == "assistant" and re.search(
             r"https?://|www\.|What it found:|^\((a found picture|a found clip|a file|video frames)\)", m.get("text") or "", re.I | re.M)
         for m in history)
+    in_code = _in_code(p)
     # 12-25: the linked notes of this chat's mode. Only with the phone's key.
     book = brain_memory.RECORDS.casebook(chatrec, foreign) if chatrec and _tune("casebook", 1) >= 1 else None
     memory = p.pop("memory", None)
     if _mode_of(p) != brain_memory.DEFAULT and not _says_mode(p):
         memory = None                                    # an older app would file a new note without its mark, as Default's
+    if isinstance(memory, dict) and isinstance(memory.get("notes"), list):       # a note marked Code is one of Default's
+        memory = {**memory, "notes": [{**x, "mode": _room_named(x.get("mode"))} if isinstance(x, dict) else x for x in memory["notes"]]}
     skills = _skills(emit, p.get("slot"), _mode_of(p))
     listed = skills.prompt()
     repo = _chat_model(p.get("model"))
@@ -5442,7 +5495,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         settings = brain_memory.print_of(p.get("instructions"), memory is not None, bool(memory and memory.get("locked")),
                                          bool(memory and memory.get("auto")), p.get("exact_words") is True, listed,
                                          [t["function"]["name"] for t in skills.tools()], _effort(_turn_asks(p), cfg),
-                                         _mode_of(p), hands, "carry" in (p.get("caps") or []), "original" in (p.get("caps") or []), book is not None)
+                                         _mode_of(p), hands, "carry" in (p.get("caps") or []), "original" in (p.get("caps") or []), book is not None, *(["code"] if in_code else []))
         why = ("new" if not front else "engine" if front.get("engine") != engine
                else "new" if front.get("settings") != settings else "")
     notes = brain_memory.Notes(memory, turn_.get("text") or "", foreign, emit, mine=brain_memory.my_words(history),
@@ -5483,6 +5536,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     def system_with(left: int, earlier: str = "") -> str:
         """The system text; `left`: how many of the oldest messages are not sent; `earlier`: their lines."""
         return "\n\n".join([(p.get("instructions") or "").strip(), brain_agent.GUIDE, *([brain_files.HOW] if hands else []),
+                            *([fixer_code.GUIDE] if in_code else []),
                             *([listed] if listed else []), *([notes.prompt()] if notes.on else []),
                             *([book.prompt(front["index"])] if book else []),
                             *([earlier or brain_memory.LEFT_NOTE.format(count=left)] if left else []),
@@ -5709,6 +5763,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     cap_on = {"browser"} if BROWSER.available() else set()      # extra capabilities (capabilities.py); browser when installed
     tools = tools + capabilities.extra_tools(cap_on) + ([VOICE_TOOL] if _voices_on(p) else []) + _project_tools() \
         + (fixer_hands.tools(str(turn_.get("text") or ""), p.get("slot")) if _hands_on(p) else []) + notes.tools() + skills.tools()
+    if in_code:
+        tools = fixer_code.tools(tools)
 
     now = _asked(turn_.get("text"))
 
@@ -5825,7 +5881,9 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         if first[0] is None and frame.get("t") == "text" and str(frame.get("v") or "").strip():
             first[0] = time.monotonic()
         to_phone(frame)
-    steps = brain_agent.Steps(emit, "steps" in (p.get("caps") or []))
+    kept_with = ctx.get("record")
+    steps = _steps_for(p, emit, ctx.get("work_on"), kept_with.record if kept_with else None, kept_with.n if kept_with else 0)
+    asked_from = time.time()
     if resume is None:
         for key, kind, title in (("_waited", "wait", "Waited for Another Job"), ("_loaded", "wait", "Loaded the Model")):
             if (p.get(key) or 0) >= 2:
@@ -5993,10 +6051,14 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                 _carry_drop(slot, entry)
         if not cancel.is_set() and (line := under()):
             emit({"t": "text", "v": "\n\n" + line})
+        if not cancel.is_set():
+            _ask_frame(p, emit, cancel, asked_from)
         _log_turn({**p, "_thought": thought}, "".join(replies), used_tools, rounds[0], skills.opened)
         _keep_thought(slot, "".join(replies), "".join(thought))
         finished = True
     finally:                                             # a failed answer is timed too
+        if kept_with:
+            brain_memory.RECORDS.steps_end(kept_with.record, kept_with.n)
         _speed_add(p, in_model[0], first[0], rounds[0], used_tools, cancel.is_set(), not finished and not cancel.is_set())
     me.finish(cancel.is_set())                           # hands over what was only prepared; starts an install or an undo
 
@@ -6011,6 +6073,103 @@ def _project_tools() -> list[dict]:
 
 def _project_note(p: dict) -> str:
     return fixer_work.note(p.get("slot"), _mode_of(p), _says_mode(p)) if _tune("code_projects", 1) >= 1 else ""
+
+
+# ---- Code: the mode for work on code, and the page that shows it (fixer_code.py)
+
+def _code_caps(p: dict) -> bool:
+    """An app with the code page: steps in full, and open questions with their answers. Any other gets what it always got."""
+    return {"steps", "code"} <= set(x for x in p.get("caps") or [] if isinstance(x, str))
+
+
+def _steps_for(p: dict, emit, work, rec, n: int) -> brain_agent.Steps:
+    """What the answer does, step by step: for the phone, and kept with the chat's record."""
+    return brain_agent.Steps(emit, "steps" in (p.get("caps") or []), _code_caps(p), fixer_code.About(work) if rec or _code_caps(p) else None,
+                             (lambda v, ref: brain_memory.RECORDS.step(rec, n, v, ref)) if rec else None)
+
+
+def _open_questions(p: dict, emit=lambda f: None, cancel=None) -> list[dict]:
+    """What waits for his yes in this chat, whatever asked it, newest first: a yes or no answers the first."""
+    return sorted((a for s in _yes_sources(p, emit, cancel or threading.Event()) for a in s.open()), key=lambda a: -a["at"])
+
+
+def _ask_frame(p: dict, emit, cancel, since: float) -> None:
+    """The question under this answer once more as a frame of its own, for an app that shows it with buttons."""
+    if _code_caps(p) and (asks := _open_questions(p, emit, cancel)) and asks[0]["at"] >= since - 1:
+        emit({"t": "ask", "v": fixer_code.question(asks[0])})
+
+
+def _code_note(p: dict, rec) -> str:
+    if not _in_code(p) or _tune("code_projects", 1) < 1:
+        return ""
+    slot = p.get("slot")
+    kept = brain_memory.RECORDS.steps(rec.chat, {brain_memory.DEFAULT: rec.key}) if rec else None
+    return fixer_code.note(slot, _mode_of(p), _says_mode(p), lambda pid: fixer_code.base_of(kept or [], pid), _open_questions(p), _chat_ctx())
+
+
+class _CodeEnv:
+    """The server's half of the code page (fixer_code.Page), for one request."""
+
+    def __init__(self, p: dict, keys: dict, emit, cancel):
+        self.p, self.keys, self.emit, self.cancel = p, keys, emit, cancel
+        self.slot, self.chat, self.phone = p["slot"], _chat_of(p["slot"]).casefold(), str(p.get("_phone") or "")
+
+    def _jobs(self) -> list:
+        return [j for j in list(QUEUE.side) if j.op == "chat" and j.state == "running" and str(j.slot).casefold() == self.chat]
+
+    def running(self) -> str | bool:
+        """The answer being written in this chat: its job's id (queue watch follows it), True when it has none, False = none runs."""
+        jobs = self._jobs()
+        return jobs[0].id if jobs else bool(ANSWERS.get(self.chat))
+
+    def stop(self) -> bool:
+        was = bool(self.running())
+        for j in self._jobs():
+            j.loop.call_soon_threadsafe(QUEUE.cancel, j, "cancelled")
+        with ANSWERS_LOCK:
+            for entry in ANSWERS.get(self.chat, []):
+                entry["cancel"].set()
+        return was
+
+    def asks(self) -> list[dict]:
+        return _open_questions(self.p, self.emit, self.cancel)
+
+    def model(self) -> dict:
+        repo = _chat_model(self.p.get("model"))
+        return {"mode": _slot_name(self.p.get("model"), repo), "model": {"id": repo, "name": repo.split("/", 1)[-1].replace("-", " ")} if repo else None}
+
+    def steps(self) -> list[dict] | None:
+        return brain_memory.RECORDS.steps(self.chat, self.keys)
+
+    def add(self, v: dict, ref: dict) -> None:
+        """What he did on the page himself, among the steps of the chat."""
+        rec = brain_memory.RECORDS.enter(self.chat, brain_memory.DEFAULT, self.phone, False, self.keys)
+        if rec:
+            brain_memory.RECORDS.step(rec, 0, {"id": f"{secrets.token_hex(3)}-1", **v}, ref)
+            _keep_record(self.chat)
+
+
+def job_code(p: dict, emit, cancel):
+    """The code page: {"action": state|steps|output|diff|files|file|stop|job_stop|undo|projects|open, "slot": the chat, "mode",
+    "model", "vault", ...}, answered with one {"t":"info","code":{"action",...}}. Only chats of Default's room."""
+    keys, slot = _take_keys(p), p.get("slot")
+    if not isinstance(slot, str) or not slot.startswith("chat:") or slot.count(":") != 1:
+        raise UserFacing("Your computer doesn't know that request.")
+    if _tune("code_projects", 1) < 1:
+        raise UserFacing("Code projects are switched off on your computer.")
+    p = {k: v for k, v in p.items() if k in ("slot", "mode", "mode_level", "model", "action", "step", "job", "path", "from", "after", "to", "name", "_phone")}
+    chat = _chat_of(slot).casefold()
+    with ROOM_LOCK:
+        room = _room_of(chat)
+    if _mode_of(p) != brain_memory.DEFAULT or (room and room["mode"] != brain_memory.DEFAULT):
+        raise UserFacing("This chat belongs to another mode.")
+    me = fixer_self.Turn(slot, "", lambda f: None)
+    try:
+        page = fixer_code.Page(slot, _work_on(p, me, lambda f: None, cancel), _CodeEnv(p, keys, lambda f: None, cancel))
+        emit({"t": "info", "code": page.do(p)})
+    except fixer_work.Trouble as e:
+        said = str(e).rstrip(".")
+        raise UserFacing(said[:1].upper() + said[1:] + ".") from None
 
 
 PICTURES_ADDED = MODELS / "added"                        # picture models put there by the chat, by ComfyUI's own folder names
@@ -6245,7 +6404,15 @@ def _yes_sources(p: dict, emit, cancel) -> list:
 
     def hands(text, ask, always):
         me = fixer_self.Turn(slot, "", emit)
-        return _hands({**p, "slot": slot}, me, emit, cancel, _work_on(p, me, emit, cancel), "", True).answer(text, ask, always)
+        got = _hands({**p, "slot": slot}, me, emit, cancel, work := _work_on(p, me, emit, cancel), "", True)
+        if _code_caps(p):                                # what his yes starts is a step like any other
+            steps = _steps_for(p, emit, work, brain_memory.RECORDS.chats.get(chat), 0)
+
+            def shows(name, args):
+                step = steps.begin(brain_agent.step_of(name, args))
+                return lambda said: steps.end(step, said if brain_agent._worked(name, args, said) else "That didn't work")
+            got.shows = shows
+        return got.answer(text, ask, always)
     return [fixer_yes.Source(lambda: fixer_work.questions(slot),
                              lambda text, a, always: fixer_work.owner_said(text, emit, slot, _WorkStart(p, emit).go_on, a["id"], always) or False,
                              lambda a: fixer_work.shown_again(a["id"])),
@@ -9856,10 +10023,10 @@ def _mode_of(p) -> str:
     if p.get("_room"):
         return p["_room"]
     if _says_mode(p):
-        return brain_memory.mode_key(p["mode"])
+        return _room_named(p["mode"])
     said = str(p.get("model") or "")
     name = said[5:].strip().casefold() if said.casefold().startswith("slot:") else ""
-    return brain_memory.DEFAULT if name in ("", "default", "sfw") else {"uncensored": "open", "nsfw": "private"}.get(name, name)[:64]
+    return brain_memory.DEFAULT if name in ("", "default", "sfw") else _room_named({"uncensored": "open", "nsfw": "private"}.get(name, name)[:64])
 
 
 def _phone_of(p: dict) -> str:
@@ -12770,6 +12937,8 @@ def _phone_config_for_send() -> dict:
     if _tune("chat_record", 1) >= 1:
         cfg["record"] = 1                                # 12-25: takes the phone's keys and the short request
         cfg["casebook"] = 1                              # and shows a mode's casebook ("casebook" 0 stops only the chats' use of it)
+    if _tune("code_projects", 1) >= 1:
+        cfg["code"] = 1                                  # 12-26: knows a slot of kind code, and the page's op "code"
     return cfg
 
 
@@ -14005,6 +14174,7 @@ def job_forget(p: dict, emit, cancel):
     unread_kept = not fixer_self.forget_reading()      # 12-25: what chats read of its own code, and their notes
     records = fixer_self.forget_records()             # 12-25: hand-over files, request text, marks, approval requests
     projects_gone, projects_stay = fixer_work.forget_all()   # the sealed modes' code projects; the ordinary mode's stay
+    fixer_code.forget(None)
     fetched_gone = fixer_term.forget(None) & fixer_fetch.forget(None) & fixer_place.forget(None) & fixer_yes.forget(None)      # files from the web that were not put anywhere, open questions
     TIMINGS.clear()                                    # the speed numbers hold no words, but "nothing is held" means nothing
     for f in (SCAN_MEMORY, SCAN_MEMORY.with_suffix(".tmp")):   # 12-21: what video scans learned from corrections
@@ -15565,14 +15735,14 @@ JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job
         "macros_get": job_macros_get, "macros_set": job_macros_set, "describe_photo": job_describe_photo,
         "analyze_macro": job_analyze_macro, "recommend_macros": job_recommend_macros, "song": job_song,
         "song_write": job_song_write, "album": job_album, "artwork": job_artwork, "video_scan": job_video_scan,
-        "voices": job_voices, "voice": job_voice, "speak": _no_job, "casebook": job_casebook,
+        "voices": job_voices, "voice": job_voice, "speak": _no_job, "casebook": job_casebook, "code": job_code,
         "stop_all": _no_job, "queue": _no_job, "free_memory": _no_job, "forget_chat": _no_job,   # these answer on the event loop
         "leave": _no_job, "uninstall": job_uninstall}
 # 11-17: never wait for the line, stream as before. (comfy_recipes never needed the card: it waited behind videos and
 # left Make on "Asking your computer..." for minutes.)
 IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_recipes", "chat", "installed", "model_settings", "chat_slots", "skills",
              "skills_search", "skills_inspect", "skills_get", "skills_update", "skills_options",
-             "song_write", "uninstall", "macros_get", "voices", "casebook",
+             "song_write", "uninstall", "macros_get", "voices", "casebook", "code",
              "lora_search", "lora_thumb", "lora_inspect",   # 11-21: read-only lookups, never queue behind a job
              "describe_photo", "analyze_macro", "recommend_macros"}   # brain prompt slot, like chat
 ASYNC_OPS = {"queue", "stop_all", "free_memory", "leave", "forget_chat", "speak"}
@@ -15608,7 +15778,7 @@ LAST_SEEN = time.monotonic()          # 11-17: the last request of any kind from
 LEFT_AT: float | None = None          # 11-18: when a phone said "leave" (app went to the background); None = someone is here
 KEPT_OPS = {"work": fixer_work, "fetch": fixer_fetch}      # they go on by themselves; what the phone has not collected is on disk
 SIDE_OPS = {"chat", "hunt", *KEPT_OPS}   # 12-23: run beside the line (they need the chat model, not the card), phone there or not
-CHAT_TYPES = {"text", "thought", "step", "agent", "plan", "started", "info", "memory", "read"}      # a reply's frames, all kept until it is collected
+CHAT_TYPES = {"text", "thought", "step", "ask", "agent", "plan", "started", "info", "memory", "read"}      # a reply's frames, all kept until it is collected
 HIDDEN_OPS = {"warm"}                 # make warm-ups: never listed, never noted, never wait
 QUEUED_OPS = {"image", "video", "cutout", "upscale", "comfy_run", "remove_model", "warm", "song", "album", "artwork",
               "video_scan", "voice"}   # warm: for "make" only
@@ -16595,7 +16765,7 @@ async def _op_queue(payload: dict, send, phone: str) -> bool:
         figs = await loop.run_in_executor(None, _figures)
         brain = {"state": LLAMA.state(), "why": LLAMA.paused_for, "model": _brain_name(LLAMA.repo or LAST_BRAIN),
                  "card_gb": 0.0 if LLAMA.asleep else round(LLAMA.card_gb, 1)}
-        said = brain_memory.mode_key(payload["mode"]) if _says_mode(payload) else None
+        said = _room_named(payload["mode"]) if _says_mode(payload) else None
         rows = QUEUE.snapshot(phone, said)
         if "work" not in (payload.get("caps") or []):      # an app from before 12-25 follows it as a hunt
             rows = [{**r, "kind": "hunt"} if r["kind"] == "work" else r for r in rows]
@@ -16914,6 +17084,7 @@ def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | 
     if not fixer_self.forget_chats(set(chats)):
         for i in chats.values():
             left.setdefault(i, []).append("the record of the code it read")
+    fixer_code.forget(set(chats))
     terminal_gone = fixer_term.forget(set(chats))        # before the projects: a program in one holds its folder
     if not (fixer_work.forget_chats(set(chats)) & terminal_gone):
         for i in chats.values():
@@ -17259,6 +17430,8 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 payload.pop("_queue", None)            # private keys: never taken from the phone
                 payload.pop("_slot", None)
                 payload.pop("_loop", None)
+            if op == "code" and isinstance(payload, dict):
+                payload = {**{k: v for k, v in payload.items() if not k.startswith("_")}, "_phone": phone}
             if op == "warm" and isinstance(payload, dict):
                 payload["_phone"] = phone              # 11-19: whose held results to count (never from the phone)
             if op in ("chat", "warm") and isinstance(payload, dict):

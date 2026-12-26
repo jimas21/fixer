@@ -49,6 +49,20 @@ def _hand(do: str):
     return next((m for m in (*HANDS, *_load(ASKERS)) if do in getattr(m, "DOES", ())), None)
 
 
+def _call_of(part: dict) -> tuple[str, dict]:
+    """The tool call a part of a question came from, for its step."""
+    do, kind, args = part["do"], part.get("kind"), part.get("args") if isinstance(part.get("args"), dict) else {}
+    if do == "terminal":
+        return ("run_code", args) if kind == "code" else ("projects", {**args, "action": "add_packages"}) if kind == "packages" else ("terminal", args)
+    if do == "project":
+        return "projects", {"action": {"delete": "delete", "packages": "add_packages"}.get(kind, "bring_in"), "name": part.get("name")}
+    if do == "self":
+        named = (part.get("request") or {}).get("packages")
+        return "update_myself", {"action": kind if kind in ("install", "undo") else "", **({"packages": named} if named else {})}
+    return {"get": "fetch", "set": "settings", "skill": "suggest_skill"}.get(do, do), {
+        "action": do, "name": part.get("label") or part.get("name"), "item": part.get("item")}
+
+
 def waiting(slot, tools: bool = True) -> list[dict]:
     """The questions open in this chat, newest first. `tools` False: the hands are switched off, so only what ASKERS asked."""
     mine = _load(ASKERS)
@@ -84,6 +98,7 @@ class Hands:
             work.hands = self                            # its runs ask him the same way
         me.hands = self                                  # and so do changes to its own code
         me.carried.append(lambda: [x for m in HANDS if hasattr(m, "carry") for x in m.carry(self)])
+        self.shows = None                                # (tool, arguments) -> what is called with its result: a step of its own (fixer_code.py)
         self.lines: list[str] = []                       # what the computer says under this answer about what was done
         self.needs: list[dict] = []                      # what waits for his yes in this answer: {"part", "why", "text", "saves"}
 
@@ -235,10 +250,12 @@ class Hands:
             if p["do"] != "get" and p.get("item") in got:
                 continue                                 # goes with its download
             also = next((x for x in parts if x["do"] != "get" and x.get("item") == p.get("item")), None) if p["do"] == "get" else None
+            shown = self.shows(*_call_of(p)) if self.shows else lambda got: None
             try:
                 said.append(_hand(p["do"]).approved(p, self, also) if also else _hand(p["do"]).approved(p, self))
             except Exception as e:                       # noqa: BLE001
                 said.append(self._trouble(e)[0])
+            shown(str(said[-1]))
             done += [] if _switch(p) else [isinstance(said[-1], Done)]
         if any(p["do"] != "terminal" and getattr(_hand(p["do"]), "OUTSIDE", True) for p in parts):        # (the terminal marks the chat itself, when something came in)
             fs.mark_outside(self.slot)

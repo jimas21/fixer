@@ -960,7 +960,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             if step:                                     # it was shown while it ran
                 steps.end(step, results[c["id"]] if _worked(name, args, results[c["id"]]) else "That didn't work")
             elif c["id"] in told or c["id"] in ran:
-                steps.did(step_of(name, args), time.monotonic() - at, not _worked(name, args, results[c["id"]]))
+                steps.did(step_of(name, args), time.monotonic() - at, not _worked(name, args, results[c["id"]]), results[c["id"]])
 
         def record_them(ids):
             for c in calls:
@@ -1096,7 +1096,7 @@ STEP_TEXT = 60_000                                       # characters of thinkin
 STEP_MOST = 200                                          # steps of one answer
 PAGE = threading.local()                                 # .title: of the page this thread read last
 _FOUND = re.compile(r"^\d+\. (.+)\n(https?://\S+)", re.M)
-_FOLDERS = re.compile(r"""[A-Za-z]:[\\/](?:[^\\/:*?"<>|\n]+[\\/])*|~?/(?:home|root|mnt|etc|var|tmp|Users)/(?:[^\s/]+/)*""")
+_FOLDERS = re.compile(r"""(?<![A-Za-z])[A-Za-z]:[\\/](?:[^\\/:*?"<>|\n]+[\\/])*|~?/(?:home|root|mnt|etc|var|tmp|Users)/(?:[^\s/]+/)*""")
 _KEYLIKE = re.compile(
     r"\b(?:(?:sk|pk|rk|gh[opsu]|glpat|hf|xox[abprs])[-_]|github_pat_|AKIA|AIza|ya29\.|eyJ)(?=[\w.-]*\d)[\w.-]{10,}"
     r"|\b(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9]{32,}\b|(?i:(?<=password[=:])|(?<=secret[=:])|(?<=token[=:])|(?<=key[=:]))\s*\S+")
@@ -1152,6 +1152,10 @@ _TERM = {"list": ("Listing Commands", "Listed Commands"), "read": ("Reading the 
 
 def step_of(name: str, args: dict) -> dict:
     """One tool call as a step: kind, title while it runs, title once done, what it was about."""
+    return {**_step_of(name, args), "_name": name, "_args": args}
+
+
+def _step_of(name: str, args: dict) -> dict:
     act = str(args.get("action") or "")
     get = lambda k: args.get(k) if isinstance(args.get(k), str) else ""  # noqa: E731
     many = lambda k: ", ".join(_site(x) if re.match(r"https?://", str(x), re.I) else str(x)  # noqa: E731
@@ -1249,16 +1253,22 @@ def _worked(name: str, args: dict, got: str) -> bool:
 
 
 class Steps:
-    """The steps of one answer, sent as they happen. Off for an app that doesn't know them."""
+    """The steps of one answer, sent as they happen. Off for an app that doesn't know them. `about(step, got, over, failed)`: what
+    the code page shows beyond that (fixer_code.About); it is sent only when `code`, and `keep(step, ref)` keeps the whole step."""
 
-    def __init__(self, emit, on: bool = True):
-        self.emit, self.on = emit, on
+    def __init__(self, emit, on: bool = True, code: bool = False, about=None, keep=None):
+        self.emit, self.on, self.code, self.about, self.keep = emit, on, code, about, keep
         self.tag, self.n, self.left = secrets.token_hex(3), 0, STEP_TEXT
         self.titles: dict[str, str] = {}                 # of pages a search found, by link
         self.lock = threading.Lock()
 
-    def _send(self, step: dict, **more) -> None:
-        self.emit({"t": "step", "v": {**{k: v for k, v in step.items() if k[0] != "_"}, **more}})
+    def _send(self, step: dict, got=None, **more) -> None:
+        v, extra, ref = {**{k: v for k, v in step.items() if k[0] != "_"}, **more}, {}, {}
+        if self.about:
+            extra, ref = self.about(step, got, "seconds" in more, more.get("failed") is True)
+        self.emit({"t": "step", "v": {**v, **extra} if self.code else v})
+        if self.keep:
+            self.keep({**v, **extra}, ref)
 
     def begin(self, step: dict) -> dict | None:
         with self.lock:
@@ -1275,10 +1285,10 @@ class Steps:
             return
         text = got[0] if isinstance(got, tuple) and got else got
         if isinstance(text, str) and text.startswith("That didn't work"):
-            return self._send(step, failed=True, seconds=self._took(step))
+            return self._send(step, got, failed=True, seconds=self._took(step))
         more = {}
         if isinstance(text, str) and text.startswith("Waits for my yes"):
-            return self._send({**step, "title": "Waits for Your Yes"}, seconds=self._took(step))
+            return self._send({**step, "title": "Waits for Your Yes"}, got, seconds=self._took(step))
         if step.get("_out") and isinstance(text, str):   # a command: how it ended, and the end of what it printed
             head, _, said = text.partition("\n\n")
             rows = [_plain(re.sub(r"^\d+: ", "", x)) for x in said.split("\n") if x.strip()]
@@ -1290,16 +1300,16 @@ class Steps:
             title = getattr(PAGE, "title", "") or self.titles.get(step.get("link") or "", "")
             if title := _plain(title, 120):
                 more["what"] = f"{step['what']} · {title}"
-        self._send({**step, "title": step.get("_done") or step["title"]}, **more, seconds=self._took(step))
+        self._send({**step, "title": step.get("_done") or step["title"]}, got, **more, seconds=self._took(step))
 
-    def did(self, step: dict, seconds: float, failed: bool = False) -> None:
+    def did(self, step: dict, seconds: float, failed: bool = False, got=None) -> None:
         """A step that is over already."""
         with self.lock:
             if not self.on or self.n >= STEP_MOST:
                 return
             self.n += 1
             step = {"id": f"{self.tag}-{self.n}", **step}
-        self._send(step if failed else {**step, "title": step.get("_done") or step["title"]}, seconds=round(max(0.0, seconds), 1),
+        self._send(step if failed else {**step, "title": step.get("_done") or step["title"]}, got, seconds=round(max(0.0, seconds), 1),
                    **({"failed": True} if failed else {}))
 
     def words(self, text: str) -> str:

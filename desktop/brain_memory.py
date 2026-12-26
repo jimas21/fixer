@@ -810,6 +810,8 @@ class ChatRecord:
         self.next_n, self.next_r, self.since = 1, 1, 1
         self.outside = self.dead = self.say_gone = False
         self.at = time.time()
+        self.steps: list[dict] = []         # what its answers did, for the code page: {"c", "n", "v": the step, "ref"} (Default's chats only)
+        self.next_c = 1                     # every new or changed step has the next number
         self.lines: list[dict] = []         # {"l", "n", "kind", "text", "me", "out", "old", "short"} (checked_line)
         self.filed: set[int] = set()        # messages whose lines are written
         self.part: dict[int, int] = {}      # a very long message: how many of its characters are done
@@ -827,7 +829,7 @@ class ChatRecord:
 
     def leave(self) -> None:
         """It goes on in another mode: nothing done in that one's casebook can be reached by its number."""
-        self.moved, self.asked = True, None
+        self.moved, self.asked, self.steps = True, None, []
         self.frozen.clear()
         for x in self.lines:                             # weighed again for this mode's casebook; what is in Default's stays there
             if x.get("book") != DEFAULT:
@@ -838,7 +840,7 @@ class ChatRecord:
     def pack(self) -> dict:
         """What goes to disk. Not the copies of earlier exchanges (made again) nor the front (the engine has let go of it)."""
         return {"v": 1, **{k: getattr(self, k) for k in _PACKED}, "work": {str(n): w for n, w in self.work.items()},
-                "part": {str(n): x for n, x in self.part.items()}, "filed": sorted(self.filed), "said": self.front.get("said", 0),
+                "part": {str(n): x for n, x in self.part.items()}, "filed": sorted(self.filed), "steps": self.steps, "next_c": self.next_c, "said": self.front.get("said", 0),
                 "moved": self.moved, "id": Disk.room(self.key) if self.key else ""}
 
     def unpack(self, d: dict) -> None:
@@ -850,14 +852,21 @@ class ChatRecord:
         self.part = {int(n): x for n, x in d["part"].items()}
         self.filed = set(d["filed"])
         self.moved = d.get("moved") is True
+        self.steps, self.next_c = d.get("steps") or [], d.get("next_c") or 1      # (a record of before 12-26 has none)
         self.front = {"said": d["said"], "engine": ""}   # known, and no engine has it: a long one may be cut now
 
     def size(self) -> int:
         return (sum(len(m["text"]) for m in self.msgs)
                 + sum(len(e["result"] or "") + len(e["args"]) for w in self.work.values() for e in w)
-                + sum(size for _, _, size in self.frozen.values()) + sum(len(x["text"]) for x in self.lines))
+                + sum(size for _, _, size in self.frozen.values()) + sum(len(x["text"]) for x in self.lines)
+                + sum(map(_step_size, self.steps)))
 
 
+def _step_size(s: dict) -> int:
+    return 200 + sum(len(x) for d in (s["v"], s["ref"]) for x in d.values() if isinstance(x, str))
+
+
+STEPS_KEPT = 600                                         # of one chat
 _PACKED = ("msgs", "since", "next_n", "next_r", "next_l", "outside", "lines", "cut", "reading")
 
 
@@ -986,6 +995,7 @@ class Records:
             for d in (rec.work, rec.frozen):
                 for n in [n for n in d if n not in have]:
                     del d[n]
+            rec.steps = [s for s in rec.steps if not s["n"] or s["n"] in have]
             if fresh and len(now) > 1 and numbers:       # what was looked up before this record began is not in it
                 rec.since = numbers[-1]
             self._fit(rec)
@@ -1397,6 +1407,7 @@ class Records:
         with self.lock:
             if self._ours(rec):
                 rec.work.pop(n, None)
+                rec.steps = [s for s in rec.steps if s["n"] != n]
 
     def kept(self, rec: ChatRecord, n: int, tool: str, args: dict, result: str, out: bool) -> int:
         """A call of the answer to message `n`, and what came back. Returns its number (0: not recorded)."""
@@ -1416,6 +1427,38 @@ class Records:
             rec.outside = rec.outside or bool(out)
             self._fit(rec)
             return r
+
+    def step(self, rec: ChatRecord | None, n: int, v: dict, ref: dict) -> None:
+        """A step of the answer to message `n` (0: of his yes, before one began), as it is now; the same id again takes its place."""
+        with self.lock:
+            if not self._ours(rec) or rec.room != DEFAULT:
+                return
+            old = next((s for s in reversed(rec.steps) if s["v"]["id"] == v["id"]), None)
+            if old:
+                old.update(c=rec.next_c, v=v, ref=ref)
+            else:
+                rec.steps.append({"c": rec.next_c, "n": n, "v": v, "ref": ref})
+                del rec.steps[:-STEPS_KEPT]
+            rec.next_c += 1
+            self._fit(rec)
+
+    def steps_end(self, rec: ChatRecord | None, n: int) -> None:
+        """The answer is over: a step that was still running was stopped with it."""
+        with self.lock:
+            for s in rec.steps if self._ours(rec) else ():
+                if s["n"] == n and s["v"].get("state") == "running":
+                    s["v"] = {**s["v"], "state": "stopped", "seconds": s["v"].get("seconds", 0.0)}
+                    s["c"], rec.next_c = rec.next_c, rec.next_c + 1
+
+    def steps(self, chat: str, keys: dict) -> list[dict] | None:
+        """The steps kept with a chat of the ordinary mode, for the phone that has its key. Nothing is made or changed. None: there are
+        none to give out: it has no record, or this key doesn't open it."""
+        with self.lock:
+            rec, key = self.chats.get(chat), keys.get(DEFAULT)
+            if rec:
+                return copy.deepcopy(rec.steps) if rec.room == DEFAULT and (not rec.shut or (key and rec.key == key)) else None
+            got = self.disk.load(chat, key, [key])[0] if key and not self.deleted(chat) else None
+            return (got.get("steps") or []) if got and got.get("id") in (None, "", Disk.room(key)) else None
 
     def stubs(self, rec: ChatRecord, n: int) -> list[dict]:
         """The calls of an earlier answer, as the model is shown them: what was asked, not what came back."""
@@ -1524,6 +1567,8 @@ class Records:
         if rec.size() > self.chat_chars:
             rec.frozen.clear()
         over = rec.size() - self.chat_chars
+        while over > 0 and rec.steps:
+            over -= _step_size(rec.steps.pop(0))
         for n in sorted(rec.work):
             for e in rec.work[n]:
                 if over <= 0:

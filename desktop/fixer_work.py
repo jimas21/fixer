@@ -414,16 +414,19 @@ def _text(data: bytes) -> str | None:
     return data.decode("utf-8", "replace").replace("\r\n", "\n")
 
 
-def diff(pid: str, a: int | None = None) -> list[dict]:
-    """What is different now from state `a` (none: how the project came): [{"path", "kind", "plus", "minus", "text"}]."""
-    snapshot(pid, "as it was")
+def diff(pid: str, a: int | None = None, b: int | None = None) -> list[dict]:
+    """What is different now, or in state `b`, from state `a` (none: how the project came): [{"path", "kind", "plus", "minus", "text"}]."""
+    if b is None:
+        snapshot(pid, "as it was")
     kept = snaps(pid)
     if not kept:
         return []
     then = kept[0]["files"] if a is None else next((s["files"] for s in kept if s["n"] == a), None)
     if then is None:
         raise Trouble(f"there is no state {a}; history lists them")
-    now, out = kept[-1]["files"], []
+    now, out = kept[-1]["files"] if b is None else next((s["files"] for s in kept if s["n"] == b), None), []
+    if now is None:
+        raise Trouble(f"there is no state {b}; history lists them")
     for rel in sorted({*then, *now}):
         x, y = then.get(rel), now.get(rel)
         if (x and y and x[0] == y[0]) or rel.startswith(".git/"):
@@ -621,6 +624,7 @@ class Work:
         self.ran: list[list] = []                        # [project, words, still true of the files as they are]
         self.last: dict | None = None                    # the last run: {"ok", "words", "bad", "ran", "skipped", "out"}
         self.wrote = ""                                  # the last file changed
+        self.did: dict | None = None                     # what the last call changed or ran, for its step (fixer_code.About): {"pid", "a", "b", "job"}
         self.start = None                                # the server's half of start_work and work (fixer_desktop._WorkStart)
         self.hands = None                                # the answer's fixer_hands.Hands, which asks him before a run
         self.free = None                                 # a session's own word on that (Session._free); neither: only shut in, on a copy
@@ -893,6 +897,7 @@ class Work:
             said: list = []
             got = restore(pid, to, said)
             self._touched(got)
+            self.did = {"pid": pid, "a": now, "b": snaps(pid)[-1]["n"]}
             names = ", ".join(got[:40]) + (f" and {len(got) - 40} more" if len(got) > 40 else "")
             return " ".join([f"Back to state {to}. Changed: {names or 'nothing'}. The state before this is {now}, so this can be undone too.", *said])
         if act == "delete":
@@ -1038,12 +1043,12 @@ class Work:
                     raise Trouble(f"{rel} is not text I can change") from None
         elif find or edits or args.get("delete"):
             raise Trouble(f"there is no {rel} in the project; list shows its files")
-        snapshot(t.pid, "before a change")                # what a run changed is kept as well
+        a_ = snapshot(t.pid, "before a change")           # what a run changed is kept as well
         if args.get("delete"):
             _unlink(t.pid, rel)
             self._taint()
             self._touched([rel])
-            snapshot(t.pid, f"{rel} deleted")
+            self.did = {"pid": t.pid, "a": a_, "b": snapshot(t.pid, f"{rel} deleted")}
             return f"{rel} is deleted. undo brings it back."
         if known and args.get("whole"):
             e = t.now.get(full) or {}
@@ -1082,7 +1087,7 @@ class Work:
             t._edited(full, old, find, new, at)
         else:
             t._edited(full, None, "", text)
-        snapshot(t.pid, f"{rel} " + ("changed" if known else "made"))
+        self.did = {"pid": t.pid, "a": a_, "b": snapshot(t.pid, f"{rel} " + ("changed" if known else "made"))}
         return ("Changed." if known else "Made.") + fs.parses(rel, text)
 
     def _rename(self, want: str, to: str) -> str:
@@ -1099,7 +1104,7 @@ class Work:
         if any(have[a].st_size > ONE for a, _ in pairs):
             raise Trouble("one of them is too big for this; move it with the terminal")
         self.emit({"t": "status", "v": f"Renaming {t.name}/{src}"})
-        snapshot(t.pid, "before a change")
+        a_ = snapshot(t.pid, "before a change")
         held = [(a, b, path_in(t.pid, a).read_bytes()) for a, b in pairs]
         for a, b, data in held:
             if a.lower() == b.lower():                   # only the letters' case: the new one would be the old one
@@ -1111,7 +1116,7 @@ class Work:
         self._taint()
         self._touched([*(a for a, _ in pairs), *(b for _, b in pairs)])
         self.me.moved = True
-        snapshot(t.pid, f"{src} is {dst} now")
+        self.did = {"pid": t.pid, "a": a_, "b": snapshot(t.pid, f"{src} is {dst} now")}
         return f"Changed. {src} is {dst} now" + (f" ({len(pairs)} files)." if len(pairs) > 1 else ".")
 
     def _copied(self, argv: list[str], **more) -> box.Ran:
@@ -1160,6 +1165,7 @@ class Work:
         self.emit({"t": "status", "v": f"Running {'the tests of ' + t.name if what == 'tests' else label}"})
         with _LOCK:                                      # before it runs: what it writes may be read while it is still running
             self._taint()
+            a_ = snapshot(t.pid, f"before {label}") if real else 0
         before = {r: (s.st_size, s.st_mtime_ns) for r, s in files(t.pid).items()}
         if real:
             r = fixer_term.run_python(self, argv, float(minutes), feed, f"{t.name}: {label}")
@@ -1203,7 +1209,7 @@ class Work:
         self.ran.append([t.name, (label + ": " if what != "tests" else "") + words, True])
         self.failing = "" if self.last["ok"] else f"{label}: {words}\n{said[-1500:]}"
         if real and made:
-            snapshot(t.pid, f"after {label}")
+            self.did = {**(self.did or {}), "pid": t.pid, "a": a_, "b": snapshot(t.pid, f"after {label}"), "n": len(made)}
         elif not real and not shut:
             head += " It ran shut in, on a copy: what it wrote is not kept."
         return head + (f"\nIt wrote: {', '.join(made[:20])}" + (f" and {len(made) - 20} more" if len(made) > 20 else "") + "." if made else "") \

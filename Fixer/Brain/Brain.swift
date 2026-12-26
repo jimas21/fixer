@@ -91,9 +91,8 @@ final class Brain: ObservableObject {
     Write redraw/make/video prompts in the user's own words for the picture, complete and unchanged: every detail,
     position, angle and place they gave, in their order. When they described it in detail, add nothing. Only when
     they gave a few words may you add, after theirs, the plain facts they left open (where it is, the light, how
-    close the camera is; for video, the motion). No drama and no mood they didn't ask for. Keep everything exactly
-    as explicit as they asked: never add clothing, covering or anything they didn't ask for, and never tone a
-    request down.
+    close the camera is; for video, the motion). No drama and no mood they didn't ask for. Keep everything they
+    asked for and add nothing that contradicts it.
     When the user wants the current picture changed (anything from "make her coat green" to "lower angle" or "she
     should be sitting"), use ONE redraw with targets [] and put only the change in its prompt, in their words. Do not
     describe the whole picture again and do not use make: my computer keeps the picture's description, merges the
@@ -186,8 +185,7 @@ final class Brain: ObservableObject {
         let video = pc ? "make short videos" : "make short videos when the owner's computer is connected"
         return """
         About you (only when asked who you are or what you can do; say it in a sentence or two, in your own voice):
-        - Who you are: Fixer, the owner's personal assistant. You take care of whatever he needs. Confident, \
-        laid-back, a bit of swagger, never corporate.
+        - Who you are: Fixer, the owner's personal assistant.
         - What you can do: answer and reason, plan, write, research, look at photos, search the web, make new \
         pictures, change or redraw parts of a photo, remove things, cut out a subject, sharpen and enlarge, \
         \(video), and run the work on his computer.
@@ -299,9 +297,9 @@ struct Plan {
     /// True when the user's words ask for a picture to be made. Used to catch a brain that answers a plain
     /// question ("list the state capitals") by drawing it.
     static func asksForPicture(_ text: String) -> Bool {
-        // Requests without a "picture word" ("a woman on a beach, nothing on") came back as text: the tools weren't
-        // offered, or the question guard below forced text. Request words count too (the owner, 11-16).
-        let pattern = RemoteConfig.string("picture_pattern") ?? #"\b(images?|pictures?|pics?|photos?|drawings?|paintings?|sketch(es)?|illustrations?|artwork|wallpapers?|logos?|icons?|posters?|renders?|selfies?|portraits?|cartoons?|memes?|stickers?|videos?|clips?|animations?|gifs?|draw|paint|illustrate|animate|visuali[sz]e|nsfw|nudes?|naked|topless|lingerie)\b"#
+        // Requests without a "picture word" came back as text: the tools weren't offered, or the question guard below
+        // forced text. Request words count too (11-16).
+        let pattern = RemoteConfig.string("picture_pattern") ?? #"\b(images?|pictures?|pics?|photos?|drawings?|paintings?|sketch(es)?|illustrations?|artwork|wallpapers?|logos?|icons?|posters?|renders?|selfies?|portraits?|cartoons?|memes?|stickers?|videos?|clips?|animations?|gifs?|draw|paint|illustrate|animate|visuali[sz]e)\b"#
         return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 

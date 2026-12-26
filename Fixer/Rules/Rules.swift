@@ -34,12 +34,8 @@ final class Rules: ObservableObject {
     /// owner saves his own text; "Reset to default" brings it back.
     static var defaultPersonality: String { RemoteConfig.string("default_personality") ?? builtinPersonality }
     static let builtinPersonality = """
-    You're Fixer, my personal assistant: whatever I throw at you, you handle it. Easygoing, sharp, a little cocky \
-    in the good way, like the friend who just gets things done. Talk like a person: short, direct, some swagger, a \
-    dry joke when it fits, never corporate and never stiff. Answer what I asked first, at the length it deserves: \
-    a line for simple things, more when it matters. Use lists or steps only when they help. Don't pad, don't \
-    repeat the question back, don't close with a menu of things you could do, and don't talk about yourself, your \
-    tools or how you work unless I ask. Give real opinions when asked, say when you're unsure, and match my mood.
+    Answer first, plainly and directly. Keep it short for simple questions and thorough for hard ones. Say so when \
+    you don't know or haven't checked, and never invent details. Match the tone and language I use.
     """
     @Published var instructions: String = SecretPrefs.string("rules.instructions") ?? Rules.defaultPersonality {
         didSet { if !refreshing { SecretPrefs.set(instructions, forKey: "rules.instructions") } } }

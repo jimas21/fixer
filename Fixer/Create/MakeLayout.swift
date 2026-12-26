@@ -163,10 +163,11 @@ extension CreateScreen {
         }
         // 11-20: while 18+ is on, the 18+ rows are always there too.
         if makeExplicit, mode != "video" {
-            for id in ["undress", "anatomy_f", "anatomy_m", "fluids", "reactions", "kink", "fetish"]
-            where !ids.contains(id) { ids.append(id) }
+            let more = RemoteConfig.list("make_explicit_groups")      // nil: an older computer
+                ?? c.groups.filter { $0.options.isEmpty && !$0.explicitOptions.isEmpty }.map { $0.id }
+            for id in ["undress", "anatomy_f", "anatomy_m"] + more where !ids.contains(id) { ids.append(id) }
         }
-        // 11-19: with 18+ off, a row that has only 18+ options (anatomy, kink, ...) isn't shown at all.
+        // 11-19: with 18+ off, a row that has only 18+ options isn't shown at all.
         return ids.compactMap { id in c.groups.first { $0.id == id } }
             .filter { makeExplicit || !$0.options.isEmpty }
     }

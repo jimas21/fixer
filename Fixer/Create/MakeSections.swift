@@ -11,7 +11,7 @@ extension CreateScreen {
 
     /// The named sections quick-pick groups fall into, in display order. A group id in none of these lists lands in a
     /// trailing "More" section, so a new catalogue group is never dropped silently.
-    static let quickSectionMap: [(name: String, ids: [String])] = [
+    static var quickSectionMap: [(name: String, ids: [String])] { [
         ("People",   ["subject", "heritage", "age"]),
         ("Body",     ["body", "body_size", "height", "fitness", "anatomy_f", "anatomy_m"]),
         ("Hair",     ["hair", "hair_color"]),
@@ -19,8 +19,8 @@ extension CreateScreen {
         ("Wardrobe", ["outfit", "props", "accessories"]),
         ("Scene",    ["setting", "lighting", "camera"]),
         ("Action",   ["pose", "act", "motion"]),
-        ("Explicit", ["fluids", "reactions", "kink", "fetish"]),
-    ]
+        ("Explicit", RemoteConfig.list("make_explicit_groups") ?? []),
+    ] }
 
     /// `activeGroups` bucketed into the named sections above. A section with no active group is dropped; each section
     /// keeps the group order given by the map; unmapped active groups fall into a trailing "More" section.

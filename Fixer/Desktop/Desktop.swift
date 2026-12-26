@@ -530,7 +530,7 @@ final class Desktop: ObservableObject {
             payload["messages"] = Array(messages[from...])
             payload["check"] = check
             frames = jobStream("chat", payload, slot: slot, link: link, queued: queued)
-            frames = checked(frames, stop: { await self.stopReply(mine.id, slot: slot) },
+            frames = checked(frames, stop: { await self.stopReply(mine.id, slot: slot, again: false) },
                              whole: { self.jobStream("chat", whole.values, slot: slot, link: link, queued: queued) })
         } else {
             frames = jobStream("chat", payload, slot: slot, link: link, queued: queued)
@@ -618,23 +618,25 @@ final class Desktop: ObservableObject {
     }
 
     /// Ends a chat reply on the computer. Its id isn't known when Stop came at once: then it is found by its place.
-    private func stopReply(_ id: String?, slot: String?) async {
+    /// `again` false: one try, for the reply that is sent again whole right after.
+    private func stopReply(_ id: String?, slot: String?, again: Bool = true) async {
         var ids = id.map { [$0] } ?? []
         if ids.isEmpty, let slot, let q = try? await queueList() {
             for j in q.jobs where j.mine && j.kind == "chat" && j.slot == slot {
                 if !(await Self.live.contains(j.id)) { ids.append(j.id) }      // one being listened to is a later message
             }
         }
-        await stopReplies(ids)
+        await stopReplies(ids, again: again)
     }
 
     /// Stop, for chat replies on the computer. It is noted here first, so none of them is shown as working again, and said
     /// again while the computer can't be reached. After that the inbox says it, when it next sees one of them running.
-    func stopReplies(_ ids: [String]) async {
+    func stopReplies(_ ids: [String], again: Bool = true) async {
         guard !ids.isEmpty else { return }
         for id in ids { StoppedReplies.add(id) }
         for id in ids { await Self.live.markCollected(id) }
-        for wait in [0.0, 2, 5, 10, 20, 30, 60, 60] {
+        let waits: [Double] = again ? [0, 2, 5, 10, 20, 30, 60, 60] : [0]
+        for wait in waits {
             if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
             if (try? await cancelJobs(ids)) != nil { return }
         }

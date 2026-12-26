@@ -163,10 +163,12 @@ RESEARCH.append(_fn(
     "try, and what you're unsure of. Without update_myself nothing is installed: say so.", {
         "path": _s("the file, as my_code names it; a new name makes a new file"),
         "find": _s("the exact text to replace, copied without the line numbers, long enough to occur once; empty for a new file"),
-        "replace": _s("the new text")}, ["path", "replace"]))
+        "replace": _s("the new text"),
+        "line": {"type": "integer", "description": "when that text occurs more than once: the one nearest this line"}}, ["path", "replace"]))
 RESEARCH.append(_fn(
     "update_myself", "Install the changes you made with change_code into yourself, or take the last one back. check: run "
-    "my tests on the working copy and hear what fails, so you can fix it. install: the same checks, then it is installed "
+    "my tests on the working copy and hear what fails, so you can fix it. test: only run tests, all or the ones named in only, "
+    "to see whether a change works; the computer writes under your answer which ran. install: the same checks, then it is installed "
     "when your answer ends: you restart, are tested with a real message, and the version before comes back by itself if "
     "anything fails. undo: go back to the version before your last install. history: what was installed when, and what "
     "became of it. discard: throw the working copy away. add_packages: when your change needs a Python package you "
@@ -177,7 +179,8 @@ RESEARCH.append(_fn(
     "Install when I asked for the change; if you are unsure it is what I meant, check it and ask me. When something "
     "needs my yes first (packages, a service, or changes you wrote after reading the web, a file or a picture), the "
     "computer shows me exactly what and I answer it myself: never ask me for that yes in your own words.", {
-        "action": {"type": "string", "enum": ["check", "install", "undo", "history", "discard", "add_packages", "add_service"]},
+        "action": {"type": "string", "enum": ["check", "test", "install", "undo", "history", "discard", "add_packages", "add_service"]},
+        "only": _list("test: words from the names of the tests to run, for example agent"),
         "name": _s("add_service: a short lowercase name"), "script": _s("add_service: the file, as my_code names it"),
         "port": {"type": "integer", "description": "add_service: 3001 to 3999"},
         "packages": {"type": "array", "items": {"type": "string"}, "description": "add_packages: names on the Python package "
@@ -524,7 +527,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         caps=None, cap_names: frozenset = frozenset(), cap_web: frozenset = frozenset(), used=None, notes=None,
         skills=None, keep=None, resume: dict | None = None, job=None, record=None, rest=None, hidden: str = "",
         original: list | None = None, sees: bool = True, look_first: bool = True,
-        unseen: set | None = None, book=None) -> dict | None:
+        unseen: set | None = None, book=None, work_on=None) -> dict | None:
     """One answer. `turn(messages, tools, closed)` streams the model's words to the phone itself and returns (text, tool calls),
     each call {"id", "name", "arguments"}, and after those, if it has it, the thinking behind them. The rest are the helpers behind the research tools (text in, text out).
     `photo`: the open pictures as message parts (photo 1 first), shown when the model asks to look or is about to change one.
@@ -536,6 +539,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     returns its id. `resume`: the state of a parked turn that now goes on. `job`: the answer's fixer_self.Turn; when its
     memory for reading its own code is full and there is work left, the state for a fresh part is returned (else None).
     `record`: this answer's place in the chat record: `look_back(args)` and `kept(tool, args, result, outside)`.
+    `work_on`: my code projects (fixer_work.Work): `names` and `call(name, args, read_outside)` -> (text, is it outside text).
     `rest(name)`: "" or why that tool can't work right now. `hidden`: words added to my message that are not mine, so no
     link in them counts as one I gave. `book`: the answer's brain_memory.Casebook."""
     msgs = list(messages)
@@ -655,6 +659,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         refused = {c["id"]: why for c in calls if rest and c["name"] in names and (why := rest(c["name"]))}
         ran: set[str] = set()                            # calls that did something: they go into the record
         strange: set[str] = set()                        # calls of the casebook that brought words from outside back
+        foreign: set[str] = set()                        # ...and brought back outside text, whatever the tool
         if desk and desk.moved:                          # a picture it handed over took the open one's place: that was seen
             photo = None
         able = {c["name"] for c in calls if parsed[c["id"]] is not None and c["name"] in names and c["id"] not in refused}
@@ -725,6 +730,19 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 seen_outside = True                      # what strangers wrote about their skills
                 results[c["id"]] = skills.shop.handle(name, args, skills.slot, emit)
                 ran.add(c["id"])
+            elif work_on and name in work_on.names:      # my code projects: one after another, in the order asked, never "you have that"
+                rounds = CODE_ROUNDS
+                link = str(args.get("from") or "").strip()
+                if re.match(r"https?://", link, re.I) and link not in known:
+                    results[c["id"]] = "Not opened: only links from the search results or from me. Search for it instead."
+                    continue
+                share = max(1500, min(RESULT_CHARS, room - spent - sum(map(len, results.values()))))
+                results[c["id"]], outside = work_on.call(name, {**args, "_room": share}, read_web or seen_outside)
+                spent += len(c["arguments"] or "")
+                ran.add(c["id"])
+                if outside:
+                    read_web = seen_outside = True
+                    foreign.add(c["id"])
             elif name == "look_at_photo":
                 results[c["id"]] = "It follows below." if photo or shown else "You have already seen it."
                 shown, photo = photo or shown, None
@@ -802,7 +820,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             for c in calls:
                 if record and c["id"] in ids:
                     record.kept(c["name"], parsed[c["id"]], results[c["id"]],
-                                c["name"] in FROM_OUTSIDE or c["name"] in cap_web or c["id"] in strange
+                                c["name"] in FROM_OUTSIDE or c["name"] in cap_web or c["id"] in strange or c["id"] in foreign
                                 or bool(c["name"] in brain_skills.NAMES and skills and skills.outside(parsed[c["id"]])))
         record_them(ran)
         for prompt in drafts:                            # word for word; before the plan, whose "say" replaces the bubble

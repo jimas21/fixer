@@ -54,6 +54,8 @@ the model's working notes. Notes about the owner live on the phone; the computer
 | `self\` | saved versions, the workbench, recovery code, notes on code work |
 | `self\memory\` | chat records and one casebook for each mode, sealed under the phone's keys, and the list of which chat is in which mode |
 | `run\` | files of running jobs, wiped at every start |
+| `work\` | the owner's code projects, each under a random name (`fixer_work.py`); their names and earlier states are sealed in `self\` |
+| `box\` | the bare Python that runs their code (`fixer_box.py`), made at the first run |
 | `keys.json`, settings files, `server.log` | pairing keys, settings, the log (no request content) |
 
 ## Running
@@ -119,10 +121,17 @@ manage the computer's work and only opens links it was given.
 | `skill_store.py` | other people's skills: shown whole, saved only on the owner's yes |
 | `capabilities.py` | a registry of extra tools; today the headless browser (`browser_service.py`, optional) |
 | `video_scan.py` | finds what the owner asks for inside videos from a link |
+| `fixer_work.py` | code projects: from attached files or a public repository, changed with undo, run, handed back as a zip |
+
+A project's code runs shut in (`fixer_box.py`): a Windows container and a job, nothing registered in Windows. It reaches
+only its own project, no network, no other program, no screen or clipboard, and ends at its limits. At the first run after
+every start this is tried from inside; if any of it is possible, nothing is run. Windows' own folders stay readable, and
+it is not a virtual machine. The line under an answer (what was read, what was run and how it ended) is written by the
+computer.
 
 ## Changing its own code
 
-`fixer_self.py` gives the chat `my_code` (read), `change_code` (edit a copy in `self\work`) and `update_myself` (check,
+`fixer_self.py` gives the chat `my_code` (read), `change_code` (edit a copy in `self\work`) and `update_myself` (check, test,
 install, undo, history, discard, add packages or a service). `fixer_update.py` does every install from a frozen copy of
 itself in `self\kernels`.
 
@@ -175,7 +184,8 @@ Environment variables: `FIXER_HOME` (`C:\FixerDesktop`), `FIXER_PORT` (8765), `F
 `glimmer_share_gb`, `chat_agent`, `leave_free_minutes`, `comfy_cache_active_gb`, `comfy_cache_inactive_gb`,
 `qwen_edit`, `aio_version`, `video_max_seconds`, `record_days` (30: chat records unused that long are erased),
 `casebook` (1), `casebook_index_chars` (12000), `casebook_undo_days` (30: how long a change can be undone), `memory_search_ask`
-(1: a web search with a detail of a phone memory needs a yes).
+(1: a web search with a detail of a phone memory needs a yes), `code_projects`, `run_code` (both 1; 0 = off), `run_minutes` (5),
+`run_memory_gb` (2), `run_disk_mb` (1024).
 
 `wording.json` holds the owner's own texts, each in place of a neutral default in the code: `personality`, `former` (earlier
 defaults), `my_word`, `picture_rule`, `writer_rule`, `change_rule`, `lyrics_rule`, `explicit_pattern`, `adult_toggles`,

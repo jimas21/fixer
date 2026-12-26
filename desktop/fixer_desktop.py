@@ -175,6 +175,7 @@ import brain_skills  # noqa: E402
 import skill_store  # noqa: E402
 import capabilities  # noqa: E402
 import fixer_self  # noqa: E402
+import fixer_work  # noqa: E402
 brain_memory.RECORDS.disk = brain_memory.Disk(ROOT / "self" / "memory")   # 12-25: chats, sealed under the phone's key
 fixer_self.BOOKS = brain_memory.RECORDS
 import fixer_update  # noqa: E402
@@ -4515,7 +4516,8 @@ def _chat_carry(p: dict, emit, cancel) -> None:
                # room to still do something: a turn that looked a lot up would otherwise get only a closing round
                room=max(ctx["room"], spent + 8000),
                # a picture is not my words: this answer installs nothing
-               me=fixer_self.Turn(new.get("slot"), ctx["me"].ask, timed, outside=True, approved=False))
+               me=(me := fixer_self.Turn(new.get("slot"), ctx["me"].ask, timed, outside=True, approved=False)),
+               work_on=_work_on(new, me, timed, cancel))
     resume = {**state, "spent": spent, "known": state["known"] + result, "closed": final,
               "seen_outside": state["seen_outside"] or bool(images)}
     emit({"t": "info", "model": repo, "model_name": repo.split("/", 1)[-1].replace("-", " ")})
@@ -4923,7 +4925,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         brain_memory.RECORDS.retry(chatrec, numbers[-1])  # sent again: what that message looked up before goes
     jobs = p.get("_queue") or []
     note = _queue_note(jobs, p.get("slot"), None, None)  # no card or memory figures pushed into my message
-    note = "\n\n".join(x for x in (note, fixer_self.outcome_note(p.get("slot")), _takes_note(p)) if x)   # what became of an update to its own code
+    note = "\n\n".join(x for x in (note, fixer_self.outcome_note(p.get("slot")), _takes_note(p), _project_note(p)) if x)   # what became of an update to its own code
     # 12-25: what it read of its own code in this chat, and its notes: last, at the very end of my newest message (and
     # before `foreign` below, so a chat its notes mark as outside counts as outside in this same answer)
     reading = fixer_self.reading_note(p.get("slot"))
@@ -5221,7 +5223,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     if chatrec:
         tools = tools + brain_agent.RECORD + (brain_memory.CASEBOOK if book else [])
     cap_on = {"browser"} if BROWSER.available() else set()      # extra capabilities (capabilities.py); browser when installed
-    tools = tools + capabilities.extra_tools(cap_on) + ([VOICE_TOOL] if _voices_on(p) else []) + notes.tools() + skills.tools()
+    tools = tools + capabilities.extra_tools(cap_on) + ([VOICE_TOOL] if _voices_on(p) else []) + _project_tools() + notes.tools() + skills.tools()
 
     now = _asked(turn_.get("text"))
 
@@ -5276,7 +5278,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
            "notes": notes, "skills": skills, "cap_on": cap_on, "room": room, "me": me, "repo": repo, "legs": 1, "noted": set(),
            "base": list(msgs), "reading": len(reading), "hidden": newer, "has_photo": bool(last.get("image")),
            "record": brain_memory.Answer(brain_memory.RECORDS, chatrec, numbers[-1]) if chatrec else None,
-           "left_line": left_line, "start": start, "window": _chat_ctx(repo), "book": book}
+           "left_line": left_line, "start": start, "window": _chat_ctx(repo), "book": book,
+           "work_on": _work_on(p, me, emit, cancel)}
     _agent_run(ctx, emit, cancel, port)
 
 
@@ -5454,12 +5457,14 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                                             else capabilities.handle(name, args, BROWSER)),
                                    cap_names=frozenset(capabilities.tool_names(cap_on) | {"voices"}),
                                    cap_web=frozenset(capabilities.web_names(cap_on)),
-                                   used=lambda name: None if name == "voices" else me.used(name),   # it brings no words in
+                                   # (making a voice brings no words in; a project from outside marks the chat itself)
+                                   used=lambda name: None if name == "voices" or name in fixer_work.NAMES else me.used(name),
                                    notes=notes, skills=skills,
                                    keep=keep, resume=resume, job=me, record=answer, rest=rest, hidden=ctx.get("hidden", ""),
                                    book=book,
                                    original=ctx.get("original"), sees=bool(LLAMA.vision), unseen=unseen,
-                                   look_first=_tune("look_before_edit", 1) >= 1)      # 0 = off: one short round less a change
+                                   look_first=_tune("look_before_edit", 1) >= 1,      # 0 = off: one short round less a change
+                                   work_on=ctx.get("work_on"))
             if not more or cancel.is_set():
                 break
             note = me.next_part()
@@ -5479,6 +5484,45 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
     finally:                                             # a failed answer is timed too
         _speed_add(p, in_model[0], first[0], rounds[0], used_tools, cancel.is_set(), not finished and not cancel.is_set())
     me.finish(cancel.is_set())                           # hands over what was only prepared; starts an install or an undo
+
+
+# ---- code projects (fixer_work.py)
+
+def _project_tools() -> list[dict]:
+    return fixer_work.tools(_tune("run_code", 1) >= 1) if _tune("code_projects", 1) >= 1 else []
+
+
+def _project_note(p: dict) -> str:
+    return fixer_work.note(p.get("slot"), _mode_of(p), _says_mode(p)) if _tune("code_projects", 1) >= 1 else ""
+
+
+def _work_on(p: dict, me, emit, cancel):
+    """The project tools of one answer; None when they are switched off (local.json code_projects 0)."""
+    if _tune("code_projects", 1) < 1:
+        return None
+    slot = p.get("slot")
+    return fixer_work.Work(slot, _mode_of(p), me, emit, cancel, held=lambda: dict(SHELF.chat(str(slot or "chat"))["files"]),
+                           fetch=_repository, moved=_says_mode(p), runs=_tune("run_code", 1) >= 1, minutes=_tune("run_minutes", 5),
+                           memory_gb=_tune("run_memory_gb", 2), disk_mb=_tune("run_disk_mb", 1024))
+
+
+def _repository(link: str) -> bytes:
+    """A public repository as the zip its own site makes of it. Nothing is cloned; what the site refuses is said as it is."""
+    m = re.fullmatch(r"https://(?:www\.)?(github\.com|gitlab\.com|codeberg\.org)/([\w./-]+?)(?:\.git)?/?", link.split("#")[0].split("?")[0])
+    path, _, ref = (m.group(2) if m else "").partition("/-/tree/" if m and m.group(1) == "gitlab.com" else "/tree/")
+    parts = path.split("/")
+    if not m or len(parts) < 2 or (len(parts) > 2 and m.group(1) != "gitlab.com") or ".." in parts:
+        raise UserFacing("That is not the link of a repository on github.com, gitlab.com or codeberg.org")
+    ref = ref.strip("/") or "HEAD"
+    url = f"https://{m.group(1)}/{path}/" + (f"-/archive/{ref}/{parts[-1]}.zip" if m.group(1) == "gitlab.com" else f"archive/{ref}.zip")
+    r = _open_checked(url, timeout=120)
+    try:
+        data = r.read(100 * 2 ** 20 + 1)
+    finally:
+        r.close()
+    if len(data) > 100 * 2 ** 20:
+        raise UserFacing("That repository is over 100 MB")
+    return data
 
 
 def _read_page(url: str, cancel=None) -> str:
@@ -12655,6 +12699,7 @@ def job_forget(p: dict, emit, cancel):
     voices_gone = _forget_voices()                     # made voices, their masters and recordings, takes that wait
     unread_kept = not fixer_self.forget_reading()      # 12-25: what chats read of its own code, and their notes
     records = fixer_self.forget_records()             # 12-25: hand-over files, request text, marks, approval requests
+    projects_gone, projects_stay = fixer_work.forget_all()   # the sealed modes' code projects; the ordinary mode's stay
     TIMINGS.clear()                                    # the speed numbers hold no words, but "nothing is held" means nothing
     for f in (SCAN_MEMORY, SCAN_MEMORY.with_suffix(".tmp")):   # 12-21: what video scans learned from corrections
         try:
@@ -12683,6 +12728,10 @@ def job_forget(p: dict, emit, cancel):
             erased.remove(x)
             left.append(x)
     (erased if voices_gone else left).append("voices you made, with their recordings")
+    if not projects_gone:
+        left.append("code projects of your other modes")
+    elif projects_stay:                                  # (not "left": he deletes a project by name)
+        erased.append(f"code projects of your other modes ({projects_stay} in Default stay)")
     if LLAMA.running():
         left.append("the chat model is still running")
     if _worker_alive():
@@ -14698,7 +14747,7 @@ def instruction_sections() -> list[dict]:
     cfg = _phone_cfg()
     every: dict[str, dict] = {}
     for t in (brain_agent.toolbox(True, False, True, True, original=True) + brain_agent.toolbox(True, True, True, True) + brain_files.TOOLS + brain_memory.TOOLS
-              + brain_agent.RECORD + brain_memory.CASEBOOK + brain_skills.TOOLS + skill_store.TOOLS + capabilities.extra_tools({"browser"}) + [VOICE_TOOL]):
+              + brain_agent.RECORD + brain_memory.CASEBOOK + brain_skills.TOOLS + skill_store.TOOLS + capabilities.extra_tools({"browser"}) + [VOICE_TOOL] + fixer_work.tools()):
         every.setdefault(t["function"]["name"], t)
     S = lambda group, title, note, text: {"group": group, "title": title, "note": note, "text": str(text)}  # noqa: E731
     out = [
@@ -15488,6 +15537,9 @@ def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | 
     if not fixer_self.forget_chats(set(chats)):
         for i in chats.values():
             left.setdefault(i, []).append("the record of the code it read")
+    if not fixer_work.forget_chats(set(chats)):
+        for i in chats.values():
+            left.setdefault(i, []).append("its code project")
     for k in brain_memory.RECORDS.disk.forget(set(chats)):
         left.setdefault(chats[k], []).append("the computer's record of it")
     lines, well = brain_memory.RECORDS.settle(keys or {})

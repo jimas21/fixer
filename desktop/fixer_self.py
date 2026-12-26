@@ -5,7 +5,7 @@
                  inside the install (self/source). Nothing outside the install folder is read.
   change_code    changes a copy on the workbench (self/work). Nothing that runs is touched. A file Fixer cannot install
                  by itself (the phone app, the few owner-only files) is changed in a copy that is only handed over.
-  update_myself  check / install / undo / history / discard / add_packages. All of it is done by the frozen kernel
+  update_myself  check / test / install / undo / history / discard / add_packages. All of it but test is done by the frozen kernel
                  (fixer_update.py), the only thing that swaps files and goes back. add_packages only ASKS: the owner is
                  shown the exact list and approves it by typing a code (owner_said), which no model can do for him.
 
@@ -43,6 +43,7 @@ import sys
 import textwrap
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 import fixer_secure as sec
 import fixer_update as fu
@@ -58,6 +59,8 @@ YES_WORDS = {"approve", "approved", "i approve", "yes", "yes approve", "yep", "o
 SKILL_YES = {"get it", "yes get it", "add it", "yes add it"}
 NO_WORDS = {"no", "nope", "cancel", "cancel it", "don't", "dont", "drop it", "leave it", "no thanks", "stop"}
 NO_WINDOW = 0x08000000
+# Owner-only like fixer_update.PROTECTED and PINNED, until those name them too: what shuts a project's code in, and what says how it went.
+OWNERS = {"fixer_box.py", "fixer_work.py", "box_test.py", "work_test.py"}
 
 # ---- reading its own code with a small memory (12-25)
 READ_CHARS = 14000            # of one my_code result
@@ -214,6 +217,38 @@ def _outline(path: str, text: str) -> list[tuple[int, int, int, str, str, str]]:
         out.append((first, last, level - 1 if kind == ".md" else len(around_), dotted, head(first), doc))
         around_.append((last, name))
     return out
+
+
+# ---- one change
+
+def put_in(old: str, find: str, new: str, line=None) -> tuple[str | None, str, int]:
+    """(the text with `find` replaced once, why not, where it was). When it occurs more than once, `line` says which: the nearest."""
+    at, places = -1, []
+    while (at := old.find(find, at + 1)) >= 0:
+        places.append(at)
+    if not places:
+        return None, "Not changed: that text occurs 0 times. Read the file again and copy it exactly.", 0
+    rows = [old.count("\n", 0, p) + 1 for p in places]
+    if len(places) > 1 and not isinstance(line, int):
+        said = ", ".join(map(str, rows[:12])) + (" and more" if len(rows) > 12 else "")
+        return None, (f"Not changed: that text occurs {len(places)} times, at lines {said}. Send it again with line, or with more "
+                      "around it."), 0
+    p = min(zip(places, rows), key=lambda x: abs(x[1] - (line if isinstance(line, int) else x[1])))[0]
+    return old[:p] + new + old[p + len(find):], "", p
+
+
+def parses(name: str, text: str) -> str:
+    """"" or what no longer reads right in a file that was just changed. Only parsed, never run."""
+    try:
+        if name.endswith(".py"):
+            compile(text, name, "exec")
+        elif name.endswith(".json"):
+            json.loads(text)
+    except SyntaxError as e:
+        return f" But {name} no longer parses: line {e.lineno}: {e.msg}. Fix it."
+    except ValueError as e:
+        return f" But {name} " + ("is no longer valid JSON" if name.endswith(".json") else "no longer parses") + f": {e}. Fix it."
+    return ""
 
 
 # ---- the record, the notes and the job, one sealed file
@@ -477,6 +512,7 @@ def forget_records() -> list[str]:
 class Turn:
     """One answer's dealings with its own code. `slot` names the conversation; `outside`: the conversation already
     carries pictures, files or found things."""
+    whose = "my code"
 
     def __init__(self, slot, ask: str, emit, outside: bool = False, approved: bool = False):
         self.slot, self.ask, self.emit = str(slot or "chat"), ask or "", emit
@@ -495,6 +531,9 @@ class Turn:
         self.part, self.parts_most, self.until = 1, 1, 0.0      # fresh parts of this answer (_agent_run sets the limits)
         self.moved = False                               # this part read a line new to this answer, or changed something
         self._hinted: set[str] = set()                   # files whose "set a job" reminder was given
+        self.tests: dict[str, bool] = {}                 # run in this answer on the working copy: name -> passed
+        self.tests_old = False                           # ...and the copy was changed after that
+        self.beside: list = []                           # what else is said in the line under the answer (fixer_work)
         if outside:
             mark_outside(self.slot)
 
@@ -587,7 +626,7 @@ class Turn:
             return hits[0], ""
         if hits:
             return None, f"{name} is in: {', '.join(hits[:10])}. Say which file."
-        return None, f"There is no {name} in my code. Use search to find it."
+        return None, f"There is no {name} in {self.whose}. Use search to find it."
 
     def read(self, args: dict) -> str:
         files = self._files()
@@ -778,16 +817,16 @@ class Turn:
                 e = store[path] = {"h": h, "n": n, "r": []}
             e["r"], e["at"] = _add(e["r"], a, b), now
 
-    def _edited(self, path: str, old: str | None, find: str, new: str) -> None:
+    def _edited(self, path: str, old: str | None, find: str, new: str, at: int = 0) -> None:
         """Its own change does not throw away what it had read: later lines move, the new ones count as read."""
         with self._lock:
             self.moved = True
             if old is None:
                 self._mark(path, new, 1, len(_rows(new)), wrote=True)
                 return self._save()
-            text = old.replace(find, new)
+            text = old[:at] + new + old[at + len(find):]
             was, h, n = _print(old), _print(text), len(_rows(text))
-            a = old[:old.index(find)].count("\n") + 1
+            a = old[:at].count("\n") + 1
             ended = find.endswith("\n")
             aligned = ended == new.endswith("\n") or (not new and ended)
             removed = find.count("\n") + (0 if ended else 1)
@@ -1047,6 +1086,16 @@ class Turn:
         more = len(out) - PROOF_FILES
         return "Read " + "; ".join(out[:PROOF_FILES]) + (f"; and {more} more files" if more > 0 else "") if out else ""
 
+    def tested(self) -> str:
+        """The same for the tests of its own code that ran in this answer; "none" when it changed its code and ran none."""
+        if not self.tests:
+            return "Tests: none" if self.touched else ""
+        name = lambda n: re.sub(r"^test_|_test[.]py$|[.]py$", "", n)  # noqa: E731
+        good, bad = ([name(n) for n, ok in self.tests.items() if ok is want] for want in (True, False))
+        shown = lambda x: ", ".join(x[:PROOF_FILES]) + (f" and {len(x) - PROOF_FILES} more" if len(x) > PROOF_FILES else "")  # noqa: E731
+        return ("Tests: " + "; ".join(x for x in (shown(good) + " passed" if good else "", shown(bad) + " failed" if bad else "") if x)
+                + (" (before the last change)" if self.tests_old else ""))
+
     def progress(self, args: dict) -> str:
         """The status line while it reads."""
         with self._lock:
@@ -1085,7 +1134,7 @@ class Turn:
         elif not known and re.fullmatch(r"desktop/[a-z][a-z0-9_]{0,40}[.]py", want):
             name = want.split("/", 1)[1]
             rel = (fu.SUITES + "/" + name) if name.endswith("_test.py") or name.startswith("test_") else name
-        was = None
+        was, at = None, 0
         if not find:
             if known:
                 return "That file exists: give the exact text to replace in find."
@@ -1097,34 +1146,22 @@ class Turn:
             if not known:
                 return "No such file. Use the path exactly as my_code gives it."
             old = was = self.text(want).replace("\r\n", "\n")
-            n = old.count(find)
-            if n != 1:
-                return f"Not changed: that text occurs {n} times. Read the file again and copy it exactly" + (", with more around it." if n else ".")
-            text = old.replace(find, new)
-        if want.endswith(".py"):
-            try:
-                compile(text, want, "exec")              # only parsed, never run
-                broken = ""
-            except SyntaxError as e:
-                broken = f" But {want} no longer parses: line {e.lineno}: {e.msg}. Fix it."
-        elif want.endswith(".json"):
-            try:
-                json.loads(text)
-                broken = ""
-            except ValueError as e:
-                broken = f" But {want} is no longer valid JSON: {e}. Fix it."
-        else:
-            broken = ""
-        no = fu.usable(rel) if rel else "it is not code that runs on this computer (the phone app needs a build, notes are notes)"
+            text, why, at = put_in(old, find, new, args.get("line"))
+            if text is None:
+                return why
+        broken = parses(want, text)
+        self.tests_old = True
+        no = ("only the owner changes this one (it shuts in the code of projects, or says how it went)"
+              if want.rsplit("/", 1)[-1] in OWNERS else fu.usable(rel)) if rel else "it is not code that runs on this computer (the phone app needs a build, notes are notes)"
         if no:                                           # a copy to hand over; nothing I can install
             self.draft[want] = text
-            self._edited(want, was, find, new)
+            self._edited(want, was, find, new, at)
             return f"Changed in a copy that I can only hand over, not install: {no}.{broken}"
         raw = (fu.ROOT / rel).read_bytes() if (fu.ROOT / rel).is_file() else b""
         fu.work_write(rel, text.replace("\n", "\r\n") if b"\r\n" in raw else text, outside=not self.clean, by=self.slot)
         self.touched.add(rel)
         self._seen = None
-        self._edited(want, was, find, new)
+        self._edited(want, was, find, new, at)
         return "Changed in the copy." + broken
 
     def why_ask(self) -> list[str]:
@@ -1223,8 +1260,8 @@ class Turn:
             return (f"The owner has been shown the service ({x['name']}: {x['script']} on port {x['port']}) and asked for his yes. "
                     "Don't ask again: say in one sentence what it is for, and stop. When he approves you carry on, and the "
                     "next install starts it; if it does not come up, the version before returns.")
-        if act not in ("check", "install"):
-            return "The actions are check, install, undo, history, discard, add_packages and add_service."
+        if act not in ("check", "install", "test"):
+            return "The actions are check, test, install, undo, history, discard, add_packages and add_service."
         meta = fu.work_meta()
         if not fu.work_files() and not meta.get("bundles") and not meta.get("services"):
             return "There is nothing to " + act + ": change something with change_code first."
@@ -1232,6 +1269,13 @@ class Turn:
             return ("Installing by myself is switched off on this computer (the tray icon: Fixer may update itself). "
                     "What I changed is handed over as files instead.")
         why = self.why_ask()
+        if act == "test":
+            if meta.get("outside") and not fu.work_approved():       # as for check: not run before his yes for exactly this copy
+                if why:
+                    return ("Not run: this copy was written after reading things from outside, and its tests wait for the owner's yes. "
+                            "update_myself install asks him.")
+                fu.work_approve()
+            return self._test(args.get("only"))
         if not why and (not self.clean or meta.get("outside")):
             fu.work_approve()                            # the owner said yes, and nothing has come in from outside since
         self.emit({"t": "status", "v": "Checking my changes…"})
@@ -1239,6 +1283,8 @@ class Turn:
         if not res.get("ok") and not res.get("needs_approval"):
             if res.get("nothing"):
                 return "The working copy is the same as what is running: there is nothing to install."
+            self.tests.update({str(f.get("name")): False for f in res.get("failed") or [] if "check" in str(f.get("gate"))})
+            self.tests_old = False
             bad = "\n".join(f"- [{f.get('gate')}] {f.get('name')}: {f.get('why')}" for f in res.get("failed") or []) or "- no reason was given"
             return ("The checks did not pass, so nothing is installed:\n" + bad[:6000] +
                     "\nFix the copy with change_code and check again, or discard it.")
@@ -1257,6 +1303,7 @@ class Turn:
                           + (["the packages " + ", ".join(res["packages"])] if res.get("packages") else [])
                           + (["the service " + ", ".join(res["services"])] if res.get("services") else []))
         ran = f"{res.get('suites', 0)} test suites passed in {res.get('took')} s"
+        self.tests, self.tests_old = {f"all {res.get('suites', 0)} suites": True}, False
         late = ("; already failing before this change, so not counted: " + ", ".join(res["already_failing"])) if res.get("already_failing") else ""
         if act == "check":
             return f"The checks passed ({ran}{late}) for {files}. Nothing is installed yet: that is update_myself install."
@@ -1266,12 +1313,28 @@ class Turn:
                 "myself. That takes a few minutes and I can't talk meanwhile. Now tell me in plain words what you "
                 "changed and what to try. Don't say it is installed: say it is being installed.")
 
+    def _test(self, only) -> str:
+        """The suites on the working copy, all or the ones named, as the checks of an install run them. Makes no candidate, so
+        nothing it says can be installed."""
+        self.emit({"t": "status", "v": "Running my tests…"})
+        res = run_tests([str(x) for x in only] if isinstance(only, list) else [only] if isinstance(only, str) and only else [])
+        if res.get("why"):
+            return "Not run: " + res["why"]
+        for s in res["suites"]:
+            self.tests[s["name"]] = s["ok"]
+        self.tests_old = False
+        rows = [f"- {s['name']}: " + (f"passed ({s['secs']:.0f} s)" if s["ok"] else
+                                      "failed" + (", as it does without the change" if s["already"] else "") + f"\n{s['out']}")
+                for s in sorted(res["suites"], key=lambda s: s["ok"])]
+        bad = sum(not s["ok"] for s in res["suites"])
+        return (f"{len(rows)} suites ran on the working copy, {bad} failed. Nothing is installed.\n" + "\n".join(rows))[:12000]
+
     # ---- when the answer ends
 
     def finish(self, cancelled: bool = False) -> None:
         if cancelled:
             return
-        if line := self.proof():
+        if line := ". ".join(x for x in (self.proof(), self.tested(), *(f() for f in self.beside)) if x):
             self.emit({"t": "read", "v": line})
         try:
             if self.draft or (self.touched and not self.install):
@@ -1435,6 +1498,61 @@ def _kernel(command: list[str], limit: float = 1200) -> dict:
         return res
     except Exception as e:                               # noqa: BLE001
         return {"ok": False, "failed": [{"gate": "ready", "name": "the checks", "why": f"they could not be run ({type(e).__name__})"}]}
+
+
+def run_tests(only: list[str]) -> dict:
+    """{"suites": [{"name", "ok", "secs", "out", "already"}]} or {"why"}. What fixer_update.check does with the workbench, without a
+    candidate: the same files refused, the same owner-only parts left alone, the pinned suites from the frozen kernel, each run in
+    a folder of its own, and what must not be touched looked at afterwards (the kernel is put back). These runs are not shut in:
+    they are kept to a throwaway folder only by what they are given (fixer_box is for projects, and has none of my packages)."""
+    kernel, pins = fu.kernel_dir(), fu.pins_dir()
+    if kernel is None or pins is None:
+        return {"why": "the checks are not set up on this computer yet."}
+    installed = {rel: (fu.ROOT / rel).read_bytes() for rel in fu.managed()}
+    pinned = {p.name: p.read_bytes() for p in pins.iterdir() if p.is_file()}
+    code, every = dict(installed), {n for names in fu.STATIC.values() for n in names}
+    for rel, p in fu.work_files().items():
+        data, was = p.read_bytes(), installed.get(rel)
+        if no := fu.usable(rel):
+            return {"why": f"{rel}: {no}."}
+        if data != was and rel.endswith(".py"):
+            try:
+                new, old, own = fu._top(data), fu._top(was or b""), fu.STATIC.get(rel, ())
+                more = fu._rebinds(data, every, own)
+                had = fu._rebinds(was or b"", every, own)
+            except (SyntaxError, ValueError) as e:
+                return {"why": f"{rel} does not parse: line {getattr(e, 'lineno', '?')}: {getattr(e, 'msg', e)}."}
+            if any(n in old and old[n] != new.get(n) for n in own) or any(v > had.get(k, 0) for k, v in more.items()):
+                return {"why": f"{rel} changes a part only the owner changes (update_myself check names it)."}
+        code[rel] = data
+    names = sorted(n for n in {rel.rsplit("/", 1)[-1] for rel in code} | set(pinned)
+                   if re.fullmatch(r".*_test[.]py|test_.*[.]py", n) and n not in fu.NOT_SUITES)
+    want = [w.lower().replace("desktop/", "") for w in only if w.strip()]
+    pick = [n for n in names if not want or any(w in n for w in want)]
+    if not pick:
+        return {"why": "no suite is called that. There are: " + ", ".join(names) + "."}
+    limit, at_once = fu._knob("SUITE_S", 300), int(fu._knob("AT_ONCE", 4))
+    mine = [*fu.installed_bundles(), *(b for b in fu.work_meta().get("bundles") or [] if (fu.SITE / b / "bundle.json").is_file())]
+    frozen, before = {str(p): p.read_bytes() for p in kernel.rglob("*") if p.is_file()}, fu._tree(fu.WORK / "files")
+
+    def one(n):
+        t = time.monotonic()
+        ok, out = fu._in_bed(code, pinned, [n], limit, mine)
+        already = not ok and n in {r.rsplit("/", 1)[-1] for r in installed} and not fu._in_bed(installed, pinned, [n], limit, fu.installed_bundles())[0]
+        return {"name": n, "ok": ok, "secs": time.monotonic() - t, "out": "" if ok else fu._why(out), "already": already}
+    with ThreadPoolExecutor(at_once) as ex:
+        got = list(ex.map(one, pick))
+    after = fu._tree(fu.WORK / "files")
+    if touched := sorted(p for p in {*before, *after} if before.get(p) != after.get(p)):
+        for p in touched:
+            if str(p).startswith(str(kernel) + os.sep):
+                fu._write(fu.Path(p), frozen[p]) if p in frozen else fu.Path(p).unlink(missing_ok=True)
+        for d in (fu.SELF / "kernels").glob("*/__pycache__"):
+            shutil.rmtree(d, ignore_errors=True)
+        got.append({"name": "files outside the tests", "ok": False, "secs": 0.0, "already": False, "out": "these changed while the tests "
+                    "ran, which must touch nothing but their own folder: " + ", ".join(os.path.relpath(p, fu.ROOT) for p in touched)[:600]
+                    + "; tell the owner exactly this"})
+    return {"suites": got}
 
 
 def _history() -> str:

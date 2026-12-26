@@ -381,7 +381,8 @@ PAGE = 6000                     # of the record per look_back
 HITS = 20                       # places a search in it shows
 STUBS = 10                      # earlier calls of one answer that are shown
 KILLED_S = 60                   # how long a deleted chat makes no new record
-CALL_ONLY = frozenset(("my_code", "change_code", "update_myself", "look_up", "open_skill", "find_skills", "suggest_skill"))
+CALL_ONLY = frozenset(("my_code", "change_code", "update_myself", "look_up", "open_skill", "find_skills", "suggest_skill",
+                       "project_files", "change_file"))
 NOT_RECORDED_CALLS = frozenset(("remember", "forget", "look_back"))
 
 STUB = "(Answered then. It is no longer in front of you: look_back with result {r} shows it.)"
@@ -1301,7 +1302,7 @@ class Records:
             if not self._ours(rec) or tool in NOT_RECORDED_CALLS:
                 return 0
             args = {k: (v[:ARG_CHARS] if isinstance(v, str) else v) for k, v in (args or {}).items()
-                    if not (tool == "change_code" and k in ("find", "replace"))}
+                    if not (tool in ("change_code", "change_file") and k in ("find", "replace"))}
             said = json.dumps(args, ensure_ascii=False)
             if len(said) > ARG_CHARS * 4:
                 said = json.dumps({k: str(v)[:ARG_CHARS] for k, v in list(args.items())[:4]}, ensure_ascii=False)

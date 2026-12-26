@@ -739,8 +739,12 @@ def _engine_news() -> str:
 def on_start_failed(settings: dict) -> bool:
     """The chat model did not start, and its start settings are not those of its last good start in this run of the server (or there
     was none). `settings`: {"model": its id, "start": what it was started with}. True = they were put back, and it is started once
-    more before the engine gets the blame. Nothing here yet: the settings' own part of the server takes this over."""
-    return False
+    more before the engine gets the blame. The settings' own part (fixer_knobs.py) puts back what was changed and has not worked yet."""
+    try:
+        return bool(fixer_knobs.on_start_failed(settings))
+    except Exception:                                    # noqa: BLE001 - a failed put-back never hides the start's own error
+        log.exception("settings could not be put back after a failed start")
+        return False
 
 
 def _pack_name(pack: Path) -> str:
@@ -2005,7 +2009,7 @@ class LlamaBrain:
             except UserFacing as e:
                 if not hasattr(e, "engine"):                 # stopped, or no room was asked for: not a start that failed
                     raise
-                if not asked and self.good.get(repo) != used:
+                if not asked and self.good.get(repo) != used and getattr(e, "ended_early", "") != "room":
                     asked = True
                     if on_start_failed(used):
                         status("Those settings did not start. Starting with the ones before…")

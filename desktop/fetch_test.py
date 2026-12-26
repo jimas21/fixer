@@ -929,6 +929,88 @@ def case_nothing_is_left_lying():
     check(len(ff.cards(CHAT)) == 1 and (ROOT / "fetched" / only()["id"] / "file").read_bytes() == BIG, "going back: where the version before looks")
 
 
+def case_what_nobody_placed():
+    """12-26: a picture, video or sound file that was not put anywhere goes after a day, the rest after a month, also while the server runs."""
+    import types
+    day = 86400
+    names = {"photo.PNG": "ready", "clip.mp4": "ready", "voice.mp3": "stopped", "half.webm": "failed", "in.jpg": "going", "ask.jpg": "asked",
+             "placed.jpg": "placed", "yes.jpg": "ready", "model.gguf": "ready", "setup.exe": "ready", "notes.pdf": "ready"}
+
+    def item(name, state="ready", days=2.0, slot=CHAT, **more):
+        i = _with(ff.new_card(slot, "default", "me", name=name, state=state, url="https://f.example/" + name, at=time.time() - days * day, **more), ("file", "part"))
+        os.utime(ff._dir(i) / "card.json", (time.time() - days * day,) * 2)
+        return i
+
+    def look():
+        fd._FETCHED_LOOKED[0] = -1e9
+        fd._sweep()
+        return sorted(c["name"] for c in ff.cards())
+    fresh()
+    ids = {n: item(n, s) for n, s in names.items()}
+    young, tops = item("young.jpg", days=0.9), [ff._dir(ids[n]) for n in ("photo.PNG", "clip.mp4", "voice.mp3", "half.webm")]
+    fy.ask(CHAT, [{"do": "place", "item": ids["yes.jpg"]}], "?", "it", [], [])
+    left = look()
+    check(left == sorted(["young.jpg", "in.jpg", "ask.jpg", "placed.jpg", "yes.jpg", "model.gguf", "setup.exe", "notes.pdf"]), f"after a day: {left}")
+    check(not any(d.exists() for d in tops) and ff.held_file(ff.load(young)).is_file(), "with their bytes")
+    os.utime(ff._dir(young) / "card.json", (time.time() - 2 * day,) * 2)
+    fd._sweep()
+    check(ff.load(young) is not None, "it does not look every half minute")
+    check("young.jpg" not in look(), "but it does look again")
+    # an item of a chat where something is under way
+    for what, box, key, value in (
+            ("an answer", fd.ANSWERS, "chat:b", [{}]), ("a program", fd.fixer_term.JOBS, "j", types.SimpleNamespace(slot="chat:b", ended="")),
+            ("work", fw.LIVE, "s", types.SimpleNamespace(s={"slot": "chat:b", "state": "running"}))):
+        fresh()
+        item("x.jpg", slot="chat:B")
+        item("y.jpg", slot="chat:c")
+        box[key] = value
+        try:
+            check(look() == ["x.jpg"], f"{what} keeps its chat's, no other's")
+        finally:
+            box.pop(key)
+        check(look() == [], f"{what} is over: it goes")
+    job = types.SimpleNamespace(slot="chat:b:get-1", state="running")
+    item("x.jpg", slot="chat:b")
+    fd.QUEUE.side.append(job)
+    try:
+        check(look() == ["x.jpg"], "a job of the queue too")
+        job.state = "ready"
+        check(look() == [], "one that has ended does not")
+    finally:
+        fd.QUEUE.side.remove(job)
+    i = item("live.jpg")
+    ff.LIVE[i] = types.SimpleNamespace(card=ff.load(i), cancel=threading.Event())
+    try:
+        check(look() == ["live.jpg"], "one that is coming in stays, whatever its card says")
+    finally:
+        ff.LIVE.clear()
+    # a report the phone does not have yet stays; the file does not
+    fresh()
+    i = item("told.jpg", job="abc123", out=[{"t": "info", "n": 1}])
+    check(look() == ["told.jpg"] and ff.load(i)["state"] == "stopped" and ff.load(i)["out"] and sorted(p.name for p in ff._dir(i).iterdir()) == ["card.json"],
+          "the report waits for the phone, the picture is gone")
+    # one that a program holds: the next look has another try
+    fresh()
+    i = item("held.jpg")
+    with open(ff.held_file(ff.load(i)), "rb"):
+        check(look() == ["held.jpg"], "it stays on the list")
+    check(look() == [], "and goes with the next look")
+    # the month of the others, without a new start
+    fresh()
+    for n in ("model.gguf", "notes.pdf"):
+        item(n, days=31)
+    waits = item("waits.gguf", days=31)
+    item("late.zip", days=29)
+    fy.ask(CHAT, [{"do": "place", "item": waits}], "?", "it", [], [])
+    check(look() == ["late.zip", "waits.gguf"], f"after a month, and not what waits for a yes: {look()}")
+    fresh()
+    item("x.jpg")
+    item("y.zip", days=31)
+    ff.unfinished()
+    check([c["name"] for c in ff.cards()] == ["x.jpg"], "a start looks as before")
+    fresh()
+
+
 def _with(card, files) -> str:
     for n in files:
         (ff._dir(card["id"]) / n).write_bytes(b"x")

@@ -27,6 +27,7 @@ import urllib.parse
 from pathlib import Path
 
 import brain_agent
+import brain_files
 import fixer_secure as sec
 import fixer_update as fu
 import fixer_yes
@@ -35,6 +36,7 @@ NAMES, DOES = ("fetch",), ("get",)
 INLINE, ASK_FROM, SPARE = 50 * 2 ** 20, 5 * 10 ** 9, 2 * 10 ** 9     # comes inside the answer; asks him; stays free on the disk
 CHUNK, KEEP_DAYS, ROWS = 2 ** 20, 30, 200
 GOING = ("going",)
+MEDIA = brain_files.PICTURE_KINDS | brain_files.VIDEO_KINDS | brain_files.SOUND_KINDS
 ID = re.compile(r"[0-9a-f]{12}")
 LIVE: dict[str, "Live"] = {}                             # downloads that run in this process
 _LOCK = threading.RLock()
@@ -696,9 +698,35 @@ def unfinished() -> list[dict]:
             let_go(c["id"], re.compile(r"part(?:-\d+)?"))
         if c["state"] == "going" or c["out"]:
             out.append(c)
-        elif time.time() - c["at"] > KEEP_DAYS * 86400:
-            remove(c["id"])
+    age()
     return out
+
+
+def age(media_s: float | None = None, busy=lambda slot: False) -> None:
+    """What nobody put anywhere goes after a month; with `media_s`, a picture, video or sound file that many seconds after its card last
+    changed. Never one that is coming in, waits for his yes, or is of a chat where `busy(slot)` says something is under way."""
+    def old(c: dict) -> bool:
+        if not c["out"] and time.time() - c["at"] > KEEP_DAYS * 86400:
+            return True
+        if media_s is None or c["state"] not in ("ready", "stopped", "failed") or Path(c["name"]).suffix.lower() not in MEDIA:
+            return False
+        return time.time() - (_dir(c["id"]) / "card.json").stat().st_mtime > media_s
+    waits = None
+    for c in cards():
+        with _LOCK:
+            try:
+                if not (c := load(c["id"])) or not old(c) or c["state"] in GOING or c["id"] in LIVE or busy(c["slot"]):
+                    continue
+                waits = {p.get("item") for a in fixer_yes.open_asks() for p in a["parts"]} if waits is None else waits
+                if c["id"] in waits:
+                    continue
+                if c["out"] and c["state"] == "ready":   # the phone does not have its report yet: that stays, the file goes
+                    change(c["id"], state="stopped")
+                let_go(c["id"])
+                if not c["out"] and not any(_BYTES.fullmatch(p.name) for p in _dir(c["id"]).iterdir()):      # (else the next look has another try)
+                    remove(c["id"])
+            except OSError:                              # it went meanwhile
+                continue
 
 
 def collected(job: str) -> None:

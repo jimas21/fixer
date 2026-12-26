@@ -7388,6 +7388,8 @@ class Browser:
                 return
             if not self.available():
                 raise UserFacing("The browser on your computer isn't installed. Re-run the installer to add it.")
+            if fixer_wall.ERASING.is_set():
+                raise UserFacing("The browser on your computer was stopped.")
             self.port, self.key = BROWSER_PORT or _free_port(), secrets.token_hex(32)
             shutil.rmtree(BROWSER_PRIVATE, ignore_errors=True)
             env = _helper_env("browser", BROWSER_PRIVATE, FIXER_BROWSER_PORT=str(self.port), FIXER_BROWSER_HOST="127.0.0.1",
@@ -7418,6 +7420,43 @@ class Browser:
             self.proc.kill()                               # never leave one running that was not proven
             self.proc = None
             raise UserFacing("The browser on your computer took too long to start.")
+
+    def _kill(self) -> None:
+        """Its service and Chromium below it: one that lives on would hold files of the folder."""
+        proc = self.proc
+        if proc is None or proc.poll() is not None:
+            return
+        below = []
+        try:
+            import psutil
+            below = psutil.Process(proc.pid).children(recursive=True)
+        except Exception:                                  # noqa: BLE001 - it ended this moment
+            pass
+        for p in (proc, *below):
+            try:
+                p.kill()
+            except Exception:                              # noqa: BLE001
+                pass
+
+    def stop(self) -> bool:
+        """Ends it and wipes its folder; it starts again at its next use. A start that is under way holds the lock: its process is ended
+        as soon as it is there. True = nothing of it is left."""
+        while not self.lock.acquire(timeout=0.2):
+            self._kill()
+        try:
+            self._kill()
+            if self.proc is not None:
+                try:
+                    self.proc.wait(5)
+                except subprocess.TimeoutExpired:
+                    return False
+            self.proc = None
+            end = time.monotonic() + 3
+            while not (gone := sec.remove_tree(BROWSER_PRIVATE)) and time.monotonic() < end:
+                time.sleep(0.2)                            # (Windows lets go of a file a moment after its program has ended)
+            return gone
+        finally:
+            self.lock.release()
 
     def post(self, path: str, body: dict, timeout: float = 40) -> dict:
         """One JSON call to the service (starting it first). Raises UserFacing in plain words on any transport error."""
@@ -14868,7 +14907,7 @@ def _erase_new(**more) -> dict:
             "pids": set(), "done": {}, "records": [], "stay": 0,
             "answers": [], "told": threading.Event(),    # those that ran, and whether each was told to stop
             "late": [], "owed": set(),                   # those that still ran when the erasing began; their chats, from the note of an earlier start
-            "had": {**{k: getattr(globals().get(k), "proc", None) for k in ("LLAMA", "WORKER", "COMFY")}, "SPEAKER": SPEAKER.prog}, **more}
+            "had": {**{k: getattr(globals().get(k), "proc", None) for k in ("LLAMA", "WORKER", "COMFY", "BROWSER")}, "SPEAKER": SPEAKER.prog}, **more}
 
 
 def _erase_engine(now: dict, name: str, stop, alive, again: bool) -> bool:
@@ -14910,6 +14949,13 @@ def _erase_speaker(now: dict, again: bool) -> bool:
     elif prog is not None:
         prog.end()
     return prog is None or prog.proc.poll() is not None
+
+
+def _erase_browser(now: dict, again: bool) -> bool:
+    """The built-in browser, with its folder; it restarts on next use."""
+    if again and BROWSER.running() and BROWSER.proc is not now["had"]["BROWSER"]:
+        return _erase_old(BROWSER_PRIVATE, now["at"])    # started since: only what is older goes
+    return BROWSER.stop()
 
 
 def _erase_jobs(now: dict, seconds: float, again: bool) -> bool:
@@ -15037,6 +15083,7 @@ ERASE_STEPS = {
     "picture helper": (lambda now, s, again: _erase_engine(now, "WORKER", ENGINE.unload, _worker_alive, again), False),
     "picture engine": (lambda now, s, again: _erase_pictures(now, again), False),
     "speaker": (lambda now, s, again: _erase_speaker(now, again), False),
+    "browser": (lambda now, s, again: _erase_browser(now, again), False),
     "memory": (lambda now, s, again: _erase_held(), False),
     "jobs": (_erase_jobs, True),
     "records": (lambda now, s, again: _erase_old(brain_memory.RECORDS.disk.folder, now["at"]) if again else brain_memory.RECORDS.disk.forget_all(), True),
@@ -15051,7 +15098,7 @@ ERASE_STEPS = {
     "answers": (lambda now, s, again: _erase_answers(now, s), True),
     "log": (lambda now, s, again: _clear_log(), True),
 }
-ERASE_FIRST = ("chat model", "picture helper", "picture engine", "speaker")          # beside the wait for the answers
+ERASE_FIRST = ("chat model", "picture helper", "picture engine", "speaker", "browser")          # beside the wait for the answers
 ERASE_LAST = ("folders", "answers", "log")                                # these have a place of their own in _erase_all
 
 
@@ -15191,6 +15238,8 @@ def _erase_said(now: dict, done: dict) -> dict:
         left.append("the picture engine is still running")
     told(done.get("speaker"), still="the speaker is still running")
     told(not (COMFY_PRIVATE.exists() and any(COMFY_PRIVATE.rglob("*"))), "its private temporary folder", still="files in the private temporary folder")
+    told(done.get("browser"), "the built-in browser, with the pages it held",
+         still="the built-in browser is still running" if BROWSER.running() else "files in the built-in browser's folder")
     told(not QUEUE.has_work(), "the line of pictures and videos, and any finished results it was holding", still="work still in the line")       # (QUEUE.clear() ran on the loop just before this)
     told(done.get("projects"), "work that went on by itself: its plans, notes and reports",
          still="code projects of your other modes, or records of work that went on by itself")
@@ -18198,6 +18247,18 @@ def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | 
     return left
 
 
+FETCHED_LOOK_S = 600                                     # how often the sweep looks through what was fetched
+_FETCHED_LOOKED = [-1e9]
+
+
+def _chat_works(slot) -> bool:
+    """Is an answer, a job or work that goes on by itself under way in the chat of this place?"""
+    chat = _chat_of(slot).casefold()
+    return chat in {_chat_of(s).casefold() for s in (*list(ANSWERS), *(j.slot for j in QUEUE.all() if j.state in ("waiting", "running")),
+                                                    *(j.slot for j in list(fixer_term.JOBS.values()) if not j.ended),
+                                                    *(x.s["slot"] for x in list(fixer_work.LIVE.values())))}
+
+
 def _sweep() -> None:
     """Every half minute: what chats left behind in memory goes after a day, whether or not anyone chats."""
     old = time.time() - KEEP_S
@@ -18219,6 +18280,9 @@ def _sweep() -> None:
                 brain_memory.RECORDS.close({_chat_of(s).casefold() for s in list(CARRY)})
         brain_memory.RECORDS.disk.age(_tune("record_days", 30))
         fixer_self.tidy()
+        if time.monotonic() - _FETCHED_LOOKED[0] > FETCHED_LOOK_S:
+            _FETCHED_LOOKED[0] = time.monotonic()
+            fixer_fetch.age(KEEP_S, _chat_works)
     except Exception as e:                               # noqa: BLE001
         log.warning("sweep: %s", e.__class__.__name__)
 
@@ -18679,8 +18743,8 @@ _QUITTING = threading.Event()
 
 
 def _shutdown_cleanup():
-    """What main()'s finally and /local/quit both run: the chat model, the helper and ComfyUI (which also empties its
-    private folder). 11-18: their processes are killed first without waiting for their locks (a start in progress
+    """What main()'s finally and /local/quit both run: the chat model, the helper, ComfyUI and the browser (these two also empty
+    their private folders). 11-18: their processes are killed first without waiting for their locks (a start in progress
     holds one for minutes), then each normal stop runs; one failing never skips the next."""
     for proc in (getattr(LLAMA, "proc", None), getattr(COMFY, "proc", None)):
         try:
@@ -18688,7 +18752,7 @@ def _shutdown_cleanup():
                 proc.kill()
         except Exception:                              # noqa: BLE001
             pass
-    for step in (LLAMA.stop_for_good, MEMORY.empty, WORKER.stop, COMFY.stop, SPEAKER.stop):
+    for step in (LLAMA.stop_for_good, MEMORY.empty, WORKER.stop, COMFY.stop, SPEAKER.stop, BROWSER.stop):
         try:
             step()
         except Exception:                              # noqa: BLE001

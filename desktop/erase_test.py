@@ -505,6 +505,96 @@ def case_a_start_that_is_under_way():
     fd.COMFY.proc = None
 
 
+# stands in for browser_service.py: it proves its key, and a program below it (as Chromium is) holds a file of the folder
+BROWSER = """import hashlib, hmac, os, subprocess, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+key = sys.stdin.readline().strip()
+page = os.path.join(os.environ["TEMP"], "page")
+subprocess.Popen([sys.executable, "-c", "import sys, time; f = open(sys.argv[1], 'w'); f.write('words of a page'); f.flush(); time.sleep(120)", page])
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        said = hmac.new(key.encode(), self.headers.get("X-Fixer-Nonce", "").encode(), hashlib.sha256).hexdigest()
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(('{"proof": "%s"}' % said).encode())
+    def log_message(self, *a):
+        pass
+HTTPServer(("127.0.0.1", int(os.environ["FIXER_BROWSER_PORT"])), H).serve_forever()
+"""
+OF_BROWSER = ("the built-in browser, with the pages it held", "the built-in browser is still running", "files in the built-in browser's folder")
+
+
+def case_the_browser():
+    script = Path(LAB) / "browser.py"
+    script.write_text(BROWSER, encoding="utf-8")
+    b, there = fd.BROWSER, lambda: any(p.name == "page" and p.stat().st_size for p in fd.BROWSER_PRIVATE.rglob("*"))
+    with swapped((fd, "BROWSER_SCRIPT", script), (b, "_ok", True)):
+        b.ensure()
+        first = b.proc
+        check(b.running() and until(there), "it runs, and a program below it holds a file")
+        said, took = forget()
+        check(said["left"] == [] and OF_BROWSER[0] in said["erased"] and took <= fd.ERASE_S, f"erased, by name: {said} {took:.1f}")
+        check(first.poll() is not None and b.proc is None and not fd.BROWSER_PRIVATE.exists(), "it is ended, and its folder is gone")
+        b.ensure()
+        check(b.running() and b.proc is not first and until(there), "it starts again at its next use")
+        wall.ERASING.set()
+        try:
+            check(b.stop() and not fd.BROWSER_PRIVATE.exists(), "stopped")
+            b.ensure()
+            check(False, "it starts while everything is erased")
+        except fd.UserFacing:
+            check(b.proc is None and not fd.BROWSER_PRIVATE.exists(), "it does not start while everything is erased")
+        finally:
+            wall.ERASING.clear()
+        # a normal stop of the server
+        b.ensure()
+        check(until(there), "it runs again")
+        with swapped((fd.LLAMA, "stop_for_good", lambda: None), (fd.WORKER, "stop", lambda: None)):
+            fd._shutdown_cleanup()
+        check(b.proc is None and not fd.BROWSER_PRIVATE.exists(), "the server's own stop ends it and takes its folder along")
+    check(b.stop() and b.stop(), "nothing there is fine")
+
+
+def case_a_browser_that_stays():
+    b = fd.BROWSER
+    # a file that a program holds: named as that, and taken up after the answer
+    fd.BROWSER_PRIVATE.mkdir(parents=True)
+    held = open(fd.BROWSER_PRIVATE / "page", "w")
+    try:
+        said, took = forget()
+        check(said["left"] == [OF_BROWSER[2]] and OF_BROWSER[0] not in said["erased"] and took <= fd.ERASE_S, f"named: {said['left']} {took:.1f}")
+    finally:
+        held.close()
+    check(over() and not fd.BROWSER_PRIVATE.exists(), "and gone afterwards")
+    # a start that is under way: its lock is not waited for, its process is ended as soon as it is there
+    ended = threading.Event()
+    proc = types.SimpleNamespace(poll=lambda: 0 if ended.is_set() else None, kill=ended.set, wait=lambda t: 0)
+    b.lock.acquire()
+    try:
+        said, took = forget()
+        check(said["left"] == [OF_BROWSER[2]] and took <= fd.ERASE_S, f"named: {said['left']} {took:.1f}")
+        b.proc = proc
+        check(ended.wait(5), "it is ended")
+    finally:
+        b.lock.release()
+    check(over() and b.proc is None, "and that is waited for")
+    # a later try leaves one that was started since, and takes only what is older
+    new = types.SimpleNamespace(poll=lambda: None, kill=lambda: check(False, "one started since is let be"))
+    now = fd._erase_new(at=time.time() - 60, had={"BROWSER": proc})
+    fd.BROWSER_PRIVATE.mkdir(parents=True)
+    for n, at in (("old", now["at"] - 10), ("new", now["at"] + 10)):
+        (fd.BROWSER_PRIVATE / n).write_text("x", encoding="utf-8")
+        os.utime(fd.BROWSER_PRIVATE / n, (at, at))
+    with swapped((b, "proc", new)):
+        check(fd._erase_browser(now, True) and [p.name for p in fd.BROWSER_PRIVATE.iterdir()] == ["new"], "only what is older goes")
+    # one that does not end is not called done
+    def stays(t):
+        raise fd.subprocess.TimeoutExpired("x", t)
+    with swapped((b, "proc", types.SimpleNamespace(poll=lambda: None, kill=lambda: None, wait=stays))):
+        check(not b.stop() and b.running(), "still running: not done")
+    check(b.stop() and not fd.BROWSER_PRIVATE.exists(), "then it is")
+
+
 def case_a_leftover():
     first, one = project("first", "chat:1", "default", ())
     second, two = project("second", "chat:2", "default")

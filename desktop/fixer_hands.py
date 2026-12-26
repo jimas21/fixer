@@ -33,8 +33,9 @@ NAMES = frozenset(n for m in HANDS for n in m.NAMES)
 OF = {n: m for m in HANDS for n in m.NAMES}
 
 
-def tools() -> list[dict]:
-    return [t for m in HANDS for t in m.tools()]
+def tools(said: str | None = None, slot="chat") -> list[dict]:
+    """All of them; with his newest message, those this chat gets from the start (a hand with `offered` can stay out of it)."""
+    return [t for m in HANDS for t in m.tools() if said is None or not hasattr(m, "offered") or m.offered(said, str(slot or "chat"))]
 
 
 def _hand(do: str):
@@ -59,6 +60,7 @@ class Hands:
         if work:
             work.hands = self                            # its runs ask him the same way
         me.carried.append(lambda: [x for m in HANDS if hasattr(m, "carry") for x in m.carry(self)])
+        self.lines: list[str] = []                       # what the computer says under this answer about what was done
         self.needs: list[dict] = []                      # what waits for his yes in this answer: {"part", "why", "text", "saves"}
 
     # ---- what the hands ask about this answer
@@ -114,6 +116,16 @@ class Hands:
         if kind == "Stopped":
             return "Stopped.", False
         return (f"Not done: {str(e).rstrip('.')}." if kind in ("Trouble", "UserFacing") else f"That didn't work ({kind})."), False
+
+    def late(self, done: list[tuple]) -> tuple[list[dict], str]:
+        """After a round's tools: [(name, args, result)]. Tools that count from here on, and what the model is told of them."""
+        got = [m.watch(done, self) for m in HANDS if hasattr(m, "watch")]
+        return [t for new, _ in got for t in new], "\n".join(words for _, words in got if words)
+
+    def told(self) -> list[str]:
+        """The lines under the answer, each once."""
+        out, self.lines = self.lines, []
+        return out
 
     # ---- his yes
 

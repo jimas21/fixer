@@ -1352,6 +1352,7 @@ def job_skills(p: dict, emit, cancel):
                 try:
                     brain_skills.remove(SKILLS_DIR, found)
                     STORE.forget(found)
+                    KEPT.removed(found)
                 except brain_skills.Refused as e:
                     raise UserFacing(str(e))
                 on = True                                # gone: nothing to remember about it
@@ -5164,7 +5165,7 @@ def _skills_off(everything: dict) -> set[str]:
     return {n.casefold() for n in off}
 
 
-def _skills(emit, slot=None) -> brain_skills.Skills:
+def _skills(emit, slot=None, mode: str = brain_memory.DEFAULT) -> brain_skills.Skills:
     """This turn's skills. When my settings can't be read none are offered: that must never switch one on."""
     try:
         off = _skills_off(_read_owner())
@@ -5177,7 +5178,12 @@ def _skills(emit, slot=None) -> brain_skills.Skills:
     except brain_skills.Refused as e:
         log.warning("skills from others not offered: %s", e.__class__.__name__)
         community, gone, suggest, readable = frozenset(), frozenset(), False, False
-    got = brain_skills.Skills(SKILLS_DIR, off | gone, emit, community, STORE, suggest, str(slot or "chat"))
+    try:
+        kept = KEPT.rows(mode)
+    except Exception as e:                               # noqa: BLE001
+        log.warning("a mode's own skills not offered: %s", e.__class__.__name__)
+        kept = []
+    got = brain_skills.Skills(SKILLS_DIR, off | gone, emit, community, STORE, suggest, str(slot or "chat"), kept)
     if not readable:                                     # which were withdrawn can't be told, so none of theirs
         got.list = [s for s in got.list if s["origin"] != "community"]
     return got
@@ -5421,7 +5427,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     memory = p.pop("memory", None)
     if _mode_of(p) != brain_memory.DEFAULT and not _says_mode(p):
         memory = None                                    # an older app would file a new note without its mark, as Default's
-    skills = _skills(emit, p.get("slot"))
+    skills = _skills(emit, p.get("slot"), _mode_of(p))
     listed = skills.prompt()
     repo = _chat_model(p.get("model"))
     cfg = _model_settings(repo)
@@ -5702,7 +5708,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         tools = tools + brain_agent.RECORD + (brain_memory.CASEBOOK if book else [])
     cap_on = {"browser"} if BROWSER.available() else set()      # extra capabilities (capabilities.py); browser when installed
     tools = tools + capabilities.extra_tools(cap_on) + ([VOICE_TOOL] if _voices_on(p) else []) + _project_tools() \
-        + (fixer_hands.tools() if _hands_on(p) else []) + notes.tools() + skills.tools()
+        + (fixer_hands.tools(str(turn_.get("text") or ""), p.get("slot")) if _hands_on(p) else []) + notes.tools() + skills.tools()
 
     now = _asked(turn_.get("text"))
 
@@ -5856,6 +5862,8 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                 out += filed
                 log.info("casebook: %d lines filed by itself", len(filed))
             out += book.under("".join(replies) + more)
+        if ctx.get("hands"):
+            out += ctx["hands"].told()
         if (hands := ctx.get("hands")) and (question := hands.question()):      # last: it is what his next words answer
             out.append(question)
         return "\n\n".join(out)
@@ -6025,6 +6033,22 @@ class _HandsEnv:
     tune = staticmethod(lambda name, default: _tune(name, default))
     open = staticmethod(lambda link, headers: _open_checked(link, headers=headers))
     free = staticmethod(lambda: shutil.disk_usage(ROOT).free)
+
+    # ---- keeping a skill (fixer_learn.py)
+
+    kept = staticmethod(lambda: KEPT)
+    chat_of = staticmethod(lambda slot: _chat_of(slot).casefold())
+
+    @staticmethod
+    def skill_off(name: str, anew: bool = False) -> bool:
+        """Did he switch that skill off? `anew`: it is a new one, or gone, so nothing is remembered about the name."""
+        with SETTINGS_LOCK:
+            everything = _settings_to_change()
+            off = _skills_off(everything)
+            if anew and name.casefold() in off:
+                everything["skills_off"] = [n for n in everything["skills_off"] if n.casefold() != name.casefold()]
+                _save_owner(everything)
+        return not anew and name.casefold() in off
 
     # ---- putting in place (fixer_place.py)
 
@@ -9895,6 +9919,10 @@ def _move_up(chat: str, mode: str) -> None:
                 j.payload["mode"] = mode                 # one still waiting starts in the new mode
     fixer_work.moved(chat, mode)
     fixer_fetch.moved(chat, mode)
+    try:
+        KEPT.moved(chat, mode)
+    except Exception as e:                               # noqa: BLE001 - it stays in the mode it was kept in
+        log.warning("a kept skill did not go along: %s", e.__class__.__name__)
     for r in list(TIMINGS):
         if r.get("chat") == chat:
             r["room"] = (r["room"][0], mode)
@@ -14013,6 +14041,7 @@ def job_forget(p: dict, emit, cancel):
             erased.remove(x)
             left.append(x)
     (erased if voices_gone else left).append("voices you made, with their recordings")
+    (erased if KEPT.forget_chats(None) else left).append("skills saved in your other modes")
     (erased if fetched_gone else left).append("files fetched from the web that were not put anywhere yet")
     if not projects_gone:
         left.append("code projects of your other modes, or records of work that went on by itself")
@@ -15525,6 +15554,7 @@ def job_video_scan(p: dict, emit, cancel):
 
 # skills other people wrote: their list, their records, and the check before one is kept
 STORE = skill_store.Store(SKILLS_DIR, COMFY_LORAS / "skill-store", ROOT / "community_skills.json", ROOT, guard=_SongNetGuard)
+KEPT = brain_skills.Kept(SKILLS_DIR, ROOT / "self" / "skills.json")     # 12-26: the skills the chat keeps itself
 
 
 JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job_video, "search": job_search,
@@ -16897,6 +16927,9 @@ def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | 
     if not (fixer_fetch.forget(set(chats)) & fixer_place.forget(set(chats)) & fixer_yes.forget(set(chats))):
         for i in chats.values():
             left.setdefault(i, []).append("files it fetched")
+    if not KEPT.forget_chats(set(chats)):
+        for i in chats.values():
+            left.setdefault(i, []).append("skills it saved")
     for k in brain_memory.RECORDS.disk.forget(set(chats)):
         left.setdefault(chats[k], []).append("the computer's record of it")
     lines, well = brain_memory.RECORDS.settle(keys or {})

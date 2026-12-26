@@ -303,14 +303,15 @@ class Notes:
         """Why a tool call is refused ("" = it may run). In every chat, not only after something from outside was read."""
         # 12-25: the working notes and the job of code work (my_code note / job) are kept on the computer's disk, as a
         # changed file is: none of them may ever hold one of my private notes, which live on the phone alone.
-        kept = name == "change_code" or (name == "my_code" and str(args.get("action")) in ("note", "job"))
+        # (12-26: and a skill the chat keeps, which is an ordinary file in the ordinary mode)
+        kept = name in ("change_code", "keep_skill") or (name == "my_code" and str(args.get("action")) in ("note", "job"))
         if not (kept or name in OUTWARD or name in web):
             return ""
         strange = self.outside or seen_outside
         hit = self.leaks(args, kept) if self.ask or strange or name != "web_search" else set()
         # The casebook: a changed file is not sealed, so never into one; out of the computer only in a chat that has seen
         # nothing from outside (my answer, 12-25). The working notes are sealed under the same key.
-        if self.book and (name == "change_code" or (strange and not kept)):
+        if self.book and (name in ("change_code", "keep_skill") or (strange and not kept)):
             hit |= self.leaks(args, kept, self.book.seen)
         return LEAK.format(words=", ".join(sorted(hit)[:8])) if hit else ""
 

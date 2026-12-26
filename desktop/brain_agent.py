@@ -289,7 +289,7 @@ CANT_FILE = "No file was attached in this chat."
 FROM_OUTSIDE = frozenset(("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video",
                           "read_file", "look_again", "scan_pictures", "work_on_picture"))
 # results that can hold the model's own words from before: no link in them becomes one that may be opened
-OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place", "settings", "terminal", "terminal_jobs"))
+OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place", "settings", "terminal", "terminal_jobs", "keep_skill"))
 # tool -> the phone's name for it. (`edit_photo` also turns "change" into the phone's "prompt".)
 PLAN = {"make_image": "make", "make_video": "video", "edit_photo": "redraw", "remove_from_photo": "remove",
         "cut_out": "cutout", "upscale_photo": "upscale", "another_take": "more", "watch_video": "watch_video",
@@ -972,6 +972,14 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                                 c["name"] in FROM_OUTSIDE or c["name"] in cap_web or c["id"] in strange or c["id"] in foreign
                                 or bool(c["name"] in brain_skills.NAMES and skills and skills.outside(parsed[c["id"]])))
         record_them(ran)
+        if hands and ran:                                # a tool that counts only after work like this (fixer_learn.py)
+            late, hint = hands.late([(c["name"], parsed[c["id"]] or {}, results[c["id"]]) for c in calls if c["id"] in ran])
+            if late := [t for t in late if t["function"]["name"] not in names]:
+                tools = tools + late
+                names |= {t["function"]["name"] for t in late}
+                needed |= {t["function"]["name"]: t["function"]["parameters"]["required"] for t in late}
+                rounds = max(rounds, min(rnd + 3, CODE_ROUNDS))
+                results[next(c["id"] for c in reversed(calls) if c["id"] in ran)] += "\n\n" + hint
         for prompt in drafts:                            # word for word; before the plan, whose "say" replaces the bubble
             block = DRAFT + "\n\n" + prompt
             emit({"t": "text", "v": ("\n\n" if said else "") + block})
@@ -1217,6 +1225,10 @@ def step_of(name: str, args: dict) -> dict:
         got = ("file", "Putting in Place", "Put in Place", get("name") or get("item"))
     elif name == "settings":
         got = ("other", *_SETTING.get(act, _SETTING["read"]), get("name"))
+    elif name == "keep_skill":
+        act = "" if args.get("steps") is None else str(args["steps"] or "").strip().casefold() or "forget"
+        got = ("skill", *{"forget": ("Forgetting a Skill", "Forgot a Skill"), "undo": ("Restoring a Skill", "Restored a Skill")}.get(
+            act, ("Saving a Skill", "Saved a Skill")), get("name"))
     elif name == "terminal":
         return {"kind": "code", "title": "Running a Command", "_done": "Ran a Command", "what": _plain(get("command"), 80), "_out": True}
     elif name == "terminal_jobs":

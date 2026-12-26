@@ -974,7 +974,7 @@ class Turn:
 
     def _map_first(self, args: dict) -> tuple[str, dict]:
         """The map, before what the first step with its own code brings (again in a fresh part, whose memory is empty), and what that
-        step may still take. Steps that don't say what room there is, those with too little, and those of a job leave it to a later one."""
+        step may still take: at least half the room. Steps that don't say what room there is, those with too little, and those of a job leave it to a later one."""
         args = {k: v for k, v in args.items() if k != "_mapped"}
         room = args["_room"] if isinstance(args.get("_room"), int) else 0
         if self.whose != "my code" or args.get("action", "list") not in ("list", "search", "outline", "read", "map"):
@@ -987,7 +987,7 @@ class Turn:
                 return "", args
             try:
                 more = self._given(room // 4) if bare else ""
-                got = code_map(self, min(MAP_CHARS, self._limit(args) - len(more) if bare else room - MAP_LEAST))
+                got = code_map(self, min(MAP_CHARS, self._limit(args) - len(more) if bare else room // 2))
                 got += more if got else ""
             except Exception as e:                       # noqa: BLE001 - it never costs the step
                 fu._log("the map could not be made: " + type(e).__name__)
@@ -998,8 +998,9 @@ class Turn:
         return got, self._after_map(args, room, got)
 
     def _after_map(self, args: dict, room: int, first: str) -> dict:
-        """The step with the room that is left beside the map or the layout. "_mapped": it is those that make a read short, not the room."""
-        return {**args, "_room": room - len(first) - 2, "_mapped": self._limit({"_room": room}) >= READ_CHARS}
+        """The step with the room that is left beside the map or the layout. "_mapped": those took a part of it, so a read cut short goes on
+        with the next one."""
+        return {**args, "_room": room - len(first) - 2, "_mapped": True}
 
     def _given(self, limit: int) -> str:
         """His documents in work that goes on by itself, as a list names them: neither the map nor the layout has them."""

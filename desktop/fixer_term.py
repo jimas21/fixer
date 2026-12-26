@@ -768,13 +768,14 @@ def _go(part: dict, ctx) -> tuple[str, bool]:
     minutes = a.get("minutes") if isinstance(a.get("minutes"), (int, float)) else FORE
     if pid:
         with held(fw._LOCK, "projects", ctx.cancel) as lock:       # before it runs: what it writes may be read while it is still running
-            lock["files"] = lambda: len(fw.files(pid))
             work._taint()
             fw.unbox(pid)
             was = fw.snapshot(pid, "before " + words(command)[:80], cancel=ctx.cancel)
+            before = _look(pid)
+            lock["files"] = len(before)
         if re.search(r"\bpip3?\b[^;&|\n]*\binstall\b", command, re.I) and "venv" not in command:
             said = venv(work, ctx.emit, ctx.cancel, ctx.me)
-        before = _look(pid)
+            before = _look(pid)                          # (making it can take minutes)
     given, cant = [fw._at(pid)] if pid else [], []
     for f in part.get("folders") or []:
         try:
@@ -828,7 +829,7 @@ def _after(work, pid: str, job: Job, before: dict, me, name: str, was: int = 0) 
         now = _look(pid)
         made = sorted([r for r, s in now.items() if before.get(r) != s] + [r + " (deleted)" for r in before if r not in now])
         with held(fw._LOCK, "projects") as lock:         # (also after Stop: what it changed can be undone)
-            lock["files"] = lambda: len(now)
+            lock["files"] = len(now)
             work._taint()
             if made:
                 if len(made) > 200:        # (a new state of 3,000 files took 27 s, 12-25)

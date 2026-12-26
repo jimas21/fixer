@@ -1077,7 +1077,7 @@ class Work:
         bare = args.get("action", "list") == "list" and not args.get("path")
         self.emit({"t": "status", "v": f"Reading {t.name}"})
         if t._mapped != now and room > fs.MAP_LEAST:
-            first = fs.layout(t, {r: s.st_size for r, s in files(t.pid).items()}, min(fs.LAYOUT_CHARS, room - fs.MAP_LEAST))
+            first = fs.layout(t, {r: s.st_size for r, s in files(t.pid).items()}, min(fs.LAYOUT_CHARS, room // 2))
         first, whole = first
         if not first:
             return self._asked(args)

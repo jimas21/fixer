@@ -354,10 +354,19 @@ def case_only_asked():
             if k == 2:
                 cancel.set()
                 return ""
-            return LOOK if k == 0 else ("change_code", {"path": "a.py", "find": "a", "replace": "b"})
+            return LOOK if k == 0 else ("my_code", {"action": "read", "path": "a.py"})
         with swapped((fd.fixer_self.Turn, "tool", lambda self, args: "Waits for my yes. Say so.")):
             a = answer(script, slot=f"chat:asks{len(caps)}", cancel=cancel, caps=caps)
         check(a.text == "Stopped after 1 step: Searched the Web.", f"{caps}: {a.text!r}")
+    # whatever that step is called
+    send, title = fd.brain_agent.Steps._send, fd._asked_title()
+
+    def reworded(self, step, *args, **more):
+        return send(self, {**step, "title": "Other Words"} if step["title"] == title else step, *args, **more)
+    cancel = threading.Event()
+    with swapped((fd.fixer_self.Turn, "tool", lambda self, args: "Waits for my yes. Say so."), (fd.brain_agent.Steps, "_send", reworded)):
+        a = answer(script, slot="chat:asksanew", cancel=cancel)
+    check(title and any(f["t"] == "step" and f["v"]["title"] == "Other Words" for f in a.frames) and a.text == "Stopped after 1 step: Searched the Web.", f"reworded: {title!r} {a.text!r}")
 
 
 def chat_job(slot, script, cancel=None, messages=None, caps=("agent", "steps"), ensure=None, more=(), **payload):

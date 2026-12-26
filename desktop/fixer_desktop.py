@@ -5122,8 +5122,27 @@ def job_chat(p: dict, emit, cancel):
     """One message of his. An answer that was stopped before the model was asked says so and is in the log, as any other is (a turn
     that goes on by itself ends without a word)."""
     shown = p["_shown"] = _Shown(emit, cancel)
+    emit = shown.frame
     try:
-        return _chat_job(p, shown.frame, cancel)
+        _filing_stop()
+        keys = _take_keys(p)                         # 12-25: first of all
+        _older_ends(_chat_of(p.get("slot")).casefold(), emit, cancel)
+        if cancel.is_set():
+            return None                              # stopped or replaced before it began
+        _enter_room(p, keys)                         # 12-25: before anything reads the chat
+        if keys:                                     # what chats that are gone, or went up, left in a sealed mode's casebook
+            brain_memory.RECORDS.settle(keys)
+        chat = _chat_of(p.get("slot")).casefold()
+        if not chat.startswith("chat:"):
+            return _chat_turn(p, emit, cancel)
+        entry = _answer_begins(chat, cancel, _phone_of(p))
+        try:
+            if _from_record(p, chat, keys, emit):
+                return _chat_turn(p, emit, cancel)
+            shown.over = True                        # the phone sends the whole chat now, which stops this one: no end of an answer
+        finally:
+            _keep_record(chat)                       # before it counts as ended: deleting the chat waits for that
+            _answer_ends(chat, entry)
     finally:
         if cancel.is_set() and not shown.over and not isinstance(p.get("carry"), dict):
             ended = _ended(cancel)
@@ -5131,28 +5150,6 @@ def job_chat(p: dict, emit, cancel):
                 gap = "\n\n" if shown.words.strip() and not shown.words.endswith("\n\n") else ""
                 shown.frame({"t": "text", "v": gap + _how_far(ended, []), "closing": True})
             _log_turn(p, shown.words, [], 0, ended=ended)
-
-
-def _chat_job(p: dict, emit, cancel):
-    _filing_stop()
-    keys = _take_keys(p)                                 # 12-25: first of all
-    _older_ends(_chat_of(p.get("slot")).casefold(), emit, cancel)
-    if cancel.is_set():
-        return None                                      # stopped or replaced before it began
-    _enter_room(p, keys)                                 # 12-25: before anything reads the chat
-    if keys:                                             # what chats that are gone, or went up, left in a sealed mode's casebook
-        brain_memory.RECORDS.settle(keys)
-    chat = _chat_of(p.get("slot")).casefold()
-    if not chat.startswith("chat:"):
-        return _chat_turn(p, emit, cancel)
-    entry = _answer_begins(chat, cancel, _phone_of(p))
-    try:
-        if _from_record(p, chat, keys, emit):
-            return _chat_turn(p, emit, cancel)
-        p["_shown"].over = True                          # the phone sends the whole chat now, which stops this one: no end of an answer
-    finally:
-        _keep_record(chat)                               # before it counts as ended: deleting the chat waits for that
-        _answer_ends(chat, entry)
 
 
 def _agent_frame(p: dict) -> dict:
@@ -6276,6 +6273,14 @@ def _unseen_line(blind: list) -> list[str]:
     return ["Picture not seen: the graphics card was busy." if "card" in blind else "Picture not seen."] if blind else []
 
 
+def _asked_title() -> str:
+    """The title of a step that only asked him, from what gives it that."""
+    rows: list[dict] = []
+    steps = brain_agent.Steps(rows.append)
+    steps.end(steps.begin({"kind": "ask", "title": "", "what": ""}), fixer_term.WAITS)
+    return rows[-1]["v"]["title"]
+
+
 def _how_far(why: str, did: list[str], because: str = "the model failed") -> str:
     """The line under an answer that ended early. `did`: the titles of its steps. `because`: what failed."""
     head = {"replaced": "Stopped for a newer message", "failed": f"Stopped because {because}"}.get(why, "Stopped")
@@ -6341,7 +6346,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
     did, end, blind = ctx.setdefault("did", []), {}, []          # titles of its steps; how its last round ended; a picture it couldn't be shown
     held, ran = [None], [0]                                      # the latest round's first words; how many of used_tools are over
     broke, owed, planned, last = [""], [], [False], [""]         # the line of a model that failed; what it is told next; a plan went out; the last words shown
-    to_phone = emit
+    to_phone, asked_title = emit, _asked_title()
 
     def emit(frame):
         if frame.get("t") == "text" and str(frame.get("v") or "").strip():
@@ -6349,7 +6354,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         if frame.get("t") == "text":
             last[0] = str(frame.get("v") or "") or last[0]
         elif (frame.get("t") == "step" and "seconds" in frame["v"] and frame["v"].get("kind") not in ("think", "wait")
-              and not frame["v"].get("failed") and frame["v"].get("title") != "Waits for Your Yes"):      # (that one only asked him)
+              and not frame["v"].get("failed") and frame["v"].get("title") != asked_title):                 # (that one only asked him)
             did.append(frame["v"]["title"])
         to_phone(frame)
 

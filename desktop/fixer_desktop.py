@@ -2105,8 +2105,9 @@ class LlamaBrain:
         while self.wanted and time.monotonic() < end and not (stop and stop.is_set()):
             time.sleep(0.25)
 
-    def lend(self, mib: int | None = None) -> None:
-        """Before picture work: hands most of the card over (about 0.2 s). The chat goes on, slower."""
+    def lend(self, mib: int | None = None, ram: bool = True) -> None:
+        """Before picture work: hands most of the card over (about 0.2 s). The chat goes on, slower. `ram`: a video also needs
+        the RAM a model file is held in; a voice doesn't."""
         video = mib is not None                              # only a video names its own share
         mib = int(mib or _tune("basalt_lend_mib", 8192))
         if not video:
@@ -2123,10 +2124,10 @@ class LlamaBrain:
                         time.sleep(0.5)
                     self.stepped_aside = self.repo or loading
                     self._leave_card()
-                if video:
+                if video and ram:
                     MEMORY.empty("video")                    # a video needs that RAM
                 return
-            if video:
+            if video and ram:
                 MEMORY.empty("video")
             want = max(mib, self.rest)
             if self.running() and self.port and not self.short and (self.lent or self.rest) != want:
@@ -4581,7 +4582,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         brain_memory.RECORDS.retry(chatrec, numbers[-1])  # sent again: what that message looked up before goes
     jobs = p.get("_queue") or []
     note = _queue_note(jobs, p.get("slot"), None, None)  # no card or memory figures pushed into my message
-    note = "\n\n".join(x for x in (note, fixer_self.outcome_note(p.get("slot"))) if x)   # what became of an update to its own code
+    note = "\n\n".join(x for x in (note, fixer_self.outcome_note(p.get("slot")), _takes_note(p)) if x)   # what became of an update to its own code
     # 12-25: what it read of its own code in this chat, and its notes: last, at the very end of my newest message (and
     # before `foreign` below, so a chat its notes mark as outside counts as outside in this same answer)
     reading = fixer_self.reading_note(p.get("slot"))
@@ -4835,7 +4836,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     if chatrec:
         tools = tools + brain_agent.RECORD
     cap_on = {"browser"} if BROWSER.available() else set()      # extra capabilities (capabilities.py); browser when installed
-    tools = tools + capabilities.extra_tools(cap_on) + notes.tools() + skills.tools()
+    tools = tools + capabilities.extra_tools(cap_on) + ([VOICE_TOOL] if _voices_on(p) else []) + notes.tools() + skills.tools()
 
     now = _asked(turn_.get("text"))
 
@@ -5037,9 +5038,12 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             more = brain_agent.run(msgs, tools, turn, search, lambda u: _read_page(u, cancel),
                                    lambda what: LOOKED + lookup_facts(_lookup_topics(what), p), told, cancel, room,
                                    open_photo, me.tool, several, desk,
-                                   caps=lambda name, args: capabilities.handle(name, args, BROWSER),
-                                   cap_names=frozenset(capabilities.tool_names(cap_on)),
-                                   cap_web=frozenset(capabilities.web_names(cap_on)), used=me.used, notes=notes, skills=skills,
+                                   caps=lambda name, args: (_voices_tool(args, p, emit) if name == "voices"
+                                                            else capabilities.handle(name, args, BROWSER)),
+                                   cap_names=frozenset(capabilities.tool_names(cap_on) | {"voices"}),
+                                   cap_web=frozenset(capabilities.web_names(cap_on)),
+                                   used=lambda name: None if name == "voices" else me.used(name),   # it brings no words in
+                                   notes=notes, skills=skills,
                                    keep=keep, resume=resume, job=me, record=answer, rest=rest, hidden=ctx.get("hidden", ""))
             if not more or cancel.is_set():
                 break
@@ -5192,6 +5196,753 @@ class Browser:
 BROWSER = Browser()
 
 
+# ---------------------------------------------------------------- speaking (12-25)
+# The owner: "Having it talk back", with voices made "by freely talking to the chat". Kokoro reads replies on the processor;
+# VoxCPM2 invents a voice on the graphics card, as a job in the line. Each runs in its own Python (ROOT/voice/<tool>/venv) as a
+# child fed JSON lines on stdin and answering with JSON lines on stdout: what is said and how it sounds never touches a
+# port, a command line, the log or the disk. Nothing spoken is kept; only voices are, sealed.
+VOICE_DIR = ROOT / "voice"
+VOICES = VOICE_DIR / "voices"                          # one sealed file per made voice: its numbers, its masters and their words
+STOCK_VOICE = "af_heart"
+SPEECH_RATE = 24_000                                   # Kokoro's; 16-bit mono, 48,000 bytes a second
+SPEAK_AHEAD_S = 30                                     # how far the sound may run ahead of the listener
+TAKE_COUNT = 3
+SAMPLE = ("This is how a reply will sound: the short ones, the long ones, and the ones that end with a question. "
+          "Shall we start?")
+TAKE_WORDS = ("The kettle is on, the rain has stopped for now, and there is time to sit down and talk it through. Some days "
+              "move quickly, others take their time, and either way it is good to hear a familiar voice.")
+SOUND_LIMIT_S = 300                                    # one recording
+NO_SPEAKER = "The speaker isn't installed on your computer."
+VOICE_LOCK = threading.RLock()                         # the voice files
+VOICE_SEEN: dict[str, tuple] = {}                      # file name -> (its state on disk, name, where it came from)
+TAKES: dict[str, dict] = {}                            # chat -> takes waiting for his pick; memory only, a day at most
+SPEAKING: dict[str, object] = {}                       # phone -> the `speak` request that has its ear
+
+VOICE_HEAD = r'''
+import base64, io, json, os, sys
+OUT = os.fdopen(os.dup(1), "wb")
+os.dup2(2, 1)                            # what a library prints never mixes with the answers
+R = os.environ["FIXER_VOICE"]
+
+
+def say(**d):
+    OUT.write(json.dumps(d).encode() + b"\n")
+    OUT.flush()
+
+
+def b64(b):
+    return base64.b64encode(b).decode()
+
+'''
+KOKORO_RUN = VOICE_HEAD + r'''
+try:
+    import numpy as np
+    import torch
+    torch.set_num_threads(int(os.environ.get("FIXER_VOICE_THREADS") or 8))
+    from kokoro import KModel, KPipeline
+    REPO = "hexgrad/Kokoro-82M"
+    model = KModel(repo_id=REPO, config=R + "/model/config.json", model=R + "/model/kokoro-v1_0.pth").to("cpu").eval()
+    pipes, tuner = {}, None
+
+    def pack(v):                         # a stock voice by its name, a made one as its numbers
+        if "stock" in v:
+            return torch.load(R + "/model/voices/" + os.path.basename(v["stock"]) + ".pt", weights_only=True)
+        return torch.from_numpy(np.frombuffer(base64.b64decode(v["pack"]), "<f4").reshape(510, 1, 256).copy())
+
+    def speak(text, v):
+        code = v["stock"][0] if "stock" in v else "a"
+        if code not in pipes:
+            pipes[code] = KPipeline(lang_code=code, repo_id=REPO, model=model)
+        for r in pipes[code](text, voice=pack(v)):
+            if r.audio is None:
+                continue
+            x = np.clip(r.audio.numpy(), -1, 1)
+            loud = np.flatnonzero(np.abs(x) > 0.01)      # it leaves 0.35 s of silence before and 0.5 s after each sentence
+            if len(loud):
+                x = x[max(0, loud[0] - 1200):loud[-1] + 6000]
+            yield (x * 32767).astype("<i2").tobytes()
+
+    for _ in speak("Ready when you are.", {"stock": sorted(f for f in os.listdir(R + "/model/voices") if f.endswith(".pt"))[0][:-3]}):
+        pass                             # the very first sentence is the slow one
+    say(ready=True)
+except Exception as e:
+    say(error=f"{type(e).__name__}: {e}"[:300])
+    os._exit(1)
+for line in sys.stdin.buffer:
+    try:
+        a = json.loads(line)
+        if a["do"] == "say":
+            for pcm in speak(a["text"], a["voice"]):
+                say(pcm=b64(pcm))
+        elif a["do"] == "convert":       # a clip -> a voice Kokoro can read with
+            from inno_kokoro.enroll import Tuner, enroll, read
+            tuner = tuner or Tuner(R + "/inno/model.safetensors", backend="torch", check_update=False)
+            made, _ = enroll(*read(io.BytesIO(base64.b64decode(a["wav"]))), tuner)
+            say(pack=b64(np.asarray(made, "<f4").tobytes()))
+        elif a["do"] == "mix":
+            one, two = (pack(v) for v in a["voices"])
+            say(pack=b64((one * a["share"] + two * (1 - a["share"])).numpy().astype("<f4").tobytes()))
+        say(end=True)
+    except Exception as e:
+        say(error=type(e).__name__)      # its kind only: the message could hold what was to be said
+os._exit(0)                              # Fixer closed the line, or is gone
+'''
+VOXCPM_RUN = VOICE_HEAD + r'''
+a = json.loads(sys.stdin.buffer.readline())
+# No thread may sit reading stdin: on Windows, numpy's import then hangs on the pipe. end() and _JOB stop this program.
+try:
+    import soundfile as sf
+    import torch
+    from voxcpm import VoxCPM
+    if not torch.cuda.is_available():
+        raise RuntimeError("no graphics card")
+    m = VoxCPM.from_pretrained(R + "/model", load_denoiser=False, optimize=False)
+    say(ready=True)
+    for n in range(a["takes"]):
+        torch.manual_seed(a["seed"] + n)
+        w = m.generate(text=f"({a['description']})" + a["words"], cfg_value=2.0, inference_timesteps=10)
+        f = io.BytesIO()
+        sf.write(f, w, m.tts_model.sample_rate, format="WAV", subtype="PCM_16")
+        say(wav=b64(f.getvalue()))
+    say(end=True)
+except Exception as e:
+    say(error=type(e).__name__)
+os._exit(0)
+'''
+
+
+def _voice_env(tool: str) -> dict:
+    """What voice/env.ps1 sets for a tool, for running it offline: every cache, temp and home path inside its own folder. The
+    server's Hugging Face sign-in is not handed on."""
+    r = VOICE_DIR / tool
+    home, cache = r / "home", r / "cache"
+    paths = {"FIXER_VOICE": r, "TEMP": r / "tmp", "TMP": r / "tmp", "USERPROFILE": home, "HOME": home,
+             "APPDATA": home / "AppData/Roaming", "LOCALAPPDATA": home / "AppData/Local", "PYTHONPYCACHEPREFIX": cache / "pyc",
+             "HF_HOME": cache / "hf", "HF_HUB_CACHE": cache / "hf/hub", "HF_XET_CACHE": cache / "hf/xet",
+             "HF_TOKEN_PATH": cache / "hf/token", "XDG_CACHE_HOME": cache / "xdg", "TORCH_HOME": cache / "torch",
+             "MODELSCOPE_CACHE": cache / "modelscope", "NUMBA_CACHE_DIR": cache / "numba", "MPLCONFIGDIR": cache / "mpl",
+             "CUDA_CACHE_PATH": cache / "cuda"}
+    on = ("PYTHONNOUSERSITE", "HF_HUB_DISABLE_TELEMETRY", "HF_HUB_DISABLE_UPDATE_CHECK", "HF_HUB_DISABLE_IMPLICIT_TOKEN",
+          "DO_NOT_TRACK", "ORT_DISABLE_TELEMETRY", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
+    kept = {k: v for k, v in os.environ.items() if k.upper() not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "PYTHONPATH", "PYTHONHOME")}
+    return {**kept, **{k: str(v) for k, v in paths.items()}, **{k: "1" for k in on},
+            "FIXER_VOICE_THREADS": str(int(_tune("voice_threads", 8)))}
+
+
+def _voice_command(tool: str, script: Path) -> list[str]:
+    """(The tests replace this.) -P: the folder the script is in is not searched for modules; it has one called kokoro."""
+    return [str(VOICE_DIR / tool / "venv/Scripts/python.exe"), "-P", str(script)]
+
+
+class _VoiceProgram:
+    """One run of a voice program. It is ended by end(), and with the server (_JOB); the speaker also ends by itself when its
+    input closes."""
+
+    def __init__(self, tool: str, text: str):
+        import queue
+        r, script = VOICE_DIR / tool, VOICE_DIR / f"{tool}_run.py"
+        shutil.rmtree(r / "tmp", ignore_errors=True)     # a run that was ended leaves its unpacked library there
+        for d in ("tmp", "cache", "home/AppData/Roaming", "home/AppData/Local"):
+            (r / d).mkdir(parents=True, exist_ok=True)
+        if not script.is_file() or script.read_text(encoding="utf-8") != text:
+            script.write_text(text, encoding="utf-8")
+        self.proc = subprocess.Popen(_voice_command(tool, script), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, cwd=r, env=_voice_env(tool),
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        _JOB.add(self.proc)
+        self.heard: "queue.Queue[bytes | None]" = queue.Queue()
+        threading.Thread(target=self._listen, daemon=True, name=f"{tool}-out").start()
+
+    def _listen(self) -> None:
+        try:
+            for line in self.proc.stdout:
+                self.heard.put(line)
+        except (OSError, ValueError):
+            pass
+        self.heard.put(None)
+
+    def tell(self, ask: dict) -> None:
+        try:
+            self.proc.stdin.write(json.dumps(ask).encode() + b"\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            pass                                         # it has ended: the next answer says so
+
+    def next(self, limit: float, cancel=None) -> dict:
+        """Its next answer. {"gone"}: it ended, or took longer than `limit` seconds, or `cancel` was set."""
+        import queue
+        end = time.monotonic() + limit
+        while time.monotonic() < end and not (cancel and cancel.is_set()):
+            try:
+                line = self.heard.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            return json.loads(line) if line else {"gone": True}
+        return {"gone": True}
+
+    def end(self) -> None:
+        try:
+            self.proc.kill()
+            self.proc.wait(10)                           # the card is free once it is gone
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            self.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+
+class Speaker:
+    """Kokoro: started on first use (about 10 s), then kept until it is idle, the phone leaves or the server ends."""
+
+    def __init__(self):
+        self.prog: _VoiceProgram | None = None
+        self.lock = threading.Lock()                     # one sentence at a time
+
+    def available(self) -> bool:
+        r = VOICE_DIR / "kokoro"
+        return bool((r / "venv/Scripts/python.exe").is_file() and (r / "model/kokoro-v1_0.pth").is_file()
+                    and (r / "model/config.json").is_file() and _stock_voices())
+
+    def running(self) -> bool:
+        return self.prog is not None and self.prog.proc.poll() is None
+
+    def warm(self, asked: bool = False) -> None:
+        """Loads it ahead of the first sentence: replies are spoken here, or one was just asked for."""
+        if self.available() and not self.running() and (asked or _speech()["on"]):
+            threading.Thread(target=lambda: _quietly(lambda: self._ask({"do": "ready"})), daemon=True, name="speaker").start()
+
+    def _ask(self, ask: dict) -> list[dict]:
+        with self.lock:
+            if not self.running():
+                if not self.available():
+                    raise UserFacing(NO_SPEAKER)
+                prog = self.prog = _VoiceProgram("kokoro", KOKORO_RUN)
+                first = prog.next(120)
+                if not first.get("ready"):
+                    self.stop()
+                    log.warning("the speaker did not start: %s", first.get("error") or "it ended")
+                    raise UserFacing("The speaker on your computer couldn't start.")
+            prog, out = self.prog, []
+            if prog is None:                             # stopped this moment
+                raise UserFacing("The speaker on your computer was stopped.")
+            prog.tell(ask)
+            while True:
+                got = prog.next(120)
+                if got.get("end"):
+                    return out
+                if got.get("gone"):
+                    self.stop()
+                    raise UserFacing("The speaker on your computer was stopped.")
+                if got.get("error"):
+                    log.warning("the speaker failed: %s", got["error"])
+                    raise UserFacing("The speaker on your computer couldn't do that.")
+                out.append(got)
+
+    def say(self, text: str, voice: dict) -> bytes:
+        return b"".join(base64.b64decode(x["pcm"]) for x in self._ask({"do": "say", "text": text, "voice": voice}))
+
+    def convert(self, wav: bytes) -> str:
+        return self._ask({"do": "convert", "wav": base64.b64encode(wav).decode()})[0]["pack"]
+
+    def mix(self, one: dict, two: dict, share: float) -> str:
+        return self._ask({"do": "mix", "voices": [one, two], "share": share})[0]["pack"]
+
+    def stop(self) -> None:
+        """Never waits for a sentence: whoever is waiting for it hears that it was stopped."""
+        prog, self.prog = self.prog, None
+        if prog is not None:
+            prog.end()
+
+
+SPEAKER = Speaker()
+
+
+# -- voices
+def _stock_voices() -> list[str]:
+    """The English voices in the speaker's own folder ("af_heart": American, female)."""
+    return sorted(f.stem for f in (VOICE_DIR / "kokoro/model/voices").glob("[ab][fm]_*.pt"))
+
+
+def _voice_rows() -> list[dict]:
+    rows = [{"id": s, "name": s.split("_", 1)[1].replace("_", " ").title(), "from": "stock"} for s in _stock_voices()]
+    made = []
+    with VOICE_LOCK:
+        for f in VOICES.glob("*.voice"):
+            try:
+                st = f.stat()
+                now = (st.st_mtime_ns, st.st_size)
+                if VOICE_SEEN.get(f.name, (None,))[0] != now:
+                    d = json.loads(sec.read_text(f) or "")
+                    VOICE_SEEN[f.name] = (now, d["name"], d["from"])
+                made.append({"id": f.stem, "name": VOICE_SEEN[f.name][1], "from": VOICE_SEEN[f.name][2]})
+            except Exception as e:                       # noqa: BLE001
+                log.warning("a voice could not be read: %s", e.__class__.__name__)
+    return rows + sorted(made, key=lambda v: v["name"].casefold())
+
+
+def _voice_named(said, rows: list[dict] | None = None) -> dict | None:
+    want = " ".join(str(said or "").split()).casefold()
+    return next((v for v in (rows or _voice_rows()) if want and want in (v["id"].casefold(), v["name"].casefold())), None)
+
+
+def _voice_sound(row: dict) -> dict:
+    """What the speaker needs to read with this voice."""
+    if row["from"] == "stock":
+        return {"stock": row["id"]}
+    with VOICE_LOCK:
+        try:
+            return {"pack": json.loads(sec.read_text(VOICES / f"{row['id']}.voice") or "")["pack"]}
+        except Exception:                                # noqa: BLE001
+            raise UserFacing("That voice can't be read on your computer just now.") from None
+
+
+def _voice_name(said, rows: list[dict], but: str = "") -> str:
+    name = " ".join(str(said or "").split())
+    if not 1 <= len(name) <= 24 or not name.isprintable():
+        raise UserFacing("A voice's name has to be 1 to 24 characters.")
+    if any(v["name"].casefold() == name.casefold() and v["id"] != but for v in rows):
+        raise UserFacing(f"There is already a voice called {name}.")
+    return name
+
+
+def _write_voice(id_: str, d: dict) -> None:
+    sec.write_text(VOICES / f"{id_}.voice", json.dumps(d))       # always sealed; raises when it can't be
+
+
+def _new_voice(name, made_from: str, pack: str, takes: list[dict]) -> str:
+    """`takes`: the masters, [{"sound" (base64), "kind", "words", ...}]; empty for a mix. The new voice is the one in use."""
+    with VOICE_LOCK:
+        name, id_ = _voice_name(name, _voice_rows()), secrets.token_hex(8)
+        _write_voice(id_, {"name": name, "from": made_from, "pack": pack, "takes": takes, "at": int(time.time())})
+    _save_speech(voice=id_)
+    return name
+
+
+def _forget_voices() -> bool:
+    """Every made voice, master and recording. False = some are still there."""
+    SPEAKER.stop()
+    TAKES.clear()
+    with VOICE_LOCK:
+        VOICE_SEEN.clear()
+        shutil.rmtree(VOICES, ignore_errors=True)
+        return not VOICES.exists()
+
+
+def _speech() -> dict:
+    """The two saved settings. A chosen voice that is gone: the first stock one."""
+    said = _owner_file().get("speech")
+    said = said if isinstance(said, dict) else {}
+    ids = [v["id"] for v in _voice_rows()]
+    return {"on": said.get("on") is True,
+            "voice": next((i for i in (said.get("voice"), STOCK_VOICE) if i in ids), ids[0] if ids else "")}
+
+
+def _save_speech(**new) -> None:
+    with SETTINGS_LOCK:
+        everything = _settings_to_change()
+        old = everything.get("speech")
+        _save_owner({**everything, "speech": {**(old if isinstance(old, dict) else {}), **new}})
+
+
+def job_voices(p: dict, emit, cancel):
+    """The voices and the speaking settings, for the phone. Every action answers with the whole list."""
+    action = p.get("action") or "list"
+    if not SPEAKER.available():
+        raise UserFacing(NO_SPEAKER)
+    rows = _voice_rows()
+    row = next((v for v in rows if v["id"] == p.get("id")), None)
+    if action in ("choose", "rename", "remove") and row is None:
+        raise UserFacing("That voice isn't on your computer.")
+    if action in ("rename", "remove") and row["from"] == "stock":
+        raise UserFacing("That voice comes with the speaker and stays as it is.")
+    if action == "choose":
+        _save_speech(voice=row["id"])
+    elif action == "on":
+        if not isinstance(p.get("on"), bool):
+            raise UserFacing("Say whether replies should be spoken.")
+        _save_speech(on=p["on"])
+        SPEAKER.warm()
+    elif action == "rename":
+        with VOICE_LOCK:
+            name = _voice_name(p.get("name"), rows, row["id"])
+            _write_voice(row["id"], {**json.loads(sec.read_text(VOICES / f"{row['id']}.voice") or ""), "name": name})
+    elif action == "remove":
+        with VOICE_LOCK:
+            (VOICES / f"{row['id']}.voice").unlink(missing_ok=True)
+            VOICE_SEEN.pop(f"{row['id']}.voice", None)
+    elif action != "list":
+        raise UserFacing("Your computer doesn't know that request.")
+    emit({"t": "info", "voices": _voice_rows(), "speech": {"v": 1, **_speech()}})
+
+
+# -- a reply, as it is said
+_NOT_SAID = re.compile("[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U00002B00-\U00002BFF\U000E0020-\U000E007F\uFE0E\uFE0F\u200d\u20e3]")
+
+
+def _for_the_ear(text: str) -> str:
+    """One sentence or line of a reply without its markup, links and emoji. "" = nothing to say."""
+    t = re.sub(r"^\s*(#{1,6}\s+|>\s?|[-*+•]\s+(\[[ xX]\]\s+)?)+", "", text)
+    t = re.sub(r"^\s*(\d{1,3})[.)]\s+", r"\1, ", t)
+    t = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", t)
+    t = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", t)
+    t = re.sub(r"<?\b(?:https?://|www\.)[^\s>)]+>?", "the link", t)
+    t = re.sub(r"`([^`]*)`", lambda m: m[1].replace("_", " ") if len(m[1]) <= 40 else "code", t)
+    t = re.sub(r"</?[A-Za-z][^<>]{0,60}>", " ", t)
+    t = re.sub(r"(?<!\d)\*+(?=\S)|(?<=\S)\*+(?!\d)|~~|`+|(?<!\w)_+|_+(?!\w)", "", t)    # "2*3" keeps its sign
+    t = _NOT_SAID.sub("", t).replace("→", ", ").replace("°", " degrees ")
+    t = " ".join(t.split()).strip()
+    if not re.search(r"\w", t):
+        return ""
+    return t if t[-1] in ".!?…,;:\"'”’)" else t + "."
+
+
+class _Ear:
+    """A reply while it is being written -> the sentences to say, in order. Code and tables are left out."""
+    END = re.compile(r"[.!?…]+[\"'”’)\]*_~]*(?=\s)|\n")
+    NOT_END = re.compile(r"(?:(?:^|[\s(])(?:[A-Za-z]|Dr|Mr|Mrs|Ms|Prof|St|No|vs|approx|e\.g|i\.e|U\.S)|^\s*\d{1,3})\.$")
+    PAUSE = re.compile(r"[,;:–—](?=\s)")
+
+    def __init__(self):
+        self.buf, self.fence, self.start, self.said, self.skipped = "", "", True, False, ""
+
+    def add(self, text: str, over: bool = False) -> list[str]:
+        self.buf += text
+        out = []
+        while (piece := self._next(over)) is not None:
+            if piece := _for_the_ear(piece):
+                out.append(piece)
+                self.said = True
+        if over and not self.said and self.skipped:      # a reply of nothing but code: silence would sound broken
+            out.append(self.skipped)
+            self.said = True
+        return out
+
+    def _next(self, over: bool) -> str | None:
+        """The next piece ("" = something that is not said), None = wait for more."""
+        if self.fence:
+            m = re.search(rf"(?m)^[ \t]*{self.fence}[^\n]*", self.buf)
+            if m:
+                self.buf, self.fence, self.start = self.buf[m.end():], "", True
+                return ""
+            self.buf = "" if over else self.buf[self.buf.rfind("\n") + 1:]
+            return None
+        b = self.buf.lstrip()
+        self.start = self.start or "\n" in self.buf[:len(self.buf) - len(b)]
+        self.buf = b
+        if not b:
+            return None
+        if self.start and (b[0] == "|" or b[:3] in ("```", "~~~") or (not over and b in ("`", "``", "~", "~~"))):
+            line, nl, rest = b.partition("\n")
+            if not nl and not over:
+                return None
+            if b[0] == "|":
+                self.skipped = self.skipped or "A table."
+            else:
+                self.fence, self.skipped = line[:3], self.skipped or "Code."
+            self.buf = rest
+            return ""
+        end = next((m.end() for m in self.END.finditer(b) if not self.NOT_END.search(b[:m.end()])), None)
+        most, least = (240, 40) if self.said else (90, 25)      # the first one is cut short: sound sooner
+        if (end or len(b)) > most:
+            soft = [m.end() for m in self.PAUSE.finditer(b, least, most)]
+            if soft:
+                end = soft[-1]
+            elif self.said or end is None and len(b) > 240:
+                end = (b.rfind(" ", least, 240) + 1) or end
+        if end is None:
+            if not over:
+                return None
+            end = len(b)
+        self.buf, self.start = b[end:], b[end - 1] == "\n"
+        return b[:end]
+
+
+async def _op_speak(payload: dict, send, phone: str) -> bool:
+    """One reply (while it is being written), one text or the sample, spoken to the phone that asked. Beside the chat, so
+    its text never waits. It ends when the phone goes, asks for something else to be spoken, or stops the reply. Nothing
+    of it is kept."""
+    if not SPEAKER.available():
+        raise UserFacing(NO_SPEAKER)
+    loop = asyncio.get_running_loop()
+    job, text = None, SAMPLE if payload.get("sample") is True else str(payload.get("text") or "")
+    if payload.get("job"):
+        job = QUEUE.find(str(payload["job"]))
+        if (job is None or job.op != "chat" or job.phone != phone
+                or _chat_of(job.slot).casefold() != _chat_of(payload.get("slot")).casefold()):       # one chat's words, in that chat only
+            await send({"t": "info", "gone": "That reply is no longer on your computer."})
+            return False
+    mine = SPEAKING[phone] = object()                    # the one before it ends
+    try:
+        SPEAKER.warm(True)
+
+        def pick() -> tuple[str, dict]:
+            rows = _voice_rows()
+            row = next((v for v in rows if v["id"] == payload.get("voice")), None) or _voice_named(_speech()["voice"], rows)
+            return row["id"], _voice_sound(row)
+        voice, sound = await loop.run_in_executor(None, pick)
+        await send({"t": "speech", "format": "pcm16", "rate": SPEECH_RATE, "channels": 1, "voice": voice})
+        ear, at, todo, sent, began, quiet = _Ear(), 0, [], 0.0, None, time.monotonic()
+        while SPEAKING.get(phone) is mine and not (job and job.stop_reason):
+            if job is None:
+                fresh, over, text = text, True, ""
+            else:
+                over = job.state != "running"
+                fresh = "".join(r.get("v") or "" for r in job.results[at:] if r.get("t") == "text")
+                at = len(job.results)
+            todo += ear.add(fresh, over)
+            if over and not todo:
+                break
+            now = time.monotonic()
+            if began is not None and began + sent < now:
+                began = now - sent                       # it waited for words: the listener has caught up
+            if not todo or (began is not None and began + sent - now > SPEAK_AHEAD_S):
+                if now - quiet > 10:
+                    await send({"t": "ping"})            # (a phone that is gone is noticed here)
+                    quiet = now
+                await asyncio.sleep(0.1)
+                continue
+            pcm = await loop.run_in_executor(None, SPEAKER.say, todo.pop(0), sound)
+            began = time.monotonic() if began is None else began
+            for i in range(0, len(pcm), 2 * SPEECH_RATE):
+                if SPEAKING.get(phone) is not mine or (job and job.stop_reason):
+                    break
+                await send({"t": "sound", "v": base64.b64encode(pcm[i:i + 2 * SPEECH_RATE]).decode()})
+            sent += len(pcm) / (2 * SPEECH_RATE)
+            quiet = time.monotonic()
+    finally:
+        if SPEAKING.get(phone) is mine:
+            del SPEAKING[phone]
+    return False
+
+
+# -- making voices
+VOICE_TOOL = brain_agent._fn(
+    "voices", "The voice that reads your replies aloud to me. design: invent one from a description; three takes are made and "
+    "played to me, I pick, then save with that take. record: from a recording of me, or of someone who agreed: unless I "
+    "recorded it just now, first ask me whose voice it is. mix: blend two voices. use: switch voice.", {
+        "action": {"type": "string", "enum": ["list", "design", "save", "record", "mix", "use"]},
+        "description": brain_agent._s("design: the voice: age, gender, pitch, pace, mood, accent"),
+        "name": brain_agent._s("save, record, mix: the name I gave it; use: the voice"),
+        "take": {"type": "integer"},
+        "source": brain_agent._s("record: the attached file, or a link from me"),
+        "words": brain_agent._s("record: the exact words in it, from me, never guessed"),
+        "whose": brain_agent._s("record: whose voice, and that they agreed, as I told you"),
+        "voices": brain_agent._list("mix: two voices"),
+        "share": {"type": "number", "description": "mix: percent of the first"}}, ["action"])
+
+
+def _voices_on(p: dict) -> bool:
+    """Is the voices tool offered in this chat: the phone can play takes, and the speaker is here."""
+    return "voices" in (p.get("caps") or []) and p.get("_loop") is not None and bool(p.get("_phone")) and SPEAKER.available()
+
+
+def _takes_note(p: dict) -> str:
+    got = TAKES.get(_chat_of(p.get("slot")).casefold())
+    if not got or got["saved"] or not _voices_on(p):
+        return ""
+    return (f"(Added automatically: takes of a new voice were played to me and wait for my pick: {', '.join(map(str, got['takes']))}. "
+            f"Made from: {got['what']})")
+
+
+def _maker_missing() -> str:
+    """"" = VoxCPM2 can run; else what is missing, for him."""
+    r = VOICE_DIR / "voxcpm"
+    if not (r / "venv/Scripts/python.exe").is_file() or not (r / "venv/Lib/site-packages/voxcpm").is_dir():
+        return "The voice maker isn't installed on your computer."
+    if sum(f.stat().st_size for f in (r / "model").glob("*") if f.suffix in (".safetensors", ".bin", ".pth")) < 4e9:
+        return "The voice maker's model isn't on your computer yet."
+    return ""
+
+
+def job_voice(p: dict, emit, cancel):
+    """An invented voice ("description"): VoxCPM2 makes a few short takes on the card, each becomes a voice the speaker can
+    read with, and the phone gets the same line read in each: he judges what he will really hear."""
+    status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
+    what = " ".join(re.sub(r"[()（）]", " ", str(p.get("description") or "")).split())
+    if not what:
+        raise UserFacing("Say what the voice should be like.")
+    if why := (_maker_missing() or ("" if SPEAKER.available() else NO_SPEAKER)):
+        raise UserFacing(why)
+    status("Making room on the graphics card…")
+    COMFY.unload_card()
+    if _worker_alive():
+        WORKER.stop()
+    _room_for_chat(extra_gb=6)                           # its model passes through RAM
+    need, end = _tune("voice_card_gb", 8), time.monotonic() + 15
+    while (free := _gpu_info()[1]) < need and time.monotonic() < end and not cancel.is_set():
+        time.sleep(0.5)
+    if cancel.is_set():
+        return
+    if free < need:
+        raise UserFacing(f"The voice maker needs {need:g} GB of the graphics card, and only {free:.1f} GB is free.")
+    _timing(model="VoxCPM2", count=TAKE_COUNT)
+    status("Loading the voice maker…")
+    chat, takes = _chat_of(p.get("slot")).casefold(), {}
+    maker = _VoiceProgram("voxcpm", VOXCPM_RUN)
+    try:
+        maker.tell({"description": what, "words": TAKE_WORDS, "takes": TAKE_COUNT, "seed": secrets.randbelow(2 ** 31)})
+        got = maker.next(300, cancel)
+        for n in range(1, TAKE_COUNT + 1):
+            if got.get("ready") or takes:
+                status(f"Making take {n} of {TAKE_COUNT}…")
+                got = maker.next(300, cancel)
+            if cancel.is_set():
+                return
+            if not got.get("wav"):
+                log.warning("the voice maker stopped at take %d: %s", n, got.get("error") or "it ended")
+                break
+            pack = SPEAKER.convert(base64.b64decode(got["wav"]))
+            pcm = SPEAKER.say(SAMPLE, {"pack": pack})
+            if cancel.is_set():
+                return
+            takes[n] = {"pack": pack, "sound": got["wav"], "kind": "wav", "words": TAKE_WORDS}
+            TAKES[chat] = {"at": time.time(), "what": what, "takes": takes, "saved": False}
+            emit({"t": "voice_take", "take": n, "of": TAKE_COUNT, "format": "pcm16", "rate": SPEECH_RATE, "channels": 1,
+                  "seconds": round(len(pcm) / (2 * SPEECH_RATE), 1), "v": base64.b64encode(pcm).decode()})
+            emit({"t": "progress", "v": round(n / TAKE_COUNT, 2)})
+    finally:
+        maker.end()
+    if not takes:
+        raise UserFacing("The graphics card ran out of memory while the voice was being made." if got.get("error") == "OutOfMemoryError"
+                         else "The voice maker stopped before a take was ready.")
+
+
+def _sound_wav(data: bytes) -> tuple[bytes, float]:
+    """(the first half minute of any recording as a plain WAV, its whole length in seconds)."""
+    import wave
+    try:
+        import av
+        pcm, total, rate = [], 0, 24_000
+        with av.open(io.BytesIO(data)) as c:
+            rs = av.AudioResampler(format="s16", layout="mono", rate=rate)
+            for frame in [*c.decode(audio=0), None]:
+                for f in rs.resample(frame):
+                    a = f.to_ndarray().reshape(-1)
+                    if total < 30 * rate:
+                        pcm.append(a.tobytes())
+                    total += a.size
+    except Exception as e:                               # noqa: BLE001
+        log.info("a recording could not be read: %s", e.__class__.__name__)
+        raise UserFacing("that recording couldn't be read") from None
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"".join(pcm))
+    return out.getvalue(), total / rate
+
+
+def _record_voice(args: dict, p: dict) -> str:
+    """A voice from a recording. The recording is kept with its exact words: a closer copy than this one needs both."""
+    source, words = str(args.get("source") or "").strip(), " ".join(str(args.get("words") or "").split())
+    held, fresh = SHELF.chat(str(p.get("slot") or "chat")), False
+    if link := re.match(r"https?://", source, re.I):
+        mine = [str(m.get("text") or "") for m in p.get("messages") or [] if isinstance(m, dict) and m.get("role") != "assistant"]
+        given = {u.rstrip(".,;:!?)]}>\"'") for m in mine for u in re.findall(r"https?://\S+", m, re.I)}
+        if source not in given:                          # the whole link: a piece of one can name another place
+            return "Not opened: only a link I gave you myself."
+    else:
+        sounds = [f for f in held["files"] if Path(f).suffix.lower() in brain_files.SOUND_KINDS]
+        name = next((f for f in sounds if f.lower() == source.lower()), sounds[-1] if len(sounds) == 1 else None)
+        if name is None:
+            return "No recording by that name is in this chat" + (": there are " + ", ".join(sounds) if sounds else "; ask me to attach it") + "."
+        words, fresh = held["words"].get(name) or words, name in held["fresh"]
+    whose = " ".join(str(args.get("whose") or "").split()) or ("me, recorded on my phone" if fresh else "")
+    if not whose:
+        return "Not used yet: ask me whose voice it is, and whether they agreed if it isn't mine."
+    if not words:
+        return "Not used yet: ask me for the exact words said in it."
+    if not str(args.get("name") or "").strip():
+        return "Ask me what to call it."
+    if link:
+        _, path = _song_reference_url(source, {})
+        try:
+            data, kind = path.read_bytes(), path.suffix[1:].lower()
+        finally:
+            path.unlink(missing_ok=True)
+    else:
+        data, kind = held["files"][name], Path(name).suffix[1:].lower()
+    if len(data) > SONG_REF_MAX:
+        raise UserFacing("that recording is too large (30 MB at most)")
+    wav, seconds = _sound_wav(data)
+    if not 5 <= seconds <= SOUND_LIMIT_S:
+        raise UserFacing(f"that recording is {seconds:.0f} seconds long; it has to be between 5 seconds and {SOUND_LIMIT_S // 60} minutes")
+    take = {"sound": base64.b64encode(data).decode(), "kind": kind, "words": words, "whose": whose}
+    pack, old = SPEAKER.convert(wav), _voice_named(args["name"])
+    if old and old["from"] == "recording":               # another recording of the same voice
+        with VOICE_LOCK:
+            d = json.loads(sec.read_text(VOICES / f"{old['id']}.voice") or "")
+            _write_voice(old["id"], {**d, "pack": pack, "takes": [*d["takes"], take]})
+        _save_speech(voice=old["id"])
+        said = old["name"]
+    else:
+        said = _new_voice(args["name"], "recording", pack, [take])
+    return (f"Saved as {said}, and it reads your replies now. It carries only part of the likeness: say so. The recording and its "
+            "words are kept here, sealed, for a closer copy later.")
+
+
+def _start_voice(p: dict, what: str, emit) -> None:
+    """From a chat reply's thread: lines the job up and tells the phone which one to follow."""
+    job = Job("voice", {"slot": str(p.get("slot") or "chat") + ":voice", "description": what, "ack": True, "mode": _mode_of(p)}, p["_phone"])
+
+    async def line_up():
+        QUEUE.submit(job, p["_loop"])
+    asyncio.run_coroutine_threadsafe(line_up(), p["_loop"]).result(20)
+    emit({"t": "started", "id": job.id, "kind": "voice", "label": job.label})
+
+
+def _voices_tool(args: dict, p: dict, emit) -> str:
+    """What the model is told after one call of the voices tool."""
+    action, name = args.get("action"), " ".join(str(args.get("name") or "").split())
+    if action == "design":
+        what = " ".join(str(args.get("description") or "").split())
+        if not what:
+            return "Describe the voice in description."
+        if why := _maker_missing():
+            raise UserFacing(why)
+        _start_voice(p, what, emit)
+        return f"Started: {TAKE_COUNT} takes are being made and will be played to me here when they are ready. Then I pick one."
+    if action == "save":
+        got = TAKES.get(_chat_of(p.get("slot")).casefold())
+        if not got:
+            return "No takes are waiting in this chat. Make some with design."
+        take = got["takes"].get(args.get("take"))
+        if take is None:
+            return "Which take? There are: " + ", ".join(map(str, got["takes"])) + "."
+        if not name:
+            return "Ask me what to call it."
+        said = _new_voice(name, "description", take["pack"], [{k: take[k] for k in ("sound", "kind", "words")}])
+        got["saved"] = True
+        return f"Saved as {said}, and it reads your replies now."
+    if action == "record":
+        return _record_voice(args, p)
+    rows = _voice_rows()
+    if action == "mix":
+        two = [_voice_named(v, rows) for v in args["voices"]] if isinstance(args.get("voices"), list) else []
+        if len(two) != 2 or None in two:
+            return "Name two voices there are: " + ", ".join(v["name"] for v in rows) + "."
+        if not name:
+            return "Ask me what to call it."
+        _voice_name(name, rows)
+        try:
+            share = min(100.0, max(0.0, float(args.get("share", 50)))) / 100
+        except (TypeError, ValueError):
+            share = 0.5
+        said = _new_voice(name, "mix", SPEAKER.mix(*map(_voice_sound, two), share), [])
+        return f"Saved as {said}: {share:.0%} {two[0]['name']}, {1 - share:.0%} {two[1]['name']}. It reads your replies now."
+    if action == "use":
+        row = _voice_named(name, rows)
+        if row is None:
+            return "There is no voice by that name. There are: " + ", ".join(v["name"] for v in rows) + "."
+        _save_speech(voice=row["id"])
+        return f"{row['name']} reads your replies now."
+    now = _speech()
+    return ("Voices: " + ", ".join(v["name"] + (" (in use)" if v["id"] == now["voice"] else "") for v in rows)
+            + f". Replies are {'spoken' if now['on'] else 'not spoken by themselves'}. Renaming and removing are in Settings.")
+
+
 QUEUE_TOOLS_DEFAULT = "\n".join([
     "You can also manage the work on my computer: the pictures, photo edits and videos lined up or being made there.",
     "When my message ends with a \"(Live status from my computer ...)\" note, it lists every job with its id; without a",
@@ -5227,7 +5978,7 @@ def _with_queue(p: dict) -> dict:
 
 _KIND_WORDS = {"picture": "picture", "pictures": "pictures", "edit": "photo edit", "change": "change", "video": "video",
                "song": "song", "album": "album", "artwork": "artwork", "cutout": "cut-out", "upscale": "sharpen and enlarge", "remove": "removing a model",
-               "video_scan": "video scan", "hunt": "picture hunt"}
+               "video_scan": "video scan", "hunt": "picture hunt", "voice": "new voice"}
 
 
 def _jobs_for(p: dict) -> list[dict]:
@@ -10120,6 +10871,8 @@ def _phone_config_for_send() -> dict:
     if SEARCH_URL:
         cfg["search_url"] = SEARCH_URL                 # the phone's own search when the computer is off
     cfg["default_personality"] = _default_personality()      # what Custom Instructions and Reset show is what is used
+    if SPEAKER.available():
+        cfg["speech"] = {"v": 1, **_speech()}            # 12-25: absent = this computer doesn't speak
     cfg["modes"] = 1                                     # 12-25: this computer keeps the modes apart (and knows forget_chat)
     if not cfg.get("history_chars"):                     # his own value in the file wins
         cfg["history_chars"] = _history_chars()
@@ -11213,6 +11966,7 @@ def job_brain_warm(p: dict, emit, cancel):
     phone = p.get("_phone")
     held = sum(1 for j in QUEUE.held() + [j for j in QUEUE.side if j.state == "running"] if j.state in ("ready", "running") and not j.hidden and (phone is None or j.phone == phone))
     emit({"t": "info", "brain_state": brain_state(), "config": _phone_config_for_send(), "held": held})
+    SPEAKER.warm()
     if choice is not None and not LLAMA.paused_for and (_is_moe(repo) or not VIDEO_BUSY.is_set()):
         try:
             LLAMA.ensure(repo, choice, lambda s: None)
@@ -11321,6 +12075,7 @@ def job_forget(p: dict, emit, cancel):
     EFFORT_READ.clear()
     SERVED.clear()
     DREW.clear()
+    voices_gone = _forget_voices()                     # made voices, their masters and recordings, takes that wait
     unread_kept = not fixer_self.forget_reading()      # 12-25: what chats read of its own code, and their notes
     records = fixer_self.forget_records()             # 12-25: hand-over files, request text, marks, approval requests
     TIMINGS.clear()                                    # the speed numbers hold no words, but "nothing is held" means nothing
@@ -11345,6 +12100,7 @@ def job_forget(p: dict, emit, cancel):
     left = ([reading] if unread_kept else []) + records
     if any(not e["done"].is_set() for _, e in answers):
         left.append("an answer that is still stopping")
+    (erased if voices_gone else left).append("voices you made, with their recordings")
     if LLAMA.running():
         left.append("the chat model is still running")
     if _worker_alive():
@@ -12841,16 +13597,17 @@ JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job
         "macros_get": job_macros_get, "macros_set": job_macros_set, "describe_photo": job_describe_photo,
         "analyze_macro": job_analyze_macro, "recommend_macros": job_recommend_macros, "song": job_song,
         "song_write": job_song_write, "album": job_album, "artwork": job_artwork, "video_scan": job_video_scan,
+        "voices": job_voices, "voice": job_voice, "speak": _no_job,
         "stop_all": _no_job, "queue": _no_job, "free_memory": _no_job, "forget_chat": _no_job,   # these answer on the event loop
         "leave": _no_job, "uninstall": job_uninstall}
 # 11-17: never wait for the line, stream as before. (comfy_recipes never needed the card: it waited behind videos and
 # left Make on "Asking your computer..." for minutes.)
 IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_recipes", "chat", "installed", "model_settings", "chat_slots", "skills",
              "skills_search", "skills_inspect", "skills_get", "skills_update", "skills_options",
-             "song_write", "uninstall", "macros_get",
+             "song_write", "uninstall", "macros_get", "voices",
              "lora_search", "lora_thumb", "lora_inspect",   # 11-21: read-only lookups, never queue behind a job
              "describe_photo", "analyze_macro", "recommend_macros"}   # brain prompt slot, like chat
-ASYNC_OPS = {"queue", "stop_all", "free_memory", "leave", "forget_chat"}
+ASYNC_OPS = {"queue", "stop_all", "free_memory", "leave", "forget_chat", "speak"}
 
 
 def _comfy_stop_now():
@@ -12885,8 +13642,8 @@ SIDE_OPS = {"chat", "hunt"}           # 12-23: run beside the line (they need th
 CHAT_TYPES = {"text", "thought", "agent", "plan", "started", "info", "memory"}      # a reply's frames, all kept until it is collected
 HIDDEN_OPS = {"warm"}                 # make warm-ups: never listed, never noted, never wait
 QUEUED_OPS = {"image", "video", "cutout", "upscale", "comfy_run", "remove_model", "warm", "song", "album", "artwork",
-              "video_scan"}   # warm: for "make" only
-RESULT_TYPES = {"image", "video", "mask", "audio", "cover", "album",
+              "video_scan", "voice"}   # warm: for "make" only
+RESULT_TYPES = {"image", "video", "mask", "audio", "cover", "album", "voice_take",
                 "scan_video", "file", "scan_candidates"}      # 12-20: a video scan's pictures and report, kept for a phone that was away
 STOP_TEXT = {"replaced": "Stopped: a newer request from the same place replaced it.", "cancelled": "Stopped.",
              "stop_all": "Stopped: everything on your computer was stopped.",
@@ -12905,7 +13662,7 @@ def _job_prompt(p: dict) -> str:
 
 
 def _job_kind(op: str, p: dict) -> str:
-    if op in ("video", "cutout", "upscale", "warm", "song", "album", "artwork", "video_scan", "chat", "hunt"):
+    if op in ("video", "cutout", "upscale", "warm", "song", "album", "artwork", "video_scan", "chat", "hunt", "voice"):
         return op
     if op == "remove_model":
         return "remove"
@@ -13233,7 +13990,7 @@ class JobQueue:
     def _finished(self, job: Job, err):
         """The job's thread has returned (on the loop). Decides: dropped now, or held for the phone to collect."""
         job.finished = time.monotonic()
-        if job.op not in SIDE_OPS and str(job.slot or "").startswith("chat:"):
+        if job.op not in SIDE_OPS and job.op != "voice" and str(job.slot or "").startswith("chat:"):
             DREW.add(_chat_of(job.slot).casefold())          # the picture engine may still hold its words and pictures
         if job.stop_reason:                                  # stopped: cancel() already told everyone
             job.state = "gone"
@@ -13358,7 +14115,7 @@ def instruction_sections() -> list[dict]:
     cfg = _phone_cfg()
     every: dict[str, dict] = {}
     for t in (brain_agent.toolbox(True, False, True, True) + brain_agent.toolbox(True, True, True, True) + brain_files.TOOLS + brain_memory.TOOLS
-              + brain_agent.RECORD + brain_skills.TOOLS + skill_store.TOOLS + capabilities.extra_tools({"browser"})):
+              + brain_agent.RECORD + brain_skills.TOOLS + skill_store.TOOLS + capabilities.extra_tools({"browser"}) + [VOICE_TOOL]):
         every.setdefault(t["function"]["name"], t)
     S = lambda group, title, note, text: {"group": group, "title": title, "note": note, "text": str(text)}  # noqa: E731
     out = [
@@ -13699,6 +14456,8 @@ async def queue_runner(app):
                                 # 12-25: read in beside the chat model, which keeps the card. Borrowing it would mean
                                 # giving it back, a resize for nothing.
                                 LLAMA.after_load()
+                            elif _job.kind == "voice":
+                                LLAMA.lend(int(_tune("basalt_lend_video_mib", 9216)), ram=False)
                             else:
                                 LLAMA.lend(int(_tune("basalt_lend_video_mib", 9216)) if _job.kind == "video" else None)
                             _job.on_card = True
@@ -13913,6 +14672,7 @@ def _unload_everything():
     MEMORY.empty("stopped")
     ENGINE.unload()                                    # also ends the helper process
     COMFY.free()                                       # ComfyUI keeps running, empty: no cold start next time
+    SPEAKER.stop()
 
 
 async def _op_free_memory(payload: dict, send, phone: str) -> bool:
@@ -13966,6 +14726,8 @@ def _leave_free(keep_chat: bool = False):
     with no use at all (idle_unloader). The chat model reloads in seconds on return; the iPhone answers meanwhile.
     A paused chat model stays off. `keep_chat`: the chat model stays for now ("leave_chat_minutes")."""
     ENGINE.unload()                                    # also ends the helper process
+    if not SPEAKING:
+        SPEAKER.stop()
     if not keep_chat:
         LLAMA.stop_for_good()
     if _tune("pictures_keep_after_leave", 0) >= 1:     # the engine keeps running either way
@@ -14111,6 +14873,11 @@ def _forget_chats(chats: dict[str, str]) -> dict[str, list[str]]:
         for r in list(TIMINGS):
             if r.get("chat") in chats:
                 r.pop("chat")
+    for k in chats:
+        TAKES.pop(k, None)                               # takes of a voice nobody picked
+    SPEAKER.stop()                                       # the speaker keeps no text, but its program has seen it
+    if LEFT_AT is None:
+        SPEAKER.warm()
     if not fixer_self.forget_chats(set(chats)):
         for i in chats.values():
             left.setdefault(i, []).append("the record of the code it read")
@@ -14152,6 +14919,8 @@ def _sweep() -> None:
         with ROOM_LOCK:
             for k in [k for k, r in ROOMS.items() if r.get("at", 0) < old]:
                 del ROOMS[k]
+        for k in [k for k, v in list(TAKES.items()) if v["at"] < old]:
+            TAKES.pop(k, None)
         SHELF.prune()
         brain_memory.RECORDS.prune(KEEP_S)
         fixer_self.tidy()
@@ -14160,7 +14929,7 @@ def _sweep() -> None:
 
 
 ASYNC_HANDLERS = {"queue": _op_queue, "stop_all": _op_stop_all, "free_memory": _op_free_memory, "leave": _op_leave,
-                  "forget_chat": _op_forget_chat}
+                  "forget_chat": _op_forget_chat, "speak": _op_speak}
 
 
 def _drop_expired_pairings():
@@ -14218,6 +14987,8 @@ async def idle_unloader(app):
             if (MEMORY.proc is not None and not LLAMA.running() and not LLAMA.starting and not GPU.locked()
                     and CHATS_ACTIVE == 0 and idle > limit):
                 await asyncio.get_running_loop().run_in_executor(None, MEMORY.empty, "idle")
+            if SPEAKER.running() and not SPEAKING and idle > limit:
+                await asyncio.get_running_loop().run_in_executor(None, SPEAKER.stop)
             if COMFY.ram_gb > 0 and not GPU.locked():          # 12-25: kept picture models give way to other programs
                 await asyncio.get_running_loop().run_in_executor(None, _pictures_give_way)
             # ComfyUI holds the last photos, prompts and results in memory and its private folder: same idle rule.
@@ -14580,7 +15351,7 @@ def _shutdown_cleanup():
                 proc.kill()
         except Exception:                              # noqa: BLE001
             pass
-    for step in (LLAMA.stop_for_good, MEMORY.empty, WORKER.stop, COMFY.stop):
+    for step in (LLAMA.stop_for_good, MEMORY.empty, WORKER.stop, COMFY.stop, SPEAKER.stop):
         try:
             step()
         except Exception:                              # noqa: BLE001

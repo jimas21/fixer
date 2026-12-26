@@ -42,6 +42,7 @@ TEXT_KINDS = {".txt", ".md", ".csv", ".tsv", ".json", ".html", ".htm", ".xml", "
               ".css", ".swift", ".sh", ".ps1", ".sql", ".ini", ".toml", ".log", ".srt", ".vtt", ".ics", ".vcf", ".tex", ".rtf"}
 PICTURE_KINDS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".avif"}
 VIDEO_KINDS = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
+SOUND_KINDS = {".m4a", ".mp3", ".wav", ".aac", ".flac", ".ogg", ".caf", ".aiff", ".aif"}
 
 
 class Trouble(Exception):
@@ -148,7 +149,8 @@ class Shelf:
             for k in [k for k, c in self.chats.items() if now - c["t"] > SHELF_S and k != slot]:
                 del self.chats[k]
             c = self.chats.setdefault(slot, {"t": now, "items": {}, "n": 0, "files": {}, "scan": [], "sent": [], "had": set(),
-                                             "looks": [], "hunt": None, "lock": threading.Lock()})
+                                             "looks": [], "hunt": None, "lock": threading.Lock(),
+                                             "words": {}, "fresh": set()})      # of recordings: what is said in them; made just now
             c["t"] = now
             while self._size() > SHELF_MAX and len(self.chats) > 1:
                 del self.chats[min((k for k in self.chats if k != slot), key=lambda k: self.chats[k]["t"])]
@@ -378,6 +380,13 @@ class Desk:
                 continue
             c["files"][name] = data
             said.append(name)
+            c["words"].pop(name, None)
+            c["fresh"].discard(name)
+            if Path(name).suffix.lower() in SOUND_KINDS:
+                if isinstance(f.get("words"), str) and f["words"].strip():
+                    c["words"][name] = " ".join(f["words"].split())
+                if f.get("fresh") is True:
+                    c["fresh"].add(name)
         if not said:
             return ""
         out = "\n\n(Added automatically: these files came with this message: " + ", ".join(said) + ".)"
@@ -385,6 +394,10 @@ class Desk:
         for name in said:
             if Path(name).suffix.lower() in VIDEO_KINDS:
                 out += f"\n({name} is a video: get_from_video with an empty url reads it.)"
+                continue
+            if Path(name).suffix.lower() in SOUND_KINDS:
+                out += (f"\n({name} is a sound recording" + (" I made just now on my phone" if name in c["fresh"] else "")
+                        + ". You can't listen to it." + (f' The words in it: "{c["words"][name]}"' if name in c["words"] else "") + ")")
                 continue
             try:
                 text, pics = self._contents(name, c["files"][name])

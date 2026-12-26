@@ -814,4 +814,6 @@ def _status(work: list, job=None) -> str:
     if name == "read_page":
         host = re.sub(r"^https?://(www\.)?", "", str(args.get("url") or "")).split("/")[0]
         return f"Reading {host[:40]}"
+    if name == "voices":
+        return "Working on the voice…"
     return "Looking that up…"

@@ -398,7 +398,8 @@ def case_a_question():
         old = on("asking-old", caps=OLD)
         old.say("look there", [[("terminal", {"command": "Get-ChildItem"})], "It waits."])
         old.say("yes", ["Listed."])
-        check(not old.steps() and not any(f["t"] == "ask" for f in old.frames), "an older app hears of it as today")
+        check([(s["title"], "state" in s) for s in old.steps()] == [("Running a Command", False), ("Ran a Command", False)]
+              and not any(f["t"] == "ask" for f in old.frames), f"an app without the page sees the step alone: {old.steps()}")
     finally:
         term.places = real
     check(fc.question({"id": 1, "at": 2.5, "text": "**Add it?**\n\nReply **yes** or **no**."})["answers"] == ["yes", "no"], "always only where it is offered")

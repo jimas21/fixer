@@ -87,6 +87,7 @@ import hashlib
 import hmac
 import inspect
 import io
+import itertools
 import json
 import re
 import logging
@@ -99,6 +100,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 
 ROOT = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
@@ -2840,13 +2842,30 @@ def _data_uri(b64: str) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
+class _TooLong(UserFacing):
+    """The conversation doesn't fit the model: no try more would help."""
+
+
 class _EngineGaveUp(UserFacing):
-    """The engine reported a failure of its own while answering. `why`: what it said, for the code only."""
-    why = ""
+    """The engine reported a failure of its own, at the start of an answer or in it. `why`: what it said, for the code only.
+    `final`: it was tried again already."""
+    why, final = "", False
 
 
-def _gave_up(said: str) -> _EngineGaveUp:
-    log.warning("the chat engine gave up mid-answer (%d characters)", len(said))
+def _refusal_kind(said: str) -> str:
+    """What a failure of the engine was about, as one fixed word for the log. What it said itself is never logged."""
+    low = said.lower()
+    return ("context" if "context" in low else
+            "memory" if re.search(r"\bram\b|memory|\bmib\b|alloc|\boom\b", low) else
+            "picture" if re.search(r"image|picture|mmproj|vision|multimodal|\bclip\b", low) else "other")
+
+
+def _gave_up(said: str, status: int = 0) -> _EngineGaveUp:
+    """`status`: the answer it refused the whole request with; 0 = it failed while answering."""
+    if status:
+        log.warning("the chat engine refused a request (%s, %s, %d characters)", status, _refusal_kind(said), len(said))
+    else:
+        log.warning("the chat engine gave up mid-answer (%s, %d characters)", _refusal_kind(said), len(said))
     e = _EngineGaveUp("The model hit a problem while answering. Try again.")
     e.why = said
     return e
@@ -2934,27 +2953,97 @@ def _chat_llama_once(p: dict, emit, cancel, port: int):
             ANSWERING -= 1
 
 
+ENGINE_PAUSES = (1.0, 3.0)                # seconds before the second and the third try of a request the engine failed on
+NOT_SEEN = "(Added automatically: this picture could not be looked at just now.)"
+
+
+def _pause(seconds: float, cancel) -> None:
+    """A wait that Stop ends at once."""
+    for _ in range(round(seconds * 10)):
+        if cancel.is_set():
+            return
+        time.sleep(0.1)
+
+
+def _pictures_in(p: dict) -> bool:
+    return any(isinstance(m.get("content"), list) and any(x.get("type") == "image_url" for x in m["content"])
+               for m in p.get("_raw") or []) or (not p.get("_raw") and bool(LLAMA.vision) and any(m.get("image") for m in p.get("messages") or []))
+
+
+def _without_pictures(p: dict) -> dict:
+    """The same request with a line in the place of each picture."""
+    if not p.get("_raw"):
+        return {**p, "messages": [{**{k: v for k, v in m.items() if k != "image"}, "text": (NOT_SEEN + "\n\n" + (m.get("text") or "")).strip()}
+                                  if m.get("image") else m for m in p.get("messages") or []]}
+    msgs = [{**m, "content": "\n".join(NOT_SEEN if x.get("type") == "image_url" else str(x.get("text") or "") for x in m["content"])}
+            if isinstance(m.get("content"), list) else m for m in p["_raw"]]
+    return {**p, "_raw": msgs}
+
+
+def _share_back(emit, cancel) -> None:
+    """The chat model has lent its share of the card to picture work, and can't look at a picture without it: once nothing is
+    being drawn it gets that back, as after any picture."""
+    emit({"t": "status", "v": "Waiting for the computer to be free…"})
+    began = time.monotonic()
+    while QUEUE.busy() and not cancel.is_set() and time.monotonic() - began < _tune("carry_wait_s", 300):
+        time.sleep(0.25)
+    if cancel.is_set():
+        return
+    try:
+        LLAMA.take_back(lambda: not QUEUE.busy())
+    except Exception as e:                               # noqa: BLE001 - then it is tried without
+        log.warning("the card was not given back: %s", e.__class__.__name__)
+    log.info("a look at a picture waited %.1f s for the card", time.monotonic() - began)
+
+
 def _chat_llama_counted(p: dict, emit, cancel, port: int):
-    """12-24: one more try when the engine gives up before a word is out. Seen with photos: a look fails in half a
-    second ("the model hit a problem"), and the same look right after it works. The painted-spot step lost its
-    instruction that way three times in four."""
-    out = []
+    """12-24: a few more tries when the engine fails before a word of the reply is out. Seen with photos: a look fails in
+    half a second ("the model hit a problem"), and the same look right after it works. The painted-spot step lost its
+    instruction that way three times in four. 12-26: a refusal at the start counts too, and thinking is not a word of the
+    reply. In a chat a picture first waits for the card, and goes as a line of words when it can't be looked at at all; a
+    writer's request never does either: the picture job may be waiting for that very writer."""
+    out, tries, mind = [], 0, p.get("_thought")
+    had = len(mind) if mind is not None else 0
+    chats, blind = p.get("_slot") in (CHAT_SLOT, WORK_SLOT), p.get("_blind")     # (_blind: shared by the rounds of one answer)
+    waited = bool(blind)
 
     def heard(frame):
-        if frame.get("t") in ("text", "thought"):
+        if frame.get("t") == "text":
             out.append(1)
         emit(frame)
 
     _room_for_chat()
-    for attempt in (1, 2):
+    while True:
         try:
             return _chat_llama_try(p, heard, cancel, port)
         except _EngineGaveUp as e:
-            if attempt == 2 or out or cancel.is_set():
+            if cancel.is_set():
+                return "", []
+            if out or e.final:
                 raise
-            if "RAM low" in e.why:
-                _room_for_chat(told=True)
-            time.sleep(1.0)
+            if mind is not None:
+                del mind[had:]
+            pictured = chats and _pictures_in(p)
+            if pictured and not waited and getattr(LLAMA, "lent", 0):
+                waited = True
+                _share_back(emit, cancel)
+            elif tries < len(ENGINE_PAUSES):
+                if "RAM low" in e.why:
+                    _room_for_chat(told=True)
+                _pause(ENGINE_PAUSES[tries], cancel)
+                tries += 1
+            elif pictured:
+                log.info("the picture is left out of the request")
+                p = _without_pictures(p)
+                if blind is not None:
+                    blind.append(1)
+            else:
+                e.final = True
+                raise
+            if cancel.is_set():
+                return "", []
+            if p.get("_doing"):
+                p["_doing"]()                            # the working line, in place of the failed try's
 
 
 def _engine_json(port: int, path: str, ask: dict, timeout: float = 20):
@@ -3076,7 +3165,7 @@ def _fit_request(body: dict, ctx: int, count, comfortable: int) -> int:
         if cut is None:
             if room >= 512:
                 break
-            raise UserFacing("This message is too long for the model. Shorten it, or switch to a mode with a bigger model.")
+            raise _TooLong("This message is too long for the model. Shorten it, or switch to a mode with a bigger model.")
         gone += cut[1] - cut[0]
         body["messages"] = body["messages"][:cut[0]] + body["messages"][cut[1]:]
     body["max_tokens"] = max(256, min(wanted, room))
@@ -3122,7 +3211,8 @@ def _chat_body(p: dict, port: int, cancel=None) -> tuple[dict, dict, bool, bool]
     asks = _turn_asks(p)
     level = _effort(asks, cfg)
     off = level == "off"
-    stays = _level_read(p, cfg, level)               # a level already written at the start of this long chat
+    # a level already written at the start of this long chat; not when the answer has to come without thinking
+    stays = None if p.get("_no_thinking") else _level_read(p, cfg, level)
     # Whether the phone is shown the thinking: only when it asked for some. A model that always thinks still does so at
     # its lowest level, unseen.
     show = not off and bool(asks.get("think") or asks.get("effort") in cfg["efforts"][1:])
@@ -3165,6 +3255,8 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
     engine's own shape, "_tools" = the tools offered; both come from the chat agent, see brain_agent.py)."""
     import http.client
     body, cfg, off, show = _chat_body(p, port, cancel)
+    end = p["_end"] if isinstance(p.get("_end"), dict) else {}     # for the caller: how the reply ended
+    end.clear()
     thought = p.get("_thought")                      # for the log line: how much it thought, shown or not
     doing = p.get("_doing") or (lambda: None)        # the phone's working line, while nothing of what it writes is shown
     had = len(thought) if thought is not None else 0
@@ -3227,13 +3319,14 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
                                  hold=held)
         if r.status != 200:
             try:
-                msg = json.loads(r.read()).get("error", {}).get("message", "")
+                msg = json.loads(r.read()).get("error") or ""
+                msg = str((msg.get("message") or "") if isinstance(msg, dict) else msg)
             except Exception:
                 msg = ""
-            log.warning("the chat engine refused a request (%s, %d characters)", r.status, len(str(msg)))   # never its words
-            if "context" in msg.lower():
-                raise UserFacing("This conversation is too long for the model. Start a new chat.")
-            raise UserFacing("The model couldn't answer that. Try again.")
+            failure = _gave_up(msg, r.status)
+            if _refusal_kind(msg) == "context":
+                raise _TooLong("This conversation is too long for the model. Start a new chat.")
+            raise failure
         thinking = said = finished = False
         for raw in r:
             if cancel.is_set():
@@ -3256,7 +3349,10 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
                              if k in ("prompt_n", "cache_n", "prompt_ms") and isinstance(v, (int, float))})
             if isinstance(obj.get("timings"), dict) and obj["timings"].get("predicted_per_second"):
                 LAST_SPEED["tok_s"] = round(float(obj["timings"]["predicted_per_second"]), 1)   # for the "models" look-up
-            d = ((obj.get("choices") or [{}])[0] or {}).get("delta", {})
+            choice = (obj.get("choices") or [{}])[0] or {}
+            if choice.get("finish_reason"):              # "stop", "tool_calls", or "length": the room for the reply ran out
+                end["finish"] = choice["finish_reason"] if choice["finish_reason"] in ("stop", "tool_calls", "length") else "other"
+            d = choice.get("delta") or {}
             if d.get("reasoning_content"):
                 if thought is not None:
                     thought.append(d["reasoning_content"])
@@ -3294,16 +3390,16 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
                     out, thinking = out + pre, True
                 else:
                     out, delta = out + delta, ""
-            if out and not said:
+            if out and not said and not p.get("_goes_on"):
                 out = out.lstrip()                     # no blank lines left behind by hidden thinking
             if out:
                 said = True
                 words.append(out)
                 emit({"t": "text", "v": out})
         if took:                                     # numbers only
-            log.info("chat read: %s", " ".join(f"{k}={v}" for k, v in sorted(took.items())))
-        if not finished and not said and not calls and not show and not cancel.is_set():
-            raise UserFacing("The model stopped before it answered. Try again.")   # the stream ended with nothing
+            log.info("chat read: %s finish=%s", " ".join(f"{k}={v}" for k, v in sorted(took.items())), end.get("finish") or "none")
+        if not finished and not end.get("finish") and not cancel.is_set():
+            raise _gave_up("")                           # it broke off: what came is no whole reply
     except (ConnectionError, http.client.HTTPException, OSError) as e:
         if isinstance(e, UserFacing):
             raise
@@ -3315,7 +3411,9 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
             raise UserFacing("The model stopped unexpectedly. Try again.")
         if LLAMA.port != port:                          # another model was loaded under this answer
             raise UserFacing("The chat model was switched while it was answering. Send it again.")
-        raise
+        if isinstance(e, TimeoutError):
+            raise
+        raise _gave_up("") from e                        # the line to it broke, and it is still there
     finally:
         done.set()
         if conn is not None:
@@ -3325,8 +3423,18 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
         if thought is not None:
             del thought[had:]
         doing()
-        return _chat_llama_once({**p, "think": False, "effort": None}, emit, cancel, port)
+        return _chat_llama_once({**p, "think": False, "effort": None, "_no_thinking": True}, emit, cancel, port)
+    if calls and end.get("finish") == "length":
+        end["cut_call"] = not _readable(calls[max(calls)])
     return "".join(words), [{**c, "id": c["id"] or f"call_{i}"} for i, c in sorted(calls.items()) if c["name"]]
+
+
+def _readable(call: dict) -> bool:
+    """A tool call that arrived whole."""
+    try:
+        return bool(call["name"]) and isinstance(json.loads(call["arguments"] or "{}"), dict)
+    except ValueError:
+        return False
 
 
 # ---------------------------------------------------------------- the GPU: one model loaded at a time
@@ -4231,13 +4339,15 @@ def _alike(a: str, b: str) -> float:
     return 2 * len(x & y) / (len(x) + len(y))
 
 
-def _log_turn(p: dict, reply: str, tools: list[str], rounds: int, skills=()) -> None:
-    """One line per chat turn, so a repeating or runaway model shows in the log. Never any of the chat's words."""
+def _log_turn(p: dict, reply: str, tools: list[str], rounds: int, skills=(), ended: str = "done") -> None:
+    """One line per chat turn, so a repeating or runaway model shows in the log. Never any of the chat's words. `ended`: done,
+    stopped, replaced (by a newer message), failed, empty (no words came) or length (cut off by the room for the reply)."""
     try:
         before = next((m.get("text") or "" for m in reversed(p.get("messages") or []) if m.get("role") == "assistant"), "")
-        log.info("chat turn: model=%s effort=%s thought=%d reply=%d tools=%s rounds=%d alike=%.2f voice=%s skills=%s",
+        log.info("chat turn: model=%s effort=%s thought=%d reply=%d tools=%s rounds=%d ended=%s finish=%s alike=%.2f voice=%s skills=%s",
                  _answering() or "none", _effort(_turn_asks(p), _model_settings()),
-                 len("".join(p.get("_thought") or [])), len(reply), ",".join(tools) or "none", rounds, _alike(reply, before),
+                 len("".join(p.get("_thought") or [])), len(reply), ",".join(tools) or "none", rounds, ended,
+                 (p.get("_end") or {}).get("finish") or "none", _alike(reply, before),
                  p.get("_voice") or "-", ",".join(skills) or "none")
     except Exception as e:                               # noqa: BLE001 - a log line never costs an answer
         log.warning("chat turn not logged: %s", e.__class__.__name__)
@@ -4247,7 +4357,7 @@ def _chat_llama(p: dict, emit, cancel, port: int):
     """One answer, with up to LOOKUP_ROUNDS look-ups on the way (each: the brain asks, the PC gathers, it answers again)."""
     msgs = list(p.get("messages") or [])
     said: list[str] = []
-    asked, p = p, {**p, "_thought": [], "_sent": {}}
+    asked, p = p, {**p, "_thought": [], "_sent": {}, "_end": {}}
 
     def heard(frame):
         if frame.get("t") == "text":
@@ -4259,7 +4369,7 @@ def _chat_llama(p: dict, emit, cancel, port: int):
         _chat_llama_once({**p, "messages": msgs}, gate.frame, cancel, port)
         req = gate.finish()
         if req is None or cancel.is_set():
-            _log_turn({**asked, "_thought": p["_thought"]}, "".join(said), [], 1)
+            _log_turn({**asked, "_thought": p["_thought"], "_end": p["_end"]}, "".join(said), [], 1, ended=_ended(cancel) if cancel.is_set() else "done")
             return
         emit({"t": "status", "v": "Looking that up…"})
         try:
@@ -4731,6 +4841,32 @@ ANSWERS: dict[str, list[dict]] = {}                      # chat -> [{"cancel", "
 ANSWERS_LOCK = threading.Lock()
 
 
+# 12-26: how a side job ends, by its cancel event: {"why": the reason it was stopped with, "after": the events of the older
+# answers in its place, each set once that one's thread has returned}
+ENDINGS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+HAND_OVER_S = 5.0                                        # the longest a new message waits for the answer before it to stop
+
+
+def _ended(cancel) -> str:
+    """The word for an answer that was stopped: "replaced" by a newer message, or "stopped"."""
+    return "replaced" if (ENDINGS.get(cancel) or {}).get("why") == "replaced" else "stopped"
+
+
+def _older_ends(chat: str, emit, cancel) -> None:
+    """The newest message wins, but the answer it stopped ends first (what it did is in the chat's record then), if that takes no
+    more than a few seconds."""
+    older, began, told = list((ENDINGS.get(cancel) or {}).get("after") or []), time.monotonic(), False
+    with ANSWERS_LOCK:
+        older += [e["done"] for e in ANSWERS.get(chat, []) if e["cancel"].is_set() and not (FILING and e["cancel"] is FILING["cancel"])]
+    while (older := [x for x in older if not x.is_set()]) and not cancel.is_set() and time.monotonic() - began < HAND_OVER_S:
+        if not told:
+            emit({"t": "status", "v": "Stopping…"})
+            told = True
+        older[0].wait(0.05)
+    if told:
+        log.info("chat: waited %.1f s for the answer before it, %d still stopping", time.monotonic() - began, len(older))
+
+
 def _answer_begins(chat: str, cancel, phone: str) -> dict:
     with ANSWERS_LOCK:
         if brain_memory.RECORDS.deleted(chat):           # a request that arrives late makes no new record
@@ -4835,6 +4971,9 @@ def _keep_record(chat: str) -> None:
 def job_chat(p: dict, emit, cancel):
     _filing_stop()
     keys = _take_keys(p)                                 # 12-25: first of all
+    _older_ends(_chat_of(p.get("slot")).casefold(), emit, cancel)
+    if cancel.is_set():
+        return None                                      # stopped or replaced before it began
     _enter_room(p, keys)                                 # 12-25: before anything reads the chat
     if keys:                                             # what chats that are gone, or went up, left in a sealed mode's casebook
         brain_memory.RECORDS.settle(keys)
@@ -4852,6 +4991,13 @@ def job_chat(p: dict, emit, cancel):
 def _agent_frame(p: dict) -> dict:
     """The model has real tools. "steps": what the answer does comes as steps, so the phone reads none out of the status lines."""
     return {"t": "agent", **({"steps": True} if "steps" in (p.get("caps") or []) else {})}
+
+
+def _asked_kind(ask: dict) -> str:
+    """What a question to him was about, in the program's own words, for the log."""
+    kinds = {" ".join(str(x) for x in (part.get("do"), part.get("kind") if part.get("do") in ("terminal", "project", "self") else "") if x)
+             for part in ask.get("parts") or []}
+    return ", ".join(sorted(kinds)) or ("voice" if ask.get("id") == "voice" else "work")
 
 
 def _chat_turn(p: dict, emit, cancel):
@@ -4872,7 +5018,17 @@ def _chat_turn(p: dict, emit, cancel):
     # 12-25: whatever asked, it is the question he was shown last that a yes or no answers, and only that one
     asked_by = _yes_sources(as_sent, emit, cancel)
     voice_last = max((a["at"] for a in asked_by[1].open()), default=0) >= max((a["at"] for s in asked_by for a in s.open()), default=0)
-    said = fixer_yes.owner_said(mine, emit, asked_by, lambda _: bool(fixer_self.undo_now(emit)))
+    word = "undo" if fixer_self.undo_words(mine) else fixer_yes.answers(mine)
+    asks = sorted((a for s in asked_by for a in s.open()), key=lambda a: -a["at"]) if word else []
+    answering, about = time.monotonic() if word == "undo" or asks else None, "itself" if word == "undo" else _asked_kind(asks[0]) if asks else ""
+    if answering:                                        # what a yes starts runs in here, before any model, and can take minutes
+        log.info("his answer: %s to %s", word, about)
+        emit({"t": "status", "v": "Working…"})
+    try:
+        said = fixer_yes.owner_said(mine, emit, asked_by, lambda _: bool(fixer_self.undo_now(emit)))
+    finally:
+        if answering:
+            log.info("his answer: %s to %s done in %.1f s", word, about, time.monotonic() - answering)
     if said is True:
         _ask_frame(as_sent, emit, cancel, 0)             # another one may be open still
         return
@@ -5809,7 +5965,14 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         else:
             msgs.append({"role": role, "content": text, **({"reasoning_content": mind} if mind else {})})
         if chatrec and role == "user" and i < len(history) - 1:
-            msgs += brain_memory.RECORDS.stubs(chatrec, numbers[i])   # what that answer looked up: named, not repeated
+            # what that answer looked up: named, not repeated
+            stubs = brain_memory.RECORDS.stubs(chatrec, numbers[i])
+            for call, came in zip(stubs[::2], stubs[1::2]):
+                if came["name"] != ENDED_EARLY:
+                    msgs += [call, came]
+            under = itertools.takewhile(lambda x: x.get("role") == "assistant", history[i + 1:])     # (the phone may show that line already)
+            if (line := _ended_line(chatrec, numbers[i])) and not any(line in str(x.get("text") or "") for x in under):
+                late.append(f"(Added automatically: your answer before this message was ended early. {line})")
     if chatrec and len(marks) > 2:
         # An exchange with two newer ones after it is kept in the exact form the model was given, so that nothing this
         # computer forgets meanwhile can change the middle of the chat.
@@ -5928,6 +6091,46 @@ def _with_reading(base: list, note: str, had: bool) -> list:
 LOOKED = "(Taken just now. Only SPEED says how an earlier answer went.)\n"
 
 
+# 12-26: an answer that was cut off says so itself, in one line made from its steps, and so does the chat's record
+ENDED_EARLY = "answer_ended_early"                       # what that line stands under in the record, beside the calls of the answer
+CUT_WORDS = ("(Added automatically: your answer was cut off there, and those words are on my screen already. Go on from "
+             "exactly where they stop: don't open again and don't repeat them.)")
+CUT_CALL = ("(Added automatically: your last tool call was cut off, because it was too long for one reply, and it was not run. Send it "
+            "again in smaller pieces: several shorter calls, each with a part of it.)")
+
+
+def _how_far(why: str, did: list[str]) -> str:
+    """The line under an answer that ended early. `did`: the titles of its steps."""
+    head = {"replaced": "Stopped for a newer message", "failed": "Stopped because the model failed",
+            "long": "Stopped because the chat is too long for the model"}.get(why, "Stopped")
+    if not did:
+        return head + "."
+    kinds = collections.Counter(did)
+    names = [name if n == 1 else f"{name} ({n})" for name, n in list(kinds.items())[:8]] + ["…"] * (len(kinds) > 8)
+    return f"{head} after {len(did)} step{'s' * (len(did) != 1)}: {', '.join(names)}."
+
+
+def _ended_line(rec, n: int) -> str:
+    """How far the answer to message `n` came, when it was ended early ("" = it was not)."""
+    with brain_memory.RECORDS.lock:
+        return next((e["result"] for e in reversed(rec.work.get(n) or []) if e["tool"] == ENDED_EARLY and e["result"]), "")
+
+
+class _GoesOn:
+    """The words of a round that goes on from words already shown: a space where the two would run together."""
+
+    def __init__(self, emit, before: str):
+        self.emit, self.gap, self.put = emit, bool(before) and not before[-1].isspace(), ""
+
+    def frame(self, f: dict) -> None:
+        if f.get("t") == "text" and self.gap and f.get("v"):
+            self.gap = False
+            if not f["v"][0].isspace() and f["v"][0] not in ".,;:!?)]}%":
+                self.put = " "
+                f = {**f, "v": " " + f["v"]}
+        self.emit(f)
+
+
 class _Opening:
     """12-25: the first words of a round, held for a moment. When it turns out to be a look-up they were only a run-up to it,
     and the answer opens after it; shown at once, it opened twice."""
@@ -5959,12 +6162,35 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
     thought, replies, used_tools, rounds = [], [], [], [0]       # for the log line
     unseen: set = set()                                          # brain_agent: what a change would wait for
     first, in_model, finished = [None], [0.0], False             # for the speed readings
+    did, end, blind = ctx.setdefault("did", []), {}, []          # titles of its steps; how its last round ended; a picture it couldn't be shown
+    held, ran = [None], [0]                                      # the latest round's first words; how many of used_tools are over
+    broke, owed, planned, last = [""], [], [False], [""]         # the line of a model that failed; what it is told next; a plan went out; the last words shown
     to_phone = emit
 
     def emit(frame):
-        if first[0] is None and frame.get("t") == "text" and str(frame.get("v") or "").strip():
-            first[0] = time.monotonic()
+        if frame.get("t") == "text" and str(frame.get("v") or "").strip():
+            first[0] = first[0] or time.monotonic()
+        if frame.get("t") == "text":
+            last[0] = str(frame.get("v") or "") or last[0]
+        elif frame.get("t") == "step" and "seconds" in frame["v"] and frame["v"].get("kind") not in ("think", "wait") and not frame["v"].get("failed"):
+            did.append(frame["v"]["title"])
         to_phone(frame)
+
+    def close(why: str) -> str:
+        """The answer's own last line, when it was ended early. Returns it as shown."""
+        line = _how_far(why, did if steps.on else [brain_agent.step_of(name, {})["_done"] for name in used_tools[:ran[0]]])
+        shown = ("\n\n" if last[0].strip() and not last[0].endswith("\n\n") else "") + line
+        emit({"t": "text", "v": shown, **({"closing": True} if why in ("stopped", "replaced") else {})})
+        return shown
+
+    def stopped() -> str:
+        """Stop, or a newer message: how far it came goes under what is shown, and into the record for the next answer."""
+        why = _ended(cancel)
+        if not (record and record.dead):                         # (a deleted chat takes nothing)
+            line = close(why).strip()
+            if answer:
+                answer.kept(ENDED_EARLY, {}, line, False)
+        return why
     kept_with = ctx.get("record")
     steps = _steps_for(p, emit, ctx.get("work_on"), kept_with.record if kept_with else None, kept_with.n if kept_with else 0)
     asked_from = time.time()
@@ -6038,21 +6264,26 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                              "phone": str(p.get("_phone") or "")}))
             return parked[-1]
 
-    def turn(messages, offered, closed, quiet=False):
+    def one(messages, offered, closed, quiet, before, shown):
+        """One request to the model, its words streamed. `before`: words of the same round that are on the phone already, `shown`:
+        gets those of this request."""
         mind: list[str] = []                             # this round's thinking, to go back with its tool calls
         # quiet (a job with lines unread): its words are not the answer, so they don't reach the phone
         out = (lambda f: None if f.get("t") == "text" else emit(f)) if quiet else emit
         line = brain_agent.Line(out, steps, quiet)
-        opening = None if quiet or closed or not offered else _Opening(line.frame)
+
+        def frame(f):
+            if f.get("t") == "text" and not quiet:
+                shown.append(f.get("v") or "")
+            line.frame(f)
+        opening = held[0] = None if quiet or closed or not offered or before else _Opening(frame)
+        goes_on = _GoesOn(frame, before) if before else None
         began = time.monotonic()
         try:
             text, calls = _chat_llama_once({**p, "_raw": messages, "_tools": offered, "_closed": closed, "_slot": CHAT_SLOT,
-                                            "_thought": mind, "_dropped": dropped, "_doing": line.working},
-                                           opening.frame if opening else line.frame, cancel, port)
-        except BaseException:
-            if opening:
-                opening.release()                        # what it had written is shown, as before
-            raise
+                                            "_thought": mind, "_dropped": dropped, "_doing": line.working, "_end": end, "_blind": blind,
+                                            **({"_goes_on": True} if before else {})},
+                                           (opening or goes_on).frame if opening or goes_on else frame, cancel, port)
         finally:
             in_model[0] += time.monotonic() - began
             line.over()
@@ -6064,17 +6295,75 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             opening.release()
         thought.extend(mind)
         rounds[0] += 1
+        return (goes_on.put if goes_on else "") + text, calls, "".join(mind)
+
+    def turn(messages, offered, closed, quiet=False):
+        """One round of the answer. A request that fails is sent once more, and what the room for a reply cut off goes on."""
+        if broke[0]:
+            return "" if quiet else broke[0], [], ""
+        ran[0] = len(used_tools)
+        while owed:
+            messages.append({"role": "user", "content": owed.pop()})
+        ask, said, calls, minds, failures, longer, cuts = messages, "", [], [], 0, 0, 0
+
+        def go_on(line):
+            return [*messages, *([{"role": "assistant", "content": said}] if said.strip() else []), {"role": "user", "content": line}]
+        while True:
+            shown: list[str] = []
+            end.clear()
+            try:
+                text, calls, mind = one(ask, offered, closed, quiet, said, shown)
+            except Exception as e:                       # noqa: BLE001
+                again = failures == 0 and isinstance(e, _EngineGaveUp) and not cancel.is_set()
+                if held[0] and not again:
+                    held[0].release()                    # what it had written and nobody saw yet is shown
+                said, calls = said + "".join(shown), []
+                if cancel.is_set():
+                    break
+                if again:
+                    failures = 1
+                    log.info("round %d is asked again", rounds[0] + 1)
+                    _pause(2, cancel)
+                    if shown:
+                        ask = go_on(CUT_WORDS)
+                    if cancel.is_set():
+                        break
+                    continue
+                if not rounds[0]:                        # nothing was done yet: an error, with Retry
+                    raise
+                log.warning("the answer ends after %d rounds: %s", rounds[0], e.__class__.__name__)
+                broke[0] = close("long" if isinstance(e, _TooLong) else "failed").strip()
+                if not quiet:
+                    said = (said + "\n\n" + broke[0]).strip()
+                break
+            said += text
+            minds.append(mind)
+            if end.get("finish") == "length" and not cancel.is_set():
+                whole = [c for c in calls if _readable(c)]
+                if end.get("cut_call") and whole:        # those run, and it is told about the one that was cut
+                    calls = whole
+                    owed.append(CUT_CALL)
+                elif end.get("cut_call") and cuts < 2 and not closed:
+                    cuts += 1
+                    ask = go_on(CUT_CALL)
+                    continue
+                elif said.strip() and not calls and not quiet and not longer:
+                    longer = 1
+                    ask = go_on(CUT_WORDS)
+                    continue
+            break
         if not quiet:
-            replies.append(text)
+            replies.append(said)
         on_offer = {t["function"]["name"] for t in offered}
         used_tools.extend(c["name"] if c["name"] in on_offer else "unknown" for c in calls)
-        return text, calls, "".join(mind)
+        return said, calls, "".join(minds)
 
     def told(frame):                                     # what brain_agent itself says to the phone
         if frame.get("t") == "plan" and (line := under(str(frame["v"].get("say") or ""))):   # the phone shows only the plan's words
             said = str(frame["v"].get("say") or "")
             frame = {**frame, "v": {**frame["v"], "say": (said + "\n\n" if said else "") + line}}
         if frame.get("t") == "plan":
+            planned[0] = True
             for a in frame["v"]["actions"]:
                 area = a.pop("area", None)               # for the computer: what the chat model boxed in the whole photo
                 # an edit comes back as "(a picture)" too, and in my words it must not be enhanced either
@@ -6122,7 +6411,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                    original=ctx.get("original"), sees=bool(LLAMA.vision), unseen=unseen,
                                    look_first=_tune("look_before_edit", 1) >= 1,      # 0 = off: one short round less a change
                                    work_on=ctx.get("work_on"), steps=steps, hands=ctx.get("hands"), his=_his_links(p))
-            if not more or cancel.is_set():
+            if not more or cancel.is_set() or broke[0]:
                 break
             note = me.next_part()
             log.info("own code: %s", me.sizes())             # numbers only
@@ -6137,9 +6426,16 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             emit({"t": "text", "v": "\n\n" + line})
         if not cancel.is_set():
             _ask_frame(p, emit, cancel, asked_from)
-        _log_turn({**p, "_thought": thought}, "".join(replies), used_tools, rounds[0], skills.opened)
+        ended = (stopped() if cancel.is_set() else "failed" if broke[0] else "done" if planned[0] else
+                 "length" if end.get("finish") == "length" else "done" if "".join(replies).strip() else "empty")
+        _log_turn({**p, "_thought": thought, "_end": end}, "".join(replies), used_tools, rounds[0], skills.opened, ended)
         _keep_thought(slot, "".join(replies), "".join(thought))
-        finished = True
+        finished = not broke[0]
+    except Exception:
+        ended = stopped() if cancel.is_set() else "failed"
+        _log_turn({**p, "_thought": thought, "_end": end}, "".join(replies), used_tools, rounds[0], skills.opened, ended)
+        if not cancel.is_set():                              # (one that was stopped has ended, whatever it was doing)
+            raise
     finally:                                             # a failed answer is timed too
         if kept_with:
             brain_memory.RECORDS.steps_end(kept_with.record, kept_with.n)
@@ -6515,16 +6811,28 @@ def _yes_sources(p: dict, emit, cancel) -> list:
         return [{"id": "voice", "at": v["at"], "text": "**Add that voice?**\n\nReply **yes** or **no**."}] if v and not v["ok"] else []
 
     def hands(text, ask, always):
-        me = fixer_self.Turn(slot, "", emit)
+        me, steps, early = fixer_self.Turn(slot, "", emit), None, []
+        if "steps" in (p.get("caps") or []):             # what his yes starts is a step like any other, and is shown at once
+            steps = _steps_for(p, emit, None, brain_memory.RECORDS.chats.get(chat), 0)
+            gets = {x.get("item") for x in ask["parts"] if x["do"] == "get"}
+            runs = [x for x in ask["parts"] if x["do"] == "get" or x.get("item") not in gets]
+            if runs and fixer_yes.answers(text) in ("yes", "always"):       # (the first one Hands.answer carries out)
+                call = fixer_hands._call_of(min(runs, key=lambda x: 0 if fixer_hands._switch(x) else 2 if x.get("kind") in ("install", "undo") else 1))
+                early.append((call, steps.begin(brain_agent.step_of(*call))))
         got = _hands({**p, "slot": slot}, me, emit, cancel, work := _work_on(p, me, emit, cancel), "", True)
-        if _code_caps(p):                                # what his yes starts is a step like any other
-            steps = _steps_for(p, emit, work, brain_memory.RECORDS.chats.get(chat), 0)
+        if steps:
+            if steps.about:
+                steps.about = fixer_code.About(work)
 
             def shows(name, args):
-                step = steps.begin(brain_agent.step_of(name, args))
+                step = early.pop()[1] if early and early[0][0] == (name, args) else steps.begin(brain_agent.step_of(name, args))
                 return lambda said: steps.end(step, said if brain_agent._worked(name, args, said) else "That didn't work")
             got.shows = shows
-        return got.answer(text, ask, always)
+        try:
+            return got.answer(text, ask, always)
+        finally:
+            for _, step in early:                        # nothing was carried out: the question stands again, as things are now
+                steps.end(step, "Waits for my yes")
     return [fixer_yes.Source(lambda: fixer_work.questions(slot),
                              lambda text, a, always: fixer_work.owner_said(text, emit, slot, _WorkStart(p, emit).go_on, a["id"], always) or False,
                              lambda a: fixer_work.shown_again(a["id"])),
@@ -15999,6 +16307,9 @@ class Job:
         self.changes = _queue.Queue()                        # 12-20: chat changes to a running video scan
         SCAN_CHANGES[self.cancel] = self.changes
         self.stop_reason: str | None = None
+        self.over = threading.Event()                        # a side job: its thread has returned
+        self.ending = ENDINGS[self.cancel] = {"why": None, "after": []}
+        self.last_words = ""                                 # what a stopped answer still says: how far it came
         self.created = time.monotonic()
         self.started = self.finished = None
         self.progress: float | None = None
@@ -16016,6 +16327,8 @@ class Job:
 
     def publish(self, obj):                                  # on the loop
         if self.stop_reason:                                 # stopped: nothing more goes out (or is kept)
+            if obj.get("closing"):                           # but how far it came, for a phone that still listens (_watch)
+                self.last_words = obj.get("v") or ""
             return
         t = obj.get("t")
         if t == "progress":
@@ -16062,6 +16375,7 @@ class JobQueue:
         for j in list(self.side):
             if j.phone == job.phone and j.slot == job.slot and j.op == job.op and j.state == "running":
                 self.cancel(j, "replaced", _announce=False)
+                job.ending["after"].append(j.over)           # (one that was stopped before counts too)
         job.state, job.started = "running", time.monotonic()
         self.side.append(job)
         job.task = loop.create_task(_run_side(job))
@@ -16181,7 +16495,10 @@ class JobQueue:
         if job.state == "gone" or job.stop_reason:
             return
         was = job.state
-        job.stop_reason = reason
+        job.stop_reason = job.ending["why"] = reason
+        if not job.hidden:
+            log.info("%s job stopped: %s, %s after %.0f s", job.op, reason if reason in STOP_TEXT else "other", was,
+                     time.monotonic() - (job.started or job.created))
         job.results = []
         job.cancel.set()
         text = STOP_TEXT[reason] if reason in ("replaced", "stop_all", "cleared") else "It was stopped."
@@ -16314,7 +16631,7 @@ class _Pieces:
         self.publish, self.loop, self.held, self.sent, self.timer = publish, loop, None, 0, None
 
     def add(self, obj: dict) -> None:
-        if obj.get("t") not in ("text", "thought"):
+        if obj.get("t") not in ("text", "thought") or obj.get("closing"):
             self.flush()
             self.publish(obj)
             return
@@ -16353,6 +16670,7 @@ async def _run_side(job: Job) -> None:
         CHATS_ACTIVE -= chat
         LAST_CHAT = time.monotonic() if chat else LAST_CHAT
         job.payload = None
+        job.over.set()
     await asyncio.sleep(0)                               # pieces queued just before the end arrive first
     pieces.flush()
     QUEUE._finished(job, err)
@@ -16862,6 +17180,11 @@ async def _watch(job: Job, send, phone: str, reattach: bool = False, after: int 
                 await send(obj)                    # live frames, results included (they carry "n")
         if job.stop_reason:
             await send({"t": "info", "stopped": job.stop_reason})
+            end = time.monotonic() + 3                 # an answer says how far it came, once what it was doing has let go
+            while job.op == "chat" and job.state == "running" and not job.last_words and time.monotonic() < end:
+                await asyncio.sleep(0.05)
+            if job.last_words:
+                await send({"t": "text", "v": job.last_words})
             await send({"t": "error", "v": STOP_TEXT.get(job.stop_reason, "Stopped.")})
         elif job.state == "failed":
             await send({"t": "error", "v": job.error})
@@ -17704,13 +18027,14 @@ async def local_state(request: web.Request) -> web.Response:
     """For the tray icon on this PC only: what's loaded and whether a job is running. No request content."""
     if not _local_ok(request):
         return web.Response(status=404)
+    stopping = sum(j.op not in KEPT_OPS and j.state == "running" and bool(j.stop_reason) for j in QUEUE.side)
     return web.json_response({"loaded": ENGINE.repo, "busy": QUEUE.busy(), "waiting": len(QUEUE.waiting()),
                               "idle_s": int(time.monotonic() - LAST_USE),
                               "pid": os.getpid(), "comfy": COMFY.running(), "llama": LLAMA.running(),   # 11-18
                               "llama_asleep": LLAMA.asleep,
                               "pictures_ram_gb": round(COMFY.ram_gb, 1),
                               # 12-23: for the updater (fixer_update.py); held = finished, not collected by the phone yet
-                              "gen": _code_gen(), "chatting": CHATS_ACTIVE, "held": sum(j.op not in KEPT_OPS for j in QUEUE.held()),   # (work's reports are on disk)
+                              "gen": _code_gen(), "chatting": max(0, CHATS_ACTIVE - stopping), "stopping": stopping, "held": sum(j.op not in KEPT_OPS for j in QUEUE.held()),   # (work's reports are on disk)
                               "free_after_min": FREE_AFTER_MIN,
                               # 11-18: true = proven at start, false = started without (knob 0), null = not running
                               "comfy_guarded": COMFY.guard_state(), "llama_keyed": LLAMA.key_state(), "closed": CLOSED})

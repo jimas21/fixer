@@ -691,7 +691,8 @@ def case_the_server():
             pass
         finally:
             fd._wait_for_the_card = keep
-        check(out and out[0]["v"].startswith("Approved: copying") and reached, "an approve typed in the chat is acted on before the model runs, and the answer carries on")
+        texts = [f["v"] for f in out if f["t"] == "text"]
+        check(texts and texts[0].startswith("Approved: copying") and reached, "an approve typed in the chat is acted on before the model runs, and the answer carries on")
         await loop.run_in_executor(None, fd._forget_chats, {"chat:srv": "srv"})
         check(fw.of_chat("chat:srv") is None and not fw._load()["projects"], "deleting the chat takes work and project")
         check(any(x["title"] == "Work that goes on by itself" and fw.ALONE in x["text"] for x in fd.instruction_sections()), "its instructions are on the page")

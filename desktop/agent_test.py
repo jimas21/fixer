@@ -222,7 +222,8 @@ def case_stop():
     threading.Timer(0.5, cancel.set).start()
     t = time.time()
     frames, _, _ = talk([[("read_page", {"url": "https://good.example/a"})], "ok"], read=slow, cancel=cancel)
-    check(time.time() - t < 3 and not any(f["t"] == "text" for f in frames), "Stop doesn't wait for a slow page")
+    check(time.time() - t < 3 and [f["v"] for f in frames if f["t"] == "text"] == ["Stopped."],
+          "Stop doesn't wait for a slow page, and only says how far it came")
 
 
 def me(t):
@@ -452,7 +453,7 @@ def case_room_for_chat():
             fd._chat_llama_once({}, lambda f: None, threading.Event(), 1)
         except fd.UserFacing:
             pass
-        check(Comfy.freed == 2 and len(calls) == 2, "another kind of failure drops nothing")
+        check(Comfy.freed == 2 and len(calls) == 3, "another kind of failure drops nothing")
         ram[0], Comfy.gives = 1.0, 3.0
         Comfy.asked.clear()
         check(fd._room_for_chat() is True and Comfy.freed == 2 and Comfy.asked == [3.25], f"the shortfall first: {Comfy.asked}")
@@ -581,7 +582,7 @@ def case_turn_log():
         fd.log.removeHandler(catch)
         fd.log.setLevel(level)
     turns = [x for x in lines if x.startswith("chat turn:")]
-    check(len(turns) == 1 and "tools=web_search,unknown rounds=2 alike=1.00" in turns[0], f"one line per turn: {turns}")
+    check(len(turns) == 1 and "tools=web_search,unknown rounds=2 ended=done finish=none alike=1.00" in turns[0], f"one line per turn: {turns}")
     check(not any(w in turns[0].lower() for w in ("walrus", "pelican", "zebrafish", "quokka")), "with none of the chat's words")
 
 
@@ -1037,7 +1038,8 @@ def case_parts_end():
                 cancel.set()
             return act(msgs, closed)
         frames, saw, _ = talk(stopping, "all of it", slot="chat:s", cancel=cancel)
-        check(sum("This is part 2 " in str(r) for r in saw) == 1 and text_of(frames) == "rows look fine\n\n", "Stop: no more rounds, no answer")
+        check(sum("This is part 2 " in str(r) for r in saw) == 1 and re.fullmatch(r"(rows look fine\n\n)?Stopped after \d+ steps?: .+\.", text_of(frames), re.S),
+              f"Stop: no more rounds, and one line of how far it came: {text_of(frames)!r}")
         check("Read in earlier answers" in fixer_self.reading_note("chat:s"), "and the record is kept")
     with big():
         def stuck(msgs, closed):

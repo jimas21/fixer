@@ -1,0 +1,481 @@
+"""Checks of how one chat answer ends (12-26): a stopped or replaced one says how far it came and the next goes on from there, a
+new message waits for the old answer, an engine that fails is asked again, and what the room for a reply cut off goes on. Fakes
+only: no engine, no model, no graphics card, no network.
+
+    python desktop/run_tests.py turn_server
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import types
+from pathlib import Path
+
+TMP = tempfile.mkdtemp(prefix="fixer-turn-test-")
+os.environ.setdefault("FIXER_HOME", TMP)
+os.environ.setdefault("FIXER_COMFY", "0")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import brain_memory as bm  # noqa: E402
+import fixer_desktop as fd  # noqa: E402
+import fixer_hands as fh  # noqa: E402
+import fixer_yes as fy  # noqa: E402
+
+checks = failed = 0
+PIC = "/9j/4AAQSkZJRgABAQ=="
+SECRET = "walrus"                                        # stands in for words that may never be in the log
+
+
+def check(ok, what: str) -> None:
+    global checks, failed
+    checks += 1
+    if not ok:
+        failed += 1
+        print("FAIL:", what)
+
+
+@contextlib.contextmanager
+def swapped(*changes):
+    real = [(o, n, getattr(o, n)) for o, n, _ in changes]
+    try:
+        for o, n, v in changes:
+            setattr(o, n, v)
+        yield
+    finally:
+        for o, n, v in reversed(real):
+            setattr(o, n, v)
+
+
+@contextlib.contextmanager
+def logged():
+    lines: list[str] = []
+    tap = logging.Handler()
+    tap.emit = lambda r: lines.append(r.getMessage())
+    level = fd.log.level
+    fd.log.addHandler(tap)
+    fd.log.setLevel(logging.INFO)
+    try:
+        yield lines
+    finally:
+        fd.log.removeHandler(tap)
+        fd.log.setLevel(level)
+
+
+def say(words, **more):
+    return {"choices": [{"delta": {"content": words}, **more}]}
+
+
+def think(words):
+    return {"choices": [{"delta": {"reasoning_content": words}}]}
+
+
+def call(args, name="web_search", **more):
+    return {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "a", "function": {"name": name, "arguments": args}}]}, **more}]}
+
+
+DONE = "[DONE]"
+END = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+TOO_LONG = {"choices": [{"delta": {}, "finish_reason": "length"}]}
+
+
+def engine(answers: list, p: dict, cancel=None, lent=0, busy=None, on_pause=None, thinks=True):
+    """One request through the real reader. `answers`: what the engine does each time: a list of stream pieces, or (status, what it
+    says). Returns (what came of it or the error, the frames, the bodies sent, what was slept, how often the card came back)."""
+    bodies, frames, slept, back = [], [], [], []
+    cancel = cancel or threading.Event()
+
+    class Reply:
+        def __init__(self, answer):
+            self.status, self.answer = (answer[0], answer[1]) if isinstance(answer, tuple) else (200, answer)
+
+        def read(self):
+            return json.dumps({"error": {"message": self.answer}}).encode()
+
+        def __iter__(self):
+            for x in self.answer:
+                yield (b"data: " + (x if x == DONE else json.dumps(x)).encode() + b"\n") if x != "error" else b"error: " + SECRET.encode() + b"\n"
+
+    def request(port, method, path, body=None, **k):
+        bodies.append(json.loads(body))
+        return types.SimpleNamespace(close=lambda: None), Reply(answers[min(len(bodies), len(answers)) - 1])
+
+    def body_of(p_, port, cancel_=None):
+        off = not p_.get("think")
+        return {"messages": p_.get("_raw") or p_.get("messages") or [], "max_tokens": 10}, {"start": {"context": 8000}}, off, thinks and not off
+
+    def sleep(s):
+        slept.append(s)
+        if on_pause:
+            on_pause(cancel)
+    llama = types.SimpleNamespace(lent=lent, vision=True, key="k", port=1, running=lambda: True, asleep=False)
+
+    def take_back(idle):
+        back.append(idle())
+        llama.lent = 0
+    llama.take_back = take_back
+    with swapped((fd, "_llama_request", request), (fd, "_chat_body", body_of), (fd, "_fit_request", lambda *a: 0),
+                 (fd, "_room_for_chat", lambda *a, **k: False), (fd, "LLAMA", llama), (fd.time, "sleep", sleep),
+                 (fd.QUEUE, "busy", busy or (lambda: False))):
+        try:
+            got = fd._chat_llama_once(p, frames.append, cancel, 1)
+        except Exception as e:                           # noqa: BLE001
+            got = e
+    return got, frames, bodies, slept, back
+
+
+def words(frames) -> str:
+    return "".join(f["v"] for f in frames if f["t"] == "text")
+
+
+def case_refusals():
+    ok = [say("Fine."), END, DONE]
+    with logged() as lines:
+        got, frames, bodies, slept, _ = engine([(400, f"bad {SECRET}"), (500, "RAM low (2 MiB)"), ok], {})
+    check(got == ("Fine.", []) and len(bodies) == 3 and words(frames) == "Fine.", f"a refusal at the start is tried again: {got}")
+    check(sum(slept[:10]) < sum(slept[10:]), "with growing pauses")
+    check(any("(400, other," in x for x in lines) and any("(500, memory," in x for x in lines) and SECRET not in str(lines), f"one word for its kind, never what it said: {lines}")
+    got, _, bodies, _, _ = engine([(400, "the request exceeds the available context size")], {})
+    check(isinstance(got, fd._TooLong) and len(bodies) == 1, "a chat that is too long is not tried again")
+    got, _, bodies, _, _ = engine([(400, "x")], {})
+    check(isinstance(got, fd._EngineGaveUp) and got.final and len(bodies) == 3, f"three tries, then it is said: {len(bodies)}")
+    check([fd._refusal_kind(x) for x in ("failed to process image", "out of memory while reading an image", "n_ctx context", "boom")]
+          == ["picture", "memory", "context", "other"], "the kinds")
+    # thinking is no word of the reply
+    mind: list = []
+    got, frames, bodies, _, _ = engine([[think("bad "), "error"], [think("good"), *ok]], {"think": True, "_thought": mind})
+    check(got == ("Fine.", []) and mind == ["good"], f"it had only thought: again, and that try's thinking is gone: {got} {mind}")
+    got, frames, bodies, _, _ = engine([[say("Half"), "error"], ok], {})
+    check(isinstance(got, fd._EngineGaveUp) and len(bodies) == 1 and words(frames) == "Half", "words that are out are not said twice")
+    # Stop ends the pause
+    got, _, bodies, slept, _ = engine([(400, "x")], {}, on_pause=lambda c: c.set())
+    check(got == ("", []) and len(bodies) == 1 and len(slept) == 1, f"Stop ends the pause at once: {got} {slept}")
+
+
+def case_pictures_wait_for_the_card():
+    ok = [say("A cat."), END, DONE]
+    raw = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}, {"type": "text", "text": "what is it?"}]}]
+    left = [3]
+
+    def busy():
+        left[0] -= 1
+        return left[0] >= 0
+    got, frames, bodies, _, back = engine([(400, "no"), ok], {"_raw": raw, "_slot": fd.CHAT_SLOT}, lent=8192, busy=busy)
+    check(got[0] == "A cat." and back == [True] and len(bodies) == 2, f"it waits until nothing is drawn, takes the card back, looks again: {got} {back}")
+    check([f["v"] for f in frames if f["t"] == "status"] == ["Waiting for the computer to be free…"], "and says it waits")
+    blind: list = []
+    got, _, bodies, _, back = engine([(400, "no")] * 4 + [ok], {"_raw": raw, "_slot": fd.CHAT_SLOT, "_blind": blind}, lent=8192)
+    check(got[0] == "A cat." and "image_url" not in json.dumps(bodies[-1]) and fd.NOT_SEEN in json.dumps(bodies[-1]) and "what is it?" in json.dumps(bodies[-1])
+          and all("image_url" in json.dumps(b) for b in bodies[:-1]) and blind, f"else a line stands for the picture: {len(bodies)}")
+    check("image_url" in json.dumps(raw), "the answer's own messages keep it")
+    got, _, bodies, _, back = engine([(400, "no")], {"_raw": raw, "_slot": fd.PROMPT_SLOT}, lent=8192, busy=lambda: True)
+    check(isinstance(got, fd._EngineGaveUp) and not back and len(bodies) == 3, "a writer's request never waits for a picture job, nor judges without the picture")
+    got, _, bodies, _, back = engine([(400, "no"), ok], {"_raw": raw, "_slot": fd.CHAT_SLOT}, lent=8192, busy=lambda: True, on_pause=lambda c: c.set())
+    check(got == ("", []) and not back and len(bodies) == 1, "Stop ends that wait")
+
+
+def case_how_a_reply_ends():
+    end: dict = {}
+    engine([[say("Fine."), END, DONE]], {"_end": end})
+    check(end == {"finish": "stop"}, f"the reason is kept: {end}")
+    got, _, bodies, _, _ = engine([[think("a")], [say("All."), END]], {"_thought": []})
+    check(got[0] == "All." and len(bodies) == 2, "a stream that breaks off is tried again; one with a reason and no [DONE] is whole")
+    got = engine([[say("Half")]], {})[0]
+    check(isinstance(got, fd._EngineGaveUp), "half a reply that breaks off is no answer")
+    engine([[call('{"query": "a'), TOO_LONG, DONE]], {"_end": end})
+    check(end == {"finish": "length", "cut_call": True}, f"a call cut in the middle: {end}")
+    engine([[call('{"query": "a"}'), TOO_LONG, DONE]], {"_end": end})
+    check(end == {"finish": "length", "cut_call": False}, "one that arrived whole")
+    # the second try without thinking
+    seen: list = []
+    real = fd._chat_llama_try
+
+    def spy(p, *a):
+        seen.append((p.get("think"), p.get("_no_thinking")))
+        return real(p, *a)
+    with swapped((fd, "_chat_llama_try", spy)):
+        got = engine([[think("hm"), END, DONE], [say("Yes."), END, DONE]], {"think": True, "_thought": []})[0]
+    check(got[0] == "Yes." and seen == [(True, None), (False, True)], f"thought and said nothing: again, really without: {seen}")
+    cfg = {"efforts": ["off", "low", "high"], "family": "f", "owner": {}, "thinking": {}, "not_thinking": {}, "effort": "high"}
+    with swapped((fd, "_model_settings", lambda *a, **k: cfg), (fd, "_effort", lambda asks, c: "off"), (fd, "_level_read", lambda *a: "high")):
+        long = fd._chat_body({"messages": [{"text": "hi"}]}, 1)[0]
+        none = fd._chat_body({"messages": [{"text": "hi"}], "_no_thinking": True}, 1)[0]
+    check(long["chat_template_kwargs"]["enable_thinking"] and long["reasoning_budget_tokens"] == 1, "a long chat keeps its level")
+    check(none["chat_template_kwargs"] == {"enable_thinking": False} and "reasoning_budget_tokens" not in none and "reasoning_effort" not in none,
+          f"but not in that try: {none}")
+
+
+def answer(script, text="hi", slot="chat:t", history=(), cancel=None, caps=("agent", "steps"), search=None):
+    """One answer through the real agent. `script(k, p, emit, end)`: what the model does in its k-th request, counted from 0."""
+    frames, saw = [], []
+    cancel = cancel or threading.Event()
+
+    def model(p, emit, cancel_, port):
+        saw.append(json.loads(json.dumps(p["_raw"])))
+        got = script(len(saw) - 1, p, emit, p["_end"])
+        if isinstance(got, str):
+            emit({"t": "text", "v": got})
+            return got, []
+        return "", [{"id": f"c{len(saw)}", "name": got[0], "arguments": got[1] if isinstance(got[1], str) else json.dumps(got[1])}]
+    with logged() as lines, swapped(
+            (fd, "_chat_llama_once", model), (fd.LLAMA, "vision", True), (fd, "_pause", lambda *a: None),
+            (fd, "_prompt_tokens", lambda *a, **k: (100, True)),
+            (fd, "_web_results", search or (lambda q, n: [{"title": "T", "url": "https://a.example/", "content": "c"}]))):
+        try:
+            fd._chat_agent({"instructions": "me", "slot": slot, "caps": list(caps), "messages": [*history, {"role": "user", "text": text}]},
+                           frames.append, cancel, 1)
+            err = None
+        except Exception as e:                           # noqa: BLE001
+            err = e
+    turn = [x for x in lines if x.startswith("chat turn:")]
+    return types.SimpleNamespace(frames=frames, saw=saw, err=err, text=words(frames), turn=turn[-1] if turn else "", turns=len(turn))
+
+
+LOOK = ("web_search", {"query": SECRET})
+
+
+def broken(*_):
+    raise fd._EngineGaveUp("The model hit a problem while answering. Try again.")
+
+
+def case_a_failed_round():
+    a = answer(lambda k, *_: LOOK if k == 0 else broken() if k == 1 else "It is five.")
+    check(a.text == "It is five." and a.saw[1] == a.saw[2] and not a.err, f"the failed round again, from the same messages: {a.text!r}")
+    check("ended=done" in a.turn and "rounds=2" in a.turn, a.turn)
+    a = answer(lambda k, *_: LOOK if k == 0 else broken())
+    check(a.text == "Stopped because the model failed after 1 step: Searched the Web." and not a.err, f"what was done stays: {a.text!r}")
+    check("ended=failed" in a.turn and "tools=web_search rounds=1" in a.turn and len(a.saw) == 3 and SECRET not in a.turn, f"{a.turn} {len(a.saw)}")
+    a = answer(broken)
+    check(isinstance(a.err, fd._EngineGaveUp) and not a.text and "ended=failed" in a.turn and a.turns == 1, f"in the first round it is an error, and logged: {a.turn}")
+
+    def half(k, p, emit, end):
+        if k == 0:
+            return LOOK
+        if k == 1:
+            emit({"t": "text", "v": "x" * 300})
+            broken()
+        return "and the rest."
+    a = answer(half)
+    check(a.text == "x" * 300 + " and the rest." and a.saw[2][-2:] == [{"role": "assistant", "content": "x" * 300}, {"role": "user", "content": fd.CUT_WORDS}],
+          f"words that are out: it goes on from them: {a.text[290:]!r}")
+
+    def long(k, *_):
+        if k:
+            raise fd._TooLong("too long")
+        return LOOK
+    a = answer(long)
+    check(a.text.startswith("Stopped because the chat is too long for the model after 1 step") and len(a.saw) == 2, "a chat that got too long is not asked again")
+
+
+def case_cut_for_size():
+    def words_cut(k, p, emit, end):
+        if k == 0:
+            end["finish"] = "length"
+            return "The first part of"
+        return "the answer."
+    a = answer(words_cut)
+    check(a.text == "The first part of the answer." and len(a.saw) == 2 and "ended=done" in a.turn, f"one more round goes on: {a.text!r}")
+
+    def always(k, p, emit, end):
+        end["finish"] = "length"
+        return "More"
+    a = answer(always)
+    check(len(a.saw) == 2 and "ended=length finish=length" in a.turn, f"one, not for ever: {a.turn}")
+
+    def call_cut(k, p, emit, end):
+        if k == 0:
+            end.update(finish="length", cut_call=True)
+            return "make_file", '{"name": "a.txt", "content": "aaa'
+        return "In two parts then."
+    a = answer(call_cut)
+    check(a.saw[1][-1] == {"role": "user", "content": fd.CUT_CALL} and a.text == "In two parts then.", f"it is told that its call was cut: {a.saw[1][-1]}")
+
+
+def case_stopped():
+    for why, says, ended in (("cancelled", "Stopped", "stopped"), ("replaced", "Stopped for a newer message", "replaced")):
+        slot = f"chat:{why}"
+        cancel = threading.Event()
+        fd.ENDINGS[cancel] = {"why": None, "after": []}
+
+        def script(k, *_):
+            if k == 2:
+                fd.ENDINGS[cancel]["why"] = why
+                cancel.set()
+                return ""
+            return LOOK if k == 0 else ("web_search", {"query": "b"})
+        a = answer(script, "first", slot, cancel=cancel)
+        line = f"{says} after 2 steps: Searched the Web (2)."
+        last = [f for f in a.frames if f["t"] == "text"][-1]
+        check(a.text == line and last.get("closing") is True, f"it says that and how far it came: {a.text!r}")
+        check(f"ended={ended}" in a.turn, a.turn)
+        old = {"role": "user", "text": "first"}
+        b = answer(lambda *_: "ok", "go on", slot, history=[old])
+        check(line in b.saw[0][-1]["content"] and b.saw[0][-1]["content"].endswith("go on") and fd.ENDED_EARLY not in json.dumps(b.saw[0])
+              and sum(m.get("name") == "web_search" for m in b.saw[0]) == 2, f"the next answer knows it, beside the calls: {b.saw[0][-1]}")
+        rec = bm.RECORDS.chats[slot]
+        again = bm.ChatRecord(slot, rec.room, "")
+        again.unpack(json.loads(json.dumps(rec.pack())))
+        check(fd._ended_line(again, 1) == line, "it is kept with the chat's record")
+        c = answer(lambda *_: "ok", "go on", slot, history=[old, {"role": "assistant", "text": line}])
+        check(json.dumps(c.saw[0]).count(says + " after") == 1, "said once when the phone has the line too")
+        d = answer(lambda *_: "ok", "first", slot)
+        check(not fd._ended_line(rec, 1) and d.text == "ok", "the same message sent again starts clean")
+    cancel = threading.Event()
+
+    def slow(q, n):
+        cancel.set()
+        time.sleep(0.3)
+        return []
+    a = answer(lambda *_: LOOK, slot="chat:slow", cancel=cancel, search=slow, caps=("agent",))
+    check(a.text == "Stopped." and not a.err, f"a step that didn't end is not counted: {a.text!r}")
+
+    def dies(*_):
+        cancel.set()
+        raise OSError
+    cancel = threading.Event()
+    a = answer(dies, cancel=cancel)
+    check(not a.err and a.text == "Stopped." and "ended=stopped" in a.turn, "whatever breaks while it stops is no failure")
+    a = answer(lambda *_: "")
+    check("ended=empty" in a.turn, a.turn)
+
+
+async def case_one_after_the_other():
+    order, frames = [], []
+
+    def first(p, emit, cancel):
+        emit({"t": "text", "v": "Half"})
+        cancel.wait(5)
+        time.sleep(0.5)
+        emit({"t": "text", "v": "\n\nStopped for a newer message.", "closing": True})
+        emit({"t": "text", "v": "late"})
+        order.append("first over")
+
+    def turn(p, emit, cancel):
+        order.append("second begins")
+    loop = asyncio.get_running_loop()
+
+    async def follow(job, into):
+        async def send(f):
+            into.append(f)
+        await fd._watch(job, send, "me")
+
+    def job(work):
+        fd.JOBS["chat"] = work
+        j = fd.Job("chat", {"slot": "chat:a", "ack": True, "messages": []}, "me")
+        fd.QUEUE.start_side(j, loop)
+        return j
+    real, chat = fd.JOBS["chat"], fd.job_chat
+    try:
+        with logged() as lines, swapped((fd, "_chat_turn", turn), (fd, "_from_record", lambda *a: order.append("record opened") or True)):
+            a, seen, seen_b = job(first), [], []
+            follower = asyncio.create_task(follow(a, seen))
+            await asyncio.sleep(0.2)
+            b = job(chat)
+            watcher = asyncio.create_task(follow(b, seen_b))
+            await asyncio.sleep(0.1)
+            state = json.loads((await fd.local_state(None)).text)
+            check((state["chatting"], state["stopping"], fd.CHATS_ACTIVE) == (1, 1, 2), f"status tells the two apart: {state['chatting']} {state['stopping']}")
+            await asyncio.wait_for(asyncio.gather(follower, watcher), 6)
+        check(order == ["first over", "record opened", "second begins"], f"the new one starts once the old one is over: {order}")
+        check([f["v"] for f in seen_b if f["t"] == "status"] == ["Stopping…"], f"and says so meanwhile: {seen_b}")
+        check(words(seen) == "Half\n\nStopped for a newer message." and seen[-1]["t"] == "error" and {"t": "info", "stopped": "replaced"} in seen,
+              f"the old one's last line still arrives, and nothing after it: {seen}")
+        check(any(x.startswith("chat job stopped: replaced, running after") for x in lines), f"why and how old: {lines}")
+        # one that doesn't let go
+        order.clear()
+        hold = threading.Event()
+        with swapped((fd, "HAND_OVER_S", 0.4), (fd, "_chat_turn", turn), (fd, "_from_record", lambda *a: True)):
+            a = job(lambda p, emit, cancel: hold.wait(10))
+            await asyncio.sleep(0.05)
+            fd.QUEUE.cancel(a)                           # his Stop, then a new message
+            began = time.monotonic()
+            b = job(chat)
+            while b.state == "running" and time.monotonic() - began < 5:
+                await asyncio.sleep(0.02)
+            check(order == ["second begins"] and 0.3 < time.monotonic() - began < 2, "never waited for without a limit")
+            # replaced while it still waits
+            order.clear()
+            c = job(chat)
+            await asyncio.sleep(0.05)
+            d = job(chat)
+            while d.state == "running" and time.monotonic() - began < 8:
+                await asyncio.sleep(0.02)
+            check(order == ["second begins"] and c.state == "gone", f"only the newest one is answered: {order}")
+            hold.set()
+            await asyncio.sleep(0.1)
+    finally:
+        fd.JOBS["chat"] = real
+    check(fd.CHATS_ACTIVE == 0 and all(j.state != "running" for j in fd.QUEUE.side), "nothing is left running")
+
+
+def case_his_yes():
+    """What his yes starts is shown and logged before it is done."""
+    when = []
+    out: list = []
+
+    class Emit(list):
+        def append(self, f):
+            when.append((f["t"], f["v"]["title"] if f["t"] == "step" else f.get("v")))
+            super().append(f)
+    out = Emit()
+    parts = [{"do": "terminal", "command": SECRET, "args": {"command": SECRET}}]
+
+    class Hands:
+        shows = None
+
+        def answer(self, text, ask, always):
+            fy.close(ask["id"])
+            when.append(("runs", ""))
+            self.shows(*fh._call_of(parts[0]))("Exit code 0 after 1.0 s.\n\n1: ok")
+            return True
+    for caps, steps in ((["agent", "steps"], ["Running a Command", "Ran a Command"]), (["agent"], [])):
+        when.clear()
+        fy.ask("chat:yes", parts, "**Run this?**", "a command", [], [])
+        with logged() as lines, swapped((fd, "_hands", lambda *a, **k: Hands()), (Hands, "shows", staticmethod(lambda n, a: lambda s: None))):
+            fd._chat_turn({"slot": "chat:yes", "caps": caps, "messages": [{"role": "user", "text": "yes"}]}, out.append, threading.Event())
+        check([x[1] for x in when if x[0] == "step"] == steps, f"{caps}: {when}")
+        check(when[0] == ("status", "Working…") and (not steps or when.index(("step", steps[0])) < when.index(("runs", ""))), f"shown before it runs: {when}")
+        mine = [x for x in lines if x.startswith("his answer:")]
+        check(len(mine) == 2 and mine[0] == "his answer: yes to terminal" and mine[1].startswith("his answer: yes to terminal done in ") and SECRET not in str(lines),
+              f"a line before and after, no words: {mine}")
+
+    class Asks(Hands):
+        def answer(self, text, ask, always):             # things have changed: the question again
+            fy.close(ask["id"])
+            return True
+    when.clear()
+    fy.ask("chat:yes", parts, "**Run this?**", "a command", [], [])
+    with swapped((fd, "_hands", lambda *a, **k: Asks())):
+        fd._chat_turn({"slot": "chat:yes", "caps": ["steps"], "messages": [{"role": "user", "text": "yes"}]}, out.append, threading.Event())
+    check([x[1] for x in when if x[0] == "step"] == ["Running a Command", "Waits for Your Yes"], f"a step never claims what was not done: {when}")
+    with logged() as lines:
+        with contextlib.suppress(fd.UserFacing):
+            fd._chat_turn({"slot": "chat:none", "messages": [{"role": "user", "text": "yes"}]}, out.append, threading.Event())
+    check(not any(x.startswith("his answer:") for x in lines), "a yes to nothing is an ordinary message")
+
+
+async def main():
+    for case in (case_refusals, case_pictures_wait_for_the_card, case_how_a_reply_ends, case_a_failed_round, case_cut_for_size, case_stopped,
+                 case_his_yes, case_one_after_the_other):
+        try:
+            if asyncio.iscoroutinefunction(case):
+                with swapped((fd, "_local_ok", lambda r: True)):
+                    await case()
+            else:
+                case()
+        except Exception as e:                           # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            check(False, f"{case.__name__} stopped: {e.__class__.__name__}")
+
+
+asyncio.run(main())
+shutil.rmtree(TMP, ignore_errors=True)
+print(f"{checks} checks, {failed} failed", flush=True)
+os._exit(1 if failed else 0)

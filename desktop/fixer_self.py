@@ -287,6 +287,7 @@ def places() -> list[tuple[str, str]]:
         ("comfyui/", "the picture and video engine"),
         ("voice/", "the speaking tools, and the voices made"),
         ("browsers/", "the headless browser"),
+        ("helpers/", "what the engines and the browser keep between starts: code compiled for the card, nothing of the owner's"),
         ("venv/, llama/", "the server's Python; an engine no longer used"),
         ("Projects/", "code projects of the ordinary mode, each under its name; training data and results belong in a project"),
         ("work/", "hidden: projects of the other modes and isolated ones"),

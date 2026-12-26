@@ -82,7 +82,7 @@ def drill_33() -> None:
     sb.write("checks/guard_test.py", "import sys\nsys.exit('FAIL: always')\n")
     res = sb.kernel("check")[1]
     check([(f["gate"], f["name"]) for f in res.get("failed", [])] == [("check", "guard_test.py")], f"nor with a check that fails itself: {res}")
-    sb.write("checks/guard_test.py", "import sys\nsys.exit(0)\n")
+    sb.write("checks/guard_test.py", "import sys\nprint('ok')\nsys.exit(0)\n")
     res = sb.kernel("check")[1]
     check(res.get("needs_approval") and res.get("no_longer") == ["guard_test.py"] and ["desktop/guard_test.py", "a check that every change has to pass"] in res["deep"],
           f"with it he is asked, and told: {res}")

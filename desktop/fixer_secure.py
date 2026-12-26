@@ -99,7 +99,7 @@ def _unprotect(data: bytes) -> bytes:
         _kernel32.LocalFree(out.pbData)
 
 
-# ---- staying inside (12-24, the owner: "Fixer is supposed to be confined, secure, and encrypted")
+# ---- staying inside (12-24: Fixer is confined, secure and encrypted)
 # The install folder is encrypted by Windows (EFS) and closed to other accounts; the Windows Temp folder, Documents and the
 # rest of the disk are not. So temporary files go to a folder inside the install, and Fixer's own code cannot write anywhere
 # else. This file is one a self-update cannot change, and fixer_self.health() fails an update that runs without the guard.
@@ -200,8 +200,8 @@ def confined() -> bool:
     return False
 
 
-# ---- nothing readable by an ordinary command (12-24, the owner: "I don't want just plain text or visible anything, just
-# accessible from the directory on my computer or searchable through a command")
+# ---- nothing readable by an ordinary command (12-24: nothing is left as plain text, or visible to a directory listing
+# or a search command on the computer)
 # EFS opens every file for the owner's own account, so a plain `type`, `findstr` or folder search read Fixer's files like any
 # others. What can be sealed is sealed (settings, styles, the log). What must be an ordinary file under its own name (a photo
 # ComfyUI opens, a model) sits in a folder with a random name, inside one that refuses to be listed: whoever knows the name

@@ -1,5 +1,5 @@
-"""Video scan (12-20, the owner): watch videos from a link (one video, a playlist or a whole channel) and find what
-he asks for, down to small details ("the moment he sets his screwdriver down, and every frame it appears in after").
+"""Video scan (12-20): watch videos from a link (one video, a playlist or a whole channel) and find what
+he asks for, down to small details (the moment a tool is put down, and every frame it appears in after).
 
 The pipeline, per video:
   1. list   - yt-dlp lists the link (a channel's full video list: title, date, description where the site gives them)
@@ -35,7 +35,7 @@ from pathlib import Path
 log = logging.getLogger("fixer")
 
 # ------------------------------------------------------------------------------------------- the graphics card
-# 12-25 (the owner: "The GPU should be used for all video stuff. That's best case."): videos are read with the card's
+# 12-25: all video work uses the graphics card where it can: videos are read with the card's
 # decoder and written with its encoder, and the processor takes over whenever the card can't. One knob, gpu_video.
 SETTING = None                    # the server hands in a callable that reads the knob; None (a tool, a test) = processor
 # NVIDIA's settings for quality where a little delay does not matter
@@ -498,8 +498,8 @@ class Progress:
         self.apply = lambda: None              # set by scan: takes waiting changes in (called between batches)
         self.skip = False                      # "skip this video": the current one wraps up, the next one starts
         self._last_preview = 0.0
-        # 12-21 (the owner: "I'd sure like to see the suspected results as it identifies them ... I can even be of
-        # assistance and have my eyes on it"): every new sighting goes to the phone as a SUSPECT with an id; a yes or
+        # 12-21: suspected results are shown while they are identified, so a person can check them by eye:
+        # every new sighting goes to the phone as a SUSPECT with an id; a yes or
         # no on it comes back while the scan runs (`verdicts`) and stands in the double-check instead of a brain look.
         self.suspects: dict[str, dict] = {}    # id -> {"video_id", "phrase", "t", "crop"} (memory only, this scan)
         self.learning = False                  # scan() sets it: remember what a thing was mistaken for (off by default)
@@ -1324,8 +1324,8 @@ def tiles(im, grid: int, overlap: float = 0.2):
 
 
 # --------------------------------------------------------------------------------------- where to look (zoom)
-# 12-20 (the owner: "The zoom needs to be on the thing I'm asking for, and it needs the full frame as well. We can't
-# limit zooms."): ANY thing is looked for in the whole frame, in zoomed tiles of the whole frame, and in a crop around
+# 12-20: the zoom goes on the thing asked for, the full frame is searched as well, and zooms are not limited:
+# ANY thing is looked for in the whole frame, in zoomed tiles of the whole frame, and in a crop around
 # every spot where it shows even faintly (see detect_many). On top of that, a thing that is on or in something else
 # gets an ANCHOR as a hint: shoes at a person's feet, glasses on a face, keys in a hand, a tag on a dog, a plate on a
 # car. The anchor is found in the same detector pass and the right part of it is enlarged and searched. The brain
@@ -2451,16 +2451,16 @@ def _find_path(path, video, find, avoid, where, det, ask_image, tune, prog, canc
     max_maybes = int(tune("scan_maybes_per_frame", 3))
     sure = float(tune("scan_sure_score", 0.4))              # found this clearly: no finer look for it in that frame (0: always)
     follow = bool(tune("scan_follow", 1))                   # close looks search first where the survey just saw it
-    # 12-20 (the owner: "there is no world where this will take longer than the video"; "Zoom in at the end or on
-    # questionable spots"): QUICK FIRST. Every look is one whole-frame picture plus a zoom on each spot where the
+    # 12-20: a scan never takes longer than the video; zooming is for the end or for questionable spots:
+    # QUICK FIRST. Every look is one whole-frame picture plus a zoom on each spot where the
     # thing shows faintly. The zoomed search (anchors and tiles, ~6 more pictures a look) runs at the end, and only
     # for a thing the quick looks found in fewer than scan_deep_under of them. scan_deep: -1 = that (default),
     # 1 = the zoomed search in every look (a request's "deep": true does the same), 0 = never.
     deep_knob = float(tune("scan_deep", -1))
     deep_under = int(tune("scan_deep_under", 3))
     # Measured 12-20 on a 19-minute video where the thing hardly appears: the quick passes took 1 min 45 s, the
-    # tiled search of every look another 4 min 30 s. The owner: "This needs to be super fast" and "the zoom runs
-    # when / if / as needed for accuracy" (never only on request). So, for a thing the quick passes hardly found:
+    # tiled search of every look another 4 min 30 s. Speed matters most, and the zoom runs
+    # when and if accuracy needs it (never only on request). So, for a thing the quick passes hardly found:
     # a thing that sits on or in something (held, worn) gets a zoom into each such anchor in every look (two
     # pictures a look); only a thing with no anchor, still hardly found, gets the tiled search of every look, and
     # that one is bounded: scan_deep_share of the video's length (0.15), at least 20 s. scan_deep_auto 1 = no bound.
@@ -2690,7 +2690,7 @@ def _find_path(path, video, find, avoid, where, det, ask_image, tune, prog, canc
             result["quick_look_only"] = left               # said in the answer: the tiled search did not cover everything
         hit_ts = [f["t"] for f in frames if f["hits"]]
     result["zoomed_search_for"] = sorted(deep)
-    # 12-20 (the owner: "We need it to come back in like minutes tops"): the close looks were ~45% of a scan and only
+    # 12-20: a scan comes back within minutes: the close looks were ~45% of a scan and only
     # sharpen a time from the survey's spacing to 0.1 s. That matters for a moment ("when he sets it down"); for a
     # plain "find it" the survey's times and links are the answer. scan_focus_on: -1 = only with a moment (default),
     # 1 = always, 0 = never.

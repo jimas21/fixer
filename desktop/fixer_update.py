@@ -1,7 +1,7 @@
 """fixer_update: Fixer changes its own code, and always finds its way back (12-23).
 
-The owner: "it does itself and makes all these updates and reloads, and if it fails, it knows to go back immediately and
-never gets locked out."  In two sentences: it keeps the last good copy; unless the new one answers a real message the way
+The requirement: it makes its own updates and reloads, and on a failure goes back immediately, so that there is never
+a lock-out.  In two sentences: it keeps the last good copy; unless the new one answers a real message the way
 the phone sends it, the old one returns.
 
     python fixer_update.py status            which generation runs, what is on the workbench, the last outcome
@@ -34,7 +34,7 @@ WHAT IS HERE
                  process watching the first) read it: an update cut short by a power cut or a killed process is undone
                  before anything else happens.
 
-  packages       (12-23, the owner: "all has to come through from me, and I have to approve it") Fixer may add Python
+  packages       (12-23: every addition is asked for by the owner and needs his approval) Fixer may add Python
                  packages to itself. ask_packages works out exactly what would be added (uv, against what is installed:
                  additions only, ready-built wheels only, each with its fingerprint) and saves that list as a request;
                  the owner approves it in the chat; approve() then fetches exactly those into a bundle folder

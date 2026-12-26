@@ -9,7 +9,7 @@
                  (fixer_update.py), the only thing that swaps files and goes back. add_packages only ASKS: the owner is
                  shown the exact list and approves it by typing a code (owner_said), which no model can do for him.
 
-THE RULE (the owner, 12-23: "revise the approval process so that my approval is good"): what the owner asked for in
+THE RULE (12-23: the owner's own approval is sufficient): what the owner asked for in
 his own words is installed without a question. Once a chat has taken in anything from outside (the web, a found
 picture, an attached file or photo, a capability such as the browser, a video), what it writes is still his to have:
 it is shown to him and waits for his yes, in the same chat. His plain "approve" (or yes, ok, go ahead) is acted on

@@ -621,7 +621,7 @@ _JOB = _KillWithMe()
 
 
 # ---- The chat engine: Basalt (12-23) ------------------------------------------------------------------------------
-# The owner: "We're not going back." Basalt replaced llama.cpp for the chat model. Measured on the 5080 the same day,
+# The switch is permanent. Basalt replaced llama.cpp for the chat model. Measured on the 5080 the same day,
 # same questions: 286-300 tokens a second with the whole card against 45-47, a 10,000-token prompt read in 1.5 s against
 # 14. It lends most of the card to picture work between messages and takes it back from RAM (0.2 s and 0.5 s), and keeps
 # answering meanwhile (82-138 tokens a second). Its own "sleep" needs a driver feature Windows does not have; a build made
@@ -661,7 +661,7 @@ def _local_build(exe: Path) -> dict | None:
 
 
 def _engine(pack: Path | None = None) -> Path | None:
-    """12-24 (the owner: "the engine should be the engine"): the newest engine there runs every chat model. Compared as
+    """12-24 (the engine is independent of the model): the newest engine there runs every chat model. Compared as
     version numbers: 0.10 is after 0.9. 12-25: of one version, a local build goes before the release, for the models it was
     built for ("local_engine" 0: never)."""
     def runs(exe: Path) -> bool:
@@ -883,7 +883,7 @@ def _save_owner(everything: dict) -> None:
 
 
 # ---------------------------------------------------------------- the named slots (12-24)
-# The owner: "the engine should be the engine, the chat models are user determined": named defaults
+# The engine is independent of the model, and the user decides the chat models: named defaults
 # that he points at whichever model he likes, so a new one is tried by dropping its file in and assigning it.
 
 def _first_slots(model: str | None) -> dict:
@@ -1049,8 +1049,8 @@ def _turn_asks(p: dict) -> dict:
 
 
 def _chat_packs() -> dict[str, Path]:
-    """Every chat model by the id the phone knows it by. 12-23 (the owner: "plug and play modules we can swap
-    whenever"): every .basalt file in the basalt folder's model is one. Drop a file in and it is in the app's list, take
+    """Every chat model by the id the phone knows it by. 12-23 (models are plug-and-play modules, swapped at any
+    time): every .basalt file in the basalt folder's model is one. Drop a file in and it is in the app's list, take
     it out and it is gone; no code names it. Its id comes from the file name without the packing details."""
     out: dict[str, Path] = {}
     for f in sorted(BASALT_DIR.glob("model/*.basalt")):
@@ -1407,7 +1407,7 @@ def _dense(repo: str | None = None) -> bool:
 
 
 def _shares_card(repo: str | None = None) -> bool:
-    """12-23 (the owner: chatting and making pictures at once "is absolute best"): a whole-card model of up to ~13.4 GB
+    """12-23 (chatting and making pictures at once is the preferred case): a whole-card model of up to ~13.4 GB
     (a Glimmer without its drafter) leaves ComfyUI ~4.7 GB. Measured on the 5080: a picture in 7 s beside it (6 s with
     the card to itself, 11 s the first time), and the chat goes on at ~50 tokens a second meanwhile. So it stays loaded
     for pictures. The bigger packs leave too little and still step aside, and a video takes the card from all of them."""
@@ -1606,8 +1606,8 @@ def _engine_words(proc) -> tuple[list, threading.Event]:
 
 
 # ---- A chat model run "from memory" (12-25) ------------------------------------------------------------------------
-# The owner: "It's imperative that we have both the chat model and pictures side by side, or at least minimal to no delay
-# in swapping." A model that fills the card takes 32 s to read from this disk, and Windows cannot put it to sleep. In
+# Requirement: the chat model and pictures run side by side, or swap with little to no delay.
+# A model that fills the card takes 32 s to read from this disk, and Windows cannot put it to sleep. In
 # Ubuntu (WSL2, the same card) with the file on a RAM disk it leaves the card in a third of a second and is back in 5.
 # Ubuntu side: /opt/fixer (desktop/linux_engine.sh) and a RAM disk on /run/fixer that only Fixer's processes see. Both
 # scripts end by themselves when their input closes or no line arrives for 20 s: killing wsl.exe alone does not end them.
@@ -3707,7 +3707,7 @@ def job_installed(p: dict, emit, cancel):
 
 
 def _remove_chat_pack(entry: dict, emit) -> None:
-    """12-23 (the owner: it "needs to be fixed" that Glimmer could not be removed in the app): takes this chat model's
+    """12-23 (a fix: Glimmer could not be removed in the app): takes this chat model's
     file and its settings file off the computer, and only those. If it is the one loaded, it is stopped first. The slots
     and the owner's changes stay: putting the file back is all it takes."""
     from huggingface_hub import scan_cache_dir
@@ -5189,7 +5189,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                             _day_line(family, p["_day"])])      # last: _full_day may swap it
     system = system_with(0)
     msgs: list[dict] = [{"role": "system", "content": system}]
-    # 12-23 (the owner: a picture the chat made "attaches to future chats… breaks things"): the phone sends the open
+    # 12-23 (a picture the chat made stayed attached to later messages and broke them): the phone sends the open
     # picture with every message. It is shown to the model only when it was added with this message; otherwise the model
     # is told it is there and looks when the message is about it. An older phone doesn't say which: then a first picture
     # in the chat counts as just added.
@@ -5839,7 +5839,7 @@ BROWSER = Browser()
 
 
 # ---------------------------------------------------------------- speaking (12-25)
-# The owner: "Having it talk back", with voices made "by freely talking to the chat". Kokoro reads replies on the processor;
+# Replies are spoken aloud, with voices designed by talking freely to the chat. Kokoro reads replies on the processor;
 # VoxCPM2 invents a voice on the graphics card, as a job in the line. Each runs in its own Python (ROOT/voice/<tool>/venv) as a
 # child fed JSON lines on stdin and answering with JSON lines on stdout: what is said and how it sounds never touches a
 # port, a command line, the log or the disk. Nothing spoken is kept; only voices are, sealed.
@@ -7452,8 +7452,8 @@ COMFY_RECIPES = {                                               # phone model id
 RETIRED_PICTURE_IDS = {   # old phone ids the app may still send -> the model that replaced them (NOT in COMFY_RECIPES)
     "Tongyi-MAI/Z-Image-Turbo": "lodestones/Kromoss",
     "tewea/z_image_turbo_bf16_nsfw": "lodestones/Kromoss",
-    "Kandoo/Juggernaut-XL-Ragnarok": "lodestones/Kromoss",   # 12-19: Juggernaut and Chroma removed (the owner: "I like
-    "lodestones/Chroma1-HD": "lodestones/Kromoss",           # the new models"); Kromoss is Chroma's successor
+    "Kandoo/Juggernaut-XL-Ragnarok": "lodestones/Kromoss",   # 12-19: Juggernaut and Chroma removed (the newer
+    "lodestones/Chroma1-HD": "lodestones/Kromoss",           # models are preferred); Kromoss is Chroma's successor
 }
 
 
@@ -7658,7 +7658,7 @@ def _recent_jobs_facts(n: int = 10, room=None) -> list[str]:
 
 
 # ---- The words a picture is drawn from (rewritten 12-17) -----------------------------------------------------------
-# The owner: "details I asked for are ignored", "a very dramatized version or almost clinically sterile". The old
+# Problem: requested details were ignored, and results were either over-dramatized or clinically sterile. The old
 # enhancer handed every model Qwen's published rewriter instructions ("an observer reporting what is in the frame",
 # 400-500 words, invent most of it) together with our own 60-word limit, so a detailed request was rewritten, squeezed
 # or thrown away. Now the owner's words ARE the prompt and the brain only does what is missing:
@@ -8020,8 +8020,9 @@ def refine_plan(v: dict, builder: str, cancel) -> tuple[dict, str]:
 
 
 # ---- Changing a painted spot (12-24) -------------------------------------------------------------------------------
-# The owner: "it put a car instead of a leg". The few words typed for a spot don't say what is under the paint, so the
-# chat model looks at the whole photo with the spot outlined and names it, and a photo editor gets that instruction.
+# Problem: a painted spot could be redrawn as an unrelated object. The few words typed for a spot
+# don't say what is under the paint, so the chat model looks at the whole photo with the spot outlined
+# and names it, and a photo editor gets that instruction.
 PAINT_SYSTEM = (
     "Someone painted over part of a photo and asked for a change to it. You get one picture: the whole photo on the left "
     "and a close-up on the right, the painted part outlined in red on both. The outline only marks the spot: it is not "
@@ -9609,8 +9610,8 @@ CHROMA_NEGATIVE = ("This low quality greyscale unfinished sketch is inaccurate a
                    "with excessive bloom. It has a toony aesthetic with bold outlines and flat colors.")
 
 
-# ---- MOSS-Image, Kromoss and Krea 2 (12-19, the owner: "wire them all up in maker mode ... for all modes and
-# capabilities"). Graphs are ComfyUI 0.49's own templates (image_moss_image_t2i / _edit, image_krea2_turbo_t2i); they
+# ---- MOSS-Image, Kromoss and Krea 2 (12-19: each is wired into Make for every mode and
+# capability). Graphs are ComfyUI 0.49's own templates (image_moss_image_t2i / _edit, image_krea2_turbo_t2i); they
 # need ComfyUI >= 0.46, where both are native. Node ids follow the SDXL layout (blank canvas "6", VAE ["3", 0],
 # sampler "8") so start-from-a-photo, More like this and paint work through the same code.
 #   MOSS-Image SFT (OpenMOSS, Apache-2.0): 25 steps, CFG 2.5, er_sde; its 8-step DMD needs a data-space sampler
@@ -10113,7 +10114,7 @@ def _words_explicit(text: str) -> bool:
         return False
 
 
-# The chat picks models by itself (the owner 11-17: chat is "just another way"; the Make tab is where the choosing happens). Editable
+# The chat picks models by itself (11-17: the chat is only an alternative route; the Make tab is where the choosing happens). Editable
 # in phone_config "auto_models"; a missing or not-installed choice falls back down each list.
 AUTO_MODELS_DEFAULT = {                                # 12-19: the new models (Chroma and Juggernaut are gone)
     "picture_explicit": ["kromoss", "moss"],
@@ -10492,7 +10493,7 @@ def _comfy_video(p: dict, emit, cancel):
           "width": w, "height": h, "seed": seed})
 
 
-# ---- Songs (11-20, the owner: "add a music maker to the maker. Give prompts and it develops a song"). ACE-Step 1.5
+# ---- Songs (11-20: a music maker inside Make that develops a song from prompts). ACE-Step 1.5
 # turbo in ComfyUI (its own all-in-one file: the song model, its two text readers and its audio decoder). The chat
 # model first turns the idea into style tags and lyrics (the prompt writer's slot, never the chat's), then ACE-Step
 # sings it. 8 steps; about a minute of card for a 2-minute song.
@@ -10605,7 +10606,7 @@ def _lyrics_seconds(lyrics: str) -> int:
 
 
 def _artists_text(artists) -> str:
-    """11-20 (the owner: artists as "inspiration and sound and voice"): the phone's picks, found on MusicBrainz, as
+    """11-20 (artists guide the inspiration, the sound and the voice): the phone's picks, found on MusicBrainz, as
     "Name (genre, genre); ..." for the writer. At most 5, plain text only."""
     out = []
     for a in (artists if isinstance(artists, list) else [])[:5]:
@@ -10705,7 +10706,7 @@ def _llm_json(system: str, text: str, cancel, max_tokens: int = 1800, temperatur
     a, b = raw.find("{"), raw.rfind("}")
     try:
         # strict=False: the model writes real line breaks inside the lyrics string. Strict parsing refused those and
-        # every refused answer became an instrumental (the owner, 11-20: "a lot of lyric-less songs").
+        # every refused answer became an instrumental (11-20: many songs came out without lyrics).
         d = json.loads(raw[a:b + 1], strict=False) if a >= 0 and b > a else None
     except ValueError:
         return None
@@ -10736,7 +10737,7 @@ def _write_song(idea: str, lyrics: str, instrumental: bool, seconds: int | None,
     tags = str(d["tags"]).strip()[:600]
     voice = " ".join(str(d.get("voice") or "").split())[:240] if not instrumental else ""
     if voice:
-        # 11-20 (the owner: "close but not voice wise"): the voice goes first, where the model weighs it most
+        # 11-20 (the style matched but the voice did not): the voice goes first, where the model weighs it most
         tags = f"{voice}, {tags}"
     if not instrumental and not any(w in tags.lower() for w in ("vocal", "voice", "choir", "singer", "rap")):
         tags += ", vocals"                             # ACE-Step leaves the singing out when no voice is named
@@ -10923,7 +10924,7 @@ def _checked_ydl_cls():
 
 
 def _song_reference_url(url: str, p: dict, followed: str | None = None) -> tuple[str, Path]:
-    """11-20 (the owner: "I have stuff on YouTube ... of my old recordings, don't make me download those"): the
+    """11-20 (old recordings already online are used from their link, with no manual download): the
     audio of a web link (YouTube and the other sites yt-dlp knows), fetched for this one job into ComfyUI's private
     input folder and deleted after it, like a sent recording. Its length is put in p["reference_seconds"].
     `followed`: the URL job_song already checked with _song_check_url (a value from this process, never from the phone);
@@ -11271,7 +11272,7 @@ def _art_prompt(title: str, tags: str, lyrics: str, idea: str, safe: bool, cance
 
 
 def job_artwork(p: dict, emit, cancel):
-    """11-20 (the owner: "add artwork after or during the creation of the song or album"): a new square picture for
+    """11-20 (artwork can be added during or after the making of a song or album): a new square picture for
     a song or an album ("art_id" is the phone's key, sent back with it). "prompt" is the owner's own description;
     without one it is designed from the song's title, sound and lyrics."""
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
@@ -11340,7 +11341,7 @@ def _album_cover(prompt: str, seed: int, cancel) -> bytes | None:
 
 
 def job_album(p: dict, emit, cancel):
-    """11-20 (the owner: "full albums"): a theme -> the chat model plans a tracklist with one shared sound and a cover;
+    """11-20 (full albums): a theme -> the chat model plans a tracklist with one shared sound and a cover;
     then each track is written and sung in turn, sent as it finishes, so the first ones play while the rest are made.
     Stop ends it at once; the tracks already sent are kept."""
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
@@ -12018,7 +12019,7 @@ def job_comfy_run(p: dict, emit, cancel):
     spot = None
     if v.get("image_mode") == "paint" and v.get("mask") and str(v.get("change") or "").strip():
         # 12-24: a painted change goes to a photo editor with the chat model's instruction for that spot, not to a
-        # text-to-image model with the few words typed ("a car instead of a leg").
+        # text-to-image model with only the few words typed (which can draw an unrelated object there).
         plan = plan if isinstance(plan, dict) and plan.get("instruction") else _plain_paint(v)
         change, result = str(v["change"]).strip(), str(plan.get("result") or "").strip()
         old = str(v.get("prompt") or v.get("description") or "").strip()
@@ -12335,8 +12336,8 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
         return
     prompt = v.get("prompt") or "high quality photo"
     # 11-22: an "edit" used to send only the bare instruction to a literal instruction-editor, which then ignored the
-    # original make's requirements (the owner: "doesn't stick to the original make pic's requirements… lacks
-    # understanding"). The phone now sends the make's own words as base_prompt; fold them in as the scene to preserve,
+    # original make's requirements (the edit drifted from the original picture and showed no understanding of it).
+    # The phone now sends the make's own words as base_prompt; fold them in as the scene to preserve,
     # then state the change, so the editor edits a picture it understands instead of guessing from a one-line delta.
     base_prompt = str(v.get("base_prompt") or "").strip()
     if base_prompt and str(v.get("image_mode")) == "edit":
@@ -12820,7 +12821,7 @@ def _schedule_uninstall(tmp_script: Path, task: str) -> None:
 
 
 def job_uninstall(p: dict, emit, cancel):
-    """11-20 (the owner: "a convenient way to delete both ends when we don't want it anymore"): the phone's "Remove
+    """11-20 (one convenient action deletes both ends when Fixer is no longer wanted): the phone's "Remove
     Fixer everywhere". A clean wipe of this computer's side, nothing kept (uninstall.ps1): it answers first, then the
     uninstaller stops everything and deletes the install. Only with the phone's explicit confirmation word."""
     if p.get("confirm") != "remove-everything":
@@ -14869,7 +14870,7 @@ class _Pieces:
 
 
 async def _run_side(job: Job) -> None:
-    """12-23 (the owner: "run completely in the background by itself"): one chat reply or hunt, from start to end, whether or
+    """12-23 (work runs completely in the background by itself): one chat reply or hunt, from start to end, whether or
     not the phone stays connected. What it produced waits for the phone."""
     global CHATS_ACTIVE, LAST_CHAT
     loop, err = asyncio.get_running_loop(), None
@@ -14928,7 +14929,7 @@ def _tool_words(tools: list[dict]) -> str:
 
 
 def instruction_sections() -> list[dict]:
-    """12-23 (the owner: a page "showing every instruction Fixer is given"): the texts themselves, read from where they are
+    """12-23 (one page shows every instruction Fixer is given): the texts themselves, read from where they are
     used, so the page can't drift from the truth. instructions_test fails when one is missing here."""
     import video_scan as vs
     cfg = _phone_cfg()
@@ -15556,10 +15557,10 @@ def _leave_free_due(now: float, left_at: float | None, grace: float, busy: bool,
 
 
 def _leave_free(keep_chat: bool = False):
-    """The owner LEFT: Fixer has been off screen on his phone (backgrounded, switched away or locked) for his "free my
-    computer after" time (default 5 min), nobody came back, and nothing runs or waits. 11-19: this now clears the
+    """The owner LEFT: Fixer has been off screen on his phone (backgrounded, switched away or locked) for his
+    free-up-after-leaving time (default 5 min), nobody came back, and nothing runs or waits. 11-19: this now clears the
     graphics card and the chat model's RAM, but keeps the picture engine running, so the next picture pays no cold
-    engine start. 12-25: the picture models' RAM goes too, as this is his "free my computer" time
+    engine start. 12-25: the picture models' RAM goes too, as this is his time for freeing the computer
     ("pictures_keep_after_leave" 1 keeps them in RAM). ComfyUI itself stops only after IDLE_UNLOAD (20 min)
     with no use at all (idle_unloader). The chat model reloads in seconds on return; the iPhone answers meanwhile.
     A paused chat model stays off. `keep_chat`: the chat model stays for now ("leave_chat_minutes")."""
@@ -15574,7 +15575,7 @@ def _leave_free(keep_chat: bool = False):
         COMFY.free()
 
 
-FREE_AFTER_MIN: float | None = None   # 11-18: the owner's "free my computer after" choice from the phone; None = unset
+FREE_AFTER_MIN: float | None = None   # 11-18: the owner's free-after-leaving choice from the phone; None = unset
 FREE_AFTER_SAVED: float | None = None  # 11-18: what free_after.json really holds (None = nothing saved / not read)
 
 
@@ -15593,7 +15594,7 @@ def _free_after_file() -> Path:
 
 
 def _load_free_after() -> float | None:
-    """11-18: the saved "free my computer after" choice (main() reads it at start, never the import, so the checks
+    """11-18: the saved free-after-leaving choice (main() reads it at start, never the import, so the checks
     are not touched by a leftover file). Missing, unreadable or invalid = None (unset)."""
     try:
         data = json.loads(_free_after_file().read_text(encoding="utf-8"))
@@ -15912,7 +15913,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
     if KEYSTORE.pending(phone):
         # 11-19: first use of a fresh code: it is now a real pairing. In the executor: it can wait on keys.json.lock
         await asyncio.get_running_loop().run_in_executor(None, confirm_pairing, phone)
-    if op in ("leave", "warm") and isinstance(payload, dict):    # 11-18: the owner's "free my computer after" choice
+    if op in ("leave", "warm") and isinstance(payload, dict):    # 11-18: the owner's free-after-leaving choice
         choice = _parse_free_after(payload.get("free_after_min"))
         if choice is not None:
             FREE_AFTER_MIN = choice
@@ -15957,7 +15958,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 await send({"t": "ping"})
                 continue
             if getter in done:
-                # 12-23 (the owner: "crazy sluggish typing… the whole app started dragging"): the model writes ~300 pieces a
+                # 12-23 (typing and the whole app turned sluggish while a reply streamed): the model writes ~300 pieces a
                 # second and the phone redraws the whole reply for each. Pieces that come within a moment go as one; the
                 # moment grows with the reply, since a longer one takes longer to draw.
                 frames = [getter.result()]
@@ -16388,7 +16389,7 @@ def main():
     if not hidden or SHOWN:
         log.warning("some folders could not be hidden (run: %s, lasting ones: %d); tried again at the next start", hidden, len(SHOWN))
     lower_priority()
-    FREE_AFTER_MIN = FREE_AFTER_SAVED = _load_free_after()   # 11-18: the owner's last "free my computer after" choice
+    FREE_AFTER_MIN = FREE_AFTER_SAVED = _load_free_after()   # 11-18: the owner's last free-after-leaving choice
     import shutil
     for old in ("comfy-private", "hand-tmp", "scan-tmp", "basalt-private"):   # where versions before 12-24 kept a job's files
         shutil.rmtree(ROOT / old, ignore_errors=True)

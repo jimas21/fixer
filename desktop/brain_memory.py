@@ -1,4 +1,4 @@
-"""What Fixer remembers about its owner (12-23: "long-term memory stored only on my phone… fully reviewable and editable by me").
+"""What Fixer remembers about its owner (12-23: long-term memory is stored only on the phone, fully reviewable and editable there).
 
 The notes live on the iPhone alone, each sealed in a file of its own (Fixer/Memory/MemoryStore.swift). The phone sends the ones
 that are on with a chat message; here they exist only in memory while that answer is written, inside the chat model's prompt.

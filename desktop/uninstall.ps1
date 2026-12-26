@@ -1,4 +1,4 @@
-# Fixer Desktop uninstaller (11-20, the owner: "no backup should be made or are needed. It should be clean. Wipe").
+# Fixer Desktop uninstaller (11-20: a clean wipe; no backup is made or needed).
 #
 #   powershell -ExecutionPolicy Bypass -File C:\FixerDesktop\uninstall.ps1
 #

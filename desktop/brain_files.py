@@ -1,6 +1,6 @@
-"""What the chat can hand over and take in (12-23, the owner: "it said here you go, and it just doesn't actually provide
-anything"; "not a recreation, but the actual image"; "it needs to analyze, review and determine the ones that are
-appropriate, not the first 10").
+"""What the chat can hand over and take in (12-23: saying a thing is handed over must come with the thing itself; a
+found image is the actual image, not a recreation; results are analysed and reviewed to pick the appropriate ones,
+not just the first 10).
 
 A Desk serves one chat answer. Its tools find real pictures online, take real frames or a clip out of a video, show what the
 last video scan found, read files I attach and write files in the format I ask for. Whatever is handed over goes to the phone

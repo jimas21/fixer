@@ -105,7 +105,7 @@ def case_leave_rule():
 
 
 def case_free_after_rules():
-    """11-18: the owner's "free my computer after" choice, through the two pure rules (unset / 0 / 1 / 5 / 60)."""
+    """11-18: the owner's free-after-leaving choice, through the two pure rules (unset / 0 / 1 / 5 / 60)."""
     g, lim, idle = fd._leave_grace_s, fd._idle_limit_s, 1200.0
     check(g(None, 5) == 300 and g(None, 0) == 0, "leave rule unset: leave_free_minutes (5 min; 0 = off)")
     check(g(0, 5) == 0, "leave rule 0: never")

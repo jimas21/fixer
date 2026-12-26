@@ -4429,6 +4429,9 @@ def _chat_carry(p: dict, emit, cancel) -> None:
         result = "Done: it is shown in the chat." + (
             " You can't watch it." if video else " It follows below." if images
             else "" if LLAMA.vision else " You can't see it with this model.")
+        for e in ctx["made"]:                            # 12-25: a change that was drawn anew instead says so
+            if (line := _became(e["tool"], e.get("became") or "")) and line not in result:
+                result += " " + line
     elif outcome == "blocked":
         result = "Made, but my phone's filter kept it from being shown."
     else:
@@ -4482,6 +4485,8 @@ def _chat_carry(p: dict, emit, cancel) -> None:
     if outcome == "shown" and not video:
         ctx["has_photo"] = True                          # what arrived can be worked on
         tools = brain_agent.with_photo(tools, exact)
+    if outcome == "shown" and not video and ctx.get("original") is None:
+        ctx["original"] = ctx.get("mine")                # my photo was the open one: now there is a change to go back from
     ctx.update(p=new, msgs=msgs, tools=tools, open_photo=None, several=0, legs=legs,
                # room to still do something: a turn that looked a lot up would otherwise get only a closing round
                room=max(ctx["room"], spent + 8000),
@@ -4558,6 +4563,90 @@ def _asked(text) -> str:
 def _fits(entry: dict, record: str) -> bool:
     """Could what the phone recorded a picture as drawn from have come from this request?"""
     return not record or any(t and (record[:300] in t or t[:300] in record) for t in (entry["prompt"], entry.get("enhanced")))
+
+
+# 12-25: what a picture in the history was, by the phone's own word for it, else by the caption an older app gave it.
+PAST_TOOLS = {"make": "make_image", "edit": "edit_photo", "more": "another_take", "remove": "remove_from_photo",
+              "cutout": "cut_out", "upscale": "upscale_photo"}
+PAST_CAPTIONS = ((r"Edited ", "edit_photo"), (r"More like it\.", "another_take"), (r"Removed ", "remove_from_photo"),
+                 (r"Cut out ", "cut_out"), (r"Upscaled to \d", "upscale_photo"))
+UNDONE = "(Added automatically: I went back to the version before that change. That one is the open picture now.)"
+NEW_PICTURE, REDRAWN = "New picture.", "Redrawn."        # the caption of a picture that was not edited, said by the computer
+HOW_CAPTIONS = {"fresh": NEW_PICTURE, "redraw": REDRAWN, "more": REDRAWN}
+
+
+def _went_back(m: dict, rest: str) -> str:
+    """"undo" or "original" when this picture is only an earlier one opened again, else ""."""
+    said = m.get("did")
+    if isinstance(said, str) and said:
+        return said if said in ("undo", "original") else ""
+    return "undo" if rest.startswith("Went back to the previous version.") else ""
+
+
+def _past_tool(m: dict, rest: str, video: bool) -> str:
+    """Which call made this picture ("" = not known)."""
+    if video:
+        return "make_video"
+    said = PAST_TOOLS.get(m["did"], "") if isinstance(m.get("did"), str) else ""
+    return said or next((t for words, t in PAST_CAPTIONS if re.match(words, rest)), "")
+
+
+def _call_args(e: dict) -> dict:
+    return e.get("args") or {"prompt": e.get("prompt") or ""}
+
+
+def _past_args(tool: str, change: str, hit: dict | None) -> dict:
+    """What a change was asked with: as recorded, else the phone's words for it. Never a box that is not known."""
+    if hit:
+        return hit.get("args") or {}
+    if tool in ("remove_from_photo", "cut_out"):
+        return {"targets": [{"label": change or NOT_RECORDED}]}
+    return {"change": change or NOT_RECORDED} if tool == "edit_photo" else {}
+
+
+def _became(tool: str, caption: str) -> str:
+    """For the model: a change that did not come back as an edit ("" = it did, or none was asked for)."""
+    if tool in ("make_image", "make_video", "another_take"):
+        return ""
+    return ("It was not edited: a new picture was drawn from words." if caption.startswith(NEW_PICTURE) else
+            "It was not edited: a picture model drew over it, so more than the change may differ." if caption.startswith(REDRAWN)
+            else "")
+
+
+def _call_behind(slot, words: str = "", tool: str = "") -> dict | None:
+    """The newest call on record in this chat with these words (or of this kind): what a picture job was asked for by."""
+    chat, words = _chat_of(slot), str(words or "").strip()
+    return next((e for e in reversed(list(MADE)) if e["slot"] == chat
+                 and ((words and e.get("prompt") == words) or (tool and e.get("tool") == tool))), None)
+
+
+def _say_how(job, emit):
+    """12-25: a picture that was drawn anew instead of edited says so, on the phone (its caption) and to the model (on the
+    record of the call)."""
+    def out(f):
+        if f.get("t") == "image" and job.op in ("image", "comfy_run"):
+            e = _call_behind(job.slot, job.words, "another_take" if f.get("how") == "more" else "")
+            caption = f.get("caption") or (NEW_PICTURE if e and e.get("beside") and e.get("tool") == "make_image" else "")
+            if caption:
+                f = {**f, "caption": caption}
+                if e:
+                    e["became"] = caption
+        emit(f)
+    return out
+
+
+def _area_words(targets) -> str:
+    """The things the chat model boxed, in words: "the hat (upper left); the bag (lower right)"."""
+    out = []
+    for t in targets if isinstance(targets, list) else []:
+        box = t.get("box") if isinstance(t, dict) else None
+        if not (isinstance(box, list) and len(box) == 4 and all(isinstance(x, (int, float)) for x in box)):
+            continue
+        x, y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        where = " ".join(w for w in ("upper" if y < 400 else "lower" if y > 600 else "",
+                                     "left" if x < 400 else "right" if x > 600 else "") if w) or "middle"
+        out.append(f"{str(t.get('label') or 'something').strip()[:80]} ({where})")
+    return "; ".join(out[:8])
 
 
 def _past_words(history: list) -> list[str]:
@@ -4819,6 +4908,9 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     # 12-23: a phone that can show pictures, clips and files in the chat says "files" in its caps
     hands = "files" in (p.get("caps") or [])
     turn_ = history[-1] if history else {}
+    if (p.get("attached") is False and turn_.get("image") and len(history) > 1 and history[-2].get("role") != "assistant"
+            and str(history[-2].get("text") or "").startswith("(a photo)")):
+        p["attached"] = True                             # 12-25: a photo sent first, its words now: it was never looked at
     # Has this chat seen anything that isn't the owner's words: now, earlier (as far as the phone's history shows), or on the shelf?
     held = SHELF.chat(str(p.get("slot") or "chat"))
     foreign = bool(turn_.get("files") or p.get("scan") or (turn_.get("image") and p.get("attached") is not False)
@@ -4847,7 +4939,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         settings = brain_memory.print_of(p.get("instructions"), memory is not None, bool(memory and memory.get("locked")),
                                          bool(memory and memory.get("auto")), p.get("exact_words") is True, listed,
                                          [t["function"]["name"] for t in skills.tools()], _effort(_turn_asks(p), cfg),
-                                         _mode_of(p), hands, "carry" in (p.get("caps") or []), book is not None)
+                                         _mode_of(p), hands, "carry" in (p.get("caps") or []), "original" in (p.get("caps") or []), book is not None)
         why = ("new" if not front else "engine" if front.get("engine") != engine
                else "new" if front.get("settings") != settings else "")
     notes = brain_memory.Notes(memory, turn_.get("text") or "", foreign, emit, mine=brain_memory.my_words(history),
@@ -4898,13 +4990,20 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     if added is None:
         added = not any(str(m.get("text") or "").startswith(("(a picture)", "(a photo)")) for m in history[:-1])
     open_photo = None
+    part = lambda x: {"type": "image_url", "image_url": {"url": _data_uri(x)}}  # noqa: E731
     if last.get("image") and LLAMA.vision and not added:
-        open_photo = {"type": "image_url", "image_url": {"url": _data_uri(last["image"])}}
+        # 12-25: every open photo, from an app that keeps sending them all. They cost nothing until they are looked at.
+        open_photo = [part(x) for x in (last["image"], *(last.get("images") or [])[:9]) if isinstance(x, str) and x]
         words = (last.get("text") or "").replace("(This is the current photo.)", "").strip()
         history[-1] = {**last, "image": None, "text": words + "\n\n(Added automatically: the last picture in this chat is "
-                       "still open, in case this message is about it. Usually it isn't."
+                       "still open, in case this message is about it."
                        + (f" So are the {int(p['extra_photos'])} photos that were added beside it, as photo 2 and up."
                           if isinstance(p.get("extra_photos"), int) and p["extra_photos"] > 0 else "") + ")"}
+    # 12-25: my own photo, to go back to after a bad change. `mine`: the open one is it, for after the next change.
+    goes_back = "original" in (p.get("caps") or [])
+    see = lambda x: [part(x)] if LLAMA.vision else []  # noqa: E731
+    original = see(last["original"]) if goes_back and isinstance(last.get("original"), str) and last["original"] else None
+    mine = see(last["image"]) if goes_back and last.get("image") and p.get("own_photo") is True else None
     desk = None
     if hands:
         extra = p.get("extra_photos") if isinstance(p.get("extra_photos"), int) else 0
@@ -4931,33 +5030,54 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                 before_it = "on_it"
             continue
         made = re.match(r"\((a picture|a video)\)\s*", text) if role == "assistant" else None
+        if made and (went := _went_back(m, text[made.end():])):     # an earlier version opened again: nothing was made
+            before = msgs.pop() if msgs[-1]["role"] == "assistant" and not msgs[-1].get("tool_calls") else {"content": ""}
+            if went == "undo":
+                msgs.append({"role": "assistant", "content": (before["content"] + "\n\n" + UNDONE).strip()})
+            else:
+                msgs += [{"role": "assistant", "content": before["content"], "tool_calls": [{"id": f"past_{i}", "type": "function",
+                              "function": {"name": brain_agent.BACK_TO, "arguments": "{}"}}]},
+                         {"role": "tool", "tool_call_id": f"past_{i}", "name": brain_agent.BACK_TO, "content": brain_agent.WENT_BACK}]
+            before_it = "other"
+            continue
         if made:
             drawn[asked] += 1
             after, added_to = True, False
             # 12-23: the phone sends what the chat made as the words "(a picture)". Left as words, the model learned from
             # its own history that writing them makes a picture, and then only talked. It is shown as what it was: a
             # tool call that worked, joined to the words said just before it.
-            tool, call = ("make_image" if made.group(1) == "a picture" else "make_video"), f"past_{i}"
+            # 12-25: the call it really was. Every change came back as "make a picture", which taught it to redraw.
+            call = f"past_{i}"
             # What it was drawn from: the phone's record of it, else what the chat asked for then. Never my words: they are
             # no description ("again", or a question asked while it was still being made).
             rest, _, record = text[made.end():].partition("Drawn from: ")
-            record = record.strip()
-            entries = [e for e in list(MADE) if e["slot"] == slot and e["tool"] == tool]
-            hit = next((e for e in reversed(entries) if e["asked"] == asked and _fits(e, record)), None)
+            record, change = record.strip(), str(m.get("change") or "").strip()
+            tool = _past_tool(m, rest, made.group(1) == "a video")
+            changed = tool not in ("", "make_image", "make_video")
+            by = (change if tool == "edit_photo" else "") if changed else record      # what tells its call from the others
+            entries = [e for e in list(MADE) if e["slot"] == slot and (e["tool"] == tool if tool else e["tool"] != "make_video")]
+            hit = next((e for e in reversed(entries) if e["asked"] == asked and _fits(e, by)), None)
+            tool = tool or (hit or {}).get("tool") or "make_image"
+            changed = tool not in ("make_image", "make_video")
             # A picture can finish after I have said something else: it must not become the call of that later answer.
             # With nothing recorded (a restart since), it is the call of the words right before it, unless one is owed.
             follows = before_it in ("user", "on_it", "belonged") or (before_it == "reply" and not owed)
             owed = False
-            if hit or (follows and not (record and any(_fits(e, record) for e in entries))):
-                prompt = record or (hit or {}).get("prompt") or NOT_RECORDED
+            if hit or (follows and not (by and any(_fits(e, by) for e in entries))):
+                args = (_past_args(tool, change, hit) if changed else
+                        {"prompt": record or (hit or {}).get("prompt") or NOT_RECORDED})
+                said = " ".join(x for x in ("Done: it is shown in the chat.", _became(tool, rest.strip()), rest.strip(),
+                                            f"The picture's description: {record}" if record else "") if x) if changed else (
+                    "Done: it is shown in the chat. " + rest.strip())
                 before = msgs.pop() if msgs[-1]["role"] == "assistant" and not msgs[-1].get("tool_calls") else {"content": ""}
                 msgs += [{"role": "assistant", "content": before["content"], "tool_calls": [{"id": call, "type": "function", "function": {
-                              "name": tool, "arguments": json.dumps({"prompt": prompt}, ensure_ascii=False)}}]},
-                         {"role": "tool", "tool_call_id": call, "name": tool,
-                          "content": "Done: it is shown in the chat. " + rest.strip()}]
+                              "name": tool, "arguments": json.dumps(args, ensure_ascii=False)}}]},
+                         {"role": "tool", "tool_call_id": call, "name": tool, "content": said}]
                 before_it = "belonged"
             else:
-                late.append(f"(Added automatically: {made.group(1)} I asked for earlier was finished and shown here. It was "
+                late.append(f"(Added automatically: a change I asked for earlier was finished and shown here: "
+                            f"{change or rest.strip() or NOT_RECORDED})" if changed else
+                            f"(Added automatically: {made.group(1)} I asked for earlier was finished and shown here. It was "
                             f"made from: {record or NOT_RECORDED})")
                 before_it = "other"
             continue
@@ -4972,7 +5092,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                 e, call = entries[-1], f"again_{i}"
                 before = msgs.pop() if msgs[-1]["role"] == "assistant" and not msgs[-1].get("tool_calls") else {"content": ""}
                 msgs += [{"role": "assistant", "content": before["content"], "tool_calls": [{"id": call, "type": "function", "function": {
-                              "name": e["tool"], "arguments": json.dumps({"prompt": e["prompt"]}, ensure_ascii=False)}}]},
+                              "name": e["tool"], "arguments": json.dumps(_call_args(e), ensure_ascii=False)}}]},
                          {"role": "tool", "tool_call_id": call, "name": e["tool"],
                           "content": "Started. It is being made now and will be shown in the chat when it is ready."}]
                 owed = True
@@ -4987,7 +5107,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
             e = next((e for e in reversed(list(MADE)) if e["slot"] == slot and e["asked"] == asked), None)
             if e:
                 msgs += [{"role": "assistant", "content": "", "tool_calls": [{"id": f"started_{i}", "type": "function", "function": {
-                              "name": e["tool"], "arguments": json.dumps({"prompt": e["prompt"]}, ensure_ascii=False)}}]},
+                              "name": e["tool"], "arguments": json.dumps(_call_args(e), ensure_ascii=False)}}]},
                          {"role": "tool", "tool_call_id": f"started_{i}", "name": e["tool"],
                           "content": "Started. It is being made now and will be shown in the chat when it is ready."}]
             else:                                        # nothing recorded (a restart since): said, without inventing a call
@@ -5070,7 +5190,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
             if not quick:
                 back += brain_agent.COME_BACK_SLOW
     tools = brain_agent.toolbox(photo=bool(last.get("image")), unseen=open_photo is not None, scan=bool(p.get("scan")), jobs=bool(jobs),
-                                exact=p.get("exact_words") is True, back=back, every=chatrec is not None)
+                                exact=p.get("exact_words") is True, back=back, every=chatrec is not None,
+                                original=goes_back and (chatrec is not None or original is not None))
     if desk:
         tools = tools + desk.tools(every=chatrec is not None)
     if chatrec:
@@ -5125,7 +5246,9 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                                                                              m.get("text") or "", re.I | re.M))
                              for m in sent), approved=p.get("_approved") is True)
     ctx = {"p": p, "msgs": msgs, "tools": tools, "slot": slot, "now": now, "open_photo": open_photo, "desk": desk,
-           "several": 1 + len((last.get("images") or [])[:9]) if last.get("image") and open_photo is None else 0,
+           "original": original, "mine": mine,
+           # (an app that keeps sending every open photo: only those that came with this message count here)
+           "several": 1 + len((last.get("images") or [])[:9]) if last.get("image") and added else 0,
            "notes": notes, "skills": skills, "cap_on": cap_on, "room": room, "me": me, "repo": repo, "legs": 1, "noted": set(),
            "base": list(msgs), "reading": len(reading), "hidden": newer, "has_photo": bool(last.get("image")),
            "record": brain_memory.Answer(brain_memory.RECORDS, chatrec, numbers[-1]) if chatrec else None,
@@ -5182,6 +5305,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
     p, msgs, tools, slot, now, open_photo, several, desk, notes, skills, cap_on, room, me = (ctx[k] for k in (
         "p", "msgs", "tools", "slot", "now", "open_photo", "several", "desk", "notes", "skills", "cap_on", "room", "me"))
     thought, replies, used_tools, rounds = [], [], [], [0]       # for the log line
+    unseen: set = set()                                          # brain_agent: what a change would wait for
     first, in_model, finished = [None], [0.0], False             # for the speed readings
     to_phone = emit
 
@@ -5219,6 +5343,10 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         """Why a tool can't work right now ("" = it can). With a record every tool is always offered."""
         if not record:
             return ""
+        if name == brain_agent.BACK_TO:
+            return "" if ctx.get("original") is not None else brain_agent.CANT_ORIGINAL
+        if name == "look_at_photo" and not LLAMA.vision:
+            return brain_agent.CANT_SEE
         if name in PHOTO_TOOLS:
             return "" if ctx["has_photo"] or (desk and (desk.photos or desk.fresh)) else brain_agent.CANT_PHOTO
         if name in ("scan_control", "watch_video"):
@@ -5254,8 +5382,10 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             raise
         finally:
             in_model[0] += time.monotonic() - began
-        if opening and calls and not opening.out and not any(c["name"] in brain_agent.WORDS_STAY for c in calls):
-            text = ""                                    # a run-up to a look-up: not shown, so it wasn't said
+        names = {c["name"] for c in calls}
+        waits = names & brain_agent.LOOK_FIRST and ("photo" in unseen or "original" in unseen and brain_agent.BACK_TO in names)
+        if opening and calls and not opening.out and (waits or not names & brain_agent.WORDS_STAY):
+            text = ""                                    # a run-up to a look-up or a look: not shown, so it wasn't said
         elif opening:
             opening.release()
         thought.extend(mind)
@@ -5272,10 +5402,15 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             frame = {**frame, "v": {**frame["v"], "say": (said + "\n\n" if said else "") + line}}
         if frame.get("t") == "plan":
             for a in frame["v"]["actions"]:
+                area = a.pop("area", None)               # for the computer: what the chat model boxed in the whole photo
                 # an edit comes back as "(a picture)" too, and in my words it must not be enhanced either
-                if tool := {"make": "make_image", "video": "make_video", "redraw": "make_image"}.get(a.get("tool")):
-                    MADE.append({"slot": slot, "asked": now, "tool": tool, "prompt": str(a.get("prompt") or "").strip(),
-                                 "exact": p.get("exact_words") is True, "at": time.time()})
+                if tool := next((t for t in brain_agent.MAKING if brain_agent.PLAN[t] == a.get("tool")), None):
+                    words = str(a.get("prompt") or "").strip()
+                    MADE.append({"slot": slot, "asked": now, "tool": tool, "prompt": words,
+                                 "args": {**({"change" if tool == "edit_photo" else "prompt": words} if words else {}),
+                                          **({"targets": a["targets"]} if a.get("targets") else {})},
+                                 "exact": p.get("exact_words") is True, "at": time.time(), "beside": bool(ctx["has_photo"]),
+                                 "area": _area_words(area)})
                     ctx["made"].append(MADE[-1])
         elif frame.get("t") == "text" and brain_agent.DRAFT in frame["v"]:
             replies.append(frame["v"])                   # a shown prompt counts as reply in the log line
@@ -5298,7 +5433,9 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                    used=lambda name: None if name == "voices" else me.used(name),   # it brings no words in
                                    notes=notes, skills=skills,
                                    keep=keep, resume=resume, job=me, record=answer, rest=rest, hidden=ctx.get("hidden", ""),
-                                   book=book)
+                                   book=book,
+                                   original=ctx.get("original"), sees=bool(LLAMA.vision), unseen=unseen,
+                                   look_first=_tune("look_before_edit", 1) >= 1)      # 0 = off: one short round less a change
             if not more or cancel.is_set():
                 break
             note = me.next_part()
@@ -7582,7 +7719,7 @@ def _plain_plan(v: dict) -> dict:
     """The change without the brain: the words one after the other, and an ordinary edit."""
     base, change = str(v.get("base_prompt") or "").strip(), str(v.get("prompt") or "").strip()
     return {"description": _joined_words(base, change) if base else change, "scope": "spot", "instruction": change,
-            "avoid": "", "merged": False, "camera": "", "also": ""}
+            "avoid": "", "merged": False, "camera": "", "also": "", **({"area": v["area"]} if v.get("area") else {})}
 
 
 def refine_plan(v: dict, builder: str, cancel) -> tuple[dict, str]:
@@ -7597,6 +7734,8 @@ def refine_plan(v: dict, builder: str, cancel) -> tuple[dict, str]:
         return plain, "The chat model isn't available right now, so your change is used as it is."
     system = REFINE_SYSTEM.format(form=REFINE_FORM[PROMPT_FORM.get(builder, "sentences")])
     ask = f"Description it was drawn from:\n{base or '(none)'}\n\nThe change:\n{change}"
+    if v.get("area"):
+        ask += f"\n\nWhat it is about, and roughly where: {v['area']}"
     for _ in range(2):
         try:
             raw = _ask_writer(port, system, ask, cancel, v.get("image"), max_tokens=1400, temperature=0.2)
@@ -7771,7 +7910,10 @@ def _apply_plan(payload: dict, plan: dict) -> dict:
         # Only the change goes to the editor: the brain has seen the picture and its description, so the instruction
         # already names the right thing. Sending the description too made it draw what was there a second time (12-17:
         # "make the coat green" came back with two dogs).
-        words = _joined_words(plan["instruction"], KEEP_CLAUSE)
+        words = plan["instruction"]
+        if plan.get("area"):                             # (only when the chat model could not write the instruction)
+            words = f"{words.rstrip(' .')}: {plan['area']}."
+        words = _joined_words(words, KEEP_CLAUSE)
         # The style tips and the Realism slider already shaped the picture; here they would read as more changes.
         v.update(image_mode="edit", prompt=words, toggles=[], realism=0, how="edit")
         v.pop("seed", None)
@@ -8565,6 +8707,8 @@ def _enhance_job(job) -> None:
         change = _refine_values(job.op, job.payload)
         if change is not None:                           # 12-17: a change to a picture: update its description
             if not job.cancel.is_set():
+                area = (_call_behind(job.slot, job.words) or {}).get("area")
+                change = {**change, "area": area} if area else change
                 job.plan, job.enhance_note = refine_plan(change, _payload_builder(job.op, job.payload), job.cancel)
                 job.enhance_state = "on" if job.plan["merged"] else "failed"
             return
@@ -11890,6 +12034,9 @@ def _pick_editor(v: dict, recipe_id: str | None, words: str) -> tuple[str, bool]
     """(which editor changes a photo: "moss", "qwen21" or "qwen"; for "qwen", whether it is the explicit merge).
     `words` decide explicit only when neither the menu nor the chat model has said."""
     editor = _editor_menu(v)
+    # 12-25: "edit_of" (the chat, on Auto) is what is being changed: "photo", or the maker that drew it. `recipe_id` is there
+    # only the maker a NEW picture would get, and it sent an explicit edit of a photo to the MOSS editor.
+    recipe_id = v.get("edit_of") or recipe_id
     # 12-19: MOSS-Image's own editor, for MOSS-Image / Kromoss pictures (Auto) or when picked (Editor "moss").
     if _moss_edit_ready() and (editor == "moss" or (editor == "auto" and recipe_id in ("moss", "kromoss"))):
         return "moss", False
@@ -12013,7 +12160,8 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
         for shot, how, note in shots:
             emit({"t": "image", "v": base64.b64encode(shot).decode(), "seed": s_i, "index": i,
                   "recipe": recipe_id,                   # so a picture the phone adopts later can still be changed
-                  "words": v.get("words") or "", "how": how, "note": note})
+                  "words": v.get("words") or "", "how": how, "note": note,
+                  **({"caption": HOW_CAPTIONS[how]} if how in HOW_CAPTIONS else {})})
     emit({"t": "progress", "v": 1.0})
 
 
@@ -14524,7 +14672,7 @@ def instruction_sections() -> list[dict]:
     import video_scan as vs
     cfg = _phone_cfg()
     every: dict[str, dict] = {}
-    for t in (brain_agent.toolbox(True, False, True, True) + brain_agent.toolbox(True, True, True, True) + brain_files.TOOLS + brain_memory.TOOLS
+    for t in (brain_agent.toolbox(True, False, True, True, original=True) + brain_agent.toolbox(True, True, True, True) + brain_files.TOOLS + brain_memory.TOOLS
               + brain_agent.RECORD + brain_memory.CASEBOOK + brain_skills.TOOLS + skill_store.TOOLS + capabilities.extra_tools({"browser"}) + [VOICE_TOOL]):
         every.setdefault(t["function"]["name"], t)
     S = lambda group, title, note, text: {"group": group, "title": title, "note": note, "text": str(text)}  # noqa: E731
@@ -14559,7 +14707,8 @@ def instruction_sections() -> list[dict]:
               brain_memory.ADDED_NOTES.format(notes="(the notes)"), brain_memory.NEW_DAY.format(day="(the day)"),
               "In a long chat: " + brain_memory.LEFT_NOTE.format(count="(number)"), "In place of an earlier result: "
               + brain_memory.STUB.format(r="(number)") + " or " + brain_memory.STUB_CODE,
-              "A tool that can't work right now answers: " + " ".join((brain_agent.CANT_PHOTO, brain_agent.CANT_LINE,
+              "When it changes a photo it has not looked at: " + brain_agent.SEE_FIRST,
+              "A tool that can't work right now answers: " + " ".join((brain_agent.CANT_ORIGINAL, brain_agent.CANT_SEE, brain_agent.CANT_PHOTO, brain_agent.CANT_LINE,
               brain_agent.CANT_NO_SCAN, brain_agent.CANT_SCANNING, brain_agent.CANT_PICTURES, brain_agent.CANT_FOUND,
               brain_agent.CANT_FILE))))),
         S("Chat", "Summarizing a long chat", "Used while a chat is quiet. The lines then stand in place of its oldest messages.",
@@ -14659,11 +14808,19 @@ def _chat_change(op: str, p):
     except Exception:                                    # noqa: BLE001
         return op, p
     base = str(p.get("base_prompt") or "").strip()
+    # 12-25: on Auto the editor goes by what is being changed: my own photo, or the maker the app says drew the picture.
+    # None: a maker I chose myself, or an app that doesn't say who drew it.
+    being, by = None, p.get("made_with")
+    if p.get("model_choice") in (None, "", "auto"):
+        known = isinstance(by, str) and by in CREATE_RECIPES and p.get("from_photo") is not True
+        being = by if known else "photo" if p.get("from_photo") is not False else None
+        if being == "qwen21" and not _qwen21_ready():
+            being = "photo"
     editor = ("qwen21" if p.get("model_choice") == "qwen21" else
-              "moss" if rid in ("moss", "kromoss") and _moss_edit_ready() else "auto")
+              "moss" if (being or rid) in ("moss", "kromoss") and _moss_edit_ready() else "auto")
     if editor == "auto" and p.get("explicit") is True and _qwen_edit_ready(True):
         editor = "qwen-explicit"                         # the chat model's own call (dropped again when 18+ is off)
-    v = {"image": p["image"], "shape": shape, "count": 1, "editor": editor}
+    v = {"image": p["image"], "shape": shape, "count": 1, "editor": editor, **({"edit_of": being} if being else {})}
     if isinstance(p.get("explicit"), bool):
         v["brain_explicit"] = p["explicit"]              # 12-23: chat's own call, also when it is "no"
     more = [x for x in (p.get("images") or [])[:2] if isinstance(x, str) and x]
@@ -14678,7 +14835,8 @@ def _chat_change(op: str, p):
             strength = max(0.2, min(0.8, float(p["vary"])))
         except (TypeError, ValueError):
             strength = 0.35
-        v.update(prompt=base or "the same photo, natural and detailed", image_mode="start", strength=strength)
+        v.update(prompt=base or "the same photo, natural and detailed", image_mode="start", strength=strength,
+                 how="more")
     else:
         v.update(prompt=str(p.get("prompt") or ""), base_prompt=base, image_mode="edit", refine="auto",
                  from_photo=p.get("from_photo") is not False)
@@ -14886,7 +15044,7 @@ async def queue_runner(app):
                                     and _base in (job_comfy_image, job_comfy_run, job_comfy_edit)):
                                 _prepare_pictures(_base, payload_, emit_, cancel_)   # 11-19: alongside the words
                             payload_ = _apply_enhance(_job, payload_, emit_)
-                            return _base(payload_, emit_, cancel_)
+                            return _base(payload_, _say_how(_job, emit_), cancel_)
                         finally:
                             _TL.rec = None
                             _TL.safe = False

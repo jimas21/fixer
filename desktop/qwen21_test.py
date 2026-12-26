@@ -474,6 +474,12 @@ def _chat():
         fd.job_comfy_edit({"image": b64, "prompt": "make it night", "model_choice": "qwen21", "explicit": True},
                           out.append, threading.Event())
         check("5" in run.graphs[-1], "chat edit with 2.1 and explicit true: the add-on")
+        for how, line in (("more", "Redrawn."), ("fresh", "New picture."), ("edit", None)):
+            v = {**r21["defaults"], "prompt": "a cat", "count": 1, "how": how,
+                 **({"image": b64, "image_mode": "start", "strength": 0.6} if how == "more" else {})}
+            fd.job_comfy_run({"recipe": "qwen21", "values": v}, out.append, threading.Event())
+            img = [f for f in out if f.get("t") == "image"][-1]
+            check(img.get("caption") == line, f"the finished picture says how it was made ({how}): {img.get('caption')}")
         fd._qwen_edit_ready = lambda explicit=False: False
         msg = raises_user_facing(fd.job_comfy_edit, {"image": b64, "prompt": "x"}, out.append, threading.Event())
         check(msg and "photo editor model" in msg, "no editor: plain words (the FLUX fallback is gone)")
@@ -1437,6 +1443,88 @@ def case_queue_list():
     check(q["recent"][0]["model"] == "Qwen-Image 2.1 Turbo" and q["recent"][0]["total_s"] == 8.0
           and q["averages"][0]["n"] == 1 and "jobs" in q and "brain" in q, "the queue list carries recent jobs and averages")
     fd.TIMINGS.clear()
+
+
+def case_photo_goes_to_a_photo_editor():
+    """12-25: on Auto the maker a NEW picture would get no longer picks the editor of my own photo."""
+    from PIL import Image
+    b64 = _b64_png(Image.new("RGB", (832, 1216), "white"))
+    names = ("_picture_recipe", "_qwen_edit_ready", "_moss_edit_ready", "_qwen21_ready")
+    saved = fd.COMFY.available, [getattr(fd, n) for n in names]
+    fd.COMFY.available = lambda: True
+    fd._picture_recipe = lambda p: fd.CREATE_RECIPES["kromoss"] if "image" not in p else None
+    fd._qwen_edit_ready = lambda explicit=False: True
+    fd._moss_edit_ready = fd._qwen21_ready = lambda: True
+
+    def go(**kw):
+        p = {"prompt": "x", "image": b64, "refine": "auto", "model_choice": "auto", "explicit": True, **kw}
+        _, out = fd._chat_change("image", p)
+        return out["recipe"], out["values"]
+    try:
+        for own in ({"from_photo": True}, {}, {"from_photo": True, "made_with": "kromoss"}):
+            rid, v = go(**own)
+            check(rid == "kromoss" and v["editor"] == "qwen-explicit" and fd._pick_editor(v, rid, "x") == ("qwen", True),
+                  f"an explicit edit of my photo goes to the photo editor: {own}, {v['editor']}")
+        rid, v = go(from_photo=True, explicit=False)
+        check(fd._pick_editor(v, rid, "x")[0] == "qwen", "so does an ordinary one")
+        rid, v = go(from_photo=False, made_with="kromoss")
+        check(fd._pick_editor(v, rid, "x")[0] == "moss", "a Kromoss picture keeps the MOSS editor")
+        rid, v = go(made_with="kromoss", mask=_spot((832, 1216), (100, 100, 300, 300)))
+        check(v["edit_of"] == "kromoss" and fd._paint_editor(v, rid)[0] == "moss", "its painted spots too")
+        rid, v = go(mask=_spot((832, 1216), (100, 100, 300, 300)))
+        check(fd._paint_editor(v, rid) == ("qwen", True), "a spot I paint in my own photo goes to the photo editor")
+        rid, v = go(from_photo=False)
+        check(fd._pick_editor(v, rid, "x")[0] == "moss", "an app that doesn't say who drew it: as before")
+        rid, v = go(from_photo=False, made_with="qwen21", explicit=False)
+        check(fd._pick_editor(v, rid, "x")[0] == "qwen21", "a Qwen 2.1 picture goes to its own editor")
+        fd._qwen21_ready = lambda: False
+        rid, v = go(from_photo=False, made_with="qwen21", explicit=False)
+        check(fd._pick_editor(v, rid, "x")[0] == "qwen", "which isn't here: the photo editor")
+        rid, v = go(from_photo=False, made_with=["x"])
+        check("edit_of" not in v, "nonsense is not a maker")
+        rid, v = go(vary=0.6, base_prompt="a woman")
+        check(v.get("how") == "more", "More like it is marked as drawn anew")
+    finally:
+        fd.COMFY.available = saved[0]
+        for n, x in zip(names, saved[1]):
+            setattr(fd, n, x)
+
+
+def case_drawn_anew_says_so():
+    """12-25: a camera change with no camera add-on drew a new scene and said nothing."""
+    names = ("_qwen_edit_ready", "_moss_edit_ready", "_qwen21_ready", "_angle_lora")
+    saved = [getattr(fd, n) for n in names]
+    fd._qwen_edit_ready = lambda explicit=False: True
+    fd._moss_edit_ready = fd._qwen21_ready = lambda: False
+    fd._angle_lora = lambda *a: None
+    got = []
+    try:
+        plan = {"scope": "camera", "strength": 0.7, "instruction": "from below", "description": "a woman, from below", "avoid": "",
+                "merged": True, "camera": "low", "also": ""}
+        v = fd._apply_plan({"recipe": "krea2", "values": {"image": "x", "prompt": "from below", "editor": "auto", "from_photo": False}},
+                           plan)["values"]
+        check(v["how"] == "fresh" and fd.HOW_CAPTIONS[v["how"]] == "New picture.", "the frame carries the line")
+        check(fd.HOW_CAPTIONS.get("redraw") == "Redrawn." and "edit" not in fd.HOW_CAPTIONS, "a real edit has none")
+    finally:
+        for n, x in zip(names, saved):
+            setattr(fd, n, x)
+
+
+def case_area_reaches_the_editor():
+    """12-25: what the chat model boxed goes along in words, with the whole photo."""
+    saved = fd._enhance_port, fd._chat_llama
+    asked, reply = [], {"text": "sorry, no"}
+    fd._enhance_port = lambda *a, **k: 1
+    fd._chat_llama = lambda p, emit, cancel, port: (asked.append(json.dumps(p.get("messages"))), emit({"t": "text", "v": reply["text"]}))
+    try:
+        v = {"prompt": "make them blue", "base_prompt": "a man", "area": "hat (upper left); bag (lower right)"}
+        plan, _ = fd.refine_plan(v, "chroma", threading.Event())
+        check("hat (upper left)" in asked[0], "the planner is told what it is about")
+        check(plan.get("area") == v["area"], "and without a plan the editor still is")
+        plan, _ = fd.refine_plan({**v, "area": ""}, "chroma", threading.Event())
+        check("area" not in plan and "roughly where" not in asked[-1], "nothing boxed, nothing added")
+    finally:
+        fd._enhance_port, fd._chat_llama = saved
 
 
 if __name__ == "__main__":

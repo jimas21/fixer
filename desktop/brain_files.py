@@ -357,6 +357,7 @@ class Desk:
         self.shelf, self.slot, self.env, self.emit, self.cancel, self.safe = shelf, slot, env, emit, cancel, safe
         self.photos = photos                             # how many photos are open in the chat, as the model counts them
         self.attached = attached                         # they came with this very message
+        self.moved = False                               # a picture handed over in this answer is photo 1 now
         self.fresh = False                               # a picture was handed over in this answer
         self.quiet = quiet                               # a hunt beside the chat: its finds don't replace the photo in use
         self.elsewhere = None                            # starts a hunt as a job of its own; None = hunt within this answer
@@ -660,7 +661,7 @@ class Desk:
         if not it or it["data"] is None:
             raise Trouble("; ".join(notes) or "that picture isn't held any more")
         open_picture(it["data"])
-        self.photos, self.fresh = 1, True
+        self.photos, self.fresh, self.moved = 1, True, True
         self._out(it["name"], it["data"], "open", it, "first")
         return f"Picture {numbers[0]} is photo 1 now and can be edited."
 
@@ -887,6 +888,7 @@ class Desk:
         if self.photos >= 10:
             return "none"
         self.photos += 1
+        self.moved = self.moved or self.photos == 1
         return "first" if self.photos == 1 else "next"
 
     def _out(self, name: str, data: bytes, kind: str, item: dict | None = None, place: str = "none") -> None:

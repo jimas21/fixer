@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from pathlib import Path
 
 TMP = tempfile.mkdtemp(prefix="fixer-agent-test-")
@@ -1299,12 +1300,202 @@ def case_proof():
     check("read" in fd.CHAT_TYPES, "the line waits for a phone that was away")
 
 
+# ---- 12-25: changing a photo ----
+OWN, OWN2, FIRST = "/9j/4AAQSkZJRgABAQ==", "/9j/4AAQSkZJRgABAg==", "/9j/4AAQSkZJRgABAw=="
+HAT = {"label": "hat", "box": [100, 50, 300, 250]}
+BAG = {"label": "bag", "box": [700, 700, 900, 950]}
+
+
+def past_calls(msgs):
+    return [(c["function"]["name"], json.loads(c["function"]["arguments"])) for m in msgs for c in m.get("tool_calls") or []]
+
+
+def case_look_before_a_change():
+    edit = [("edit_photo", {"change": "make the hat blue"})]
+    past = [me("a man in a hat"), it("(a picture) Here.")]
+    for call in (edit, [("remove_from_photo", {"targets": [HAT]})], [("cut_out", {"targets": [HAT]})]):
+        frames, saw, _ = talk([call], "now change it", past, last={"image": OWN}, attached=False)
+        check(len(saw) == 2 and images_in(saw[0]) == 0 and images_in(saw[1]) == 1 and "Not started yet" in results(saw),
+              f"{call[0][0]}: a photo it has not seen is shown before the change is written")
+        check(saw[1][:len(saw[0])] == saw[0], "and everything before it is unchanged, so the engine re-reads nothing")
+        check(len([f for f in frames if f["t"] == "plan"]) == 1 and len(plan(frames)["actions"]) == 1, "then it starts, once")
+    frames, saw, _ = talk([[("look_at_photo", {}), *edit], edit], "bluer", past, last={"image": OWN}, attached=False)
+    check(len(saw) == 2 and images_in(saw[1]) == 1 and "Not started yet" in results(saw),
+          "looking and changing in one breath: the change was written blind, so it waits")
+    _, saw, _ = talk([[("look_at_photo", {})], edit], "bluer", past, last={"image": OWN}, attached=False)
+    check(len(saw) == 2 and "Not started yet" not in results(saw), "having looked, the change starts at once")
+    _, saw, _ = talk([edit], "blue", last={"image": OWN}, attached=True)
+    check(len(saw) == 1, "a photo that came with the message was seen already")
+    _, saw, _ = talk(["Lima."], "capital of Peru?", past, last={"image": OWN}, attached=False)
+    check(len(saw) == 1 and images_in(saw[0]) == 0 and "Usually it isn't" not in json.dumps(saw[0]),
+          "a question about something else costs no picture, and it is not told the photo is beside the point")
+    frames, saw, _ = talk([[*edit, ("make_image", {"prompt": "a dog"})], edit], "both", past, last={"image": OWN}, attached=False)
+    check(len(saw) == 2 and [a["tool"] for a in plan(frames)["actions"]] == ["redraw"], "nothing of that round starts before the look")
+    with swapped((fd, "_tune", lambda k, d: 0 if k == "look_before_edit" else d)):
+        frames, saw, _ = talk([edit], "blue", past, last={"image": OWN}, attached=False)
+    check(len(saw) == 1 and plan(frames), "the setting look_before_edit at 0: it starts at once, as before")
+
+
+def case_words_beside_a_waiting_change():
+    edit = [("edit_photo", {"change": "make the hat red"})]
+    past, opener = [me("a man in a hat"), it("(a picture) Here.")], "I've started making the hat red."
+    frames, saw, _ = talk([(opener, edit), (opener, edit)], "red hat", past, last={"image": OWN}, attached=False)
+    check(len(saw) == 2 and plan(frames)["say"] == opener and text_of(frames) == opener,
+          f"what is said beside a change that waits for the look is said once: {text_of(frames)!r}")
+    check([m["content"] for m in saw[1][len(saw[0]):] if m.get("tool_calls")] == [""], "and the model is not told the words were shown")
+    frames, _, _ = talk([(opener, edit), "That hat is red already."], "red hat", past, last={"image": OWN}, attached=False)
+    check(text_of(frames) == "That hat is red already." and not plan(frames),
+          f"no change started, none claimed: {text_of(frames)!r}")
+    frames, _, _ = talk([(opener, edit)], "red hat", last={"image": OWN}, attached=True)
+    check(plan(frames)["say"] == opener and text_of(frames) == opener, "beside a change that starts at once they stay")
+
+
+def case_look_in_a_full_chat():
+    photo = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + OWN}}
+    tools = ba.with_photo(ba.toolbox(False, False, False))
+    for count, room in ((3, 8100), (10, 24000)):
+        frames, closed = [], []
+
+        def turn(msgs, offered, last):
+            closed.append(last)
+            return "", [] if last else [{"id": f"c{len(closed)}", "name": "edit_photo", "arguments": '{"change": "bluer"}'}]
+        ba.run([{"role": "user", "content": "bluer"}], tools, turn, None, None, None, frames.append, threading.Event(),
+               room, [photo] * count)
+        check(closed == [False, False] and plan(frames) and len(plan(frames)["actions"]) == 1,
+              f"{count} photos, room {room}: the look costs no look-up room, so the change still starts: {closed}")
+
+
+def case_every_open_photo_is_seen():
+    _, saw, _ = talk([[("edit_photo", {"change": "swap", "photos": [{"number": 2, "take": "x"}]})]], "swap them",
+                     [me("(a photo)"), it("Two people.")], last={"image": OWN, "images": [OWN2]}, attached=False, extra_photos=1)
+    check(len(saw) == 2 and images_in(saw[1]) == 2 and "Photo 2:" in json.dumps(saw[1][-1]), "all the open photos, numbered")
+    _, saw, _ = talk(["A man."], "who is this", [me("(a photo)")], last={"image": OWN}, attached=False)
+    check(images_in(saw[0]) == 1, "a photo sent first without words is seen with the words that follow")
+    _, saw, _ = talk(["ok"], "thanks", [me("(a photo)"), it("A man.")], last={"image": OWN}, attached=False)
+    check(images_in(saw[0]) == 0, "once it was answered it is not shown again unasked")
+    rounds = []
+
+    def model(p, emit, cancel, port):
+        rounds.append(json.loads(json.dumps(p["_raw"])))
+        return ("", [{"id": "c", "name": "look_at_photo", "arguments": "{}"}]) if len(rounds) == 1 else ("ok", [])
+    with swapped((fd, "_chat_llama_once", model), (fd.LLAMA, "vision", False), (fd, "_prompt_tokens", counted)):
+        fd._chat_agent({"instructions": "me", "messages": [me("a"), it("b"), {**me("look"), "image": OWN}], "attached": False},
+                       lambda f: None, threading.Event(), 1)
+    check("already seen" not in json.dumps(rounds[-1]), "a model that can't see is never told it has seen the photo")
+    rounds, out = [], []
+
+    def blind(p, emit, cancel, port):
+        rounds.append(json.loads(json.dumps(p["_raw"])))
+        return ("", [{"id": "e", "name": "edit_photo", "arguments": json.dumps({"change": "warmer", "targets": [HAT]})}]
+                ) if len(rounds) == 1 else ("ok", [])
+    with swapped((fd, "_chat_llama_once", blind), (fd.LLAMA, "vision", False), (fd, "_prompt_tokens", counted)):
+        fd._chat_agent({"instructions": "me", "messages": [me("a"), it("b"), {**me("warmer"), "image": OWN, "images": [OWN2]}],
+                        "attached": False}, out.append, threading.Event(), 1)
+    check("photos came with my message" not in json.dumps(rounds), "photos only kept open are not asked about as new ones")
+    check(any(f.get("t") == "plan" for f in out) and not any(t.get("box") for f in out if f.get("t") == "plan"
+          for a in f["v"]["actions"] for t in a.get("targets") or []), "and a box drawn blind never narrows the edit")
+
+
+def case_history_says_what_happened():
+    def past(caption, **m):
+        fd.MADE.clear()
+        return seen_past([me("change it"), it("On it."), {**it("(a picture) " + caption), **m}])
+    got = past_calls(past("Edited the hat.", did="edit", change="make the hat blue"))
+    check(got == [("edit_photo", {"change": "make the hat blue"})], f"an edit reads as an edit, in its own words: {got}")
+    got = past_calls(past("Edited the hat.\nDrawn from: a man in a blue hat"))
+    check(got == [("edit_photo", {"change": fd.NOT_RECORDED})], f"and from an older app by its caption: {got}")
+    for caption, tool in (("Removed the bag.", "remove_from_photo"), ("Cut out the man.", "cut_out"),
+                          ("Upscaled to 4096.", "upscale_photo"), ("More like it.", "another_take")):
+        got = past_calls(past(caption))
+        check([n for n, _ in got] == [tool] and "box" not in json.dumps(got), f"{tool}, never a make call: {got}")
+    msgs = past("Went back to the previous version.", did="undo")
+    check(not past_calls(msgs) and "went back to the version before" in json.dumps(msgs), "undo is told as my undo, not as a drawing")
+    check(past_calls(past("Went back to the original.", did="original")) == [("back_to_original", {})], "so is going back to the original")
+    msgs = past("New picture.", did="edit", change="lower angle")
+    check("It was not edited" in json.dumps(msgs), "a change that was drawn anew says so")
+    msgs = past("Here.\nDrawn from: a fox")
+    check(past_calls(msgs) == [("make_image", {"prompt": "a fox"})], "a made picture is still a make call")
+    fd.MADE.clear()
+    talk([[("edit_photo", {"change": "make it night"})]], "night please", last={"image": OWN}, attached=True, slot="chat:h")
+    check([(e["tool"], e.get("args")) for e in fd.MADE] == [("edit_photo", {"change": "make it night"})], "the record says edit")
+    _, saw, _ = talk(["ok"], "next", [me("night please"), it("(a picture) Here.")], slot="chat:h")
+    check(past_calls(saw[0]) == [("edit_photo", {"change": "make it night"})], "and it is what the history is filled in from")
+
+
+def case_redrawn_is_told():
+    edit = [("edit_photo", {"change": "lower angle", "come_back": True})]
+    for caption, line in (("New picture.", "a new picture was drawn from words"), ("Redrawn.", "drew over it"), (None, "")):
+        with engine():
+            fd.MADE.clear()
+            _, back = first([edit], "lower angle", last={"image": OWN}, attached=True, slot="chat:r")
+            job = types.SimpleNamespace(op="comfy_run", slot="chat:r", words="lower angle")
+            out = []
+            fd._say_how(job, out.append)({"t": "image", "v": "x", "how": "edit", **({"caption": caption} if caption else {})})
+            check(out[0].get("caption") == caption, "the phone's line goes through as it is")
+            _, saw = carry(back, ("Done.",), slot="chat:r")
+            check((line in results(saw)) if line else ("not edited" not in results(saw)), f"{caption}: the model is told: {results(saw)}")
+    fd.MADE.clear()
+    talk([[("make_image", {"prompt": "a dog"})]], "a dog", last={"image": OWN}, attached=True, slot="chat:n")
+    job, out = types.SimpleNamespace(op="image", slot="chat:n", words="a dog"), []
+    fd._say_how(job, out.append)({"t": "image", "v": "x"})
+    check(out[0].get("caption") == "New picture.", "a new picture beside an open photo says so")
+    fd.MADE.clear()
+    talk([[("make_image", {"prompt": "a dog"})]], "a dog", slot="chat:n")
+    fd._say_how(job, out.append)({"t": "image", "v": "x"})
+    check("caption" not in out[-1], "with no photo open there is nothing to say")
+
+
+def case_back_to_the_original():
+    caps = {"caps": ["agent", "original"], "attached": False}
+    past, turn = [me("(a photo)"), it("Nice."), me("a hat"), it("(a picture) Edited it.")], {"image": OWN, "original": FIRST}
+    _, _, offered = talk(["ok"], "hm", past, last={"image": OWN})
+    check("back_to_original" not in offered[0][0], "an app that can't is not offered it")
+    frames, saw, offered = talk([[("back_to_original", {})], "Back."], "use my original", past, last=turn, **caps)
+    check("back_to_original" in offered[0][0] and plan(frames)["actions"] == [{"tool": "original"}], "my original is opened again")
+    check(FIRST in json.dumps(saw[1]) and OWN not in json.dumps(saw[1]), "and it is the one shown")
+    frames, saw, _ = talk([[("back_to_original", {})], [("edit_photo", {"change": "a red hat"})]], "from the original", past, last=turn, **caps)
+    check([a["tool"] for a in plan(frames)["actions"]] == ["original", "redraw"] and len(saw) == 2, "then changed, in one answer")
+    frames, saw, _ = talk([[("back_to_original", {}), ("edit_photo", {"change": "a red hat"})], [("edit_photo", {"change": "a red hat"})]],
+                          "from the original", past, last=turn, **caps)
+    check([a["tool"] for a in plan(frames)["actions"]] == ["original", "redraw"] and FIRST in json.dumps(saw[1]), "asked together: seen first")
+    frames, saw, offered = talk([[("back_to_original", {})], "ok"], "original", past, last={"image": OWN}, own_photo=True, **caps)
+    check(plan(frames) is None and "back_to_original" not in offered[0][0], "the open one is the original: nothing to go back to")
+    with engine():
+        carried = {"caps": [*CAN, "original"]}
+        _, back = first([[("edit_photo", {"change": "a hat", "come_back": True})]], "a hat, check it", last={"image": OWN},
+                        attached=True, own_photo=True, slot="chat:o", chat="o", **carried)
+        frames, saw = carry(back, ([("back_to_original", {})], [("edit_photo", {"change": "a small hat"})]), slot="chat:o", **carried)
+        got = [a["tool"] for a in (plan(frames) or {"actions": []})["actions"]]
+        check(got == ["original", "redraw"], f"after its own bad edit it can start over from my photo: {got}")
+        check(OWN in json.dumps(saw[1]), "which it sees again first")
+
+
+def case_boxes_do_not_outrank_words():
+    def go(targets, **kw):
+        fd.MADE.clear()
+        frames, _, _ = talk([[("edit_photo", {"change": "a warmer evening light", "targets": targets})]], "warmer light",
+                            last={"image": OWN}, attached=True, slot="chat:b", **kw)
+        return plan(frames)["actions"][0], fd.MADE[-1]
+    a, e = go([HAT, BAG])
+    check(not any(t.get("box") for t in a["targets"]) and "area" not in a, f"two boxes: the whole photo goes to the editor: {a}")
+    check(e.get("area") == "hat (upper left); bag (lower right)", f"and where they are is kept in words: {e.get('area')}")
+    a, e = go([HAT])
+    check(a["targets"] == [HAT] and not e.get("area"), "one spot in a photo it has seen stays a close-up")
+    a, e = go([])
+    check(not a.get("targets") and not e.get("area"), "no box, no spot")
+    check(ba.settle_boxes({"targets": [HAT]}, False) == {"targets": [{"label": "hat"}], "area": []}, "a box drawn blind never narrows it")
+    frames, _, _ = talk([[("remove_from_photo", {"targets": [HAT, BAG]})]], "remove both", last={"image": OWN}, attached=True)
+    check(all(t.get("box") for t in plan(frames)["actions"][0]["targets"]), "removing needs its boxes")
+
+
 for case in (case_one_voice_and_readings, case_no_figures_in_my_message, case_speed, case_speed_of_a_carried_turn, case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
              case_several_photos, case_stop, case_show_prompt, case_own_words, case_engine_gives_up, case_room_for_chat, case_fits_the_model, case_switch_waits_for_an_answer, case_thinking_kept, case_pictures_in_history,
              case_boilerplate_and_repeats, case_turn_log, case_carry_is_off_without_an_app_that_can, case_carry_goes_on,
              case_carry_without_a_look, case_carry_count, case_carry_one_try_at_a_time, case_carry_is_dropped, case_carry_waits, case_carry_holds_the_rules,
              case_carry_history, case_carry_goes_up, case_one_opening, case_parts_go_on, case_proof, case_no_early_answer, case_parts_end, case_parts_hold_the_rules,
-             case_forget):
+             case_forget, case_look_before_a_change, case_words_beside_a_waiting_change,
+             case_look_in_a_full_chat, case_every_open_photo_is_seen, case_history_says_what_happened,
+             case_redrawn_is_told, case_back_to_the_original, case_boxes_do_not_outrank_words):
     try:
         case()
     except Exception as e:                               # noqa: BLE001

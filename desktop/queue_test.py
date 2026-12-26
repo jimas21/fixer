@@ -505,6 +505,21 @@ async def case_timings():
     await stop(agen)
 
 
+async def case_new_picture_beside_a_photo_says_so():
+    """12-25: the chat drew a new picture while a photo was open: the frame that reaches the phone says it."""
+    agen = await start()
+    fd.MADE.append({"slot": "chat:e", "asked": "x", "tool": "make_image", "prompt": "E1", "beside": True})
+    job = mk("E1", slot="chat:e")
+    sub(job)
+    got = [f for f in await watch(job) if f.get("t") == "image"]
+    check([f.get("caption") for f in got] == ["New picture."], f"a new picture beside an open photo: {got}")
+    job = mk("E2", slot="chat:e")
+    sub(job)
+    check(not any("caption" in f for f in await watch(job)), "any other picture is sent as it is")
+    fd.MADE.clear()
+    await stop(agen)
+
+
 async def main():
     for name, case in list(globals().items()):
         if name.startswith("case_"):

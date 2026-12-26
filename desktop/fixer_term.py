@@ -262,8 +262,9 @@ def held(lock, name: str, cancel=None):
 
 
 def start(argv, label: str, *, slot: str, mode: str, pid: str, cwd: Path, env: dict, minutes: float | None, feed: bytes | None = None,
-          background: bool = False, folders=(), leave=(), ident: str = "", cancel=None) -> Job:
+          background: bool = False, folders=(), leave=(), ident: str = "", cancel=None, window: bool = False) -> Job:
     """Starts it behind the wall. `minutes` None: no limit. `folders`: those of the project and of his that it may write.
+    `window`: its windows open on his screen; otherwise nobody sees them.
     `cancel`: once it is set, what has not begun never does."""
     job = Job(label, slot, mode, pid, cwd, background, ident)
     job.leave = list(leave)
@@ -285,7 +286,7 @@ def start(argv, label: str, *, slot: str, mode: str, pid: str, cwd: Path, env: d
         if cancel is not None and cancel.is_set():
             raise Trouble("stopped")
         job.at = time.time()
-        job.run = wall.start(argv, cwd, env, stdin=in_r, stdout=out_w)
+        job.run = wall.start(argv, cwd, env, stdin=in_r, stdout=out_w, shown=window)
         with _LOCK:
             JOBS[job.id] = job
             _COMING.discard(job.id)
@@ -541,8 +542,19 @@ def _open(p: str) -> bool:
     return any(_under(p, fu.ROOT / x) for x in wall.OPEN)
 
 
-def places(command: str, top: Path, cwd: Path) -> list[str]:
-    """Folders outside the project that the command names. Programs it starts there, and Windows' own, don't count."""
+_HANDED: dict[str, list[str]] = {}                       # chat -> the models its runs may read (fixer_place.py, the models tool)
+
+
+def hand_out(slot: str, paths) -> None:
+    """From now on a command of this chat may name these: a model's folder or file. It is only read: the wall lets nothing write there."""
+    with _LOCK:
+        had = _HANDED.setdefault(slot, [])
+        had += [str(p) for p in paths if str(p) not in had]
+
+
+def places(command: str, top: Path, cwd: Path, given=()) -> list[str]:
+    """Folders outside the project that the command names. Programs it starts there, and Windows' own, don't count, nor does a model
+    in `given` (hand_out)."""
     text, out = _spelled(command), []
     found = [m[1] or m[2] for m in re.finditer(r"[\"']([A-Za-z]:[\\/][^\"'\n|<>*?]*)|(?<![\w\"'])([A-Za-z]:[\\/][^\s\"'|<>*?;,)\]}]*)", text)]
     found += [os.path.join(cwd, m[0]) for m in re.finditer(r"(?<![\w.:\\/])\.\.(?:[\\/][^\s\"'|<>*?;,)\]}]*|(?=[\s\"';]|$))", text)]
@@ -550,8 +562,11 @@ def places(command: str, top: Path, cwd: Path) -> list[str]:
     for p in map(os.path.abspath, found):
         if any(_under(p, s) for s in system) or (p.lower().endswith((".exe", ".cmd")) and os.path.isfile(p)) or _under(p, top) or _open(p):
             continue
+        if any(_under(p, g) for g in given):
+            continue
         if _under(p, fu.ROOT):
-            raise Trouble("that names a part of Fixer itself, which programs can't change. Its own code goes through my_code and change_code")
+            raise Trouble("that names a part of Fixer itself, which programs can't change. Its own code goes through my_code and change_code; "
+                          "models with open gives a run the folder of one model to read")
         while not os.path.isdir(p) and os.path.dirname(p) != p:
             p = os.path.dirname(p)
         if os.path.isdir(p) and p.lower() not in [x.lower() for x in out]:
@@ -597,12 +612,14 @@ def tools() -> list[dict]:
     return [
         fn("terminal", "Run a command for real on my PC, in the folder of our code project (or in where): any language, internet, installs, builds, "
            "tests, git. Python packages: pip install puts them into the project's .venv. A finished program goes to me with place. background: for "
-           "servers, watchers and a window I want to use; it goes on over answers. The computer asks me when a yes is needed: never ask for it yourself. Never say "
+           "servers and watchers; it goes on over answers. Nothing it runs is seen on my PC's screen, unless window is true. What you make for "
+           "yourself stays in the project until I ask for it on my PC. The computer asks me when a yes is needed: never ask for it yourself. Never say "
            "something works unless a run showed it.", {
                "command": s("the command or a short script"), "where": s("another folder: in the project, or a whole path of mine"),
                "shell": {"type": "string", "enum": ["powershell", "cmd", "bash"]},
                "minutes": {"type": "number", "description": f"{FORE} unless it needs more, {LONG} at most"},
-               "background": {"type": "boolean"}, "input": s("what it reads as typed input")}, ["command"]),
+               "background": {"type": "boolean"}, "window": {"type": "boolean", "description": "true: I asked to see or use its window on my PC"},
+               "input": s("what it reads as typed input")}, ["command"]),
         fn("terminal_jobs", "Runs of terminal: list them, read any part of an output, type a line into one in the background, stop one.", {
             "action": {"type": "string", "enum": ["list", "read", "type", "stop"]}, "id": s("the job"), "text": s("type: the line"),
             "from_line": {"type": "integer", "description": "read: the first line; without it the start and the end"}}, ["action"])]
@@ -636,9 +653,9 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
         raise Trouble(why)
     pid = _project(ctx)
     top, cwd, his = _place(ctx.work, pid, ctx.slot, str(args.get("where") or ""))
-    his += [p for p in places(command, top, cwd) if not any(_under(p, h) for h in his)]
+    his += [p for p in places(command, top, cwd, _HANDED.get(ctx.slot, ())) if not any(_under(p, h) for h in his)]
     part = {"do": "terminal", "path": pid or "chat", "folders": his,
-            "args": {k: args[k] for k in ("command", "where", "shell", "minutes", "background", "input") if args.get(k) not in (None, "")}}
+            "args": {k: args[k] for k in ("command", "where", "shell", "minutes", "background", "input", "window") if args.get(k) not in (None, "")}}
     if asks(part, ctx):
         return WAITS, False
     return _go(part, ctx)
@@ -721,7 +738,7 @@ def _go(part: dict, ctx) -> tuple[str, bool]:
     env = environment(top, ident, his_home=bool(part.get("folders")) or names_home(command))
     argv, leave = _shell(command, str(a.get("shell") or ""), ident, env)
     job = start(argv, words(command), slot=ctx.slot, mode=ctx.mode, pid=pid, cwd=cwd, env=env, feed=feed, background=back, folders=given, leave=leave,
-                minutes=None if back else min(float(LONG), max(0.02, float(minutes))), ident=ident, cancel=ctx.cancel)
+                minutes=None if back else min(float(LONG), max(0.02, float(minutes))), ident=ident, cancel=ctx.cancel, window=a.get("window") is True)
     if back:
         ctx.emit({"t": "status", "v": "Running: " + brain_agent._plain(job.label, 60)})
         job.done.wait(4)                                 # one that can't start says so here

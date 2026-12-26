@@ -6830,6 +6830,24 @@ class _HandsEnv:
             return "another mode of the chat uses that model"
         return "that model is loaded now; it can be taken back after the next message" if _loaded() == ident else ""
 
+    # ---- the models a run may read (fixer_place.py)
+
+    @staticmethod
+    def models() -> list[dict]:
+        """Every model here, with the parts of picture models the chat put there: {"id", "name", "kind", "size"}."""
+        return [{k: m[k] for k in ("id", "name", "kind", "size")} for m in _installed_models()] + [
+            {"id": f"added/{f.parent.name}/{f.name}", "name": f.stem, "kind": "picture", "size": f.stat().st_size} for f in sorted(PICTURES_ADDED.glob("*/*.safetensors"))]
+
+    @staticmethod
+    def model_files(ident: str) -> list[Path]:
+        """Where one of them really is: its folders, or its file where it shares a folder with others."""
+        if (pack := _chat_packs().get(ident)) is not None:
+            return list(fe.parts(pack)) if _gguf(pack) else [pack]
+        if ident.startswith("added/"):
+            return [f for f in PICTURES_ADDED.glob("*/*.safetensors") if ident == f"added/{f.parent.name}/{f.name}"]
+        repos = next((m["repos"] for m in _installed_models() if m["id"] == ident), [])
+        return [d for r in repos if (d := _snapshot(r)) is not None]
+
     @staticmethod
     def add_on(src: Path, part: dict) -> str:
         """An add-on that is here already, through the same checks and into the same library as one added in the app."""

@@ -15,6 +15,7 @@ The folders of his are reached only through fixer_courier.py, a program of its o
 `env` is the server's half (fixer_desktop._HandsEnv). Standard library only."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -35,7 +36,7 @@ import fixer_tools as ft
 import fixer_update as fu
 import fixer_yes
 
-NAMES, DOES = ("place",), ("place",)
+NAMES, DOES = ("place", "models"), ("place",)
 Trouble = ff.Trouble
 UNDO_DAYS, HEADER_MAX = 30, 64 * 2 ** 20
 SCRIPTS = frozenset(".lnk .url .scr .bat .cmd .ps1 .psm1 .vbs .vbe .js .jse .wsf .wsh .hta .msc .reg .pif .com .cpl .scf .jar .py .pyw .inf "
@@ -470,6 +471,35 @@ def _granted(folder: Path, names: list[str], ctx, places: list) -> bool:
 
 # ---------------------------------------------------------------- the tool
 
+# ---------------------------------------------------------------- the models that are here, for a run to read
+
+def _models(args: dict, ctx) -> str:
+    """list: kind, name and size of each, no folder. open: where one of them is, and this chat's runs may name it from then on."""
+    act, want = str(args.get("action") or "list"), " ".join(str(args.get("name") or "").split()).casefold()
+    if act not in ("list", "open"):
+        raise Trouble("the actions are list and open")
+    rows = ctx.env.models()
+    if act == "list":
+        return "\n".join(f"{m['kind']}: {m['name']}, {ff.size_words(m['size'])}" for m in rows) or "There are no models on this computer."
+    if not want:
+        raise Trouble("say which in name; list shows them")
+    hits = [m for m in rows if want in (m["name"].casefold(), m["id"].casefold())] or [m for m in rows if want in m["name"].casefold()]
+    if not hits:
+        raise Trouble("there is no such model here; list shows them")
+    if len(hits) > 1:
+        raise Trouble("that fits more than one: " + ", ".join(m["name"] for m in hits[:12]))
+    where = ctx.env.model_files(hits[0]["id"])
+    if not where:
+        raise Trouble("its files are not here")
+    import fixer_term                                    # (it leans on the project tools: so not at the top)
+    fixer_term.hand_out(ctx.slot, where)
+    out = [f"{hits[0]['name']} ({hits[0]['kind']}). Programs of terminal and run_code can read it and not change it; what they make goes into the project."]
+    for p in map(Path, where):
+        files = sorted(x for x in p.rglob("*") if x.is_file()) if p.is_dir() else []
+        out += [str(p)] + [f"  {x.relative_to(p)}, {ff.size_words(x.stat().st_size)}" for x in files[:40]] + ([f"  and {len(files) - 40} more"] if len(files) > 40 else [])
+    return "\n".join(out)
+
+
 def tools() -> list[dict]:
     _s = ff.brain_agent._s
     return [ff.brain_agent._fn("place", "Put a fetched item (or a file or folder of our code project) where it belongs: chat_model, picture_model, add_on, "
@@ -480,10 +510,62 @@ def tools() -> list[dict]:
                     "as": {"type": "string", "enum": [*TABLE, "undo"]},
                     "name": _s("another name for it, if needed; a tool's short name"),
                     "to": _s("pc_folder: desktop, documents, downloads or a whole path; project: a folder in it; add_on: the model family"),
-                    "use": {"type": "boolean"}}, ["as"])]
+                    "use": {"type": "boolean"}}, ["as"]),
+            ff.brain_agent._fn("models", "The AI models on this PC. list: kind and name of each. open: the folder of one, which terminal and run_code can then "
+                "read, to train on it, convert or measure it.", {
+                    "action": {"type": "string", "enum": ["list", "open"]}, "name": _s("open: the model")}, ["action"])]
+
+
+# ---- what our project made, into the libraries (12-26)
+
+def _from_project(kind: str, want: str, ctx, out: list) -> dict:
+    """A file our project made (a trained add-on, a model; for a chat model also the folder of its weights) as an item of the holding
+    place, like one that was fetched. Copied: a program can still change its own file, and a file that is moved keeps the project's mark.
+    `out` gets every item made."""
+    taken = ctx.work.take_out(want)
+    if len(taken) > 1 or "/" in taken[0][0]:
+        taken = [(n.split("/", 1)[1], p) for n, p in taken]
+        if kind != "chat_model" or any("/" in n for n, _ in taken):
+            raise Trouble("name one file of the project")
+        taken = [x for x in taken if x[0].endswith((".safetensors", ".json", ".model", ".jinja", ".txt"))]
+        if not any(n.endswith(".safetensors") for n, _ in taken):
+            raise Trouble("there are no .safetensors weights in that folder")
+        taken.sort(key=lambda x: not x[0].endswith(".safetensors"))      # the weights stand for all of it
+    sizes = [p.stat().st_size for _, p in taken]
+    if sum(sizes) + ff.SPARE > ctx.env.free():
+        raise Trouble(f"there is not enough room for it: it takes {ff.size_words(sum(sizes))}")
+    made = f"{ctx.pid}/{want}"
+    for old in ff.cards(ctx.slot):                       # the copy of an earlier try
+        if old.get("made") == made and old["state"] not in ("going", "placed"):
+            ff.remove(old["id"])
+    top = f"project/{os.urandom(6).hex()}/" if len(taken) > 1 else ""
+    for n, p in taken:
+        out.append(ff.new_card(ctx.slot, ctx.mode, ctx.phone, name=n, url=top and top + n, site="the project", source="project", made=made, state="stopped"))
+        with open(p, "rb") as src, open(ff.held_file(out[-1]), "xb") as dst:
+            sha = hashlib.sha256()
+            while b := src.read(8 * 2 ** 20):
+                if ctx.cancel.is_set():
+                    raise ff.Stopped
+                sha.update(b)
+                dst.write(b)
+            size = dst.tell()
+        out[-1] = ff.change(out[-1]["id"], size=size, got=sha.hexdigest(), state="ready")
+    return out[0]
 
 
 def call(name: str, args: dict, ctx) -> tuple[str, bool]:
+    if name == "models":
+        return _models(args, ctx), False
+    copies: list[dict] = []
+    try:
+        return _place(args, ctx, copies)
+    except BaseException:                                # (the project still has its own)
+        for c in copies:
+            ff.remove(c["id"])
+        raise
+
+
+def _place(args: dict, ctx, copies: list) -> tuple[str, bool]:
     kind, want, to = (str(args.get(k) or "").strip() for k in ("as", "item", "to"))
     if kind == "undo":
         return undo(ctx, want), False
@@ -492,16 +574,16 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
     try:
         card, taken = ff._mine(ctx, want), None
     except Trouble:
-        if kind != "pc_folder" or not ctx.work:
+        if kind not in ("pc_folder", "add_on", "picture_model", "chat_model") or not ctx.work:
             raise
-        card, taken = None, ctx.work.take_out(want)
+        card, taken = (None, ctx.work.take_out(want)) if kind == "pc_folder" else (_from_project(kind, want, ctx, copies), None)
     if card and kind == "tool" and ft.is_engine(ft.official(card.get("url"))):
         kind = "engine"
     if card and card["state"] in ("failed", "stopped"):
         raise Trouble("it is not here yet: get it with its id first")
     if card and card["state"] == "placed" and (kind != "pc_folder" or not ff.held_file(card).is_file()):
         raise Trouble("it is in place already" + ("; to put it somewhere else too, get it with its id first" if card.get("spent") else ""))
-    title = ff.clean_name(str(args.get("name") or "") or (card["name"] if card else want))
+    title = ff.clean_name(str(args.get("name") or "") or (card.get("made", "").replace("\\", "/").rstrip("/") or card["name"] if card else want))
     if taken and len(taken) == 1 and args.get("name") and "/" not in taken[0][0]:
         taken = [(title, taken[0][1])]
     names = [title] if card else [n for n, _ in taken]
@@ -563,7 +645,9 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
 def describe(part: dict, ctx) -> list[str]:
     """The computer's lines about it in a question."""
     out = []
-    if part.get("item"):
+    if part.get("item") and (made := ff.load(part["item"]) or {}).get("made"):
+        out = [f"`{made['made'].partition('/')[2].replace('`', '')[:200]}` from the project."]
+    elif part.get("item"):
         out = ff.describe(part, ctx)
     else:
         out = [f"`{part['path'].replace('`', '')[:200]}` from the project."]
@@ -650,6 +734,9 @@ def put(card: dict, part: dict, env, work=None) -> str:
     for ident in {card["id"], *(back.get("used") or [])}:
         ff.change(ident, state="placed")
         ff.let_go(ident)
+    if card.get("made") and card["url"]:                 # a folder of the project: its copies have done their work
+        for c in _repo(card).values():
+            ff.held_file(c).unlink(missing_ok=True) if c["id"] == card["id"] else ff.remove(c["id"])
     _note(card["slot"], back.pop("item", card["id"]), part["name"], back)
     return said
 

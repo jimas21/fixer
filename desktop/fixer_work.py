@@ -3029,7 +3029,7 @@ def tools(runs: bool = True) -> list[dict]:
     if runs:
         out.append(_fn(
             "run_code", "Run the project's tests, one of its Python files, or a short piece of Python, and get the exit code and the "
-            "output. It runs for real on my PC; in an isolated project shut in, without internet. "
+            "output. It runs for real on my PC, unseen: no window or plot shows on the screen, so save a picture as a file. In an isolated project it runs shut in, without internet. "
             "Never say something works or passes unless a run in this answer showed it.", {
                 "what": {"type": "string", "enum": ["tests", "file", "words"]},
                 "path": _s("file: which; tests: only this test file"), "text": _s("words: the code"),

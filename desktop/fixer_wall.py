@@ -1,6 +1,7 @@
 """fixer_wall: programs that run for real, and what they may write (12-25). A change to this file always asks the owner.
 
-A program started here is the owner's own user, with his network, any language and windows on his screen. It has one rank
+A program started here is the owner's own user, with his network, any language and a desktop of its own that is never shown
+(12-26, _unseen): only `shown`, the --window below, puts one on his screen. It has one rank
 less than everything else he runs: Windows lets nothing of a lower rank write to, delete, rename or change the rights of
 something of a higher one. Every file on this PC has the ordinary rank unless a folder is marked lower, and a program
 cannot get its rank back, nor can what it starts. So it writes only in the folders marked here:
@@ -15,7 +16,8 @@ Tried on 12-25, all without administrator rights:
     another Git Bash is open: it needs a copy of its own under tools.
 
 What it does not stop: reading his files (but close_reading() shuts a folder, close_file() a file), the network, folders on other computers,
-ending his other programs (guard_me() shuts this one), the screen and the clipboard, the few places Windows keeps for
+ending his other programs (guard_me() shuts this one), looking at the screen and the clipboard or putting a window there
+on purpose (the desktop keeps out of his way what does not ask Windows for his), the few places Windows keeps for
 programs of low rank (AppData\\LocalLow), a disk without Windows rights (FAT, exFAT), and a hole in Windows itself.
 It is no sandbox: code from strangers goes in fixer_box.
 
@@ -526,6 +528,37 @@ def environment(path: str | None = None, his_home: bool = False, **more: str) ->
             "npm_config_cache": str(c / "npm"), "CARGO_HOME": str(c / "cargo"), "NUGET_PACKAGES": str(c / "nuget"), **more}
 
 
+# 12-26, for programs nobody sees: what would open his browser does nothing, or says that it can't, and a plot is not waited for
+HEADLESS = {"BROWSER": '"' + Path(sys.base_prefix, "python.exe").as_posix() + '" -I -S -c pass %s', "MPLBACKEND": "Agg", "STREAMLIT_SERVER_HEADLESS": "true",
+            "DOTNET_WATCH_SUPPRESS_LAUNCH_BROWSER": "1"}
+_DESK: list = []                                         # the desktop's name and its handle: held, so it goes with this program
+_DESK_LOCK = threading.Lock()
+
+
+def _unseen() -> str | None:
+    """A desktop beside the owner's, never shown: every window and console of what is started on it opens there. A program on it works
+    as on his, but for nobody to see or click. It can't be switched to with the rights it gives. None: this program is itself not on
+    his desktop, and what it starts stays where it is."""
+    with _DESK_LOCK:
+        if not _DESK:
+            u, sd, name = ctypes.WinDLL("user32", use_last_error=True), P(), ctypes.create_unicode_buffer(256)
+            u.GetThreadDesktop.restype = u.CreateDesktopW.restype = P
+            if u.GetUserObjectInformationW(P(u.GetThreadDesktop(_k.GetCurrentThreadId())), 2, name, 512, None) and name.value.casefold() != "default":
+                return None
+            # everything but switching to it (0x100) and changing its rights, also for a program of the lowest rank
+            if not _a.ConvertStringSecurityDescriptorToSecurityDescriptorW("D:(A;;0x200FF;;;WD)(A;;RC;;;OW)S:(ML;;NW;;;LW)", 1, ctypes.byref(sd), None):
+                raise Off("Windows did not make a desktop for it that is not shown")
+            try:
+                called = "Fixer-" + os.urandom(6).hex()
+                desk = u.CreateDesktopW(called, None, None, 0, 0x200FF, (P * 3)(24, sd.value, 0))
+            finally:
+                _k.LocalFree(sd)
+            if not desk:
+                raise Off("Windows did not make a desktop for it that is not shown")
+            _DESK[:] = [called, desk]
+        return _DESK[0]
+
+
 class Running:
     """A program behind the wall. All it started ends with it, with stop(), or with this process."""
 
@@ -563,7 +596,9 @@ class Running:
         self.stop()
 
 
-def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: tuple | None, flags: int, rank: int = RANK) -> Running:
+def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: tuple | None, flags: int, rank: int = RANK,
+            shown: bool = False) -> Running:
+    env = env if shown else {**HEADLESS, **env}
     if isinstance(argv, str):
         line = argv
     else:
@@ -593,7 +628,7 @@ def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: 
                 and _k.UpdateProcThreadAttribute(room, 0, P(0x2000D), jobs, P(ctypes.sizeof(jobs)), None, None)               # JOB_LIST
                 and (not made or _k.UpdateProcThreadAttribute(room, 0, P(0x20002), handles, P(ctypes.sizeof(handles)), None, None))):
             raise Off("Windows did not take the limits of the run")
-        si = _Start(cb=ctypes.sizeof(_Start), attributes=ctypes.addressof(room))
+        si = _Start(cb=ctypes.sizeof(_Start), desktop=None if shown else _unseen(), attributes=ctypes.addressof(room))
         if made:
             si.flags, si.stdin, si.stdout, si.stderr = 0x100, *made
         block = ctypes.create_unicode_buffer("".join(f"{n}={v}\0" for n, v in sorted(env.items(), key=lambda x: x[0].upper())) + "\0")
@@ -611,15 +646,16 @@ def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: 
 
 
 def start(argv: list[str] | str, cwd: str | Path, env: dict[str, str] | None = None, *, stdin: int | None = None, stdout: int | None = None,
-          stderr: int | None = None, flags: int = 0x08000000 | 0x4000, rank: int = RANK) -> Running:
+          stderr: int | None = None, flags: int = 0x08000000 | 0x4000, rank: int = RANK, shown: bool = False) -> Running:
     """Starts it behind the wall, or raises Off; there is no way round. stdin, stdout, stderr are open files (their numbers); None
-    is nothing. `rank`: RANK, or ABOVE for one that holds a key. Without other flags it has no console window and runs below normal. Folders are opened with Grant."""
+    is nothing. `rank`: RANK, or ABOVE for one that holds a key. Without other flags it has no console window and runs below normal. `shown`: its
+    windows open on the owner's screen, for the one run he wants to see; otherwise nobody sees them (_unseen). Folders are opened with Grant."""
     if why := ready():
         raise Off(why)
     nul = os.open(os.devnull, os.O_RDWR)
     try:
         return _launch(argv, cwd, environment() if env is None else env,
-                       (nul if stdin is None else stdin, nul if stdout is None else stdout, (nul if stdout is None else stdout) if stderr is None else stderr), flags, rank)
+                       (nul if stdin is None else stdin, nul if stdout is None else stdout, (nul if stdout is None else stdout) if stderr is None else stderr), flags, rank, shown)
     finally:
         os.close(nul)
 
@@ -830,7 +866,7 @@ def main(args: list[str]) -> int:
             stdio = None if window else tuple(f.fileno() for f in (sys.stdin, sys.stdout, sys.stderr))
         except (AttributeError, OSError, ValueError):    # (started without a console, by pythonw)
             stdio = None
-        with _launch(args[1:], cwd, env, stdio, 0x10 if window else 0) as run:
+        with _launch(args[1:], cwd, env, stdio, 0x10 if window else 0, shown=window) as run:
             while run.wait(0.2) is None:                 # (short waits: Ctrl+C is heard)
                 pass
             return run.code

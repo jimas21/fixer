@@ -289,6 +289,7 @@ struct ChatScreen: View {
             FxCircleButton("ellipsis", label: "Options", changed: ChatOptions.anyChanged) { typing = false; showOptions = true }
                 .disabled(hidden)
         }
+        .onReceive(Desktop.notesRemoved) { n in chat.notice = n == 1 ? "1 Note Removed" : "\(n) Notes Removed" }
         .fxToast(noticeToast)
         .fxToast(switchToast, onAction: {
             // the line clears itself before its action runs: put back what it undoes

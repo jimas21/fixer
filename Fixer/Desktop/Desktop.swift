@@ -1,3 +1,4 @@
+import Combine
 import CryptoKit
 import Foundation
 import Security
@@ -169,8 +170,14 @@ final class Desktop: ObservableObject {
         get { UserDefaults.standard.bool(forKey: "pc.record") }
         set { UserDefaults.standard.set(newValue, forKey: "pc.record") }
     }
+    /// The computer keeps a casebook for each mode and shows it here (info.config.casebook).
+    nonisolated static var keepsCasebook: Bool {
+        get { UserDefaults.standard.bool(forKey: "pc.casebook") }
+        set { UserDefaults.standard.set(newValue, forKey: "pc.casebook") }
+    }
     nonisolated static func noteModes(_ config: [String: Any]) {
         keepsRecords = (config["record"] as? NSNumber)?.intValue == 1
+        keepsCasebook = (config["casebook"] as? NSNumber)?.intValue == 1
         knowsModes = (config["modes"] as? NSNumber)?.intValue == 1
         takesModeUp = !knowsModes || (config["mode_up"] as? NSNumber)?.intValue == 1
     }
@@ -183,6 +190,7 @@ final class Desktop: ObservableObject {
         Self.takesModeUp = false
         Voices.shared.heard(nil)
         Self.keepsRecords = false
+        Self.keepsCasebook = false
         brainReadyAt = nil
         Task {
             await Self.routeMemory.clear()             // the new addresses race fresh
@@ -195,6 +203,7 @@ final class Desktop: ObservableObject {
         Self.takesModeUp = false
         Voices.shared.heard(nil)
         Self.keepsRecords = false
+        Self.keepsCasebook = false
         try? FileManager.default.removeItem(at: Self.recipeFile)      // 11-19: that computer's recipe list
     }
 
@@ -906,6 +915,8 @@ final class Desktop: ObservableObject {
         set { SecretPrefs.set(newValue.isEmpty ? nil : newValue, forKey: Self.owedRoomsKey) }
     }
     private var settling = false
+    /// How many casebook notes of the current mode went with the chats he deleted.
+    static let notesRemoved = PassthroughSubject<Int, Never>()
 
     func forgetChat(_ id: UUID, rooms: [String]) {
         if !owedChats.contains(id.uuidString) { owedChats.append(id.uuidString) }
@@ -928,6 +939,11 @@ final class Desktop: ObservableObject {
             do {
                 for try await f in frames {
                     for id in f["forgot_chats"] as? [String] ?? [] { gone.insert(id.uppercased()) }
+                    // Default's notes stay. Said only while the one other mode it can be about is on the screen.
+                    if let n = ((f["casebook"] as? [String: Any])?["removed"] as? NSNumber)?.intValue, n > 0,
+                       Set(ids.flatMap { rooms[$0] ?? [] }).subtracting([Modes.defaultRoom]) == [Modes.shared.room] {
+                        Self.notesRemoved.send(n)
+                    }
                 }
             } catch {}                                   // away, an older computer, or its model at work: still owed
             if !gone.isEmpty {

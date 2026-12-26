@@ -56,6 +56,7 @@ struct HistoryScreen: View {
                 if AppLock.shared.hiddenChat != chat.conversation.id { chat.save() }
                 reload()
             }
+            .onReceive(Desktop.notesRemoved) { n in toast = FxToast(n == 1 ? "1 Note Removed" : "\(n) Notes Removed") }
             .task { await askIfLocked() }
             .onChange(of: library.state) { _, now in if now != .unlocking { reload() } }
             .onChange(of: chat.busy == nil) { _, _ in reload() }

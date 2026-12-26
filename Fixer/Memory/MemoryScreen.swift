@@ -5,9 +5,11 @@ struct MemoryScreen: View {
     private let leading: FxLeading
     @ObservedObject private var store = MemoryStore.shared
     @ObservedObject private var modes = Modes.shared
+    @ObservedObject private var desktop = Desktop.shared
     @State private var search = ""
     @State private var editing: Memo?
     @State private var adding = false
+    @State private var hasCasebook = false
     @State private var askAll = false
 
     init(leading: FxLeading = .back) { self.leading = leading }
@@ -23,6 +25,7 @@ struct MemoryScreen: View {
         }) {
             unlockGroup
             switches
+            casebook
             FxSearch("Search Memories", text: $search).padding(.top, Space.gap)
             memories
             deleteAll
@@ -35,7 +38,10 @@ struct MemoryScreen: View {
         }
         .sheet(item: $editing) { memo in MemoEditor(memo: memo) }
         .sheet(isPresented: $adding) { MemoEditor(memo: nil) }
-        .onAppear { store.load() }
+        .onAppear {
+            store.load()
+            hasCasebook = Desktop.keepsCasebook
+        }
         .onChange(of: modes.room) { _, _ in editing = nil; adding = false; search = "" }
     }
 
@@ -56,6 +62,14 @@ struct MemoryScreen: View {
         FxGroup {
             FxToggleRow("Use in Chats", isOn: $store.use)
             FxToggleRow("Save Automatically", isOn: $store.auto).disabled(!store.use)
+        }
+    }
+
+    @ViewBuilder private var casebook: some View {
+        if desktop.isOn, hasCasebook {
+            FxGroup {
+                FxLinkRow("Casebook") { CasebookScreen() }
+            }
         }
     }
 

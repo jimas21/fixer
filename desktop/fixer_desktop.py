@@ -18203,6 +18203,7 @@ async def _quit_now():
     watchdog.daemon = True
     watchdog.start()
     await asyncio.sleep(0.2)                           # let the reply go out first
+    fixer_fetch.ENDING.set()                            # a large download cut off here goes on at the next start
     QUEUE.stop_all("stop_all", drop_held=True)
     done = threading.Event()
 

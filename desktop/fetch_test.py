@@ -905,6 +905,23 @@ def case_nothing_is_left_lying():
     left = {n: sorted(p.name for p in ff._dir(x).iterdir()) for n, x in (("stopped", stopped), ("failed", failed_), ("small", small), ("job", job), ("placed", placed), ("ready", i))}
     check(left == {"stopped": ["card.json"], "failed": ["card.json", "file"], "small": ["card.json"], "job": ["card.json", "part"], "placed": ["card.json"], "ready": ["card.json", "file"]}
           and not lost.exists(), f"only the part a job goes on with stays, and what waits to be placed: {left}")
+    def cut(*a):
+        raise ff.Stopped()
+    real, ff.download = ff.download, cut
+    try:
+        ends = {}
+        for name, quitting in (("his stop", False), ("the server quits", True)):
+            c = ff.load(new("going", "part", job="j" + name[:3]))
+            ff.ENDING.set() if quitting else ff.ENDING.clear()
+            try:
+                ff.bring(c, env, None)
+            except ff.Stopped:
+                pass
+            ends[name] = ff.load(c["id"])["state"]
+    finally:
+        ff.download = real
+        ff.ENDING.clear()
+    check(ends == {"his stop": "stopped", "the server quits": "going"}, f"a download the server's own quit cuts off goes on at the next start: {ends}")
     check(ff.forget({CHAT}) and not ff.cards() and not list(ff._top().iterdir()), "a deleted chat takes all of it along")
     use(h, "fetch", action="get", link=link)
     check(fp.forget(None) and not (fu.SELF / "undo").exists(), "Clear Everything empties the kept ones too")

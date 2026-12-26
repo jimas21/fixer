@@ -38,6 +38,7 @@ GOING = ("going",)
 ID = re.compile(r"[0-9a-f]{12}")
 LIVE: dict[str, "Live"] = {}                             # downloads that run in this process
 _LOCK = threading.RLock()
+ENDING = threading.Event()                               # the server is quitting: a large download it cuts off goes on at the next start
 
 
 class Trouble(Exception):
@@ -561,7 +562,7 @@ def bring(card: dict, env, cancel, tell=lambda have, size: None) -> None:
             download(card, env, cancel, on)
         card["state"] = "ready"
     except Stopped:
-        card["state"] = "stopped"
+        card["state"] = "going" if ENDING.is_set() and card.get("job") else "stopped"      # (his own Stop lets the part go)
         raise
     except Trouble as e:
         card.update(state="failed", why=str(e))

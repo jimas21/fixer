@@ -1721,15 +1721,16 @@ TUNE.clear()
 
 # ---- odd answers, and stopping
 fg = Phone()
+untaken = lambda: not any("pump" in y["text"] and "book" in y for y in fg.record().lines)  # noqa: E731
 fg.say("The pump sits in the cellar", **ON)
 fg.say("and", **ON)
 w = quiet(fg, Filer(lambda new, text: "Sure, I will."))
-check(len(w.weighings) == 2 and marks(fg) == [], "words that can't be used: asked twice, nothing taken")
+check(len(w.weighings) == 2 and untaken(), "words that can't be used: asked twice, nothing taken")
 quiet(fg, Filer(), begun=False)
 fg.say("again", **ON)
 w = Filer(lambda new, text: f"99 | Pump | x | -\n{min(new)} | Pump | - | -\n{min(new)} | {'n' * 41} | x | -")
 quiet(fg, w)
-check(len(w.weighings) == 2 and marks(fg) == [], "a line that isn't there, a new entry without what it is for, a name too long")
+check(len(w.weighings) == 2 and untaken(), "a line that isn't there, a new entry without what it is for, a name too long")
 fg.say("again", **ON)
 w = Filer(pick("pump", "Pump", "the pump"))
 w.hold = block
@@ -1741,7 +1742,7 @@ def cut_short():
     while not w.weighings and time.monotonic() < end_:
         time.sleep(0.01)
     fd._filing_stop()
-    check(w.weighings and ended() and marks(fg) == [] and fg.record().tired != fg.record().next_n, "a message of his ends it; nothing half done")
+    check(w.weighings and ended() and untaken() and fg.record().tired != fg.record().next_n, "a message of his ends it; nothing half done")
 
 
 check(ticking(w, cut_short), "begun")
@@ -1771,7 +1772,7 @@ fo.say("and", **ON)
 quiet(fo, Filer(lambda new, text: "\n".join(f"{n_} | Boards | what to buy | -" for n_, w_ in new.items() if "teak" in w_ or "12 a" in w_)))
 fo.say("so", **ON)
 e_ = bm._find(book_of("default"), "Boards")[1]
-check(e_["out"] and [(y["me"], y["out"]) for y in e_["lines"]] == [(False, True), (True, False)] and "(from outside)" in fo.answer, "in a chat that has read the web all but his own words is marked")
+check(e_["out"] and [(y["me"], y["out"]) for y in e_["lines"]] == [(True, False)] and "12 a foot" not in fo.answer, "what a look-up said is not filed by itself; his own words are")
 w = Phone()
 w.say("teak boards", **ON)
 w.say("and", **ON)
@@ -1828,6 +1829,126 @@ quiet(fr, Filer(pick("canoe", "Canoe", "the canoe")))
 fr.say("then", **ON)
 check(current("private", "Canoe") == ["The canoe is green"], "and comes back")
 
+# ---- only what is settled, on his words (12-25)
+def lines_of(rows):
+    """A quiet model that writes these lines, {words of a message: (kind, text)}, and chooses every line it is shown."""
+    f = Filer(lambda new, text: "\n".join(f"{n_} | Settled | what was settled | -" for n_ in new) or "none")
+    f.rows = lambda text: "\n".join(f"{n_} | {rows[k][0]} | {rows[k][1]} | -" for n_, w_ in re.findall(r"^\[(\d+)\] (?:me|you): (.*)", text, re.M)
+                                    for k in rows if k in w_) or "none"
+    return f
+
+
+def settles(talk, rows):
+    """What is filed by itself of a chat: [(his message, the answer)]."""
+    c_ = Phone()
+    for his, its_ in talk:
+        c_.say(his, (its_,), **ON)
+    c_.say("and", **ON)
+    quiet(c_, lines_of(rows))
+    was = set(current("default", "Settled") or [])
+    c_.say("then", **ON)
+    return [y for y in current("default", "Settled") or [] if y not in was]
+
+
+FETCH = "The Nova voice is missing. The code reads voice files on disk and has no download step."
+STEPS = "I'll read the present voice tests, then add a careful download for stock voices."
+for kind_ in ("fact", "done", "plan", "open"):
+    check(settles([("get the Nova voice for me", FETCH), ("hm", STEPS)], {"Nova voice is": (kind_, FETCH), "present voice": (kind_, STEPS)}) == [],
+          f"its own findings and steps are not filed ({kind_})")
+check(settles([("get the Nova voice", FETCH), ("yes, do that", STEPS), ("ok", "Done.")], {"Nova voice is": ("fact", FETCH), "present voice": ("plan", STEPS)}) == [],
+      "nor when he told it to go on")
+check(settles([("fetch the voice file", "ok")], {"fetch the": ("fact", "The code reads voice files already stored and lacks a download step")}) == [],
+      "nor under the number of a message of his that doesn't say it")
+check(settles([("The pergola will be larch", "ok")], {"pergola": ("decided", "The pergola will be larch")}) == ["The pergola will be larch"], "a decision he stated is")
+OFFER = "Use slate tiles for the porch roof."
+check(settles([("what for the porch?", OFFER), ("yes, do that", "ok")], {"slate": ("decided", "Slate tiles for the porch roof")})
+      == [f'Slate tiles for the porch roof ("{OFFER}")'], "a decision he said yes to is")
+OFFER = "Use copper gutters along the veranda."
+check(len(settles([("and the veranda?", OFFER), ("yes, do that", "ok")], {"yes, do": ("decided", "copper gutters along the veranda")})) == 1, "also as a line of his yes")
+OFFER = "Use bamboo screens beside the pond."
+for no_ in ("no", "ok, but not bamboo", "ok, granite then", "ok?", "tell me more"):
+    check(settles([("and the pond?", OFFER), (no_, "ok")], {"bamboo screens": ("decided", OFFER)}) == [], f"without a plain yes it is not: {no_}")
+check(settles([("could the attic hold a bath?", "ok"), ("paint the attic white", "ok")], {"hold a bath": ("fact", "could the attic hold a bath?"), "paint the": ("asked", "paint the attic white")}) == [],
+      "a question and a request are not")
+old_ = Phone()
+old_.say("get the Nova voice", (FETCH,), **ON)
+old_.say("and", **ON)
+quiet(old_, lines_of({"Nova voice is": ("fact", FETCH)}))
+next(y for y in old_.record().lines if y["text"].startswith(FETCH))["book"] = {"name": "Voices", "about": "voices", "replaces": 0, "at": "2026-12-25"}
+old_.say("then", **ON)
+check(current("default", "Voices") is None and "waits" not in marks(old_), "one chosen before this check is dropped, not filed")
+n = book_of("default")["change"]
+do(old_, "remember that the skylight is triple glazed", cb("save", name="Skylight", about="the skylight", text="the skylight is triple glazed"), **ON)
+check(current("default", "Skylight") == ["the skylight is triple glazed"] and book_of("default")["change"] == n + 1, "what he asks to be remembered is saved at once")
+
+# ---- the clean-up, once for each casebook from before
+def as_before():
+    """The casebook as an earlier version left it."""
+    text_, held_, _ = bm.RECORDS.read_book(KEY["default"], "default")
+    b_ = json.loads(text_)
+    b_.pop("tidied", None)
+    bm.RECORDS.put_book(KEY["default"], b_, held_)
+
+
+def filed_before(his, its_, entry, kind="fact"):
+    """A chat in which the earlier version filed the assistant's own words by itself."""
+    c_, real_ = Phone(), bm.Records.settled
+    c_.say(his, (its_,), **ON)
+    c_.say("and", **ON)
+    bm.Records.settled = lambda self_, rec_, x_: x_["text"].startswith((its_, his))
+    try:
+        quiet(c_, Filer(lambda new, text: "\n".join(f"{n_} | {entry} | about {entry} | -" for n_ in new), kind))
+        c_.say("then", **ON)
+    finally:
+        bm.Records.settled = real_
+    return c_
+
+
+check(book_of("default").get("tidied") is True, "a casebook begun by this version needs no clean-up")
+old_ = filed_before("The cellar door is painted red", "I will read the cellar tests next", "Cellar")
+check(len(current("default", "Cellar")) == 2, f"filed by the earlier version: {current('default', 'Cellar')}")
+do(old_, "x", cb("save", name="Cellar", text="The assistant noted a cellar shelf"), **ON)
+do(old_, "remember that the attic hatch squeaks", cb("save", name="Hatch", about="the attic hatch", text="the attic hatch squeaks"), **ON)
+as_before()
+restart()
+kept_ = {y["l"] for e_ in book_of("default")["entries"].values() for y in e_["lines"]}
+new_ = Phone()
+new_.say("hello", **ON)
+now_ = {y["l"] for e_ in book_of("default")["entries"].values() for y in e_["lines"]}
+n = book_of("default")["change"] - 1
+check(current("default", "Cellar") == ["The cellar door is painted red", "The assistant noted a cellar shelf"] and len(kept_ - now_) == 1,
+      f"only the working note goes; his words and what the tool saved stay: {current('default', 'Cellar')}")
+check(new_.answer == f"ok\n\n**Casebook {n}:** removed 1 working note from Cellar" and bm.bare(new_.answer) == "ok", f"said once: {new_.answer!r}")
+check(current("default", "Hatch") == ["the attic hatch squeaks"], "what he asked for stays")
+new_.say("again", **ON)
+check("**Casebook" not in new_.answer, "not a second time")
+check(do(new_, f"undo {n}", cb("undo", change=n), **ON).startswith("Undone") and len(current("default", "Cellar")) == 3, "it can be undone")
+new_.say("and now", **ON)
+check(len(current("default", "Cellar")) == 3 and "**Casebook" not in new_.answer, "and stays undone")
+as_before()
+new_.say("clean", **ON)
+check(len(current("default", "Cellar")) == 2, "(gone again)")
+as_before()
+new_.say("nothing left", **ON)
+check(new_.answer == "ok" and book_of("default")["tidied"] is True, "nothing to remove: nothing is said, and it is done")
+filed_before("What about the loft", "I will look at the loft files first", "Loft")
+as_before()
+new_.say("stopped", **ON)
+check(current("default", "Loft") == ["What about the loft"], "an entry keeps what rests on his words")
+
+# ---- he asks for a removal in a chat that has read the web
+rm = Phone()
+do(rm, "remember that the Sky voice is slow", cb("save", name="Voices", about="stock voices", text="the Sky voice is slow"), **ON)
+do(rm, "remember that the Oak voice is deep", cb("save", name="Voices", text="the Oak voice is deep"), **ON)
+do(rm, "look it up", WEB, **ON)
+sky, oak = (y["l"] for y in bm._find(book_of("default"), "Voices")[1]["lines"])
+for t_ in ("tell me more", "don't remove the note about Sky", "should I remove the note about Sky?", "remove the note about Oak", "remove the bad notes"):
+    check(do(rm, t_, cb("remove", name="Voices", lines=[sky]), **ON) == bm.BOOK_ASKS and len(current("default", "Voices")) == 2, f"asked first: {t_}")
+    rm.say("something else", **ON)                       # (a question that stood is over)
+check(do(rm, "remove the note about Sky", cb("remove", name="Voices", lines=[sky]), **ON).startswith("Removed") and current("default", "Voices") == ["the Oak voice is deep"],
+      "his own request is carried out at once, for what he named")
+check(do(rm, "delete Voices from the casebook", cb("remove", name="Voices"), **ON).startswith("Removed") and current("default", "Voices") is None, "an entry too")
+
 # ---- a plan: in its words, and once
 fp = Phone()
 for k_ in range(10):
@@ -1836,13 +1957,13 @@ fp.say("and", **ON)
 quiet(fp, Filer(pick("Lamp", "Lamps", "the lamps")))
 fp.say("a lake", ([("make_image", {"prompt": "a lake", "explicit": False})],), keep=False, **ON)
 plan = next(f_["v"] for f_ in fp.frames if f_["t"] == "plan")
-check(plan["say"].count("**Casebook ") == 8 == len(current("default", "Lamps")) and "**Casebook " not in fp.answer, "in an answer that ends in a picture: in the plan's words, and only there")
+check(plan["say"].count("**Casebook ") == 3 == len(current("default", "Lamps")) and "**Casebook " not in fp.answer, "in an answer that ends in a picture: in the plan's words, and only there")
 
 # ---- a disk that takes nothing
 DISK._write = lambda *a_: (_ for _ in ()).throw(OSError("full"))
 fp.say("full", **ON)
 del DISK._write
-check("**Casebook " not in fp.answer and marks(fp).count("waits") == 2, "a full disk: nothing is claimed, it waits")
+check("**Casebook " not in fp.answer and marks(fp).count("waits") == 7, "a full disk: nothing is claimed, it waits")
 check(bm.FILING_SYSTEM in "\n".join(x["text"] for x in fd.instruction_sections()), "the request is on the page")
 check(any("casebook: 1 lines filed by itself" in x for x in logged) and not any("Terrace" in x or "steel" in x for x in logged), "the log has counts only")
 fd.LLAMA.running, fd.LLAMA.port, fd._model_settings, fd.GPU, fd.LLAMA.key = was_

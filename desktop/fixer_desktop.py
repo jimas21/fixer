@@ -5195,7 +5195,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     if book:
         notes.book, book.notes = book, notes
     if chatrec:                                          # what is filed by itself waits for my switch, and for my memories to compare with
-        chatrec.files = bool(book and notes.on and notes.auto and not notes.locked) and _tune("casebook_file_most", 8) >= 1
+        chatrec.files = bool(book and notes.on and notes.auto and not notes.locked) and _tune("casebook_file_most", 3) >= 1
     if chatrec:
         unreadable = bool(front.get("shown")) and (not notes.on or notes.locked)     # memory just switched off or locked
         if notes.gone or unreadable:
@@ -5587,7 +5587,10 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             out.append(brain_memory.BOOK_LOCKED)
             record.say_book = False
         if book:
-            if not cancel.is_set() and (filed := book.file(int(_tune("casebook_file_most", 8)))):
+            if not cancel.is_set() and (tidied := book.tidy()):
+                out += tidied
+                log.info("casebook: cleaned once")
+            if not cancel.is_set() and (filed := book.file(int(_tune("casebook_file_most", 3)))):
                 out += filed
                 log.info("casebook: %d lines filed by itself", len(filed))
             out += book.under("".join(replies) + more)

@@ -193,7 +193,7 @@ Environment variables: `FIXER_HOME` (`C:\FixerDesktop`), `FIXER_PORT` (8765), `F
 `glimmer_share_gb`, `chat_agent`, `leave_free_minutes`, `comfy_cache_active_gb`, `comfy_cache_inactive_gb`,
 `qwen_edit`, `aio_version`, `video_max_seconds`, `record_days` (30: chat records unused that long are erased),
 `casebook` (1), `casebook_index_chars` (12000), `casebook_undo_days` (30: how long a change can be undone), `casebook_file_most`
-(8: the most lines filed by itself under one answer, the rest under the next; 0: nothing is filed by itself), `memory_search_ask`
+(3: the most lines filed by itself under one answer, the rest under the next; 0: nothing is filed by itself), `memory_search_ask`
 (1: a web search with a detail of a phone memory needs a yes), `code_projects`, `run_code` (both 1; 0 = off), `run_minutes` (5),
 `run_memory_gb` (2), `run_disk_mb` (1024), `code_sessions` (1; 0 = off), `work_hours` (4 for a piece of work), `work_step_minutes`
 (25), `work_stretches` (4) and `work_tries` (5) for a step, `work_wait_minutes` (30, for a yes), `work_restart_s` (60), `process_lock` (0; see Security).

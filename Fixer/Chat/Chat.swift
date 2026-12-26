@@ -71,6 +71,7 @@ struct Message: Identifiable, Codable, Equatable {
     var onPhone: Bool? = nil            // this iPhone's own model wrote the answer
     var aspect: Double? = nil           // width over height of `image`, so its place is right before it is read
     var take: VoiceTake? = nil          // `file` is a voice to listen to
+    var read: String? = nil             // the computer's own line: what was read for this answer. Never part of `text`
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -1287,6 +1288,10 @@ final class Chat: ObservableObject {
         if let i = conversation.messages.firstIndex(where: { $0.id == id }) { conversation.messages[i].writer = name }
     }
 
+    private func setRead(_ id: UUID, _ line: String?) {
+        if let i = conversation.messages.firstIndex(where: { $0.id == id }) { conversation.messages[i].read = line }
+    }
+
     /// The half-written answer `place` is whole now: a Retry offered for it must not take it away.
     private func keepFinished(_ place: UUID, in messages: inout [Message]) {
         for i in messages.indices where messages[i].partial == place { messages[i].partial = nil }
@@ -1798,6 +1803,7 @@ final class Chat: ObservableObject {
         Task {
             var full = "", isAgent = false
             var writer: String?
+            var read: String?
             var ask: SkillAsk?
             let carried = isCarry(id)
             do {
@@ -1808,6 +1814,8 @@ final class Chat: ObservableObject {
                     case "info":
                         if let v = f["model_name"] as? String { writer = v }
                     case "text": full += f["v"] as? String ?? ""
+                    case "read":
+                        if let v = f["v"] as? String, !v.isEmpty { read = v }
                     case "skill_request": ask = SkillAsk(frame: f)
                     case "plan":
                         if let v = f["v"] as? [String: Any], let d = try? JSONSerialization.data(withJSONObject: v),
@@ -1848,12 +1856,14 @@ final class Chat: ObservableObject {
                             conversation.messages[i].skill = ask
                         }
                         if let writer { setWriter(place, writer) }
+                        if let read { setRead(place, read) }
                         keepFinished(place, in: &conversation.messages)
                         save()
                     } else if var c = History.load(conv), let i = c.messages.firstIndex(where: { $0.id == place }) {
                         c.messages[i].text = words
                         if let ask { c.messages[i].skill = ask }
                         if let writer { c.messages[i].writer = writer }
+                        if let read { c.messages[i].read = read }
                         keepFinished(place, in: &c.messages)
                         c.unread = true
                         History.save(c)
@@ -1861,6 +1871,7 @@ final class Chat: ObservableObject {
                 } else {
                     var m = Message(role: .fixer, text: words)
                     m.writer = writer
+                    m.read = read
                     m.skill = ask
                     post(m, to: conv)
                 }
@@ -2558,6 +2569,7 @@ final class Chat: ObservableObject {
             }
         }
         setWriter(replyID, nil)                        // and no model on the computer wrote it
+        setRead(replyID, nil)
         if let i = conversation.messages.firstIndex(where: { $0.id == replyID }) { conversation.messages[i].onPhone = true }
         agentTurn = false                              // the iPhone's own model answers now: the old rules apply to it
         return try await streamTurn(prompt, image: image, history: history, recap: recap, pc: false, into: replyID)
@@ -2613,6 +2625,7 @@ final class Chat: ObservableObject {
                                              },
                                              agent: { [weak self] in self?.agentTurn = true },
                                              wrote: { [weak self] name in self?.setWriter(replyID, name) },
+                                             proof: { [weak self] line in self?.setRead(replyID, line) },
                                              job: { [weak self] id in
                                                  Task { @MainActor in
                                                      running.id = id

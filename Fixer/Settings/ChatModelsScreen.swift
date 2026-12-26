@@ -63,17 +63,10 @@ struct ChatModelPage: View {
         FxPage(chatModels.model(id)?.name ?? settings?.name ?? "Chat Model") {
             if let s = settings {
                 if s.efforts.count > 1 { effortSection(s) }
-                FxGroup("Thinking") {
-                    ForEach(Self.sampling, id: \.key) { k in row("thinking", k, s) }
-                }
-                if s.current.notThinking != nil {
-                    FxGroup("Not Thinking") {
-                        ForEach(Self.sampling, id: \.key) { k in row("not_thinking", k, s) }
-                    }
-                }
-                FxGroup("Memory") {
-                    row("start", Self.memory, s)
-                }
+                numbers("Thinking", "thinking", Self.sampling, s)
+                if s.current.notThinking != nil { numbers("Not Thinking", "not_thinking", Self.sampling, s) }
+                numbers("Memory", "start", [Self.memory], s)
+                if !s.startRows.isEmpty { startSection(s) }
             } else {
                 FxLoading().padding(.top, Space.gap)
             }
@@ -105,12 +98,44 @@ struct ChatModelPage: View {
 
     private func effortSection(_ s: ChatModelSettings) -> some View {
         VStack(alignment: .leading, spacing: Space.tight) {
-            FxLabel("Effort")
+            FxLabel("Effort", beside: s.developer.effort.isEmpty
+                        ? nil : "Recommended: \(ChatModels.effortLabel(s.developer.effort))")
             FxSegmented("Effort", s.efforts.map { FxOption($0, ChatModels.effortLabel($0)) },
                         selection: Binding(get: { chosenEffort(s) }, set: { setEffort($0) }))
-                .accessibilityHint("Developer's: \(ChatModels.effortLabel(s.developer.effort))")
         }
         .padding(.top, Space.gap)
+    }
+
+    private func numbers(_ title: String, _ block: String, _ knobs: [Knob], _ s: ChatModelSettings) -> some View {
+        let column = knobs.contains { recommended(block, $0.key, s) != nil }
+        return FxGroup(title, beside: column ? "Recommended" : nil) {
+            ForEach(knobs, id: \.key) { k in row(block, k, s, column: column) }
+        }
+    }
+
+    /// What the computer starts the model with. Shown only.
+    private func startSection(_ s: ChatModelSettings) -> some View {
+        let column = s.startRows.contains { $0.recommended != nil }
+        return FxGroup("Start", beside: column ? "Recommended" : nil) {
+            ForEach(s.startRows) { r in
+                FxRow(r.label, value: r.set) {
+                    if column { FxRecommended(r.recommended ?? "") }
+                }
+            }
+        }
+    }
+
+    /// The maker's own value; nil when none is stated.
+    private func recommended(_ block: String, _ key: String, _ s: ChatModelSettings) -> Double? {
+        block == "start" ? s.recommendedContext : value(s.developer, block, key)
+    }
+
+    /// The value in use. With thinking off the computer goes by Creativity in Responses until this one is set here.
+    private func inUse(_ block: String, _ key: String, _ s: ChatModelSettings) -> Double? {
+        if block == "not_thinking", key == "temperature", !s.changed.contains("not_thinking.temperature") {
+            return rules.temperature
+        }
+        return value(s.current, block, key)
     }
 
     private func chosenEffort(_ s: ChatModelSettings) -> String {
@@ -118,17 +143,16 @@ struct ChatModelPage: View {
         return s.current.effort
     }
 
-    @ViewBuilder private func row(_ block: String, _ knob: Knob, _ s: ChatModelSettings) -> some View {
+    @ViewBuilder private func row(_ block: String, _ knob: Knob, _ s: ChatModelSettings, column: Bool) -> some View {
         if let range = s.ranges[knob.key] {
             let path = block + "." + knob.key
-            let now = draft[path] ?? value(s.current, block, knob.key)
-            let developers = value(s.developer, block, knob.key).map { show($0, knob.key) } ?? "not set"
+            let now = draft[path] ?? inUse(block, knob.key, s)
+            let makers = recommended(block, knob.key, s).map { show($0, knob.key) } ?? ""
             let moved = Binding<Double>(get: { clamp(now ?? knob.start, range) },
                                         set: { move(path, stepped(clamp($0, range), range, knob.step), from: now) })
             let undo: (() -> Void)? = s.changed.contains(path) ? { restore(block, knob.key) } : nil
-            FxNumberRow(knob.label, value: moved, in: range, step: knob.step,
+            FxNumberRow(knob.label, value: moved, in: range, step: knob.step, recommended: column ? makers : nil,
                         show: { now == nil ? "Not Set" : show($0, knob.key) }, onReset: undo)
-                .accessibilityHint("Developer's: \(developers)")
         }
     }
 

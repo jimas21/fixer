@@ -352,6 +352,24 @@ private struct QuietLine: View {
     }
 }
 
+/// What the computer recorded as read for this answer. Only the computer fills it, so it is drawn as no reply's words can
+/// be: an icon and small print, outside the reply.
+private struct ReadLine: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 6) {
+            FxIcon("doc.text.magnifyingglass", .s)
+            Text(verbatim: text)
+                .font(FxFont.tiny)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .foregroundStyle(Fx.text3)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 struct MessageView: View {
     let message: Message
     let conversation: UUID
@@ -425,6 +443,7 @@ struct MessageView: View {
             workLine
             media
             reply
+            if let read = message.read { ReadLine(text: read) }
             files
             notes
             if let ask = message.skill {

@@ -36,21 +36,28 @@ struct FxDividedRows<Content: View>: View {
     }
 }
 
+/// `beside`: words at the right end, over the rows' own `beside` values.
 struct FxLabel: View {
     private let title: String
     private let changed: Bool
     private let inset: CGFloat
+    private let beside: String?
 
-    init(_ title: String, changed: Bool = false, inset: CGFloat = 16) {
+    init(_ title: String, changed: Bool = false, inset: CGFloat = 16, beside: String? = nil) {
         self.title = title
         self.changed = changed
         self.inset = inset
+        self.beside = beside
     }
 
     var body: some View {
         HStack(spacing: Space.tight) {
             if changed { FxDot(Fx.accent) }
             Text(title).font(FxFont.sub).foregroundStyle(Fx.text3)
+            if let beside {
+                Spacer(minLength: Space.tight)
+                Text(beside).font(FxFont.sub).foregroundStyle(Fx.text3).padding(.trailing, inset)
+            }
         }
         .padding(.leading, inset)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -63,16 +70,18 @@ struct FxLabel: View {
 /// Rows on one card. Not lazy: up to about 60 rows; longer lists use `LazyVStack` with `FxPlainRow`.
 struct FxGroup<Content: View>: View {
     private let label: String?
+    private let beside: String?
     private let content: Content
 
-    init(_ label: String? = nil, @ViewBuilder content: () -> Content) {
+    init(_ label: String? = nil, beside: String? = nil, @ViewBuilder content: () -> Content) {
         self.label = label
+        self.beside = beside
         self.content = content()
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.tight) {
-            if let label { FxLabel(label) }
+            if let label { FxLabel(label, beside: beside) }
             FxDividedRows { content }
                 .padding(.horizontal, 16)
                 .background(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).fill(Fx.card))
@@ -305,23 +314,42 @@ private struct FxChoicePage<Value: Hashable>: View {
     }
 }
 
-/// A number: a tap opens a slider under it.
+/// The recommended value, in a column of its own at the right end of a row. Empty: nothing is recommended.
+struct FxRecommended: View {
+    private let value: String
+
+    init(_ value: String) { self.value = value }
+
+    var body: some View {
+        Text(value)
+            .font(FxFont.body)
+            .foregroundStyle(Fx.text4)
+            .lineLimit(1)
+            .frame(minWidth: 64, alignment: .trailing)
+            .accessibilityLabel("Recommended \(value)")
+            .accessibilityHidden(value.isEmpty)
+    }
+}
+
+/// A number: a tap opens a slider under it. `recommended`: shown beside it ("" keeps the column's place).
 struct FxNumberRow: View {
     private let title: String
     @Binding private var value: Double
     private let range: ClosedRange<Double>
     private let step: Double
+    private let recommended: String?
     private let show: (Double) -> String
     private let onReset: (() -> Void)?
     private let onEnd: () -> Void
     @State private var open = false
 
-    init(_ title: String, value: Binding<Double>, in range: ClosedRange<Double>, step: Double,
+    init(_ title: String, value: Binding<Double>, in range: ClosedRange<Double>, step: Double, recommended: String? = nil,
          show: @escaping (Double) -> String, onReset: (() -> Void)? = nil, onEnd: @escaping () -> Void = {}) {
         self.title = title
         self._value = value
         self.range = range
         self.step = step
+        self.recommended = recommended
         self.show = show
         self.onReset = onReset
         self.onEnd = onEnd
@@ -334,6 +362,7 @@ struct FxNumberRow: View {
                     .buttonStyle(FxPressStyle())
                     .accessibilityHint(open ? "Closes the slider" : "Opens the slider")
                 if let onReset { reset(onReset) }
+                if let recommended { FxRecommended(recommended).padding(.leading, Space.gap) }
             }
             if open { slider.transition(.opacity) }
         }

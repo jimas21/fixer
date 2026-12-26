@@ -25,6 +25,22 @@ struct ModelValues {
     }
 }
 
+/// A start value the phone shows and can't change, in the computer's own words.
+struct ModelStartRow: Identifiable {
+    let id: String
+    let label: String
+    let set: String
+    let recommended: String?                        // nil: the maker states nothing
+
+    init?(_ d: [String: Any]) {
+        guard let key = d["key"] as? String, let label = d["label"] as? String, let set = d["set"] as? String else { return nil }
+        id = key
+        self.label = label
+        self.set = set
+        recommended = d["recommended"] as? String
+    }
+}
+
 /// One entry of the `model_settings` reply.
 struct ChatModelSettings {
     let id: String
@@ -34,6 +50,8 @@ struct ChatModelSettings {
     let current: ModelValues
     let changed: Set<String>                        // "effort", "thinking.top_k", "start.context"
     let ranges: [String: ClosedRange<Double>]
+    let recommendedContext: Double?                 // the maker's; `developer.context` is what Reset gives here
+    let startRows: [ModelStartRow]                  // none from an older computer
 
     init?(_ d: [String: Any]) {
         guard let id = d["id"] as? String, let developer = d["developer"] as? [String: Any],
@@ -51,6 +69,8 @@ struct ChatModelSettings {
             found[key] = lo...hi
         }
         ranges = found
+        recommendedContext = (d["recommended_context"] as? NSNumber)?.doubleValue
+        startRows = (d["start_rows"] as? [[String: Any]] ?? []).compactMap { ModelStartRow($0) }
     }
 }
 

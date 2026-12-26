@@ -372,6 +372,7 @@ final class Desktop: ObservableObject {
               thought: @escaping (String) -> Void = { _ in },
               agent: @escaping () -> Void = {},
               wrote: @escaping (String) -> Void = { _ in },
+              proof: @escaping (String) -> Void = { _ in },
               job: @escaping @Sendable (String) -> Void = { _ in },
               started: @escaping (_ id: String, _ kind: String, _ label: String) -> Void = { _, _, _ in },
               memory: @escaping ([String: Any]) -> Void = { _ in },
@@ -441,6 +442,7 @@ final class Desktop: ObservableObject {
                         if f["t"] as? String == "thought", let v = f["v"] as? String { thought(v) }
                         if f["t"] as? String == "agent" { agent() }
                         if f["t"] as? String == "info", let v = f["model_name"] as? String { wrote(v) }
+                        if f["t"] as? String == "read", let v = f["v"] as? String, !v.isEmpty { proof(v) }
                         if f["t"] as? String == "memory" { memory(f) }
                         if f["t"] as? String == "started", let id = f["id"] as? String {
                             started(id, f["kind"] as? String ?? "hunt", f["label"] as? String ?? "")

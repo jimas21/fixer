@@ -55,6 +55,7 @@ the model's working notes. Notes about the owner live on the phone; the computer
 | `self\memory\` | chat records and one casebook for each mode, sealed under the phone's keys, and the list of which chat is in which mode |
 | `run\` | files of running jobs, wiped at every start |
 | `work\` | the owner's code projects, each under a random name (`fixer_work.py`); their names and earlier states are sealed in `self\` |
+| `self\sessions\` | sealed: work that goes on by itself, its plans, notes and reports (20 at most, 60 days) |
 | `box\` | the bare Python that runs their code (`fixer_box.py`), made at the first run |
 | `keys.json`, settings files, `server.log` | pairing keys, settings, the log (no request content) |
 
@@ -129,6 +130,14 @@ every start this is tried from inside; if any of it is possible, nothing is run.
 it is not a virtual machine. The line under an answer (what was read, what was run and how it ended) is written by the
 computer.
 
+A longer piece of work goes on by itself (`start_work`, `fixer_work.Session`): a plan, one step at a time, each stretch with an
+empty memory. The computer runs a step's check and all tests before it closes the step, puts the files back when a step
+fails, and writes the report from what it recorded; the model's own words stand below, marked. It uses the chat model that is
+up, waits for chats, pictures and videos (on an engine that takes one request at a time, a chat cuts off the round
+that is running, and it is done again), goes on after a restart (60 s later), and pauses after a third start in ten
+minutes. Packages come after a yes, as ready-built wheels with fingerprints. Its own code goes through the same checks and
+the same yes as in any answer.
+
 ## Changing its own code
 
 `fixer_self.py` gives the chat `my_code` (read), `change_code` (edit a copy in `self\work`) and `update_myself` (check, test,
@@ -185,7 +194,8 @@ Environment variables: `FIXER_HOME` (`C:\FixerDesktop`), `FIXER_PORT` (8765), `F
 `qwen_edit`, `aio_version`, `video_max_seconds`, `record_days` (30: chat records unused that long are erased),
 `casebook` (1), `casebook_index_chars` (12000), `casebook_undo_days` (30: how long a change can be undone), `memory_search_ask`
 (1: a web search with a detail of a phone memory needs a yes), `code_projects`, `run_code` (both 1; 0 = off), `run_minutes` (5),
-`run_memory_gb` (2), `run_disk_mb` (1024).
+`run_memory_gb` (2), `run_disk_mb` (1024), `code_sessions` (1; 0 = off), `work_hours` (4 for a piece of work), `work_step_minutes`
+(25), `work_stretches` (4) and `work_tries` (5) for a step, `work_wait_minutes` (30, for a yes), `work_restart_s` (60).
 
 `wording.json` holds the owner's own texts, each in place of a neutral default in the code: `personality`, `former` (earlier
 defaults), `my_word`, `picture_rule`, `writer_rule`, `change_rule`, `lyrics_rule`, `explicit_pattern`, `adult_toggles`,

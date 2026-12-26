@@ -89,6 +89,26 @@ def case_runs():
     check("the end" in r.out and "characters left out" in r.out and len(r.out) < 9000 and r.cut > 2_900_000, "a flood is cut, and said")
 
 
+def case_packages():
+    """Added packages: its code can import and not change them, and they don't count as what a run wrote."""
+    home = fu.ROOT / "work" / "one"
+    new = home / "pkgs" / "new-1"
+    box.open_read("one", home / "pkgs")
+    new.mkdir()
+    (new / "addedpkg.py").write_text("V = 7\n", encoding="utf-8")
+    (new / "big.bin").write_bytes(bytes(120 * 2 ** 20))
+    os.replace(new, home / "pkgs" / "on")
+    r = go("import addedpkg, time; print('V is', addedpkg.V); time.sleep(3)", disk_mb=100)
+    check(r.code == 0 and "V is 7" in r.out, f"imported, and not counted against its disk: {r}")
+    r = go(f"open({str(home / 'pkgs' / 'on' / 'addedpkg.py')!r}, 'a')")
+    check(r.code == 1 and "PermissionError" in r.out, "not changed from inside")
+    r = go(f"open({str(home / 'pkgs' / 'on' / 'new.py')!r}, 'w')")
+    check(r.code == 1 and "PermissionError" in r.out, "and nothing is added to them")
+    (fu.ROOT / "work" / "two" / "files" / "x.py").write_text(f"open({str(home / 'pkgs' / 'on' / 'addedpkg.py')!r}).read()", encoding="utf-8")
+    r = box.run("two", fu.ROOT / "work" / "two", ["x.py"])
+    check(r.code == 1 and "PermissionError" in r.out, "another project doesn't see them")
+
+
 def case_limits():
     r = go("import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', 'import time\\nwhile 1: time.sleep(.2); open(\"beat\", \"a\").write(\"x\")'])\nwhile 1: pass",
            minutes=0.1)

@@ -451,7 +451,9 @@ def case_the_server():
             except fd.UserFacing:
                 pass
             check(len(seen) == n, f"not fetched: {link}")
-        check([t["function"]["name"] for t in fd._project_tools()] == list(fw.NAMES), "the four tools")
+        check([t["function"]["name"] for t in fd._project_tools()] == [*fw.NAMES, "start_work", "work"], "the tools")
+        knobs["code_sessions"] = 0
+        check([t["function"]["name"] for t in fd._project_tools()] == list(fw.NAMES), "the four tools alone")
         knobs["run_code"] = 0
         check("run_code" not in [t["function"]["name"] for t in fd._project_tools()], "running switched off")
         knobs["code_projects"] = 0

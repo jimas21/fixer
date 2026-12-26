@@ -243,6 +243,18 @@ def open_to(pid: str, home: Path) -> None:
             raise Off("Windows did not open the project's folder to it")
 
 
+def open_read(pid: str, folder: Path) -> None:
+    """A folder of a project that its runs can read and not change (its added packages)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    if not _icacls(folder, f"*{_sid(pid)[1]}:(OI)(CI)RX"):
+        raise Off("Windows did not open the folder of packages to the project")
+
+
+def python() -> Path:
+    """For the package tool: the box's Python is a copy of the one this program runs on."""
+    return Path(sys.executable)
+
+
 class _Start(ctypes.Structure):                          # STARTUPINFOEXW
     _fields_ = [("cb", ctypes.c_uint32), ("reserved", ctypes.c_wchar_p), ("desktop", ctypes.c_wchar_p), ("title", ctypes.c_wchar_p),
                 ("sizes", ctypes.c_uint32 * 7), ("flags", ctypes.c_uint32), ("show", ctypes.c_uint16), ("cb2", ctypes.c_uint16),
@@ -356,11 +368,11 @@ def _empty(folder: Path) -> None:
 
 def _go(pid: str, home: Path, argv: list[str], minutes: float, memory_gb: float, disk_mb: float, cancel, feed: bytes) -> Ran:
     import msvcrt
-    tmp, files = home / "tmp", home / "files"
+    tmp, files, added = home / "tmp", home / "files", home / "pkgs" / "on"
     _empty(tmp)
     report = tmp / f"report-{os.urandom(4).hex()}.json"
     win = os.environ.get("SystemRoot", r"C:\Windows")
-    env = {"SystemRoot": win, "PATH": f"{win}\\System32;{_py()}", "TEMP": str(tmp), "TMP": str(tmp), "PYTHONPATH": str(files),
+    env = {"SystemRoot": win, "PATH": f"{win}\\System32;{_py()}", "TEMP": str(tmp), "TMP": str(tmp), "PYTHONPATH": f"{files};{added}" if added.is_dir() else str(files),
            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1",
            "PIP_NO_INDEX": "1", "FIXER_BOX_REPORT": str(report)}          # built from nothing: no key of the owner's is in it
     job = fu._fx().Job()
@@ -407,7 +419,7 @@ def _go(pid: str, home: Path, argv: list[str], minutes: float, memory_gb: float,
                     ended = "time"
                 elif now - looked > 2:
                     looked = now
-                    if _size(home) > disk_mb * 2 ** 20 or shutil.disk_usage(home).free < 20 * 2 ** 30:
+                    if _size(files) + _size(tmp) > disk_mb * 2 ** 20 or shutil.disk_usage(home).free < 20 * 2 ** 30:
                         ended = "disk"
                 if ended != "exit":
                     break
@@ -420,7 +432,7 @@ def _go(pid: str, home: Path, argv: list[str], minutes: float, memory_gb: float,
                 k.CloseHandle(ctypes.c_void_p(h))
         ear.join(10)
         secs = time.monotonic() - t
-        if ended == "exit" and _size(home) > disk_mb * 2 ** 20:
+        if ended == "exit" and _size(files) + _size(tmp) > disk_mb * 2 ** 20:
             ended = "disk"
         got = None
         try:

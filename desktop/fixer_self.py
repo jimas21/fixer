@@ -60,7 +60,7 @@ SKILL_YES = {"get it", "yes get it", "add it", "yes add it"}
 NO_WORDS = {"no", "nope", "cancel", "cancel it", "don't", "dont", "drop it", "leave it", "no thanks", "stop"}
 NO_WINDOW = 0x08000000
 # Owner-only like fixer_update.PROTECTED and PINNED, until those name them too: what shuts a project's code in, and what says how it went.
-OWNERS = {"fixer_box.py", "fixer_work.py", "box_test.py", "work_test.py"}
+OWNERS = {"fixer_box.py", "fixer_work.py", "box_test.py", "work_test.py", "work_session_test.py"}
 
 # ---- reading its own code with a small memory (12-25)
 READ_CHARS = 14000            # of one my_code result

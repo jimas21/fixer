@@ -116,6 +116,12 @@ class Hands:
 
     def question(self) -> str:
         """The one question of this answer, written down as it is shown ("" = none). Called when the answer ends."""
+        for m in HANDS:
+            if hasattr(m, "answered"):
+                try:
+                    m.answered(self)
+                except Exception as e:                   # noqa: BLE001 - never costs the answer
+                    fs.fu._log("after an answer: " + type(e).__name__)
         if not self.needs or self.cancel.is_set():
             return ""
         needs, self.needs = self.needs, []
@@ -136,8 +142,13 @@ class Hands:
         what = "this" if one else "these"
         head = (f"Get and use {what}?" if any(p.get("use") for p in parts) else f"Get {what} and put {'it' if one else 'them'} in place?") if len(does) > 1 else \
             f"Get {what}?" if "get" in does else f"Use {what}?" if all(p.get("use") for p in parts) else f"Put {what} in place?"
-        saves: list = []                                 # (no "always" where an old file goes or a stranger's program comes in)
-        for x in (x for n in needs for x in n["saves"]) if not whys & {"replace", "program"} else ():
+        own = [_hand(p["do"]) for p in parts]            # (a hand may have a heading of its own)
+        if hasattr(own[0], "head"):
+            head = own[0].head(parts) if all(m is own[0] for m in own) else "Do these?"
+        elif any(hasattr(m, "head") for m in own):
+            head = "Do these?"
+        saves: list = []                                 # (no "always" where an old file goes, a stranger's program comes in, or a setting is deep)
+        for x in (x for n in needs for x in n["saves"]) if not whys & {"replace", "program", "deep"} else ():
             saves += [x] if x not in saves else []
         tail = "\n\nReply **yes** or **no**."
         if saves:
@@ -158,7 +169,7 @@ class Hands:
             return False
         if always:
             for kind, what in ask["saves"]:
-                fixer_yes.switch(kind, False if kind == "after_web" else what)
+                fixer_yes.switch(kind, False if kind == "after_web" else what, self.mode)
         fixer_yes.agree(self.slot, ask["ok"], ask.get("pid") or self.pid)
         said, got = [], {p["item"] for p in ask["parts"] if p["do"] == "get"}
         for p in ask["parts"]:
@@ -169,7 +180,8 @@ class Hands:
                 said.append(_hand(p["do"]).approved(p, self, also) if also else _hand(p["do"]).approved(p, self))
             except Exception as e:                       # noqa: BLE001
                 said.append(self._trouble(e)[0])
-        fs.mark_outside(self.slot)
+        if any(getattr(_hand(p["do"]), "OUTSIDE", True) for p in ask["parts"]):
+            fs.mark_outside(self.slot)
         self.needs = []
         return Note("(Added automatically: I said yes, and the computer did this: " + "\n".join(said) + "\nGo on with what I asked for, if "
-                    "anything is left. Don't fetch or place these again.)")
+                    "anything is left. Don't fetch, place or change these again.)")

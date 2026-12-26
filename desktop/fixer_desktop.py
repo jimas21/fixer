@@ -112,13 +112,38 @@ KEYS = ROOT / "keys.json"
 CAP_GB = float(os.environ.get("FIXER_MODEL_CAP_GB", "250"))   # the model folder's size limit (12-20: 200 -> 250: it already held 229 GB; room for the video scan's object finder)
 PORT = int(os.environ.get("FIXER_PORT", "8765"))
 HOST = os.environ.get("FIXER_HOST", "0.0.0.0")
+LOCAL_FILE = Path(__file__).resolve().parent / "local.json"
+
+
 def _local_config() -> dict:
     """local.json beside the server: this home's addresses (search server, away address). Kept out of the public
     repo; see local.example.json."""
     try:
-        return sec.load_settings(Path(__file__).resolve().parent / "local.json")
+        return sec.load_settings(LOCAL_FILE)
     except Exception:
         return {}
+
+
+def _change_local(how) -> None:
+    """The one place the server writes local.json: `how` changes the settings in place, under the lock fixerctl.py takes for
+    its own (settings --import). One that can't be read is left as it is: writing over it would lose every setting."""
+    with sec.file_lock(LOCAL_FILE):
+        try:
+            d = sec.load_settings(LOCAL_FILE)
+        except FileNotFoundError:
+            d = {}
+        except Exception:                                # noqa: BLE001
+            d = None
+        if not isinstance(d, dict):
+            raise UserFacing("Your computer can't read its settings file just now, so nothing was changed.")
+        how(d)
+        for attempt in range(10):                        # Windows refuses while another thread is reading it
+            try:
+                return sec.save_settings(LOCAL_FILE, json.dumps(d, indent=2), ROOT)
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.05)
 
 
 LOCAL = _local_config()
@@ -182,6 +207,7 @@ import fixer_work  # noqa: E402
 import fixer_yes  # noqa: E402
 import fixer_fetch  # noqa: E402
 import fixer_hands  # noqa: E402
+import fixer_knobs  # noqa: E402
 import fixer_place  # noqa: E402
 brain_memory.RECORDS.disk = brain_memory.Disk(ROOT / "self" / "memory")   # 12-25: chats, sealed under the phone's key
 fixer_self.BOOKS = brain_memory.RECORDS
@@ -6018,6 +6044,65 @@ class _HandsEnv:
             p = Path.home() / name.capitalize()
             return p if p.is_dir() else None
 
+    # ---- the settings (fixer_knobs.py): each through the function that already keeps it
+
+    local, change_local = staticmethod(lambda: _local_config()), staticmethod(lambda how: _change_local(how))
+    voice = staticmethod(lambda: _speech()["voice"])
+    voices = staticmethod(lambda: {v["id"]: v["name"] for v in _voice_rows()} if SPEAKER.available() else {})
+    use_voice = staticmethod(lambda ident: _save_speech(voice=ident))
+    skill_options = staticmethod(lambda: STORE.options())
+    set_skill_option = staticmethod(lambda key, on: STORE.set_options({key: on}))
+    chat_models = staticmethod(lambda: {i: i.split("/", 1)[-1].replace("-", " ") for i in _chat_packs()})
+    loaded = staticmethod(lambda: _loaded() or "")
+    engine_mark = staticmethod(lambda: hashlib.sha256(str(LLAMA.key).encode()).hexdigest()[:8] if LLAMA.running() else "")
+
+    def adult(self) -> bool:
+        return self.p.get("safe") is False
+
+    @staticmethod
+    def modes(mode: str) -> list[dict]:
+        """The ordinary mode and the one that asks, no other: {"name", "sealed"}."""
+        rows = [(s["name"], _mode_of({"model": "slot:" + s["name"]})) for s in _slots()["slots"]]
+        return [{"name": n, "sealed": m != brain_memory.DEFAULT} for n, m in rows if m in (brain_memory.DEFAULT, mode)]
+
+    slot_model = staticmethod(lambda name: _slot_for("slot:" + name)["model"])
+
+    @classmethod
+    def point(cls, name: str, model: str) -> None:
+        cls._point(name, model)
+
+    def model(self, ident: str = "") -> dict | None:
+        """One chat model's settings, by the names its page in the app has; none named: the one that answers here."""
+        ident = ident or _chat_model(self.p.get("model"))
+        if (pack := _chat_packs().get(ident)) is None:
+            return None
+        cfg = _model_settings(pack=pack)
+        flat = lambda c: {**({"effort": c["effort"]} if "effort" in c else {}),  # noqa: E731
+                          **{f"{b}.{k}": v for b in ("thinking", "not_thinking", "start") for k, v in (c.get(b) or {}).items()}}
+        return {"id": ident, "name": ident.split("/", 1)[-1].replace("-", " "), "now": flat(cfg), "own": flat(cfg["owner"]), "ranges": _ranges(cfg),
+                "efforts": {e: _LEVELS.get(e, e.capitalize()) for e in cfg["efforts"]}, "not_thinking": "off" in cfg["efforts"], "sampling": _SAMPLING_NAMES}
+
+    @staticmethod
+    def set_model(ident: str, key: str, value) -> None:
+        block, _, k = key.partition(".")
+        _change_settings(_chat_packs()[ident], {block: {k: value} if k else value})
+
+    @staticmethod
+    def engine_again(ident: str = "") -> None:
+        """The chat model starts again for the next message, once nothing is being written. `ident`: only when it is that one."""
+        mark = getattr(LLAMA, "key", None)
+
+        def later():
+            end = time.monotonic() + 1800
+            while CHATS_ACTIVE or ANSWERING or fixer_work.active():
+                if time.monotonic() > end:
+                    return
+                time.sleep(0.5)
+            if LLAMA.alive() and getattr(LLAMA, "key", None) == mark and ident in ("", _loaded()):
+                LLAMA.stop()
+        if LLAMA.alive() and ident in ("", _loaded()):
+            threading.Thread(target=later, daemon=True, name="settings-start").start()
+
     def start(self, card: dict) -> bool:
         """A large download as a side job of its own, with the work card. False: this chat can't have one."""
         loop = self.p.get("_loop")
@@ -6027,6 +6112,9 @@ class _HandsEnv:
         loop.call_soon_threadsafe(QUEUE.start_side, job, loop)
         self.emit({"t": "started", "id": job.id, "kind": "work" if "work" in (self.p.get("caps") or []) else "hunt", "label": job.label})
         return True
+
+
+fixer_knobs.SERVER = _HandsEnv                            # what puts a setting back outside an answer goes through
 
 
 def _hands_on(p: dict | None = None) -> bool:

@@ -59,15 +59,39 @@ def always(kind: str, what: str) -> bool:
     return isinstance(kept, list) and what.casefold() in kept
 
 
-def switch(kind: str, what="") -> None:
-    """after_web True or False; "site" or "folder" with its name: always from here on."""
+def switches() -> dict:
+    """What is switched, for showing: {"after_web": bool, "site": {name: the mode it was said in, "" = not known}, "folder": the same}."""
+    s = _book().get("switches") or {}
+    return {"after_web": s.get("after_web") is not False,
+            **{k: {x: (s.get("from") or {}).get(f"{k}:{x}", "") for x in s.get(k) or []} for k in ("site", "folder")}}
+
+
+def switch(kind: str, what="", mode: str = "") -> None:
+    """after_web True or False; "site" or "folder" with its name: always from here on. `mode`: where he said it."""
     def put(d):
         s = d.setdefault("switches", {})
         if kind == "after_web":
             s[kind] = bool(what)
         else:
             s[kind] = [*[x for x in s.get(kind) or [] if x != what.casefold()], what.casefold()][-200:]
+            said = s.setdefault("from", {})
+            said[f"{kind}:{what.casefold()}"] = mode
+            s["from"] = {k: v for k, v in said.items() if k.split(":", 1)[1] in (s.get(k.split(":", 1)[0]) or [])}
     _change(put)
+
+
+def _asks_again(said: str) -> str:
+    """"Ask again for <site or folder>": takes an "always" back. Returns what it was for, "" = the message says something else."""
+    m = re.fullmatch(r"(?:please )?(?:ask(?: me)? again|start asking(?: me)?) (?:for|about|before) (.{1,300}?)(?: please)?", said)
+    name = m[1].strip("\"'`\u201c\u201d").rstrip("\\/") if m else ""
+    kept = [(k, x) for k in ("site", "folder") for x in switches()[k] if name and x.rstrip("\\/") == name]
+    if kept:
+        def put(d):
+            for k, x in kept:
+                d["switches"][k] = [y for y in d["switches"].get(k) or [] if y != x]
+                (d["switches"].get("from") or {}).pop(f"{k}:{x}", None)
+        _change(put)
+    return name if kept else ""
 
 
 _WEB = r"(?:after|when you(?:'ve| have)? (?:been on|read)|for) (?:the )?web(?: reading)?"
@@ -237,6 +261,9 @@ def owner_said(text: str, emit, sources: list[Source], undo):
     if turned is not None:
         switch("after_web", turned)
         emit({"t": "text", "v": f"{AFTER_WEB}: {'On' if turned else 'Off'}."})
+        return True
+    if again := _asks_again(said):
+        emit({"t": "text", "v": f"Asks again for {again}."})
         return True
     word = answers(text)
     waits = sorted(((a, s) for s in sources for a in s.open()), key=lambda x: -x[0]["at"])

@@ -29,6 +29,7 @@ Python 3.12 as a CHILD. One logical process therefore shows up as two in a proce
 from __future__ import annotations
 
 import ast
+import contextlib
 import ctypes
 import json
 import os
@@ -48,7 +49,7 @@ PORT = int(os.environ.get("FIXER_PORT", "8765"))
 TRAY_MUTEX = os.environ.get("FIXER_TRAY_MUTEX", r"Global\FixerDesktopTray")
 NO_WINDOW = 0x08000000
 DEPLOY_FILES = ["fixer_desktop.py", "brain_agent.py", "brain_files.py", "brain_memory.py", "brain_skills.py", "skill_store.py", "capabilities.py", "browser_service.py", "video_scan.py", "fixer_secure.py", "comfy_guard.py", "tray.py", "taehv.py", "pair.py", "fixerctl.py", "client_test.py", "uninstall.ps1",
-                "trace_test.py", "browser_test.py", "fixer_update.py", "fixer_self.py", "fixer_box.py", "fixer_work.py", "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_courier.py", "fixer_probe.py"]
+                "trace_test.py", "browser_test.py", "fixer_update.py", "fixer_self.py", "fixer_box.py", "fixer_work.py", "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_knobs.py", "fixer_courier.py", "fixer_probe.py"]
 SHELLS = {"powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "bash.exe", "sh.exe"}
 OWN_SCRIPTS = re.compile(r"""(^|[\\/"\s])(tray|pair|fixerctl)\.py\b""")
 
@@ -1041,9 +1042,15 @@ def cmd_log(args) -> int:
     return 0
 
 
+def _exported(p: Path) -> Path:
+    """What the last readable copy of a settings file held: sealed beside it, one of its .bak files."""
+    return p.with_name(p.name + ".bak-exported")
+
+
 def cmd_settings(args) -> int:
     """The sealed settings files. `settings` lists them; `settings NAME --export FILE` writes a readable copy for editing;
-    `settings NAME --import FILE` takes it back (sealed) and deletes nothing. Putting a plain file in place by hand works
+    `settings NAME --import FILE` takes it back (sealed) and deletes nothing: what Fixer changed since the export stays, unless
+    that copy changes the same setting. Putting a plain file in place by hand works
     too: it is read at once and sealed at the next start."""
     sec = _sec()
     if not args:
@@ -1061,16 +1068,49 @@ def cmd_settings(args) -> int:
             print(f"there is no {args[0]}")
             return 1
         other.write_text(text, encoding="utf-8")
+        with contextlib.suppress(Exception):             # what the copy began from, sealed, for the way back
+            sec.save_settings(_exported(p), text, ROOT)
         print(f"written to {other}: anyone can read that copy, so delete it when you are done")
         return 0
     try:
         text = other.read_text(encoding="utf-8-sig")
-        if not isinstance(json.loads(text), dict):
+        new = json.loads(text)
+        if not isinstance(new, dict):
             raise ValueError("not a settings file")
     except (OSError, ValueError) as ex:
         print(f"{other} was not taken: {ex}")
         return 1
-    sec.save_settings(p, text, ROOT)
+    with sec.file_lock(p):                               # the lock the server takes for its own changes (_change_local)
+        now, kept = {}, []
+        try:
+            now, base = sec.load_json_object(p), sec.load_json_object(_exported(p))
+        except sec.ConfigUnreadable:
+            base = {}                                    # nothing to compare with: the copy counts, whole
+        if base and base != now:
+            for k in {*base, *now} - {k for k in {*base, *new} if base.get(k, ...) != new.get(k, ...)}:
+                if now.get(k, ...) != base.get(k, ...):
+                    kept.append(k)
+            text = json.dumps({**{k: v for k, v in new.items() if k not in kept}, **{k: now[k] for k in kept if k in now}}, indent=2)
+        for attempt in range(10):                        # Windows refuses while the server is reading it
+            try:
+                sec.save_settings(p, text, ROOT)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                _sleep(0.05)
+        with contextlib.suppress(Exception):             # the same copy may be edited and taken in again
+            if base:
+                sec.save_settings(_exported(p), json.dumps(new), ROOT)
+    if kept:
+        print("kept as Fixer changed them since the export: " + ", ".join(sorted(kept)))
+    if args[0] == "local.json":
+        try:
+            _fu()
+            import fixer_knobs
+            fixer_knobs.imported(now, json.loads(text))
+        except Exception as ex:                          # noqa: BLE001 - only the history misses it
+            print(f"not written in the settings' history ({type(ex).__name__})")
     print(f"{args[0]} replaced" + (" and sealed" if sec.is_sealed(p) else ""))
     return 0
 

@@ -289,7 +289,7 @@ CANT_FILE = "No file was attached in this chat."
 FROM_OUTSIDE = frozenset(("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video",
                           "read_file", "look_again", "scan_pictures", "work_on_picture"))
 # results that can hold the model's own words from before: no link in them becomes one that may be opened
-OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place"))
+OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place", "settings"))
 # tool -> the phone's name for it. (`edit_photo` also turns "change" into the phone's "prompt".)
 PLAN = {"make_image": "make", "make_video": "video", "edit_photo": "redraw", "remove_from_photo": "remove",
         "cut_out": "cutout", "upscale_photo": "upscale", "another_take": "more", "watch_video": "watch_video",
@@ -1124,6 +1124,8 @@ _SELF = {"check": ("Testing Its Changes", "Tested Its Changes"), "test": ("Testi
          "history": ("Reading Versions", "Read Versions")}
 _FETCH = {"get": ("Downloading", "Downloaded"), "list": ("Listing Downloads", "Listed Downloads"),
           "stop": ("Stopping a Download", "Stopped a Download"), "drop": ("Removing a Download", "Removed a Download")}
+_SETTING = {"read": ("Reading Settings", "Read Settings"), "set": ("Changing a Setting", "Worked on a Setting"),
+            "undo": ("Undoing a Setting", "Worked on a Setting")}
 _PROJECT = {"list": "Listed Projects", "new": "New Project", "bring_in": "Brought In a Project", "add_packages": "Asked for Packages",
             "hand_over": "Handed Over the Project", "undo": "Undid a Change", "history": "Read the History"}
 
@@ -1198,6 +1200,8 @@ def step_of(name: str, args: dict) -> dict:
         got = ("file", *_FETCH.get(act, _FETCH["get"]), _site(args.get("link")) or get("item"), args.get("link"))
     elif name == "place":
         got = ("file", "Putting in Place", "Put in Place", get("name") or get("item"))
+    elif name == "settings":
+        got = ("other", *_SETTING.get(act, _SETTING["read"]), get("name"))
     else:
         got = ("other", "Using a Tool", "Used a Tool", "")
     kind, now, done, what, *link = got

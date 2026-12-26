@@ -198,6 +198,41 @@ def case_grant():
                        str(BESIDE / "own.txt"))
         check(code == 0 and "(ML;;" in wall._marked(BESIDE / "own.txt"), f"a file with its own mark: {out}")
     check(wall.left_open(BESIDE) == [], f"nothing stays open: {wall.left_open(BESIDE)}")
+    # 12-26: what was open in a folder of his before his yes is not ours to shut (a whole AppData\\Local lost Windows' own marks)
+    theirs = BESIDE / "low of another program"
+    (theirs / "deep").mkdir(parents=True)
+    (theirs / "deep" / "kept.txt").write_text("x")
+    (BESIDE / "low.txt").write_text("x")
+    for x in (theirs, BESIDE / "low.txt"):
+        wall._mark(x, "S:(ML;OICI;NW;;;LW)" if x.is_dir() else "S:(ML;;NW;;;LW)")
+    was = {str(x): wall._marked(x) for x in (theirs, theirs / "deep" / "kept.txt", BESIDE / "low.txt")}
+    check(all(wall._low(m) for m in was.values()), f"marked by another program: {was}")
+    with wall.Grant(BESIDE):
+        (BESIDE / "made.txt").write_text("x")
+        wall._mark(BESIDE / "made.txt", "S:(ML;;NW;;;LW)")
+    check({x: wall._marked(x) for x in was} == was, "what was open before his yes keeps its mark")
+    check(not wall._low(wall._marked(BESIDE / "made.txt")) and not wall._low(wall._marked(BESIDE)) and wall.sweep() == [], "and what a program left open is shut")
+    # a folder nobody holds, listed by a version that kept no note: its own mark comes off, nothing in it is touched, once
+    marks, real = [], wall._mark
+    (wall.HOME / "wall").mkdir(exist_ok=True)
+    (wall.HOME / "wall" / "open.json").write_text(json.dumps({os.path.normcase(str(BESIDE)): {"was": "", "by": []}}), encoding="utf-8")
+    wall._mark = lambda path, text, handle=None: marks.append(str(path)) or real(path, text, handle)
+    try:
+        check(wall.sweep() == [] and marks == [] and {x: wall._marked(x) for x in was} == was, f"shut already: nothing is marked again: {marks}")
+    finally:
+        wall._mark = real
+    for x in (BESIDE / "low.txt", BESIDE / "made.txt"):
+        x.unlink()
+    wall._mark(theirs, "S:")
+    shutil.rmtree(theirs)
+    home = os.environ.get("USERPROFILE") or str(Path.home())
+    for wide in ("AppData", "AppData\\Local", "AppData\\Roaming", "AppData\\LocalLow"):
+        if os.path.isdir(os.path.join(home, wide)):
+            try:
+                wall._allowed(os.path.join(home, wide))
+                check(False, f"{wide} can be opened whole")
+            except wall.Off as e:
+                check("too much to open at once" in str(e) or wall._under(wall._real(wall.HOME), wall._real(os.path.join(home, wide))), f"{wide}: {e}")
     g = wall.Grant(PROJECT)
     check(not g.held, "a folder that is always open needs no yes")
     g.end()

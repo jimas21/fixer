@@ -270,7 +270,8 @@ def _allowed(folder: str | Path) -> str:
             and not any(_under(os.path.dirname(p), os.path.join(home, x)) for x in GRANTED):
         raise Off("that is a part of Fixer")
     user = _real(os.environ.get("USERPROFILE") or Path.home())
-    if len(p) <= 3 or _under(user, p) or _under(p, _real(os.environ.get("SystemRoot", r"C:\Windows"))):
+    wide = {os.path.join(user, "appdata"), *(os.path.join(user, "appdata", x) for x in ("local", "locallow", "roaming"))}   # every program's data
+    if len(p) <= 3 or _under(user, p) or p in wide or _under(p, _real(os.environ.get("SystemRoot", r"C:\Windows"))):
         raise Off(f"{folder} is too much to open at once: name a folder in it")
     return p
 
@@ -333,15 +334,59 @@ def _book(cancel=None):
                 os.replace(new, f)
             for e in book.values():
                 e["by"] = [x for x in e["by"] if _born(x[0]) == x[1]]
-            for p in [p for p, e in book.items() if not e["by"]]:
+            for p in [p for p, e in book.items() if not e["by"] and p not in _TRIED]:
                 if _shut(p, book):
                     del book[p]
+                else:
+                    _TRIED.add(p)                        # (again at the next start: not at every look, with the list held)
             yield book, save
             save() if book else f.unlink(missing_ok=True)
         finally:
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
             _told("held the list of open folders", since, f", {len(book)} open")
+
+
+_TRIED: set = set()                                      # folders nobody holds that could not be shut, in this process
+
+
+def _ours(p: str) -> bool:
+    """Is it in Fixer's own folder? There nothing is open to programs by itself, so whatever is found open in a folder that is shut
+    was left by a program. A folder of his can hold things Windows or another program keeps open on purpose (a browser's low
+    folders): what was open before his yes is noted (_before) and never shut by us."""
+    return _under(p, _real(HOME))
+
+
+def _before(p: str) -> list[str]:
+    """What in a folder of his is open to programs already, by a mark of its own, before the folder is opened to them: each such
+    folder (what is in it goes with it) and file. A mark handed down from a folder above is not one: that one's yes takes it off."""
+    got = []
+    if _ours(p):
+        return got
+    for d, dirs, files in os.walk(p):
+        for x in (d, *(os.path.join(d, f) for f in files)):
+            try:
+                mark = _marked(x)
+                if not os.path.islink(x) and _low(mark) and "ID" not in mark.partition("(ML;")[2].partition(";")[0]:
+                    got.append(os.path.normcase(x))
+                    if x == d:
+                        dirs[:] = []
+                        break
+            except Off:                                  # gone meanwhile, or not ours to ask
+                pass
+    return got
+
+
+def _left(p: str, e: dict, held: list, looked: list | None = None) -> list[str]:
+    """What a program left open in a folder that is being shut: all that is open in it, but what was open before his yes."""
+    kept = [k for k in e.get("low") or () if k != p]
+    return [x for x in left_open(p, [*held, *kept], looked) if not any(_under(os.path.normcase(x), k) for k in kept)]
+
+
+def _known(e: dict, p: str) -> bool:
+    """Can what a program left open in it be told from what was open before? Not in a folder of his opened by a version that kept
+    no note of it: there only the folder's own mark comes off."""
+    return _ours(p) or "low" in e
 
 
 def _held(book: dict, p: str) -> list[str]:
@@ -353,10 +398,18 @@ def _shut(p: str, book: dict) -> bool:
     """Takes the mark off, also where a program set it by itself on something it made. What another yes holds open stays so."""
     if not os.path.isdir(p):
         return True                                      # deleted meanwhile
-    held = _held(book, p)
-    if not _mark(p, book[p]["was"] or "S:"):
+    held, was = _held(book, p), book[p]["was"]
+    try:
+        same = _marked(p) == was                         # shut already: marking it again makes Windows go through all that is in it
+    except Off:
+        same = False
+    if not same and not _mark(p, was or "S:"):
         return False
-    return any(_under(p, q) for q in held) or (all(_mark(x, "S:") for x in left_open(p, held)) and not _low(_marked(p)))
+    if any(_under(p, q) for q in held):
+        return True
+    if _known(book[p], p) and not all(_mark(x, "S:") for x in _left(p, book[p], held)):
+        return False
+    return not _low(_marked(p))
 
 
 class Grant:
@@ -374,12 +427,15 @@ class Grant:
             raise Off(f"{folder} is in use by another program")
         try:
             with _book(cancel) as (book, save):
+                fresh = p not in book
+            low = _before(p) if fresh else []            # (looked through without the list: nobody waits for it meanwhile)
+            with _book(cancel) as (book, save):
                 _stop(cancel)
                 _allowed(p)
                 mark, inside = _marked(p), any(_under(p, q) for q in book if q != p)
                 if p not in book and _low(mark) and not inside:
                     return                               # it is always open: nothing to give, nothing to take away
-                e = book.setdefault(p, {"was": "" if inside else mark, "by": []})
+                e = book.setdefault(p, {"was": "" if inside else mark, "by": [], **({"low": low} if fresh and not _ours(p) else {})})
                 e["by"].append(self.me)
                 e.pop("ending", None)
                 save()                                   # first the list: a mark that is not on it would stay for ever
@@ -407,9 +463,9 @@ class Grant:
             if os.path.isdir(p) and not _mark(p, e["was"] or "S:"):
                 self._not_shut(e, save)
             e["ending"], held = True, _held(book, p)
-        if not any(_under(p, q) for q in held):
+        if _known(e, p) and not any(_under(p, q) for q in held):
             since = time.monotonic()
-            own = left_open(p, held, looked)
+            own = _left(p, e, held, looked)
             _told("looked through a folder for", since, f", {sum(looked)} files")
         with _book() as (book, save):
             e = book.get(p)

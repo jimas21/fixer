@@ -36,6 +36,9 @@ final class Speaker: ObservableObject {
     private var request: Task<Void, Never>?
     private var round = 0                               // one per stop: whatever belongs to an earlier one is dropped
     private var tapped = false
+    private var tell: (@MainActor (String) -> Void)?    // where to say that what is being spoken can't be heard
+    private var trouble = ""                            // why the player did not open
+    private var played = false                          // a piece was heard to its end
     private var format: AVAudioFormat?
     private var pieces: [AVAudioPCMBuffer] = []         // arrived and not yet heard to the end
     private var laying = 0                              // one per player: a late "heard" of an earlier one is dropped
@@ -106,13 +109,21 @@ final class Speaker: ObservableObject {
         request = nil
         pieces = []
         onHold = false
+        tell = nil
         close()
         now = nil
     }
 
+    /// Ends what can't be heard, and says why.
+    private func fail(_ why: String) {
+        let say = tell
+        stop()
+        say?(why)
+    }
+
     private func tap(_ item: Item, _ payload: [String: Any], _ failed: @escaping @MainActor (String) -> Void) {
         stop()
-        guard !Dictation.isOpen else { return }
+        guard !Dictation.isOpen else { failed("Stop dictation first."); return }
         line = [Ask(item: item, payload: payload, tapped: true, words: { "" }, failed: failed)]
         next()
     }
@@ -126,13 +137,20 @@ final class Speaker: ObservableObject {
         guard request == nil else { return }
         guard !line.isEmpty else { finishIfHeard(); return }
         guard pieces.isEmpty || line[0].tapped == tapped else { return }
-        guard Desktop.shared.isOn, let link = Desktop.shared.link else { stop(); return }
+        guard Desktop.shared.isOn, let link = Desktop.shared.link else {
+            let first = line[0]
+            stop()
+            if first.tapped { first.failed(PCError.notPaired.localizedDescription) }
+            return
+        }
         let ask = line.removeFirst()
         let mine = round
         now = ask.item
         tapped = ask.tapped
+        tell = ask.failed
         request = Task {
             var gone = false
+            var came = false
             var failure: Error?
             do {
                 for try await f in Desktop.shared.call("speak", ask.payload, link: link) {
@@ -141,7 +159,10 @@ final class Speaker: ObservableObject {
                     case "speech":
                         guard begin(f) else { throw PCError.bad }
                     case "sound":
-                        if let v = f["v"] as? String, let sound = Data(base64Encoded: v) { add(sound) }
+                        if let v = f["v"] as? String, let sound = Data(base64Encoded: v), sound.count > 1 {
+                            came = true
+                            add(sound)
+                        }
                     case "info":
                         if f["gone"] != nil { gone = true }
                     default: break
@@ -161,6 +182,7 @@ final class Speaker: ObservableObject {
             }
             // A reply that reads itself says nothing about a computer out of reach: the chat already does.
             if let failure, ask.tapped || Self.isAnswer(failure) { ask.failed(failure.localizedDescription) }
+            if failure == nil, !came, ask.tapped { ask.failed("No sound received.") }
             next()
         }
     }
@@ -188,18 +210,21 @@ final class Speaker: ObservableObject {
         if let node {
             Self.lay(piece, on: node, laying, self)
         } else if !openEngine() {
-            stop()
+            fail(trouble)
         }
     }
 
     private func heard(_ mine: Int) {
-        guard mine == laying, !pieces.isEmpty else { return }
+        // An engine the system stopped reports its pieces too: they were not heard, and are laid again when it reopens.
+        guard mine == laying, !pieces.isEmpty, engine?.isRunning == true else { return }
+        played = true
         pieces.removeFirst()
         if pieces.isEmpty { next() }                    // also starts what waited for this sound
     }
 
     private func finishIfHeard() {
         guard now != nil, request == nil, line.isEmpty, pieces.isEmpty else { return }
+        tell = nil
         close()
         now = nil
     }
@@ -208,6 +233,7 @@ final class Speaker: ObservableObject {
 
     /// Opened with the first piece, so a reply with nothing to say never stops his music. Lays every piece not yet heard.
     private func openEngine() -> Bool {
+        trouble = "Couldn't play the sound."
         guard let format else { return false }
         let song = SongPlayer.shared
         if !holdsAudio, song.playing != nil, !song.paused {
@@ -226,6 +252,7 @@ final class Speaker: ObservableObject {
             engine.prepare()
             try engine.start()
         } catch {
+            trouble = "Couldn't play the sound (\((error as NSError).code))."
             return false
         }
         self.engine = engine
@@ -253,6 +280,7 @@ final class Speaker: ObservableObject {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers = []
         sounding = false
+        played = false
         guard holdsAudio else { return }
         holdsAudio = false
         let song = SongPlayer.shared
@@ -292,21 +320,25 @@ final class Speaker: ObservableObject {
             closeEngine()
         } else if resumes {
             onHold = false
-            if !pieces.isEmpty, !openEngine() { stop() }
-        } else {
+            if !pieces.isEmpty, !openEngine() { fail(trouble) }
+        } else if onHold {
             stop()
         }
     }
 
     /// Headphones taken out: silent, never on to the loudspeaker. Any other change stops the engine: it is opened again.
     private func routeChanged() {
-        guard let engine else { return }
+        // Between two outputs there is none for a moment: the change to the new one says what to do.
+        guard let engine, !AVAudioSession.sharedInstance().currentRoute.outputs.isEmpty else { return }
         let was = outside
         outside = Self.isOutside()
-        if was, !outside { stop(); return }
+        if was, !outside {
+            if played { stop() } else { fail("Headphones disconnected.") }
+            return
+        }
         guard !engine.isRunning else { return }
         closeEngine()
-        if !pieces.isEmpty, !openEngine() { stop() }
+        if !pieces.isEmpty, !openEngine() { fail(trouble) }
     }
 
     private static func isOutside() -> Bool {

@@ -129,13 +129,15 @@ RESEARCH = [
         "results leave a gap.", {"query": _s("a specific query")}, ["query"]),
     _fn("read_page", "Open a web page and read its text, for detail an excerpt doesn't have.",
         {"url": _s("the full link")}, ["url"]),
-    _fn("look_up", "Readings from this computer, taken when you ask. For when I want to know how you're running or what you run on, "
-        "when fixing a problem needs it, or when the exact time matters. yourself: the model you run on, its maker, what "
-        "you're made of. speed: how long your earlier answers in this one chat took and where the "
+    _fn("look_up", "Readings from this computer, taken when you ask. You can see your own settings here: a question about your model, "
+        "effort, thinking, settings, speed or what you run on is answered from this, never from memory and never by sending me to "
+        "check a screen. Also for when fixing a problem needs it, or when the exact time matters. settings: everything you are running "
+        "under for this answer: effort and thinking, mode, model, context, sampling, memory, voice, pictures, tools. yourself: "
+        "the model you run on, its maker, what you're made of. speed: how long your earlier answers in this one chat took and where the "
         "time went; it knows no other chat, and in a new chat there is no earlier answer. models: every AI model here and what is "
         "loaded. computer: hardware and software. phone: my iPhone. jobs: the work lined up. "
         "clock: date and time.",
-        {"what": {"type": "array", "items": {"type": "string", "enum": ["yourself", "speed", "models", "computer", "phone",
+        {"what": {"type": "array", "items": {"type": "string", "enum": ["settings", "yourself", "speed", "models", "computer", "phone",
                                                                   "jobs", "clock"]}}}, ["what"]),
 ]
 RESEARCH.append(_fn(
@@ -345,8 +347,9 @@ GUIDE = MY_WORD + (
 
 
 ABOUT = (
-    "What you are made of: your thinking is {model}, an open model made by {maker}{slot}, running on "
-    "the Basalt engine on my own PC. You are not Claude, ChatGPT or any online service. The iPhone app (Swift, in Fixer/) "
+    "What you are made of: the model that writes your answers is {model}, an open model made by {maker}{slot}, running on "
+    "the Basalt engine on my own PC. You are not Claude, ChatGPT or any online service. You are Fixer, and I read you in Fixer's own app, never in some other "
+    "interface. Your effort, thinking and every other setting are in look_up, under settings. The iPhone app (Swift, in Fixer/) "
     "shows the chat; the PC server (desktop/fixer_desktop.py) runs you, your tools (desktop/brain_agent.py), extra "
     "capabilities such as a real browser for pages that need JavaScript (desktop/capabilities.py, desktop/browser_service.py), pictures and "
     "video (ComfyUI) and video scans (desktop/video_scan.py). When the PC can't answer, a small model on the iPhone does. You "

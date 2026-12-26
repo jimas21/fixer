@@ -2964,6 +2964,12 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
     log.info("chat size: %d tokens (%s) of %d, reply room %d of %d asked, %d oldest messages left out",
              how[-1][0] if how else -1, "counted by the engine" if how and all(e for _, e in how) else "size guessed",
              ctx, body["max_tokens"], asked_room, gone)
+    if isinstance(p.get("_sent"), dict):             # for the settings reading: what this request really says, no words of it
+        p["_sent"].clear()
+        p["_sent"].update({k: v for k, v in body.items() if k in SAMPLING or k in ("max_tokens", "reasoning_budget_tokens")},
+                          effort=_effort(_turn_asks(p), cfg), opening=p.get("_level_said"), context=ctx,
+                          used=how[-1][0] if how else None, exact=bool(how and how[-1][1]),
+                          tools=[t["function"]["name"] for t in body.get("tools") or []] if not p.get("_closed") else [])
     if p.get("_slot") == CHAT_SLOT and how:
         chat = _chat_of(p.get("slot")).casefold()
         EFFORT_READ.pop(chat, None)
@@ -3889,7 +3895,9 @@ _TOPIC_WORDS = {"model": "models", "models": "models", "brain": "models", "ai": 
                 "system": "computer", "desktop": "computer", "machine": "computer",
                 "phone": "phone", "iphone": "phone", "device": "phone",
                 "job": "jobs", "jobs": "jobs", "queue": "jobs", "line": "jobs",
-                "yourself": "yourself", "self": "yourself", "fixer": "yourself", "speed": "speed", "timing": "speed",
+                "yourself": "yourself", "self": "yourself", "fixer": "yourself",
+                "settings": "settings", "setting": "settings", "options": "settings", "effort": "settings",
+                "thinking": "settings", "mode": "settings", "speed": "speed", "timing": "speed",
                 "clock": "clock", "time": "clock", "date": "clock"}
 
 
@@ -4014,7 +4022,7 @@ def _chat_llama(p: dict, emit, cancel, port: int):
     """One answer, with up to LOOKUP_ROUNDS look-ups on the way (each: the brain asks, the PC gathers, it answers again)."""
     msgs = list(p.get("messages") or [])
     said: list[str] = []
-    asked, p = p, {**p, "_thought": []}
+    asked, p = p, {**p, "_thought": [], "_sent": {}}
 
     def heard(frame):
         if frame.get("t") == "text":
@@ -4347,11 +4355,137 @@ def _speed_facts(slot: str, room=None, new: bool = False) -> str:
     return "\n".join(L + _measured_speed_facts(room))
 
 
+_LEVELS = {"xhigh": "Extra High"}                        # as the app writes them (ChatModels.effortLabel)
+_SAMPLING_NAMES = {"temperature": "Creativity", "top_p": "Word Variety", "top_k": "Words Considered", "min_p": "Unlikely Words",
+                   "presence_penalty": "New Topics", "frequency_penalty": "Common Repeats", "repetition_penalty": "Repetition",
+                   "penalty_last_n": "Repeat Range"}     # ...ChatModelsScreen
+
+
+def _effort_fact(p: dict) -> str:
+    """The effort and thinking of this answer, as the engine was told, and where the level came from."""
+    cfg, asks, sent = _model_settings(), _turn_asks(p), p.get("_sent") or {}
+    name = lambda level: _LEVELS.get(level, str(level).capitalize())  # noqa: E731
+    wanted = _effort(asks, cfg)
+    level = sent.get("effort") or wanted
+    if level == "off":
+        thinks = "no thinking for this answer"
+    elif "off" in cfg["efforts"]:
+        thinks = "thinking is on for this answer"
+    else:
+        thinks = "thinking is on for this answer; this model can't switch it off"
+    if level != wanted:
+        why = "lowered by the computer: the first try thought and then said nothing"
+    elif asks.get("effort") != p.get("effort") or asks.get("think") != p.get("think"):
+        why = "the lowest one, because this message is about a photo"
+    elif p.get("effort") in cfg["efforts"]:
+        why = "sent by the app with this message, as Effort is set in Options"
+    elif p.get("think"):
+        why = "the app only said Think is on, so it is this model's usual level"
+    else:
+        why = "the app asked for no thinking or named no level, so it is this model's lowest"
+    out = f"- Effort: {name(level)} ({thinks}). {why[0].upper()}{why[1:]}"
+    out += (f". This model's levels: {', '.join(map(name, cfg['efforts']))}; its usual one is {name(cfg['effort'])}, "
+            + ("chosen by the owner in its settings" if "effort" in cfg["owner"] else "its default"))
+    if (most := sent.get("reasoning_budget_tokens")) is not None:
+        out += (f". The start of this long chat still says {name(sent.get('opening'))}, so that it isn't read again; what counts now "
+                f"is {name(level)}, kept to by a limit of {most} tokens of thinking")
+    return out
+
+
+def _settings_facts(p: dict) -> str:
+    """Every setting this answer runs under, named as the app names it. Only what the request and the server hold: a value
+    that isn't known is said to be. No keys, paths, instruction texts or add-on names."""
+    sent, keeps, unread = p.get("_sent") or {}, p.get("_keeps") or {}, "not known for this answer"
+    on = lambda v: "On" if v else "Off"  # noqa: E731
+    said = lambda key: on(p[key]) if isinstance(p.get(key), bool) else "the app didn't say"  # noqa: E731
+
+    def mode():
+        level = "the app didn't say" if not isinstance(p.get("safe"), bool) else on(not p["safe"])
+        return f"- Mode: {p.get('_for') or _mode_of(p).title()}; 18+: {level}"
+
+    def model():
+        found = _basalt_files()
+        return (f"- Model: {_brain_name()}, made by {_brain_maker()}; engine: Basalt "
+                f"({found[0].parents[1].name if found else 'version not known'}); sees photos: {'yes' if LLAMA.vision else 'no'}")
+
+    def card():
+        repo = _answering()
+        beside = ("goes off the graphics card while a picture is made" if _leaves_card(repo)
+                  else "stays loaded and shares the graphics card while a picture is made")
+        return f"- Loaded: {'asleep' if LLAMA.asleep else LLAMA.state()}; it {beside}"
+
+    def context():
+        window = f"- Conversation Memory (context window): {sent.get('context') or _chat_ctx()} tokens; "
+        if sent.get("used") is None:
+            return window + "how much this chat uses is " + unread
+        return window + f"this chat fills {sent['used']} of them ({'counted by the engine' if sent['exact'] else 'an estimate'})"
+
+    def room():
+        return f"- Room for this reply, thinking included: {sent.get('max_tokens', unread)}" + (" tokens" if "max_tokens" in sent else "")
+
+    def sampling():
+        vals = [f"{_SAMPLING_NAMES[k]} ({k}) {sent[k]:g}" for k in SAMPLING if k in sent]
+        return "- Sampling, as sent to the engine: " + (", ".join(vals) + "; the rest is the engine's own" if vals else unread)
+
+    def memory():
+        if not keeps:
+            return "- Memory: " + unread
+        if not keeps["on"]:
+            return f"- Memory: Off, or not sent by the app; notes on this computer (casebook): {on(keeps['casebook'])}"
+        return (f"- Memory: {'On, but locked' if keeps['locked'] else 'On'}; Save Automatically: {on(keeps['auto'])}; "
+                f"notes on this computer (casebook): {on(keeps['casebook'])}")
+
+    def voice():
+        if not SPEAKER.available():
+            return "- Speak Replies: not available, no speaker is installed on this computer"
+        speech = _speech()
+        row = next((v for v in _voice_rows() if v["id"] == speech["voice"]), None)
+        return f"- Speak Replies: {on(speech['on'])}; Voice: {row['name'] if row else 'none'}"
+
+    def pictures():
+        L, missing = [], []
+        choice = p.get("model_choice")
+        if not isinstance(choice, str) or not choice:
+            missing.append("Picture Model")
+        elif choice == "auto":
+            L.append("- Picture Model: Auto")
+        else:
+            r = CREATE_RECIPES.get(choice)
+            L.append("- Picture Model: " + (r["name"] if r else "one this computer doesn't know"))
+        for key, label in (("enhance", "Enhance Prompt"), ("check", "Match Prompt"), ("faces", "Sharpen Faces")):
+            if isinstance(p.get(key), bool):
+                L.append(f"- {label}: {on(p[key])}")
+            else:
+                missing.append(label)
+        if missing:
+            L.append(f"- {', '.join(missing)}: not known here. The app sends {'these' if len(missing) > 1 else 'this'} with each "
+                     "picture it asks for, not with a chat message")
+        L.append(f"- Exact Wording: {said('exact_words')}; Auto-Fix Pictures: {on('carry' in (p.get('caps') or []))}")
+        return "\n".join(L)
+
+    def tools():
+        if "tools" not in sent:
+            return "- Tools offered for this answer: " + unread
+        return f"- Tools offered for this answer ({len(sent['tools'])}): {', '.join(sent['tools']) or 'none'}"
+
+    L = ["SETTINGS (what this answer runs under, read from the computer; names as in the app)"]
+    for label, line in (("Effort", lambda: _effort_fact(p)), ("Mode", mode), ("Model", model), ("Loaded", card),
+                        ("Conversation Memory", context), ("Room for this reply", room), ("Sampling", sampling),
+                        ("Memory", memory), ("Skills", lambda: f"- Skills switched on: {keeps.get('skills', unread)}"),
+                        ("Speak Replies", voice), ("Pictures", pictures), ("Tools", tools)):
+        try:
+            L.append(line())
+        except Exception:                                # noqa: BLE001 - one that fails never hides the others
+            L.append(f"- {label}: couldn't be read right now")
+    return "\n".join(L)
+
+
 def lookup_facts(topics: list[str], p: dict) -> str:
     """The facts for a look-up, gathered live and kept nowhere. A topic that fails says so instead of guessing."""
     sent = p.get("messages")                             # not said (None): not known, so not claimed
     new = isinstance(sent, list) and not any(isinstance(m, dict) and m.get("role") == "assistant" for m in sent)
-    get = {"yourself": lambda: "YOURSELF\n" + _about(p.get("_for") or ""),
+    get = {"yourself": lambda: "YOURSELF\n" + _about(p.get("_for") or "") + "\n" + _effort_fact(p),
+           "settings": lambda: _settings_facts(p),
            "speed": lambda: _speed_facts(str(p.get("slot") or "chat"), (_phone_of(p), _mode_of(p)), new),
            "models": lambda: _models_facts(p.get("_for") or ""), "computer": lambda: _computer_facts(),
            "phone": lambda: _phone_facts(p.get("device")), "clock": _clock_facts, "jobs": lambda: _jobs_facts(p)}
@@ -5194,6 +5328,9 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                                before=next((m.get("text") or "" for m in reversed(history[:-1]) if m.get("role") == "assistant"), ""),
                                mode=_mode_of(p), front={**front, "anew": bool(why)} if chatrec else None)
     notes.ask = _tune("memory_search_ask", 1) >= 1
+    # for the settings reading (_settings_facts): whether, never what
+    p["_sent"], p["_keeps"] = {}, {"on": notes.on, "locked": notes.locked, "auto": notes.auto, "casebook": book is not None,
+                                   "skills": len(skills.list)}
     if book:
         notes.book, book.notes = book, notes
     if chatrec:                                          # what is filed by itself waits for my switch, and for my memories to compare with

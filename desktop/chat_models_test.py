@@ -600,6 +600,13 @@ b, _ = sent(NEW, think=True)
 check("reasoning_effort" not in b and b["chat_template_kwargs"] == {"enable_thinking": True}
       and not {"temperature", "top_p", "top_k", "presence_penalty"} & set(b), f"unknown: the pack's own: {b}")
 
+# and the settings reading says exactly that request
+seen_ = {}
+b, _ = sent(QWEN, effort="off", think=False, temperature=0.3, slot="chat:r", _sent=seen_)
+got = fd.lookup_facts(["settings"], {"effort": "off", "think": False, "_sent": seen_})
+check("- Effort: Off (no thinking for this answer)" in got and "(temperature) 0.3, " in got and "(presence_penalty) 1.5" in got
+      and f"thinking included: {b['max_tokens']} tokens" in got and "hi" not in seen_.values() and "messages" not in seen_, f"the reading: {got}")
+
 # a new effort level in a long chat: the opening stays, less thinking is a limit (B2)
 real_count, size = fd._prompt_tokens, [50000]
 fd._prompt_tokens = lambda port, body, cancel=None, written=None: (size[0], True)
@@ -635,6 +642,11 @@ fd.EFFORT_READ.clear()
 chat_(QWEN, "high")
 a = chat_(QWEN, "off")
 check(a[:4] == ("high", {"enable_thinking": True}, 1, False) and a[4]["temperature"] == 0.7, f"Qwen then off: {a[:4]}")
+fd.EFFORT_READ.clear()
+chat_(QWEN, "high")
+chat_(QWEN, "off", _sent=seen_)
+got = fd.lookup_facts(["settings"], {"effort": "off", "_sent": seen_})
+check("- Effort: Off (no thinking for this answer)" in got and "still says High" in got and "limit of 1 tokens" in got, f"and it is told: {got}")
 fd.EFFORT_READ.clear()
 chat_(QWEN, "off")
 check(chat_(QWEN, "high")[:3] == ("high", {"enable_thinking": True}, None), "off first, then high: plain high")

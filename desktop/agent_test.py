@@ -30,6 +30,7 @@ import fixer_update as fu  # noqa: E402
 
 checks = failed = 0
 SPECS: list = []                                         # the full tool specs of every round
+SENT: dict = {}                                          # what the engine's request said, for the settings reading
 
 
 def check(ok, what: str) -> None:
@@ -54,6 +55,7 @@ def talk(script: list, text: str = "hi", history=(), search=None, read=None, **p
         saw.append(json.loads(json.dumps(p["_raw"])))
         offered.append((sorted(t["function"]["name"] for t in p["_tools"]), bool(p.get("_closed"))))
         SPECS.append(json.dumps(p["_tools"]))
+        p["_sent"].update(SENT)
         step = script(saw[-1], bool(p.get("_closed"))) if callable(script) else script[min(len(saw), len(script)) - 1]
         if isinstance(step, str):
             emit({"t": "text", "v": step})
@@ -1116,6 +1118,48 @@ def case_one_voice_and_readings():
     check(re.search(r"CLOCK\n- now: \w+ \d+ \w+ \d{4}, \d\d:\d\d", results(saw)), "the clock")
 
 
+def case_settings_reading():
+    """12-25: asked for his effort, it said thinking was on and sent him to look at a screen."""
+    cfg = {**fd._model_settings(), "family": "qwen4", "maker": "Qwen", "efforts": ["off", "low", "high", "xhigh"], "effort": "high", "owner": {}}
+    ask = [[("look_up", {"what": ["settings"]})], "ok"]
+    secrets = {"vault": {"private": "k3y-of-the-vault"}, "instructions": "Be a pirate.", "device": {"model": "iPhone-xyz"},
+               "memory": {"notes": [{"id": "n1", "text": "allergic to walnuts", "mode": "private"}], "auto": True, "locked": False}}
+
+    def reading(**p):
+        return results(talk(ask, "Wait what's your effort at?", mode="private", _for="Private", **p)[1])
+    with swapped((fd, "_model_settings", lambda *a, **k: cfg)):
+        got = reading(effort="off", think=False, safe=False, exact_words=False, caps=["agent", "carry"], **secrets)
+        check("- Effort: Off (no thinking for this answer). Sent by the app with this message" in got and "thinking is on" not in got
+              and "its usual one is High" in got, f"off says off: {got}")
+        check("- Mode: Private; 18+: On" in got and "- Memory: On; Save Automatically: On" in got
+              and "Exact Wording: Off; Auto-Fix Pictures: On" in got, f"mode, memory and the switches: {got}")
+        check("Picture Model, Enhance Prompt, Match Prompt, Sharpen Faces: not known here" in got and "Creativity" not in got
+              and "sent to the engine: not known" in got, f"what isn't known is said, not guessed: {got}")
+        check(not re.search(r"k3y|pirate|walnut|iPhone-xyz|[A-Za-z]:[\\/]|couldn't be read", got), f"nothing private, no paths: {got}")
+        got = reading(effort="high", think=True, safe=True, model_choice="qwen21", enhance=True, check=False, faces=True)
+        check("- Effort: High (thinking is on for this answer)" in got and "18+: Off" in got, f"high says high: {got}")
+        check(f"- Picture Model: {fd.CREATE_RECIPES['qwen21']['name']}\n- Enhance Prompt: On\n- Match Prompt: Off\n- Sharpen Faces: On" in got,
+              f"the picture settings a request carries: {got}")
+        SENT.update(effort="off", temperature=0.7, top_k=20, max_tokens=8000, context=65536, used=5321, exact=True, tools=["look_up"])
+        try:
+            got = reading(effort="off", think=False)
+            check("65536 tokens; this chat fills 5321 of them (counted by the engine)" in got and "thinking included: 8000 tokens" in got
+                  and "Creativity (temperature) 0.7, Words Considered (top_k) 20" in got
+                  and "this answer (1): look_up" in got, f"what the engine was sent: {got}")
+            got = reading(effort="high", think=True)
+            check("- Effort: Off (no thinking for this answer). Lowered by the computer" in got, f"a second try without thinking: {got}")
+        finally:
+            SENT.clear()
+        got = results(talk([[("look_up", {"what": ["yourself"]})], "ok"], effort="off")[1])
+        check("- Effort: Off (no thinking" in got and "your thinking is" not in got, "asked for itself, its effort comes along")
+        check(fd._lookup_topics(["effort"]) == fd._lookup_topics("thinking") == ["settings"], "other words for it")
+        _, saw, _ = talk(["Hi."], effort="off")
+        check("SETTINGS (" not in json.dumps(saw) and "Effort: Off" not in json.dumps(saw), "never there unasked")
+    cfg.update(efforts=["low", "high"])
+    with swapped((fd, "_model_settings", lambda *a, **k: cfg)):
+        check("- Effort: Low (thinking is on for this answer; this model can't switch it off)" in reading(effort="low"), "one that always thinks")
+
+
 def case_no_figures_in_my_message():
     job = {"id": "ab12cd", "state": "running", "kind": "picture", "label": "x"}
     figures = lambda: {"card": {"used_gb": 11, "total_gb": 16}, "memory": {"used_gb": 40, "total_gb": 64}}
@@ -1487,7 +1531,7 @@ def case_boxes_do_not_outrank_words():
     check(all(t.get("box") for t in plan(frames)["actions"][0]["targets"]), "removing needs its boxes")
 
 
-for case in (case_one_voice_and_readings, case_no_figures_in_my_message, case_speed, case_speed_of_a_carried_turn, case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
+for case in (case_one_voice_and_readings, case_settings_reading, case_no_figures_in_my_message, case_speed, case_speed_of_a_carried_turn, case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
              case_several_photos, case_stop, case_show_prompt, case_own_words, case_engine_gives_up, case_room_for_chat, case_fits_the_model, case_switch_waits_for_an_answer, case_thinking_kept, case_pictures_in_history,
              case_boilerplate_and_repeats, case_turn_log, case_carry_is_off_without_an_app_that_can, case_carry_goes_on,
              case_carry_without_a_look, case_carry_count, case_carry_one_try_at_a_time, case_carry_is_dropped, case_carry_waits, case_carry_holds_the_rules,

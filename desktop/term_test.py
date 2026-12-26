@@ -116,7 +116,7 @@ def until(f, seconds=15) -> bool:
 
 def case_words():
     new = [t for t in fh.tools() if t["function"]["name"] in term.NAMES]
-    check(len(new) == 2 and len(json.dumps(new)) < 1900 and len(json.dumps(fh.tools())) < 6000, f"short: {len(json.dumps(new))} {len(json.dumps(fh.tools()))}")
+    check(len(new) == 2 and len(json.dumps(new)) < 1900 and len(json.dumps(fh.tools())) < 6800, f"short: {len(json.dumps(new))} {len(json.dumps(fh.tools()))}")
     s = ba.step_of("terminal", {"command": "npm run build"})
     check((s["kind"], s["what"]) == ("code", "npm run build") and "Running a Command" in s.values() and "Ran a Command" in str(s), f"the step: {s}")
     check("Stopping a Command" in str(ba.step_of("terminal_jobs", {"action": "stop"})), "and of a job")

@@ -64,7 +64,7 @@ RUNS: dict = {}                                          # command -> (exit code
 WINDOW = [60_000]
 
 
-def start(argv, label, *, slot, mode, pid, cwd, env, minutes, feed=None, background=False, folders=(), leave=(), ident="", cancel=None):
+def start(argv, label, *, slot, mode, pid, cwd, env, minutes, feed=None, background=False, folders=(), leave=(), ident="", cancel=None, window=False):
     code, out, does = RUNS.get(label, (0, "", None))
     job = term.Job(label, slot, mode, pid, cwd, background, ident)
     job.run, job.ear = types.SimpleNamespace(code=code, stop=lambda: None), types.SimpleNamespace(join=lambda t: None)
@@ -381,7 +381,7 @@ def case_a_question():
     c = on("asking")
     his = ROOT.parent / (ROOT.name + "-his")
     his.mkdir(exist_ok=True)
-    real, term.places = term.places, lambda command, top, cwd: [str(his)]
+    real, term.places = term.places, lambda command, top, cwd, given=(): [str(his)]
     try:
         c.say("look there", [[("terminal", {"command": "Get-ChildItem"})], "It waits for you."])
         ask = [f["v"] for f in c.frames if f["t"] == "ask"]

@@ -1,6 +1,7 @@
 """fixer_wall: programs that run for real, and what they may write (12-25). A change to this file always asks the owner.
 
-A program started here is the owner's own user, with his network, any language and windows on his screen. It has one rank
+A program started here is the owner's own user, with his network, any language and a desktop of its own that is never shown
+(12-26, _unseen): only `shown`, the --window below, puts one on his screen. It has one rank
 less than everything else he runs: Windows lets nothing of a lower rank write to, delete, rename or change the rights of
 something of a higher one. Every file on this PC has the ordinary rank unless a folder is marked lower, and a program
 cannot get its rank back, nor can what it starts. So it writes only in the folders marked here:
@@ -15,7 +16,8 @@ Tried on 12-25, all without administrator rights:
     another Git Bash is open: it needs a copy of its own under tools.
 
 What it does not stop: reading his files (but close_reading() shuts a folder, close_file() a file), the network, folders on other computers,
-ending his other programs (guard_me() shuts this one), the screen and the clipboard, the few places Windows keeps for
+ending his other programs (guard_me() shuts this one), looking at the screen and the clipboard or putting a window there
+on purpose (the desktop keeps out of his way what does not ask Windows for his), the few places Windows keeps for
 programs of low rank (AppData\\LocalLow), a disk without Windows rights (FAT, exFAT), and a hole in Windows itself.
 It is no sandbox: code from strangers goes in fixer_box.
 
@@ -46,6 +48,8 @@ _PROVED: list = []                                       # what ready() found: o
 _PROVED_ABOVE: list = []                                 # the same of ready_above()
 SLOW_S = 5.0                                             # a wait longer than this is told to LOG, in numbers only
 LOG: list = []                                           # who keeps a log for this module: [f(line)] (fixer_term.py)
+ERASING = threading.Event()                              # set while everything is erased: no folder is opened, no program and no state begins
+LARGE = 2000                                             # a folder with more in it than this is marked by a helper process
 
 P, D = ctypes.c_void_p, ctypes.c_uint32
 _k, _a = (ctypes.WinDLL(x, use_last_error=True) for x in ("kernel32", "advapi32"))
@@ -119,6 +123,56 @@ def _mark(path: str | Path, text: str, handle=None) -> bool:
         _k.LocalFree(sd)
 
 
+class _Either:
+    """Several events as one that is asked."""
+
+    def __init__(self, *events):
+        self.events = [e for e in events if e is not None]
+
+    def is_set(self) -> bool:
+        return any(e.is_set() for e in self.events)
+
+
+def _large(folder: str, stop) -> bool:
+    """Is there more in it than LARGE? (Or was it stopped: then nothing is marked anyway.)"""
+    todo, n = [folder], 0
+    while todo:
+        try:
+            with os.scandir(todo.pop()) as entries:
+                for e in entries:
+                    n += 1
+                    if n > LARGE or stop.is_set():
+                        return True
+                    if e.is_dir(follow_symlinks=False) and not e.is_junction():
+                        todo.append(e.path)
+        except OSError:                                  # gone meanwhile
+            pass
+    return False
+
+
+def _mark_tree(path: str, text: str, stop=None) -> bool:
+    """_mark, for a folder with all that is in it. That is one call to Windows, and a thread inside it can't be ended: with `stop` a
+    large folder is marked by this very file in a process of its own, which is ended once `stop` is set. False: not, or not all of it."""
+    if stop is None or not _large(path, stop):
+        return not (stop and stop.is_set()) and _mark(path, text)
+    if stop.is_set():
+        return False
+    try:
+        # (the Python itself, not the starter of a venv: ending that one leaves the other running)
+        p = subprocess.Popen([os.path.join(sys.base_prefix, "python.exe"), "-I", "-S", "-B", os.path.abspath(__file__), "--mark", path, text],
+                             env={"SystemRoot": os.environ.get("SystemRoot", r"C:\Windows")}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=0x08000000 | 0x4000)
+    except OSError:
+        return _mark(path, text)
+    while p.poll() is None:
+        if stop.is_set():
+            p.kill()
+            p.wait()
+            return False
+        time.sleep(0.02)
+    return p.returncode == 0
+
+
 def _marked(path: str | Path) -> str:
     """The mark as text, "" = none."""
     sd, text = P(), P()
@@ -172,15 +226,16 @@ def _low(mark: str) -> bool:
     return who == "LW" or who.startswith("S-1-16-") and int(who[7:]) <= RANK
 
 
-def left_open(folder: str | Path, but: tuple | list = (), looked: list | None = None) -> list[str]:
+def left_open(folder: str | Path, but: tuple | list = (), looked: list | None = None, stop=None) -> list[str]:
     """What in this folder a program behind the wall can write, one by one: things that were moved here from an open folder.
-    `looked`: gets the number of files in each folder that was looked through."""
+    `looked`: gets the number of files in each folder that was looked through. `stop`: an event that ends the look (Off)."""
     got = []
     for d, dirs, files in os.walk(folder):
         dirs[:] = [x for x in dirs if os.path.normcase(os.path.join(d, x)) not in but]
         if looked is not None:
             looked.append(len(files))
         for p in (d, *(os.path.join(d, f) for f in files)):
+            _stop(stop)
             try:
                 if not os.path.islink(p) and _low(_marked(p)):
                     got.append(p)
@@ -305,9 +360,10 @@ def _stop(cancel) -> None:
 
 
 @contextmanager
-def _book(cancel=None):
+def _book(cancel=None, through: bool = False):
     """The list of open folders, held by one process at a time: {folder: {"was": its mark before, "by": [[pid, born, n], ...]}}.
-    What a process left that was cut off is shut again here. `cancel`: an event that ends the wait for it."""
+    What a process left that was cut off is shut again here. `cancel`: an event that ends the wait for it, and that shutting: what is not
+    shut then stays on the list for the next look. So does what is not shut when everything is erased, unless `through`."""
     d = HOME / "wall"
     try:
         d.mkdir(parents=True, exist_ok=True)
@@ -338,10 +394,11 @@ def _book(cancel=None):
                 os.replace(new, f)
             for e in book.values():
                 e["by"] = [x for x in e["by"] if _born(x[0]) == x[1]]
-            for p in [p for p, e in book.items() if not e["by"] and p not in _TRIED]:
-                if _shut(p, book):
+            stop = None if through else _Either(cancel, ERASING)
+            for p in [p for p, e in book.items() if not e["by"] and (through or p not in _TRIED)]:
+                if _shut(p, book, stop):
                     del book[p]
-                else:
+                elif stop is None or not stop.is_set():
                     _TRIED.add(p)                        # (again at the next start: not at every look, with the list held)
             yield book, save
             save() if book else f.unlink(missing_ok=True)
@@ -381,10 +438,10 @@ def _before(p: str) -> list[str]:
     return got
 
 
-def _left(p: str, e: dict, held: list, looked: list | None = None) -> list[str]:
+def _left(p: str, e: dict, held: list, looked: list | None = None, stop=None) -> list[str]:
     """What a program left open in a folder that is being shut: all that is open in it, but what was open before his yes."""
     kept = [k for k in e.get("low") or () if k != p]
-    return [x for x in left_open(p, [*held, *kept], looked) if not any(_under(os.path.normcase(x), k) for k in kept)]
+    return [x for x in left_open(p, [*held, *kept], looked, stop) if not any(_under(os.path.normcase(x), k) for k in kept)]
 
 
 def _known(e: dict, p: str) -> bool:
@@ -398,8 +455,9 @@ def _held(book: dict, p: str) -> list[str]:
     return [q for q, e in book.items() if e["by"] and q != p and not e.get("ending")]
 
 
-def _shut(p: str, book: dict) -> bool:
-    """Takes the mark off, also where a program set it by itself on something it made. What another yes holds open stays so."""
+def _shut(p: str, book: dict, stop=None) -> bool:
+    """Takes the mark off, also where a program set it by itself on something it made. What another yes holds open stays so.
+    False: not, or `stop` was set before all of it was."""
     if not os.path.isdir(p):
         return True                                      # deleted meanwhile
     held, was = _held(book, p), book[p]["was"]
@@ -407,19 +465,24 @@ def _shut(p: str, book: dict) -> bool:
         same = _marked(p) == was                         # shut already: marking it again makes Windows go through all that is in it
     except Off:
         same = False
-    if not same and not _mark(p, was or "S:"):
+    if not same and not _mark_tree(p, was or "S:", stop):
         return False
     if any(_under(p, q) for q in held):
         return True
-    if _known(book[p], p) and not all(_mark(x, "S:") for x in _left(p, book[p], held)):
+    try:
+        if _known(book[p], p) and not all(_mark(x, "S:") for x in _left(p, book[p], held, None, stop)):
+            return False
+        return not _low(_marked(p))
+    except Off:
+        if stop is None or not stop.is_set():
+            raise
         return False
-    return not _low(_marked(p))
 
 
 class Grant:
     """His yes for one folder, held while the job runs: `with Grant(folder): ...`, or end() when the job is over. End the job first:
     a file that a program still has open stays open to it. While it is held, every program behind the wall can write there.
-    `cancel`: an event that ends the wait for the list."""
+    `cancel`: an event that ends the wait for the list, and the marking."""
 
     def __init__(self, folder: str | Path, cancel=None):
         self.path = p = _allowed(folder)
@@ -429,23 +492,28 @@ class Grant:
         h = _k.CreateFileW(ctypes.c_wchar_p(p), 0x1, 1, None, 3, 0x02200000, None)
         if h in (None, _BAD):
             raise Off(f"{folder} is in use by another program")
+        stop = _Either(cancel, ERASING)
         try:
-            with _book(cancel) as (book, save):
+            with _book(stop) as (book, save):
                 fresh = p not in book
             low = _before(p) if fresh else []            # (looked through without the list: nobody waits for it meanwhile)
-            with _book(cancel) as (book, save):
-                _stop(cancel)
+            with _book(stop) as (book, save):
+                _stop(stop)
                 _allowed(p)
                 mark, inside = _marked(p), any(_under(p, q) for q in book if q != p)
                 if p not in book and _low(mark) and not inside:
                     return                               # it is always open: nothing to give, nothing to take away
                 e = book.setdefault(p, {"was": "" if inside else mark, "by": [], **({"low": low} if fresh and not _ours(p) else {})})
+                already = bool(e["by"]) and not e.get("ending") and _low(mark)       # somebody holds it open: all of it is marked
                 e["by"].append(self.me)
                 e.pop("ending", None)
                 save()                                   # first the list: a mark that is not on it would stay for ever
-                if not _mark(p, _LOW):
+                if not already and not _mark_tree(p, _LOW, stop):
                     e["by"].remove(self.me)
                     save()                               # (what was marked before it failed is shut at the next look)
+                    if stop.is_set():                    # and that look is now, beside whoever was stopped
+                        threading.Thread(target=_look_again, daemon=True).start()
+                    _stop(stop)
                     raise Off(f"Windows did not open {folder} to programs")
                 self.held = True
         finally:
@@ -458,18 +526,26 @@ class Grant:
     def _shut_once(self) -> bool:
         """In three steps, so that nobody waits for the list while a big folder is looked through: the mark comes off; what was marked by
         itself in it is looked for, without the list; that is shut, and the folder leaves the list. Until then it stands there as
-        this one's and as ending, so nobody counts on it as open, and whoever comes after a cut shuts it."""
+        this one's and as ending, so nobody counts on it as open, and whoever comes after a cut shuts it. While everything is erased it
+        is not gone on with: the folder stays on the list, as nobody's, and the next look shuts it."""
         p, looked, own = self.path, [], []
         with _book() as (book, save):
             e = book.get(p)
             if self._left_to_others(e):
                 return True
-            if os.path.isdir(p) and not _mark(p, e["was"] or "S:"):
+            if os.path.isdir(p) and not _mark_tree(p, e["was"] or "S:", ERASING):
                 self._not_shut(e, save)
             e["ending"], held = True, _held(book, p)
         if _known(e, p) and not any(_under(p, q) for q in held):
             since = time.monotonic()
-            own = _left(p, e, held, looked)
+            try:
+                own = _left(p, e, held, looked, ERASING)
+            except Off:
+                with _book() as (book, save):
+                    e = book.get(p)
+                    if not self._left_to_others(e):
+                        self._not_shut(e, save)
+                return True
             _told("looked through a folder for", since, f", {sum(looked)} files")
         with _book() as (book, save):
             e = book.get(p)
@@ -509,8 +585,24 @@ class Grant:
 
 def sweep() -> list[str]:
     """Shuts what a process that was cut off left open; says what is open now."""
-    with _book() as (book, _save):
+    with _book(through=True) as (book, _save):
         return list(book)
+
+
+def _look_again() -> None:
+    try:
+        with _book():
+            pass
+    except Off:                                          # at the next look then
+        pass
+
+
+def shut_rest() -> bool:
+    """After an erase: shuts what no job holds any more. True: nothing of that is open."""
+    if not (HOME / "wall" / "open.json").exists():
+        return True
+    with _book(through=True) as (book, _save):
+        return all(e["by"] for e in book.values())
 
 
 # ---- the start
@@ -586,6 +678,37 @@ def environment(path: str | None = None, his_home: bool = False, **more: str) ->
             "npm_config_cache": str(c / "npm"), "CARGO_HOME": str(c / "cargo"), "NUGET_PACKAGES": str(c / "nuget"), **more}
 
 
+# 12-26, for programs nobody sees: what would open his browser does nothing, or says that it can't, and a plot is not waited for
+HEADLESS = {"BROWSER": '"' + Path(sys.base_prefix, "python.exe").as_posix() + '" -I -S -c pass %s', "MPLBACKEND": "Agg", "STREAMLIT_SERVER_HEADLESS": "true",
+            "DOTNET_WATCH_SUPPRESS_LAUNCH_BROWSER": "1"}
+_DESK: list = []                                         # the desktop's name and its handle: held, so it goes with this program
+_DESK_LOCK = threading.Lock()
+
+
+def _unseen() -> str | None:
+    """A desktop beside the owner's, never shown: every window and console of what is started on it opens there. A program on it works
+    as on his, but for nobody to see or click. It can't be switched to with the rights it gives. None: this program is itself not on
+    his desktop, and what it starts stays where it is."""
+    with _DESK_LOCK:
+        if not _DESK:
+            u, sd, name = ctypes.WinDLL("user32", use_last_error=True), P(), ctypes.create_unicode_buffer(256)
+            u.GetThreadDesktop.restype = u.CreateDesktopW.restype = P
+            if u.GetUserObjectInformationW(P(u.GetThreadDesktop(_k.GetCurrentThreadId())), 2, name, 512, None) and name.value.casefold() != "default":
+                return None
+            # everything but switching to it (0x100) and changing its rights, also for a program of the lowest rank
+            if not _a.ConvertStringSecurityDescriptorToSecurityDescriptorW("D:(A;;0x200FF;;;WD)(A;;RC;;;OW)S:(ML;;NW;;;LW)", 1, ctypes.byref(sd), None):
+                raise Off("Windows did not make a desktop for it that is not shown")
+            try:
+                called = "Fixer-" + os.urandom(6).hex()
+                desk = u.CreateDesktopW(called, None, None, 0, 0x200FF, (P * 3)(24, sd.value, 0))
+            finally:
+                _k.LocalFree(sd)
+            if not desk:
+                raise Off("Windows did not make a desktop for it that is not shown")
+            _DESK[:] = [called, desk]
+        return _DESK[0]
+
+
 class Running:
     """A program behind the wall. All it started ends with it, with stop(), or with this process."""
 
@@ -623,7 +746,9 @@ class Running:
         self.stop()
 
 
-def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: tuple | None, flags: int, rank: int = RANK) -> Running:
+def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: tuple | None, flags: int, rank: int = RANK,
+            shown: bool = False) -> Running:
+    env = env if shown else {**HEADLESS, **env}
     if isinstance(argv, str):
         line = argv
     else:
@@ -653,7 +778,7 @@ def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: 
                 and _k.UpdateProcThreadAttribute(room, 0, P(0x2000D), jobs, P(ctypes.sizeof(jobs)), None, None)               # JOB_LIST
                 and (not made or _k.UpdateProcThreadAttribute(room, 0, P(0x20002), handles, P(ctypes.sizeof(handles)), None, None))):
             raise Off("Windows did not take the limits of the run")
-        si = _Start(cb=ctypes.sizeof(_Start), attributes=ctypes.addressof(room))
+        si = _Start(cb=ctypes.sizeof(_Start), desktop=None if shown else _unseen(), attributes=ctypes.addressof(room))
         if made:
             si.flags, si.stdin, si.stdout, si.stderr = 0x100, *made
         block = ctypes.create_unicode_buffer("".join(f"{n}={v}\0" for n, v in sorted(env.items(), key=lambda x: x[0].upper())) + "\0")
@@ -671,15 +796,16 @@ def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: 
 
 
 def start(argv: list[str] | str, cwd: str | Path, env: dict[str, str] | None = None, *, stdin: int | None = None, stdout: int | None = None,
-          stderr: int | None = None, flags: int = 0x08000000 | 0x4000, rank: int = RANK) -> Running:
+          stderr: int | None = None, flags: int = 0x08000000 | 0x4000, rank: int = RANK, shown: bool = False) -> Running:
     """Starts it behind the wall, or raises Off; there is no way round. stdin, stdout, stderr are open files (their numbers); None
-    is nothing. `rank`: RANK, or ABOVE for one that holds a key. Without other flags it has no console window and runs below normal. Folders are opened with Grant."""
+    is nothing. `rank`: RANK, or ABOVE for one that holds a key. Without other flags it has no console window and runs below normal. `shown`: its
+    windows open on the owner's screen, for the one run he wants to see; otherwise nobody sees them (_unseen). Folders are opened with Grant."""
     if why := ready():
         raise Off(why)
     nul = os.open(os.devnull, os.O_RDWR)
     try:
         return _launch(argv, cwd, environment() if env is None else env,
-                       (nul if stdin is None else stdin, nul if stdout is None else stdout, (nul if stdout is None else stdout) if stderr is None else stderr), flags, rank)
+                       (nul if stdin is None else stdin, nul if stdout is None else stdout, (nul if stdout is None else stdout) if stderr is None else stderr), flags, rank, shown)
     finally:
         os.close(nul)
 
@@ -868,6 +994,8 @@ def ready() -> str | None:
 
 
 def main(args: list[str]) -> int:
+    if len(args) == 3 and args[0] == "--mark":           # _mark_tree's helper
+        return 0 if _mark(args[1], args[2]) else 1
     allow, cwd, window = [], os.getcwd(), False
     while args and args[0] != "--":
         a = args.pop(0)
@@ -894,7 +1022,7 @@ def main(args: list[str]) -> int:
             stdio = None if window else tuple(f.fileno() for f in (sys.stdin, sys.stdout, sys.stderr))
         except (AttributeError, OSError, ValueError):    # (started without a console, by pythonw)
             stdio = None
-        with _launch(args[1:], cwd, env, stdio, 0x10 if window else 0) as run:
+        with _launch(args[1:], cwd, env, stdio, 0x10 if window else 0, shown=window) as run:
             while run.wait(0.2) is None:                 # (short waits: Ctrl+C is heard)
                 pass
             return run.code

@@ -43,7 +43,6 @@ ENDED_KEPT = 40                                          # finished jobs whose o
 BOOT = os.urandom(6).hex()                               # this start of the server
 JOBS: dict[str, "Job"] = {}
 _LOCK = threading.RLock()                                # held for no longer than a look at JOBS takes
-_COMING: set[str] = set()                                # background jobs that are being started
 wall.LOG[:] = [lambda line: fu._log(line)]
 _SCRATCH: dict[str, Path] = {}                           # a chat without a project runs its commands in a folder of its own
 
@@ -114,28 +113,50 @@ class Job:
                 "stopped": f"Stopped after {self.secs:.0f} s.",
                 "disk": f"Stopped after {self.secs:.0f} s: the disk is nearly full."}[self.ended]
 
-    def end(self, how: str) -> None:
-        """Ends it and all it started. Gone when this returns."""
-        with self.lock:
-            if self.ended:
-                return
-            code = self.run.code
-            self.run.stop()
-            self.ear.join(10)
-            self.code, self.secs = code if how == "exit" else self.run.code, time.time() - self.at
-            self.ended = how
-            for g in self.grants:
+    def end(self, how: str, seconds: float | None = None) -> bool:
+        """Ends it and all it started; True: all of it is over. The lock is held only while the program is stopped. What can take long (the
+        rest of its output, shutting the folders it was given) goes on beside it. `seconds`: the longest this waits, None: until it is over."""
+        until = None if seconds is None else time.monotonic() + seconds
+        if not self.lock.acquire(timeout=-1 if seconds is None else max(0.0, seconds)):
+            return False
+        try:
+            if mine := not self.ended:
                 try:
-                    g.end()
-                except wall.Off as e:
-                    fu._log(f"a folder stays open to programs until the next start: {e}")
+                    if self.run is not None:
+                        code = self.run.code
+                        self.run.stop()
+                        self.code = code if how == "exit" else self.run.code
+                except Exception as e:                   # noqa: BLE001
+                    fu._log("a program was not stopped: " + type(e).__name__)
+                self.secs, self.ended = time.time() - self.at, how
+        finally:
+            self.lock.release()
+        if mine and self.run is not None:                # (one that has not begun: start() sees that it is ended, and clears up)
+            threading.Thread(target=self._over, daemon=True).start()
+        return self.done.wait(None if until is None else max(0.0, until - time.monotonic()))
+
+    def _over(self) -> None:
+        try:
+            self.ear.join(10)
             if self.inw is not None:
                 self.inw, w = None, self.inw
                 os.close(w)
-            for p in self.leave:
-                p.unlink(missing_ok=True)
-        _note_down()
-        self.done.set()
+            self.let_go()
+        except Exception as e:                           # noqa: BLE001
+            fu._log("a job was not cleared up: " + type(e).__name__)
+        finally:
+            _note_down()
+            self.done.set()
+
+    def let_go(self) -> None:
+        """The folders it was given are shut again, and its own small files go."""
+        for g in self.grants:
+            try:
+                g.end()
+            except wall.Off as e:
+                fu._log(f"a folder stays open to programs until the next start: {e}")
+        for p in self.leave:
+            p.unlink(missing_ok=True)
 
 
 def _code(c) -> str:
@@ -236,20 +257,24 @@ def _shell(command: str, shell: str, ident: str, env: dict) -> tuple[list[str] |
 
 @contextmanager
 def held(lock, name: str, cancel=None):
-    """The lock, waited for in short steps: Stop ends the wait. The log is told of a long wait and of a long hold, in numbers only.
-    Gives a dict whose "files" (a function) says how many files it was about."""
-    more, since = {}, time.monotonic()
+    """The lock, waited for in short steps: Stop ends the wait, and so does an erase of everything. The log is told of a long wait and of a long hold, in numbers only.
+    Gives a dict whose "files" may say how many files it was about: a number the caller has already, as nothing is counted here."""
+    more, since, stop = {}, time.monotonic(), wall._Either(cancel, wall.ERASING)
 
     def told(what: str) -> None:
-        if (took := time.monotonic() - since) > wall.SLOW_S:
-            fu._log(f"terminal: {what} the {name} lock {took:.0f} s" + (f", {more['files']()} files" if "files" in more else ""))
+        try:
+            if (took := time.monotonic() - since) > wall.SLOW_S:
+                n = more.get("files")
+                fu._log(f"terminal: {what} the {name} lock {took:.0f} s" + (f", {n} files" if isinstance(n, int) else ""))
+        except Exception:                                # noqa: BLE001 - a line for the log never takes the place of what the call gives
+            pass
     while not lock.acquire(timeout=0.2):
-        if cancel is not None and cancel.is_set():
+        if stop.is_set():
             raise Trouble("stopped")
     try:
         told("waited for")
         since = time.monotonic()
-        if cancel is not None and cancel.is_set():
+        if stop.is_set():
             raise Trouble("stopped")
         yield more
     finally:
@@ -258,53 +283,17 @@ def held(lock, name: str, cancel=None):
 
 
 def start(argv, label: str, *, slot: str, mode: str, pid: str, cwd: Path, env: dict, minutes: float | None, feed: bytes | None = None,
-          background: bool = False, folders=(), leave=(), ident: str = "", cancel=None) -> Job:
+          background: bool = False, folders=(), leave=(), ident: str = "", cancel=None, window: bool = False) -> Job:
     """Starts it behind the wall. `minutes` None: no limit. `folders`: those of the project and of his that it may write.
-    `cancel`: once it is set, what has not begun never does."""
+    `window`: its windows open on his screen; otherwise nobody sees them.
+    `cancel`: once it is set, what has not begun never does; nor while everything is erased. The job is in JOBS from the first, so that
+    whoever ends jobs finds it."""
     job = Job(label, slot, mode, pid, cwd, background, ident)
     job.leave = list(leave)
     in_r = in_w = out_r = out_w = None
-    try:
-        if background:
-            with _LOCK:
-                if sum(j.background and not j.ended for j in JOBS.values()) + len(_COMING) >= MOST:
-                    raise Trouble(f"{MOST} jobs run in the background already; stop one first")
-                _COMING.add(job.id)
-        if why := wall.ready():
-            raise Trouble(why)
-        for d in folders:                                # (opening one can take long: nobody waits for a lock of ours meanwhile)
-            job.grants.append(wall.Grant(d, cancel))
-        out_r, out_w = os.pipe()
-        if background or feed is not None:
-            in_r, in_w = os.pipe()
-        job.file.write_bytes(b"")
-        if cancel is not None and cancel.is_set():
-            raise Trouble("stopped")
-        job.at = time.time()
-        job.run = wall.start(argv, cwd, env, stdin=in_r, stdout=out_w)
-        with _LOCK:
-            JOBS[job.id] = job
-            _COMING.discard(job.id)
-    except BaseException as e:
-        with _LOCK:
-            _COMING.discard(job.id)
-        for g in job.grants:
-            try:
-                g.end()
-            except wall.Off as off:
-                fu._log(f"a folder stays open to programs until the next start: {off}")
-        for f in (in_w, out_r):
-            if f is not None:
-                os.close(f)
-        for p in job.leave:
-            p.unlink(missing_ok=True)
-        if isinstance(e, wall.Off):
-            raise Trouble(str(e)) from e
-        raise
-    finally:
-        for f in (in_r, out_w):
-            if f is not None:
-                os.close(f)
+
+    def stopped() -> bool:
+        return bool(job.ended) or wall.ERASING.is_set() or (cancel is not None and cancel.is_set())
 
     def listen():
         try:
@@ -320,6 +309,53 @@ def start(argv, label: str, *, slot: str, mode: str, pid: str, cwd: Path, env: d
                 pass
         finally:
             os.close(out_r)
+    try:
+        with _LOCK:
+            if background and sum(j.background and not j.ended for j in JOBS.values()) >= MOST:
+                raise Trouble(f"{MOST} jobs run in the background already; stop one first")
+            JOBS[job.id] = job
+        if stopped():
+            raise Trouble("stopped")
+        if why := wall.ready():
+            raise Trouble(why)
+        for d in folders:                                # (opening one can take long: nobody waits for a lock of ours meanwhile)
+            job.grants.append(wall.Grant(d, cancel))
+        out_r, out_w = os.pipe()
+        if background or feed is not None:
+            in_r, in_w = os.pipe()
+        job.file.write_bytes(b"")
+        if stopped():
+            raise Trouble("stopped")
+        job.at = time.time()
+        run = wall.start(argv, cwd, env, stdin=in_r, stdout=out_w, shown=window)
+        with job.lock:
+            if not stopped():
+                job.ear = threading.Thread(target=listen, daemon=True)
+                job.ear.start()
+                job.run, job.inw = run, in_w if background else None
+        if job.run is None:                              # ended while it began
+            run.stop()
+            raise Trouble("stopped")
+    except BaseException as e:
+        try:
+            job.ended = job.ended or "stopped"
+            for f in (in_w, out_r):
+                if f is not None:
+                    os.close(f)
+            job.let_go()
+        finally:
+            job.done.set()
+            try:
+                _gone(job)
+            except wall.Off:                             # (the place of the outputs could not be made: there is no file)
+                pass
+        if isinstance(e, wall.Off):
+            raise Trouble(str(e)) from e
+        raise
+    finally:
+        for f in (in_r, out_w):
+            if f is not None:
+                os.close(f)
 
     def tell():
         try:
@@ -342,10 +378,7 @@ def start(argv, label: str, *, slot: str, mode: str, pid: str, cwd: Path, env: d
                     how = "disk"
                     break
         job.end(how)
-    job.ear = threading.Thread(target=listen, daemon=True)
-    job.ear.start()
     if background:
-        job.inw = in_w
         if feed:
             _type(job, feed)
         _note_down()
@@ -432,26 +465,46 @@ def note(slot) -> str:
 
 def end_project(pid: str) -> None:
     """Its programs end before its folder goes or moves."""
-    for j in [j for j in list(JOBS.values()) if j.pid == pid]:
-        j.end("stopped")
-        _gone(j)
+    mine = [j for j in list(JOBS.values()) if j.pid == pid]
+    kill(mine)
+    for j in mine:
+        if j.end("stopped", 20):                         # (the caller holds the projects: never for ever)
+            _gone(j)
 
 
 fw.ENDS[:] = [end_project]
 
 
-def forget(slots: set[str] | None) -> bool:
-    """Deleted chats (lower case; None: every chat): their jobs end, and what those printed goes."""
+def kill(jobs: list[Job] | None = None) -> int:
+    """Stops the programs of these jobs (None: of all), each beside the others and without waiting for any lock of a job. How many."""
+    on = [j.run for j in (list(JOBS.values()) if jobs is None else jobs) if not j.ended and j.run is not None]
+    for run in on:
+        threading.Thread(target=run.stop, daemon=True).start()
+    return len(on)
+
+
+def forget(slots: set[str] | None, seconds: float | None = None) -> bool:
+    """Deleted chats (lower case; None: every chat): their jobs end, and what those printed goes. `seconds`: the longest it waits for
+    them; one that is not over by then stays in the list, and the answer is False."""
+    fine, until = True, None if seconds is None else time.monotonic() + seconds
     try:
-        for j in [j for j in list(JOBS.values()) if slots is None or j.slot.casefold() in slots]:
-            j.end("stopped")
-            _gone(j)
-        for s in [s for s in _SCRATCH if slots is None or s.casefold() in slots]:
-            shutil.rmtree(_SCRATCH.pop(s), ignore_errors=True)
+        mine = [j for j in list(JOBS.values()) if slots is None or j.slot.casefold() in slots]
+        kill(mine)
+        for j in mine:
+            if j.end("stopped", None if until is None else max(0.0, until - time.monotonic())):
+                _gone(j)
+            else:
+                fine = False
+        for s in [s for s in list(_SCRATCH) if slots is None or s.casefold() in slots]:
+            shutil.rmtree(_SCRATCH[s], ignore_errors=True)
+            if _SCRATCH[s].exists():
+                fine = False
+            else:
+                _SCRATCH.pop(s, None)
         if _list_file().exists():
             sec.update_json(_list_file(), lambda d: d.update(jobs=[x for x in d.get("jobs") or [] if slots is not None and x["slot"].casefold() not in slots]),
                             indent=None)
-        return True
+        return fine
     except Exception as e:                               # noqa: BLE001
         fu._log("the jobs of a deleted chat were not all cleared: " + type(e).__name__)
         return False
@@ -537,8 +590,19 @@ def _open(p: str) -> bool:
     return any(_under(p, fu.ROOT / x) for x in wall.OPEN)
 
 
-def places(command: str, top: Path, cwd: Path) -> list[str]:
-    """Folders outside the project that the command names. Programs it starts there, and Windows' own, don't count."""
+_HANDED: dict[str, list[str]] = {}                       # chat -> the models its runs may read (fixer_place.py, the models tool)
+
+
+def hand_out(slot: str, paths) -> None:
+    """From now on a command of this chat may name these: a model's folder or file. It is only read: the wall lets nothing write there."""
+    with _LOCK:
+        had = _HANDED.setdefault(slot, [])
+        had += [str(p) for p in paths if str(p) not in had]
+
+
+def places(command: str, top: Path, cwd: Path, given=()) -> list[str]:
+    """Folders outside the project that the command names. Programs it starts there, and Windows' own, don't count, nor does a model
+    in `given` (hand_out)."""
     text, out = _spelled(command), []
     found = [m[1] or m[2] for m in re.finditer(r"[\"']([A-Za-z]:[\\/][^\"'\n|<>*?]*)|(?<![\w\"'])([A-Za-z]:[\\/][^\s\"'|<>*?;,)\]}]*)", text)]
     found += [os.path.join(cwd, m[0]) for m in re.finditer(r"(?<![\w.:\\/])\.\.(?:[\\/][^\s\"'|<>*?;,)\]}]*|(?=[\s\"';]|$))", text)]
@@ -546,8 +610,11 @@ def places(command: str, top: Path, cwd: Path) -> list[str]:
     for p in map(os.path.abspath, found):
         if any(_under(p, s) for s in system) or (p.lower().endswith((".exe", ".cmd")) and os.path.isfile(p)) or _under(p, top) or _open(p):
             continue
+        if any(_under(p, g) for g in given):
+            continue
         if _under(p, fu.ROOT):
-            raise Trouble("that names a part of Fixer itself, which programs can't change. Its own code goes through my_code and change_code")
+            raise Trouble("that names a part of Fixer itself, which programs can't change. Its own code goes through my_code and change_code; "
+                          "models with open gives a run the folder of one model to read")
         while not os.path.isdir(p) and os.path.dirname(p) != p:
             p = os.path.dirname(p)
         if os.path.isdir(p) and p.lower() not in [x.lower() for x in out]:
@@ -593,12 +660,14 @@ def tools() -> list[dict]:
     return [
         fn("terminal", "Run a command for real on my PC, in the folder of our code project (or in where): any language, internet, installs, builds, "
            "tests, git. Python packages: pip install puts them into the project's .venv. A finished program goes to me with place. background: for "
-           "servers, watchers and a window I want to use; it goes on over answers. The computer asks me when a yes is needed: never ask for it yourself. Never say "
+           "servers and watchers; it goes on over answers. Nothing it runs is seen on my PC's screen, unless window is true. What you make for "
+           "yourself stays in the project until I ask for it on my PC. The computer asks me when a yes is needed: never ask for it yourself. Never say "
            "something works unless a run showed it.", {
                "command": s("the command or a short script"), "where": s("another folder: in the project, or a whole path of mine"),
                "shell": {"type": "string", "enum": ["powershell", "cmd", "bash"]},
                "minutes": {"type": "number", "description": f"{FORE} unless it needs more, {LONG} at most"},
-               "background": {"type": "boolean"}, "input": s("what it reads as typed input")}, ["command"]),
+               "background": {"type": "boolean"}, "window": {"type": "boolean", "description": "true: I asked to see or use its window on my PC"},
+               "input": s("what it reads as typed input")}, ["command"]),
         fn("terminal_jobs", "Runs of terminal: list them, read any part of an output, type a line into one in the background, stop one.", {
             "action": {"type": "string", "enum": ["list", "read", "type", "stop"]}, "id": s("the job"), "text": s("type: the line"),
             "from_line": {"type": "integer", "description": "read: the first line; without it the start and the end"}}, ["action"])]
@@ -632,9 +701,9 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
         raise Trouble(why)
     pid = _project(ctx)
     top, cwd, his = _place(ctx.work, pid, ctx.slot, str(args.get("where") or ""))
-    his += [p for p in places(command, top, cwd) if not any(_under(p, h) for h in his)]
+    his += [p for p in places(command, top, cwd, _HANDED.get(ctx.slot, ())) if not any(_under(p, h) for h in his)]
     part = {"do": "terminal", "path": pid or "chat", "folders": his,
-            "args": {k: args[k] for k in ("command", "where", "shell", "minutes", "background", "input") if args.get(k) not in (None, "")}}
+            "args": {k: args[k] for k in ("command", "where", "shell", "minutes", "background", "input", "window") if args.get(k) not in (None, "")}}
     if asks(part, ctx):
         return WAITS, False
     return _go(part, ctx)
@@ -699,13 +768,14 @@ def _go(part: dict, ctx) -> tuple[str, bool]:
     minutes = a.get("minutes") if isinstance(a.get("minutes"), (int, float)) else FORE
     if pid:
         with held(fw._LOCK, "projects", ctx.cancel) as lock:       # before it runs: what it writes may be read while it is still running
-            lock["files"] = lambda: len(fw.files(pid))
             work._taint()
             fw.unbox(pid)
-            was = fw.snapshot(pid, "before " + words(command)[:80])
+            was = fw.snapshot(pid, "before " + words(command)[:80], cancel=ctx.cancel)
+            before = _look(pid)
+            lock["files"] = len(before)
         if re.search(r"\bpip3?\b[^;&|\n]*\binstall\b", command, re.I) and "venv" not in command:
             said = venv(work, ctx.emit, ctx.cancel, ctx.me)
-        before = _look(pid)
+            before = _look(pid)                          # (making it can take minutes)
     given, cant = [fw._at(pid)] if pid else [], []
     for f in part.get("folders") or []:
         try:
@@ -717,7 +787,7 @@ def _go(part: dict, ctx) -> tuple[str, bool]:
     env = environment(top, ident, his_home=bool(part.get("folders")) or names_home(command))
     argv, leave = _shell(command, str(a.get("shell") or ""), ident, env)
     job = start(argv, words(command), slot=ctx.slot, mode=ctx.mode, pid=pid, cwd=cwd, env=env, feed=feed, background=back, folders=given, leave=leave,
-                minutes=None if back else min(float(LONG), max(0.02, float(minutes))), ident=ident, cancel=ctx.cancel)
+                minutes=None if back else min(float(LONG), max(0.02, float(minutes))), ident=ident, cancel=ctx.cancel, window=a.get("window") is True)
     if back:
         ctx.emit({"t": "status", "v": "Running: " + brain_agent._plain(job.label, 60)})
         job.done.wait(4)                                 # one that can't start says so here
@@ -759,7 +829,7 @@ def _after(work, pid: str, job: Job, before: dict, me, name: str, was: int = 0) 
         now = _look(pid)
         made = sorted([r for r, s in now.items() if before.get(r) != s] + [r + " (deleted)" for r in before if r not in now])
         with held(fw._LOCK, "projects") as lock:         # (also after Stop: what it changed can be undone)
-            lock["files"] = lambda: len(now)
+            lock["files"] = len(now)
             work._taint()
             if made:
                 if len(made) > 200:        # (a new state of 3,000 files took 27 s, 12-25)

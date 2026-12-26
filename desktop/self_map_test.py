@@ -63,6 +63,15 @@ put("small_thing.py", '"""small_thing: counts the\nsheep in a field. And more.""
 put("many_things.py", BIG)
 
 
+def shares(first: str, then: str, head: str, room: int) -> None:
+    """The first read of a long file, with the map or the layout before it, beside the second one with the same room."""
+    at = re.search(r"^\S+ \([\d,]+ lines\)$", first, re.M).start()
+    check(first.startswith(head) and head not in then and at <= room // 2 + 2, f"{room} left: at most half goes before the read: {at}")
+    check(room * 0.9 - 500 < len(first) <= room and len(first) - at >= len(then) // 2 - 300, f"{room} left: the read has the rest: {len(first) - at} of {len(then)}")
+    last = int(re.findall(r"^(\d+): ", first, re.M)[-1])
+    check("nearly used up" not in first and f"read again from line {last + 1}" in first, f"{room} left: it says how to go on: {first[-300:]}")
+
+
 def case_what_is_in_it():
     t = turn()
     m = fs.code_map(t)
@@ -130,6 +139,16 @@ def case_handed_over():
     check(HEAD in t.tool({"action": "search", "text": "tally", "_room": ROOM}), "and the map comes after it")
     got = turn("chat:hand").tool({"action": "list", "_room": ROOM})
     check(got.startswith(HEAD) and " lines)" not in got, "a bare first list is the map")
+    for room in (6000, 8000, 12000):
+        got = turn("chat:hand").tool({"action": "search", "text": "tally", "_room": room})
+        check(got.startswith(HEAD) and "desktop/fixer_self.py" in got and "def tally" in got and len(got) <= room, f"{room} left: a smaller map, and what was asked: {len(got)}")
+        got = turn("chat:hand").tool({"action": "list", "_room": room})
+        check(got.startswith(HEAD) and room * 0.7 < len(got) <= room, f"{room} left, a bare list: all of it for the map: {len(got)}")
+    for room in (6000, 8000, 12000, 14000, ROOM):
+        t = turn("chat:hand")
+        first, then = (t.tool({"action": "read", "path": "desktop/many_things.py", "_room": room}) for _ in range(2))
+        shares(first, then, HEAD, room)
+    check(HEAD not in turn("chat:hand").tool({"action": "search", "text": "tally", "_room": 5900}), "with less than that it waits")
     t = turn("chat:hand")
     check(t.tool({"action": "map", "_room": ROOM}).count(HEAD) == 1 and HEAD not in t.tool({"action": "outline", "path": "small_thing.py", "_room": ROOM}),
           "asked for, it comes once and counts as given")
@@ -248,6 +267,42 @@ def case_projects():
     b = Chat("chat:p")
     text, outside = b.work.call("project_files", {"action": "list", "path": "main", "_room": ROOM})
     check(outside and fs.is_outside("chat:p"), "the layout of a project from outside marks the chat, as a read does")
+
+
+def case_a_read_behind_the_layout():
+    a = Chat("chat:long")
+    a.do("projects", "new", name="long")
+    pid = a.work.turn.pid
+    for i in range(30):
+        fw._write(pid, f"module_{i}.py", f'"""Part {i} of it, which does one thing and says so at some length here."""\n'.encode())
+    fw._write(pid, "train.py", "".join(f"value_{i} = {i}  # {'x' * 30}\n" for i in range(601)).encode())
+    a = Chat("chat:long")
+    first, then = (a.do("project_files", "read", path="train.py") for _ in range(2))
+    end = lambda got: re.sub(r"\d+", "N", got.rsplit("\n", 1)[1])  # noqa: E731
+    check(LAID in first and LAID not in then and len(first) <= ROOM, f"the layout, once: {len(first)}")
+    check("nearly used up" not in first and "read again from line" in first.rsplit("\n", 1)[1], f"a first read cut short by the layout says how to go on: {end(first)}")
+    for room in (6000, 8000, 12000, 14000):
+        a = Chat("chat:long")
+        first, then = (a.do("project_files", "read", path="train.py", _room=room) for _ in range(2))
+        shares(first, then, LAID, room)
+        check("nearly used up" in end(then), f"{room} left: a read that the room itself cuts short says that: {end(then)}")
+    check("nearly used up" in a.do("project_files", "read", path="train.py", _room=8000, _mapped=True), "the model can't say otherwise")
+
+
+def case_his_documents_are_listed():
+    docs = {"brief.md": "# What I want\nMore.\n"}
+    own = fw._OwnCode("chat:docs", "do it", lambda f: None).give(docs, {})
+    got = own.tool({"action": "list", "_room": ROOM})
+    check(got.startswith(HEAD) and got.count("given/brief.md (2 lines)") == 1 and len(got) <= ROOM, "work on its own code: the first list names them beside the map")
+    a = Chat("chat:docs")
+    a.do("projects", "new", name="docs")
+    a.work.call("change_file", {"path": "main.py", "replace": "x = 1\n"})
+    b = Chat("chat:docs")
+    b.work.turn = fw._ProjectFiles("chat:docs", lambda f: None).give(docs, {})
+    b.work._named = lambda name="": None
+    b.work.turn.pid, b.work.turn.name = a.work.turn.pid, "docs"
+    got = b.do("project_files", "list")
+    check(LAID in got and got.count("main.py") == 1 and got.count("given/brief.md (2 lines)") == 1, f"work on a project: beside the layout: {got}")
 
 
 def case_what_the_model_is_told():

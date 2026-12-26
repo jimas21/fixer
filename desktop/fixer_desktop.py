@@ -2894,12 +2894,42 @@ def _data_uri(b64: str) -> str:
 
 class _TooLong(UserFacing):
     """The conversation doesn't fit the model: no try more would help."""
+    kind = "context"
+
+
+class _ModelAway(UserFacing):
+    """The model was not there to finish. `kind`: gone, switched or late."""
+
+    def __init__(self, kind: str, words: str):
+        super().__init__(words)
+        self.kind = kind
 
 
 class _EngineGaveUp(UserFacing):
     """The engine reported a failure of its own, at the start of an answer or in it. `why`: what it said, for the code only.
-    `final`: it was tried again already."""
-    why, final = "", False
+    `final`: it was tried again already. `kind`: what it was about (_refusal_kind, or "card": the model has lent its share of the
+    card to picture work). `status`: the answer it refused the whole request with; 0 = it failed while answering."""
+    why, final, kind, status = "", False, "other", 0
+
+
+# 12-26: why the model could not answer, by kind: in the line under an answer, and as the start of the error
+MODEL_FAILED = {"card": "the graphics card is busy with a picture", "memory": "the computer is out of memory",
+                "picture": "the model could not read the picture", "context": "the chat is too long for the model",
+                "gone": "the model stopped unexpectedly", "switched": "the chat model was switched", "late": "the model took too long"}
+
+
+def _because(e) -> str:
+    """Why an answer failed, from the kind of the failure alone."""
+    status = getattr(e, "status", 0)
+    return MODEL_FAILED.get(getattr(e, "kind", "")) or (f"the chat engine refused the request ({status})" if status else "the model failed")
+
+
+def _refused_words(e: _EngineGaveUp) -> str:
+    """The same as an error of its own."""
+    if e.kind == "other" and not e.status:
+        return "The model hit a problem while answering. Try again."
+    why = _because(e)
+    return why[0].upper() + why[1:] + (". Start a new chat." if e.kind == "context" else ". Try again.")
 
 
 def _refusal_kind(said: str) -> str:
@@ -2916,8 +2946,9 @@ def _gave_up(said: str, status: int = 0) -> _EngineGaveUp:
         log.warning("the chat engine refused a request (%s, %s, %d characters)", status, _refusal_kind(said), len(said))
     else:
         log.warning("the chat engine gave up mid-answer (%s, %d characters)", _refusal_kind(said), len(said))
-    e = _EngineGaveUp("The model hit a problem while answering. Try again.")
-    e.why = said
+    e = _EngineGaveUp()
+    e.why, e.kind, e.status = said, _refusal_kind(said), status
+    e.args = (_refused_words(e),)
     return e
 
 
@@ -3069,11 +3100,17 @@ def _chat_llama_counted(p: dict, emit, cancel, port: int):
         except _EngineGaveUp as e:
             if cancel.is_set():
                 return "", []
+            pictured = chats and _pictures_in(p)
+            if not e.final:
+                if pictured and getattr(LLAMA, "lent", 0) and "RAM low" not in e.why:      # (that one is about the RAM)
+                    e.kind = "card"
+                    e.args = (_refused_words(e),)
+                if p.get("_refused") is not None:        # for the log line, also when a later try works
+                    p["_refused"].append(e.kind)
             if out or e.final:
                 raise
             if mind is not None:
                 del mind[had:]
-            pictured = chats and _pictures_in(p)
             if pictured and not waited and getattr(LLAMA, "lent", 0):
                 waited = True
                 _share_back(emit, cancel)
@@ -3086,7 +3123,7 @@ def _chat_llama_counted(p: dict, emit, cancel, port: int):
                 log.info("the picture is left out of the request")
                 p = _without_pictures(p)
                 if blind is not None:
-                    blind.append(1)
+                    blind.append(e.kind)
             else:
                 e.final = True
                 raise
@@ -3458,11 +3495,11 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
         if not LLAMA.running():
             if not LLAMA.asleep:
                 LLAMA.stop()
-            raise UserFacing("The model stopped unexpectedly. Try again.")
+            raise _ModelAway("gone", "The model stopped unexpectedly. Try again.")
         if LLAMA.port != port:                          # another model was loaded under this answer
-            raise UserFacing("The chat model was switched while it was answering. Send it again.")
+            raise _ModelAway("switched", "The chat model was switched while it was answering. Send it again.")
         if isinstance(e, TimeoutError):
-            raise
+            raise _ModelAway("late", "The model took too long. Try again.") from e
         raise _gave_up("") from e                        # the line to it broke, and it is still there
     finally:
         done.set()
@@ -4404,37 +4441,66 @@ def _alike(a: str, b: str) -> float:
     return 2 * len(x & y) / (len(x) + len(y))
 
 
-def _log_turn(p: dict, reply: str, tools: list[str], rounds: int, skills=(), ended: str = "done") -> None:
+def _log_turn(p: dict, reply: str, tools: list[str], rounds: int, skills=(), ended: str = "done", refused=(), failed=()) -> None:
     """One line per chat turn, so a repeating or runaway model shows in the log. Never any of the chat's words. `ended`: done,
-    stopped, replaced (by a newer message), failed, empty (no words came) or length (cut off by the room for the reply)."""
+    stopped, replaced (by a newer message), failed, empty (no words came), length (cut off by the room for the reply) or limit
+    (told to finish: no more rounds or room). `refused`: the kinds of what the engine refused, also where a later try worked.
+    `failed`: the names of the tools that failed."""
+    if shown := p.get("_shown"):
+        shown.over = True
     try:
         before = next((m.get("text") or "" for m in reversed(p.get("messages") or []) if m.get("role") == "assistant"), "")
-        log.info("chat turn: model=%s effort=%s thought=%d reply=%d tools=%s rounds=%d ended=%s finish=%s alike=%.2f voice=%s skills=%s",
+        log.info("chat turn: model=%s effort=%s thought=%d reply=%d tools=%s rounds=%d ended=%s finish=%s alike=%.2f voice=%s refused=%s failed=%s skills=%s",
                  _answering() or "none", _effort(_turn_asks(p), _model_settings()),
                  len("".join(p.get("_thought") or [])), len(reply), ",".join(tools) or "none", rounds, ended,
                  (p.get("_end") or {}).get("finish") or "none", _alike(reply, before),
-                 p.get("_voice") or "-", ",".join(skills) or "none")
+                 p.get("_voice") or "-", ",".join(dict.fromkeys(refused)) or "none", ",".join(dict.fromkeys(failed)) or "none",
+                 ",".join(skills) or "none")
     except Exception as e:                               # noqa: BLE001 - a log line never costs an answer
         log.warning("chat turn not logged: %s", e.__class__.__name__)
 
 
 def _chat_llama(p: dict, emit, cancel, port: int):
-    """One answer, with up to LOOKUP_ROUNDS look-ups on the way (each: the brain asks, the PC gathers, it answers again)."""
+    """One answer, with up to LOOKUP_ROUNDS look-ups on the way (each: the brain asks, the PC gathers, it answers again). Only in
+    his chat does anything of this computer's own go with it: whatever else asks (the prompt writer's slot) gets the model's words
+    alone, and an error whenever there is one."""
+    in_chat = p.get("_slot") == CHAT_SLOT
     msgs = list(p.get("messages") or [])
     said: list[str] = []
-    asked, p = p, {**p, "_thought": [], "_sent": {}, "_end": {}}
+    asked, p = p, {**p, "_thought": [], "_sent": {}, "_end": {}, "_refused": [], "_blind": []}
 
     def heard(frame):
         if frame.get("t") == "text":
             said.append(frame["v"])
         emit(frame)
 
+    def over(ended):
+        _log_turn({**asked, "_thought": p["_thought"], "_end": p["_end"]}, "".join(said), [], 1, ended=ended, refused=p["_refused"])
+
+    def under(line, **more):
+        if in_chat:
+            emit({"t": "text", "v": ("\n\n" if "".join(said).strip() else "") + line, **more})
+
     for rnd in range(LOOKUP_ROUNDS + 1):
-        gate = _LookupGate(heard, allow=rnd < LOOKUP_ROUNDS)
-        _chat_llama_once({**p, "messages": msgs}, gate.frame, cancel, port)
-        req = gate.finish()
+        gate = _LookupGate(heard, allow=rnd < LOOKUP_ROUNDS) if in_chat else None
+        try:
+            _chat_llama_once({**p, "messages": msgs}, gate.frame if gate else heard, cancel, port)
+        except Exception as e:                           # noqa: BLE001
+            if not cancel.is_set():
+                if kind := getattr(e, "kind", ""):       # (a fault of the program is no refusal)
+                    p["_refused"].append(kind)
+                over("failed")
+            if not cancel.is_set() or not in_chat:
+                raise
+        req = gate.finish() if gate else None
         if req is None or cancel.is_set():
-            _log_turn({**asked, "_thought": p["_thought"], "_end": p["_end"]}, "".join(said), [], 1, ended=_ended(cancel) if cancel.is_set() else "done")
+            ended = _ended(cancel) if cancel.is_set() else "length" if p["_end"].get("finish") == "length" else "done"
+            if cancel.is_set():
+                under(_how_far(ended, []), closing=True)
+            else:
+                for line in _unseen_line(p["_blind"]) + [CUT_LINE] * (ended == "length"):
+                    under(line)
+            over(ended)
             return
         emit({"t": "status", "v": "Looking that up…"})
         try:
@@ -5033,24 +5099,57 @@ def _keep_record(chat: str) -> None:
         log.warning("a chat's record was not written: %s", e.__class__.__name__)
 
 
+class _Shown:
+    """What the phone has of one answer: its `words` (those of a plan stand for all before it), its `closing` line, and whether it
+    is `over`: in the log, or nothing that needs an end."""
+
+    def __init__(self, emit, cancel):
+        self.emit, self.cancel, self.words, self.closing, self.planned, self.over = emit, cancel, "", "", False, False
+
+    def frame(self, f: dict) -> None:
+        if f.get("t") == "text" and f.get("closing"):
+            self.closing = str(f.get("v") or "")
+        elif self.cancel.is_set():                       # (Job.publish: nothing else goes out any more)
+            pass
+        elif f.get("t") == "plan":
+            self.words, self.planned = str(f["v"].get("say") or ""), True
+        elif f.get("t") == "text" and not self.planned:
+            self.words += str(f.get("v") or "")
+        self.emit(f)
+
+
 def job_chat(p: dict, emit, cancel):
-    _filing_stop()
-    keys = _take_keys(p)                                 # 12-25: first of all
-    _older_ends(_chat_of(p.get("slot")).casefold(), emit, cancel)
-    if cancel.is_set():
-        return None                                      # stopped or replaced before it began
-    _enter_room(p, keys)                                 # 12-25: before anything reads the chat
-    if keys:                                             # what chats that are gone, or went up, left in a sealed mode's casebook
-        brain_memory.RECORDS.settle(keys)
-    chat = _chat_of(p.get("slot")).casefold()
-    if not chat.startswith("chat:"):
-        return _chat_turn(p, emit, cancel)
-    entry = _answer_begins(chat, cancel, _phone_of(p))
+    """One message of his. An answer that was stopped before the model was asked says so and is in the log, as any other is (a turn
+    that goes on by itself ends without a word)."""
+    shown = p["_shown"] = _Shown(emit, cancel)
+    emit = shown.frame
     try:
-        return _chat_turn(p, emit, cancel) if _from_record(p, chat, keys, emit) else None
+        _filing_stop()
+        keys = _take_keys(p)                         # 12-25: first of all
+        _older_ends(_chat_of(p.get("slot")).casefold(), emit, cancel)
+        if cancel.is_set():
+            return None                              # stopped or replaced before it began
+        _enter_room(p, keys)                         # 12-25: before anything reads the chat
+        if keys:                                     # what chats that are gone, or went up, left in a sealed mode's casebook
+            brain_memory.RECORDS.settle(keys)
+        chat = _chat_of(p.get("slot")).casefold()
+        if not chat.startswith("chat:"):
+            return _chat_turn(p, emit, cancel)
+        entry = _answer_begins(chat, cancel, _phone_of(p))
+        try:
+            if _from_record(p, chat, keys, emit):
+                return _chat_turn(p, emit, cancel)
+            shown.over = True                        # the phone sends the whole chat now, which stops this one: no end of an answer
+        finally:
+            _keep_record(chat)                       # before it counts as ended: deleting the chat waits for that
+            _answer_ends(chat, entry)
     finally:
-        _keep_record(chat)                               # before it counts as ended: deleting the chat waits for that
-        _answer_ends(chat, entry)
+        if cancel.is_set() and not shown.over and not isinstance(p.get("carry"), dict):
+            ended = _ended(cancel)
+            if not shown.closing and not brain_memory.RECORDS.deleted(_chat_of(p.get("slot")).casefold()):
+                gap = "\n\n" if shown.words.strip() and not shown.words.endswith("\n\n") else ""
+                shown.frame({"t": "text", "v": gap + _how_far(ended, []), "closing": True})
+            _log_turn(p, shown.words, [], 0, ended=ended)
 
 
 def _agent_frame(p: dict) -> dict:
@@ -5128,6 +5227,8 @@ def _chat_turn(p: dict, emit, cancel):
     waits = time.monotonic()
     _wait_for_the_card(repo, status, cancel)
     as_sent["_waited"] = time.monotonic() - waits
+    if cancel.is_set():
+        return None                                      # stopped while it waited: no model is loaded for it
     if repo and choice is not None:                      # the phone shows which model wrote each answer
         emit({"t": "info", "model": repo, "model_name": repo.split("/", 1)[-1].replace("-", " ")})
     agent = choice is not None and "agent" in (p.get("caps") or []) and bool(p.get("agent_text")) and _tune("chat_agent", 1) >= 1
@@ -5230,7 +5331,7 @@ def _chat_carry(p: dict, emit, cancel) -> None:
     for key in ("model", "think", "effort", "safe", "device"):         # as they are now; an absent one stays as it was
         if key in p:
             new[key] = p[key]
-    for key in ("caps", "_loop", "_phone", "_queue", "_eta_s"):
+    for key in ("caps", "_loop", "_phone", "_queue", "_eta_s", "_shown"):
         new.pop(key, None)
         if key in p:
             new[key] = p[key]
@@ -6164,10 +6265,25 @@ CUT_CALL = ("(Added automatically: your last tool call was cut off, because it w
             "again in smaller pieces: several shorter calls, each with a part of it.)")
 
 
-def _how_far(why: str, did: list[str]) -> str:
-    """The line under an answer that ended early. `did`: the titles of its steps."""
-    head = {"replaced": "Stopped for a newer message", "failed": "Stopped because the model failed",
-            "long": "Stopped because the chat is too long for the model"}.get(why, "Stopped")
+CUT_LINE = "Cut off at the length limit."
+
+
+def _unseen_line(blind: list) -> list[str]:
+    """What is said when a picture was left out of the request. `blind`: why, one kind each time."""
+    return ["Picture not seen: the graphics card was busy." if "card" in blind else "Picture not seen."] if blind else []
+
+
+def _asked_title() -> str:
+    """The title of a step that only asked him, from what gives it that."""
+    rows: list[dict] = []
+    steps = brain_agent.Steps(rows.append)
+    steps.end(steps.begin({"kind": "ask", "title": "", "what": ""}), fixer_term.WAITS)
+    return rows[-1]["v"]["title"]
+
+
+def _how_far(why: str, did: list[str], because: str = "the model failed") -> str:
+    """The line under an answer that ended early. `did`: the titles of its steps. `because`: what failed."""
+    head = {"replaced": "Stopped for a newer message", "failed": f"Stopped because {because}"}.get(why, "Stopped")
     if not did:
         return head + "."
     kinds = collections.Counter(did)
@@ -6230,20 +6346,28 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
     did, end, blind = ctx.setdefault("did", []), {}, []          # titles of its steps; how its last round ended; a picture it couldn't be shown
     held, ran = [None], [0]                                      # the latest round's first words; how many of used_tools are over
     broke, owed, planned, last = [""], [], [False], [""]         # the line of a model that failed; what it is told next; a plan went out; the last words shown
-    to_phone = emit
+    to_phone, asked_title = emit, _asked_title()
 
     def emit(frame):
         if frame.get("t") == "text" and str(frame.get("v") or "").strip():
             first[0] = first[0] or time.monotonic()
         if frame.get("t") == "text":
             last[0] = str(frame.get("v") or "") or last[0]
-        elif frame.get("t") == "step" and "seconds" in frame["v"] and frame["v"].get("kind") not in ("think", "wait") and not frame["v"].get("failed"):
+        elif (frame.get("t") == "step" and "seconds" in frame["v"] and frame["v"].get("kind") not in ("think", "wait")
+              and not frame["v"].get("failed") and frame["v"].get("title") != asked_title):                 # (that one only asked him)
             did.append(frame["v"]["title"])
         to_phone(frame)
 
-    def close(why: str) -> str:
-        """The answer's own last line, when it was ended early. Returns it as shown."""
-        line = _how_far(why, did if steps.on else [brain_agent.step_of(name, {})["_done"] for name in used_tools[:ran[0]]])
+    refused, ends_said = [], [False]                             # the kinds of what the engine refused
+    asking: dict[int, str] = {}                                  # the calls that only asked him, by their result's message
+
+    def close(why: str, because: str = "", more: str = "") -> str:
+        """The answer's own last line, when it was ended early. `more`: what follows in it. Returns it as shown."""
+        names = used_tools[:ran[0]]
+        for name in asking.values():
+            if name in names:
+                names.remove(name)
+        line = _how_far(why, did if steps.on else [brain_agent.step_of(name, {})["_done"] for name in names], because) + (more and " " + more)
         shown = ("\n\n" if last[0].strip() and not last[0].endswith("\n\n") else "") + line
         emit({"t": "text", "v": shown, **({"closing": True} if why in ("stopped", "replaced") else {})})
         return shown
@@ -6269,9 +6393,18 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
     answer, dropped = ctx.get("record"), []                      # this answer's place in the chat record
     record, book = answer.record if answer else None, ctx.get("book")
 
-    def under(more: str = "") -> str:
-        """What is said under this answer, once: what of the chat it could not be given."""
-        out = []
+    def ends(plan: bool) -> list[str]:
+        """What kept this answer from being a whole one, once."""
+        if ends_said[0] or broke[0] or cancel.is_set():
+            return []
+        ends_said[0] = True
+        return [*_unseen_line(blind), *([steps.limit] if steps.limit else []),
+                *([CUT_LINE] if not plan and end.get("finish") == "length" else []),
+                *([steps.failure + "."] if steps.wordless and steps.failure else [])]
+
+    def under(more: str = "", plan: bool = False) -> str:
+        """What is said under this answer, once: how it ended, and what of the chat it could not be given."""
+        out = ends(plan)
         if line := ctx.pop("left_line", "") or (brain_memory.LEFT_LINE.format(what="messages")
                                                 if dropped and not ctx.get("left_said") else ""):
             out.append(line)
@@ -6346,7 +6479,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         began = time.monotonic()
         try:
             text, calls = _chat_llama_once({**p, "_raw": messages, "_tools": offered, "_closed": closed, "_slot": CHAT_SLOT,
-                                            "_thought": mind, "_dropped": dropped, "_doing": line.working, "_end": end, "_blind": blind,
+                                            "_thought": mind, "_dropped": dropped, "_doing": line.working, "_end": end, "_blind": blind, "_refused": refused,
                                             **({"_goes_on": True} if before else {})},
                                            (opening or goes_on).frame if opening or goes_on else frame, cancel, port)
         finally:
@@ -6367,6 +6500,11 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         if broke[0]:
             return "" if quiet else broke[0], [], ""
         ran[0] = len(used_tools)
+        for m in reversed(messages):                     # what came of the last round's calls
+            if m.get("role") == "assistant":
+                break
+            if m.get("role") == "tool" and str(m.get("content")).startswith("Waits for my yes"):
+                asking[id(m)] = m.get("name")
         while owed:
             messages.append({"role": "user", "content": owed.pop()})
         ask, said, calls, minds, failures, longer, cuts = messages, "", [], [], 0, 0, 0
@@ -6394,10 +6532,12 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                     if cancel.is_set():
                         break
                     continue
+                if kind := getattr(e, "kind", ""):       # (a fault of the program is no refusal)
+                    refused.append(kind)
                 if not rounds[0]:                        # nothing was done yet: an error, with Retry
                     raise
                 log.warning("the answer ends after %d rounds: %s", rounds[0], e.__class__.__name__)
-                broke[0] = close("long" if isinstance(e, _TooLong) else "failed").strip()
+                broke[0] = close("failed", _because(e)).strip()
                 if not quiet:
                     said = (said + "\n\n" + broke[0]).strip()
                 break
@@ -6424,7 +6564,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         return said, calls, "".join(minds)
 
     def told(frame):                                     # what brain_agent itself says to the phone
-        if frame.get("t") == "plan" and (line := under(str(frame["v"].get("say") or ""))):   # the phone shows only the plan's words
+        if frame.get("t") == "plan" and (line := under(str(frame["v"].get("say") or ""), True)):   # the phone shows only the plan's words
             said = str(frame["v"].get("say") or "")
             frame = {**frame, "v": {**frame["v"], "say": (said + "\n\n" if said else "") + line}}
         if frame.get("t") == "plan":
@@ -6492,20 +6632,32 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         if not cancel.is_set():
             _ask_frame(p, emit, cancel, asked_from)
         ended = (stopped() if cancel.is_set() else "failed" if broke[0] else "done" if planned[0] else
-                 "length" if end.get("finish") == "length" else "done" if "".join(replies).strip() else "empty")
-        _log_turn({**p, "_thought": thought, "_end": end}, "".join(replies), used_tools, rounds[0], skills.opened, ended)
-        _keep_thought(slot, "".join(replies), "".join(thought))
+                 "length" if end.get("finish") == "length" else "empty" if not "".join(replies).strip() else
+                 "limit" if steps.limit else "done")
+        _log_turn({**p, "_thought": thought, "_end": end}, "".join(replies), used_tools, rounds[0], skills.opened, ended, refused, steps.failed)
         finished = not broke[0]
-    except Exception:
+    except Exception as e:
         ended = stopped() if cancel.is_set() else "failed"
-        _log_turn({**p, "_thought": thought, "_end": end}, "".join(replies), used_tools, rounds[0], skills.opened, ended)
-        if not cancel.is_set():                              # (one that was stopped has ended, whatever it was doing)
+        if ended == "failed" and steps.now:                  # a tool broke, not the model: which one, under what is shown
+            his = isinstance(e, UserFacing)                  # (words meant for him: in full, not as the row cuts them)
+            steps.broke(f"That didn't work: {e}" if his else f"That didn't work ({e.__class__.__name__})")
+            close("failed", brain_agent.step_of(*steps.now)["title"] + " failed" if his else steps.failure, str(e) if his else "")
+        _log_turn({**p, "_thought": thought, "_end": end}, "".join(replies), used_tools, rounds[0], skills.opened, ended, refused, steps.failed)
+        if not cancel.is_set() and not steps.now:            # (one that was stopped has ended, whatever it was doing)
             raise
+        if not cancel.is_set():
+            log.warning("a tool ended the answer: %s", e.__class__.__name__)
+            return
     finally:                                             # a failed answer is timed too
         if kept_with:
             brain_memory.RECORDS.steps_end(kept_with.record, kept_with.n)
         _speed_add(p, in_model[0], first[0], rounds[0], used_tools, cancel.is_set(), not finished and not cancel.is_set())
     me.finish(cancel.is_set())                           # hands over what was only prepared; starts an install or an undo
+    # kept by the words the phone will send back: all it was shown, whoever said it, and with the closing line where that arrived
+    shown = p.get("_shown")
+    said = shown.words if shown else "".join(replies)
+    for text in dict.fromkeys((said, said + (shown.closing if shown else ""))):
+        _keep_thought(slot, text, "".join(thought))
 
 
 # ---- code projects (fixer_work.py)
@@ -6746,6 +6898,24 @@ class _HandsEnv:
             return "another mode of the chat uses that model"
         return "that model is loaded now; it can be taken back after the next message" if _loaded() == ident else ""
 
+    # ---- the models a run may read (fixer_place.py)
+
+    @staticmethod
+    def models() -> list[dict]:
+        """Every model here, with the parts of picture models the chat put there: {"id", "name", "kind", "size"}."""
+        return [{k: m[k] for k in ("id", "name", "kind", "size")} for m in _installed_models()] + [
+            {"id": f"added/{f.parent.name}/{f.name}", "name": f.stem, "kind": "picture", "size": f.stat().st_size} for f in sorted(PICTURES_ADDED.glob("*/*.safetensors"))]
+
+    @staticmethod
+    def model_files(ident: str) -> list[Path]:
+        """Where one of them really is: its folders, or its file where it shares a folder with others."""
+        if (pack := _chat_packs().get(ident)) is not None:
+            return list(fe.parts(pack)) if _gguf(pack) else [pack]
+        if ident.startswith("added/"):
+            return [f for f in PICTURES_ADDED.glob("*/*.safetensors") if ident == f"added/{f.parent.name}/{f.name}"]
+        repos = next((m["repos"] for m in _installed_models() if m["id"] == ident), [])
+        return [d for r in repos if (d := _snapshot(r)) is not None]
+
     @staticmethod
     def add_on(src: Path, part: dict) -> str:
         """An add-on that is here already, through the same checks and into the same library as one added in the app."""
@@ -6756,6 +6926,8 @@ class _HandsEnv:
         family = part.get("to") or ""
         if family and family not in LORA_FAMILIES:
             raise UserFacing("to is one of " + ", ".join(LORA_FAMILIES))
+        if card.get("made") and any(e.get("sha256") == card["got"] and family in ("", e.get("family")) for e in _lora_lib().values()):
+            raise UserFacing("it is in place already")    # (added anew, it would lose what he set for it)
         plan = {"source": "civitai" if civitai else "link", "source_id": "" if civitai else card["url"], "base": "", "triggers": [],
                 "name": re.sub(r"\.safetensors$", "", part["name"], flags=re.I), "nsfw": card.get("nsfw", True),      # (not known: counted as 18+)
                 "files": [{"name": re.sub(r"(\.safetensors)?$", ".safetensors", part["name"], count=1, flags=re.I), "url": card["url"], "size": card["size"], "sha256": card["got"],
@@ -6899,7 +7071,7 @@ def _yes_sources(p: dict, emit, cancel) -> list:
 
             def shows(name, args):
                 step = early.pop()[1] if early and early[0][0] == (name, args) else steps.begin(brain_agent.step_of(name, args))
-                return lambda said: steps.end(step, said if brain_agent._worked(name, args, said) else "That didn't work")
+                return lambda said: steps.end(step, said, not brain_agent._worked(name, args, said))
             got.shows = shows
         try:
             return got.answer(text, ask, always)
@@ -14668,93 +14840,422 @@ def _clear_log() -> bool:
     return False
 
 
+# 12-26: the phone waits 20 s for the answer to "forget". Every step runs beside the others and gets the time that is left; one that is
+# not done by then is named in "left", goes on after the answer, and is taken up again at the next start of the server.
+ERASE_S = 15.0
+ERASE_LOCK = threading.Lock()
+ERASE: dict = {}                                         # {"now": the erase that goes on, or the last one (_erase_new)}
+ERASE_BUSY: dict[str, threading.Lock] = {}               # step -> held while it runs: never two of the same at once
+ERASE_NOTE = fixer_update.SELF / "erase.json"            # sealed: what is still to be erased from the disk, and which chats and projects that was
+
+
 def job_forget(p: dict, emit, cancel):
-    """The phone wiped its history: drop everything this PC holds in memory about it. The chat model keeps the last
-    conversation in its prompt cache for as long as it runs, and the helper holds the last photo's job; stopping
-    both releases it. What was written to disk (sealed records of code work, marks, the log) goes too. Runs at once, even
-    mid-job (ending that job is the point)."""
-    answers = _stop_answers()                          # 12-25: every record is dead, every answer told to stop
-    LLAMA.stop()
-    end = time.monotonic() + 20                        # their threads end before the erasing: none writes again after it
-    for _, e in answers:
-        e["done"].wait(max(0.0, end - time.monotonic()))
-    MEMORY.empty("stopped")
-    ENGINE.unload()                                    # also ends the helper process
-    COMFY.stop()                                       # and ComfyUI, with its private folder; it restarts on next use
-    SHELF.clear()                                      # pictures, frames and files the chat could refer back to
+    """The phone wiped its history: drop everything this PC holds about it (_erase_all). Runs at once, even mid-job (ending that job is
+    the point). One at a time: a second "forget" gets the answer of the one that is going on."""
+    with ERASE_LOCK:
+        now = ERASE.get("now")
+        mine = now is None or now["over"].is_set()
+        if mine:
+            now = ERASE["now"] = _erase_new()
+    if mine:
+        threading.Thread(target=_erase_all, args=(now,), daemon=True, name="erase").start()
+    now["over"].wait(max(0.0, now["until"] + 1 - time.monotonic()))
+    emit(now["said"] or {"t": "info", "forgot": True, "erased": [], "left": ["everything that is still being erased"]})
+
+
+def _erase_new(**more) -> dict:
+    return {"over": threading.Event(), "said": None, "began": time.monotonic(), "until": time.monotonic() + ERASE_S, "at": time.time(), "slots": set(),
+            "pids": set(), "done": {}, "records": [], "stay": 0,
+            "answers": [], "told": threading.Event(),    # those that ran, and whether each was told to stop
+            "late": [], "owed": set(),                   # those that still ran when the erasing began; their chats, from the note of an earlier start
+            "had": {**{k: getattr(globals().get(k), "proc", None) for k in ("LLAMA", "WORKER", "COMFY")}, "SPEAKER": SPEAKER.prog}, **more}
+
+
+def _erase_engine(now: dict, name: str, stop, alive, again: bool) -> bool:
+    """Stops an engine. When it is tried again: only the one that was not over then, not one that was started since."""
+    it, was = globals().get(name), now["had"][name]
+    if again and (was is None or getattr(it, "proc", None) is not was):
+        return True
+    try:
+        stop()
+    finally:
+        if still := alive():
+            now["had"][name] = it.proc
+    return not still
+
+
+def _erase_pictures(now: dict, again: bool) -> bool:
+    """ComfyUI, with its private folder; it restarts on next use. A start that is under way holds the lock for minutes and has its process
+    late: that one is ended as soon as it is there. (This goes on after the answer then, and is not done before.)"""
+    if again:
+        return _erase_engine(now, "COMFY", COMFY.stop, COMFY.running, True)
+    was = now["had"]["COMFY"]
+    was = was if was is not None and was.poll() is None else None
+    while not COMFY.lock.acquire(timeout=0.2):
+        if was is None and COMFY.running():
+            was = COMFY.proc
+        if was is not None and was.poll() is None:
+            was.kill()
+    COMFY.lock.release()
+    if was is not None and COMFY.running() and COMFY.proc is not was:
+        return True                                      # started since
+    return _erase_engine(now, "COMFY", COMFY.stop, COMFY.running, False)
+
+
+def _erase_speaker(now: dict, again: bool) -> bool:
+    """The speaker keeps no text, but its program has seen it."""
+    prog = now["had"]["SPEAKER"]
+    if not again:
+        SPEAKER.stop()
+    elif prog is not None:
+        prog.end()
+    return prog is None or prog.proc.poll() is not None
+
+
+def _erase_jobs(now: dict, seconds: float, again: bool) -> bool:
+    """One that ends while everything is erased can't shut its folders. The step "folders" does that, or this when it comes after it."""
+    end = time.monotonic() + seconds
+    fine = fixer_term.forget(now["slots"] if again else None, seconds)
+    return fine and ((not again and time.monotonic() < end) or fixer_wall.shut_rest())
+
+
+def _erase_held() -> bool:
+    SHELF.clear()                                        # pictures, frames and files the chat could refer back to
     with CARRY_LOCK:
-        CARRY.clear()                                  # answers waiting to go on, with their conversation
-    MADE.clear()                                       # what pictures were described as
-    SPEED.clear()                                      # how long answers took
-    THOUGHTS.clear()                                   # and the chat model's thinking behind earlier answers
+        CARRY.clear()                                    # answers waiting to go on, with their conversation
+    MADE.clear()                                         # what pictures were described as
+    SPEED.clear()                                        # how long answers took
+    THOUGHTS.clear()                                     # and the chat model's thinking behind earlier answers
     with ROOM_LOCK:
-        ROOMS.clear()                                  # which mode each chat was in
+        ROOMS.clear()                                    # which mode each chat was in
         MODE_LEVELS.clear()
     EFFORT_READ.clear()
     SERVED.clear()
     DREW.clear()
-    sealed_gone = brain_memory.RECORDS.disk.forget_all()   # and what is on disk of them, under the phone's key
-    voices_gone = _forget_voices()                     # made voices, their masters and recordings, takes that wait
-    unread_kept = not fixer_self.forget_reading()      # 12-25: what chats read of its own code, and their notes
-    records = fixer_self.forget_records()             # 12-25: hand-over files, request text, marks, approval requests
-    projects_gone, projects_stay = fixer_work.forget_all()   # the sealed modes' code projects; the ordinary mode's stay
+    TIMINGS.clear()                                      # the speed numbers hold no words, but "nothing is held" means nothing
     fixer_code.forget(None)
-    fetched_gone = fixer_links.forget(None) & fixer_term.forget(None) & fixer_fetch.forget(None) & fixer_place.forget(None) & fixer_yes.forget(None)      # files from the web that were not put anywhere, open questions
-    TIMINGS.clear()                                    # the speed numbers hold no words, but "nothing is held" means nothing
+    return True
+
+
+def _erase_old(folder: Path | None, at: float) -> bool:
+    """What is in this folder since before `at` goes. True: nothing of that is left."""
+    fine = True
+    for f in [f for f in folder.rglob("*") if f.is_file()] if folder and folder.exists() else []:
+        try:
+            if f.stat().st_mtime <= at:
+                f.unlink()
+        except OSError:
+            fine = fine and not f.exists()
+    return fine
+
+
+def _erase_voices(now: dict, seconds: float, again: bool) -> bool:
+    if not again:
+        return _forget_voices()
+    if not VOICE_LOCK.acquire(timeout=max(0.0, seconds)):
+        return False
+    try:
+        return _erase_old(VOICES, now["at"])
+    finally:
+        VOICE_LOCK.release()
+
+
+def _erase_requests(now: dict, again: bool) -> bool:
+    now["records"] = fixer_self.forget_records(now["at"] if again else None)
+    return not now["records"]
+
+
+def _erase_projects(now: dict, seconds: float, again: bool) -> bool:
+    fine, now["stay"] = fixer_work.forget_all(seconds, (now["pids"], now["slots"]) if again else None)
+    return fine
+
+
+def _erase_fetched(now: dict, again: bool) -> bool:
+    """Files from the web that were not put anywhere, open questions."""
+    slots = now["slots"] if again else None
+    fine = fixer_links.forget(slots) & fixer_fetch.forget(slots) & fixer_place.forget(slots) & fixer_yes.forget(slots)
+    return (not again or _erase_old(fixer_update.SELF / "undo", now["at"])) and fine
+
+
+def _erase_answers(now: dict, seconds: float) -> bool:
+    """Answers that did not stop before the erasing began: once they have, what they left behind meanwhile goes too, by their chats, as
+    there may be new ones."""
+    end = time.monotonic() + seconds
+    if not now["told"].wait(seconds) or not _erase_ended(now, end):
+        return False
+    if not (chats := {c: c for c in [*(c for c, _ in now["late"]), *now["owed"]]}):
+        return True
+    fine = not _forget_chats(chats)
+    return not fixer_self.forget_records(now["at"]) and fine     # (the request text in update records names no chat)
+
+
+def _erase_ended(now: dict, until: float) -> bool:
+    return all([e["done"].wait(max(0.0, until - time.monotonic())) for _, e in now["late"]])
+
+
+class _WorkEnds:
+    """Work that goes on by itself, waited for like an answer."""
+
+    def __init__(self, sid: str):
+        self.sid = sid
+
+    def is_set(self) -> bool:
+        return self.sid not in fixer_work.LIVE
+
+    def wait(self, seconds: float) -> bool:
+        end = time.monotonic() + seconds
+        while not self.is_set() and time.monotonic() < end:
+            time.sleep(0.05)
+        return self.is_set()
+
+
+def _erase_stop(now: dict) -> None:
+    """Every record is dead, every answer and all work that goes on by itself told to stop. A lock that hangs holds up no more than this."""
+    def tell() -> None:
+        now["answers"] = _stop_answers()
+        now["told"].set()
+    _erase_within(ERASE_S / 5, tell)
+    if not now["told"].is_set():
+        now["answers"] = [(c, e) for c, es in list(ANSWERS.items()) for e in list(es)]
+        for _, e in now["answers"]:
+            e["cancel"].set()
+    for sid, live in list(fixer_work.LIVE.items()):
+        live.cancel.set()
+        now["answers"] = [*now["answers"], (_chat_of(live.s["slot"]).casefold(), {"cancel": live.cancel, "done": _WorkEnds(sid)})]
+
+
+def _erase_within(seconds: float, does, *args) -> None:
+    """Does it, and waits no longer than this for it."""
+    t = threading.Thread(target=does, args=args, daemon=True, name="erase-" + does.__name__.strip("_"))
+    t.start()
+    t.join(max(0.0, seconds))
+
+
+# name -> (does it: (the erase, seconds, again) -> bool, is it on the disk). `again`: a later try, which leaves alone what was made since.
+ERASE_STEPS = {
+    "chat model": (lambda now, s, again: _erase_engine(now, "LLAMA", lambda: (LLAMA.stop(), MEMORY.empty("stopped")), LLAMA.alive, again), False),
+    "picture helper": (lambda now, s, again: _erase_engine(now, "WORKER", ENGINE.unload, _worker_alive, again), False),
+    "picture engine": (lambda now, s, again: _erase_pictures(now, again), False),
+    "speaker": (lambda now, s, again: _erase_speaker(now, again), False),
+    "memory": (lambda now, s, again: _erase_held(), False),
+    "jobs": (_erase_jobs, True),
+    "records": (lambda now, s, again: _erase_old(brain_memory.RECORDS.disk.folder, now["at"]) if again else brain_memory.RECORDS.disk.forget_all(), True),
+    "voices": (_erase_voices, True),
+    "reading": (lambda now, s, again: fixer_self.forget_reading(now["at"] if again else None), True),
+    "requests": (lambda now, s, again: _erase_requests(now, again), True),
+    "projects": (_erase_projects, True),
+    "fetched": (lambda now, s, again: _erase_fetched(now, again), True),
+    "skills": (lambda now, s, again: KEPT.forget_chats(now["slots"] if again else None), True),
+    "scans": (lambda now, s, again: _erase_scans(now, again), True),
+    "folders": (lambda now, s, again: fixer_wall.shut_rest(), True),
+    "answers": (lambda now, s, again: _erase_answers(now, s), True),
+    "log": (lambda now, s, again: _clear_log(), True),
+}
+ERASE_FIRST = ("chat model", "picture helper", "picture engine", "speaker")          # beside the wait for the answers
+ERASE_LAST = ("folders", "answers", "log")                                # these have a place of their own in _erase_all
+
+
+def _erase_scans(now: dict, again: bool) -> bool:
+    fine = True
     for f in (SCAN_MEMORY, SCAN_MEMORY.with_suffix(".tmp")):   # 12-21: what video scans learned from corrections
         try:
-            f.unlink(missing_ok=True)
+            if not again or (f.exists() and f.stat().st_mtime <= now["at"]):
+                f.unlink(missing_ok=True)
         except OSError:
-            pass
-    erased = ["the chat model's memory of your conversations",
-              "the computer's record of your chats",
-              "the casebook",
-              "what video scans learned from your corrections",
-              "pictures, frames and files the chat was holding for you",
-              "the picture and video engine, with any photo, prompt or result it held",
-              "its private temporary folder",
-              "the line of pictures and videos, and any finished results it was holding",
-              "work that went on by itself: its plans, notes and reports"]
-    reading = "what the chat read of its own code, and its notes about it"
-    erased.append(reading)
-    held = "hand-over files and request text of changes to Fixer's code"
-    marks = "the list of chats that read outside things, and an open approval request"
-    erased += [x for x in (held, marks) if x not in records and not (x == held and "the request text in update records" in records)]
-    # Then check, rather than assume: nothing running that could hold a conversation, the private folder gone.
-    left = ([reading] if unread_kept else []) + records
-    if any(not e["done"].is_set() for _, e in answers):
-        left.append("an answer that is still stopping")
-    if not sealed_gone:
-        for x in ("the computer's record of your chats", "the casebook"):
-            erased.remove(x)
-            left.append(x)
-    (erased if voices_gone else left).append("voices you made, with their recordings")
-    (erased if KEPT.forget_chats(None) else left).append("skills saved in your other modes")
-    (erased if fetched_gone else left).append("files fetched from the web that were not put anywhere yet")
-    if not projects_gone:
-        left.append("code projects of your other modes, or records of work that went on by itself")
-        erased.remove("work that went on by itself: its plans, notes and reports")
-    elif projects_stay:                                  # (not "left": he deletes a project by name)
-        erased.append(f"code projects of your other modes ({projects_stay} in Default stay)")
-    if LLAMA.alive():
-        left.append("the chat model is still running")
-    if _worker_alive():
+            fine = False
+    return fine
+
+
+def _erase_begin(now: dict, names, until: float, again: bool = False, came: list | None = None) -> list[threading.Thread]:
+    """Starts these steps, each in a thread of its own. What one came to is in now["done"]; nothing there: it is not over. `came` takes
+    the names of those that were done by this very try."""
+    def run(name: str) -> None:
+        busy = ERASE_BUSY.setdefault(name, threading.Lock())
+        if not busy.acquire(timeout=max(0.0, until - time.monotonic())):
+            return                                       # an earlier try of it still hangs
+        try:
+            if again and now["done"].get(name):
+                return                                   # that try has done it meanwhile
+            now["done"][name] = fine = bool(ERASE_STEPS[name][0](now, max(0.0, until - time.monotonic()), again))
+            if fine and came is not None:
+                came.append(name)
+        except Exception as e:                           # noqa: BLE001
+            now["done"][name] = False
+            fixer_update._log(f"erase: {name} failed ({type(e).__name__})")
+        finally:
+            busy.release()
+    out = [threading.Thread(target=run, args=(n,), daemon=True, name="erase-" + n.replace(" ", "-")) for n in names]
+    for t in out:
+        t.start()
+    return out
+
+
+def _erase_wait(threads, until: float) -> None:
+    for t in threads:
+        t.join(max(0.0, until - time.monotonic()))
+
+
+def _erase_known(now: dict) -> None:
+    """Which chats and projects there are, for steps that are tried again when there are new ones. (Read without any lock.)"""
+    def work():
+        d = fixer_work._load()
+        now["pids"] |= {i for i, p in d["projects"].items() if p["mode"] != fixer_work.DEFAULT}
+        return [*d["chats"], *(s for p in d["projects"].values() for s in p["slots"])]
+    asks = fixer_yes._book
+    for get in (work, lambda: [h["slot"] for h in list(fixer_work._HEADS.values())], lambda: [j.slot for j in list(fixer_term.JOBS.values())],
+                lambda: list(fixer_term._SCRATCH), lambda: [c for c, _ in now["answers"]], lambda: [c["slot"] for c in fixer_fetch.cards()],
+                lambda: [x["slot"] for x in fixer_place._notes()], lambda: [*(asks().get("jobs") or {}), *(a["slot"] for a in asks().get("asks") or [])],
+                lambda: [c for rows in (sec.load_json_object(KEPT.book).get("rooms") or {}).values() for x in rows for c in x["chats"]]):
+        try:
+            now["slots"] |= {str(s).casefold() for s in get()}
+        except Exception as e:                           # noqa: BLE001 - one list that can't be read
+            fixer_update._log("erase: a list of chats can't be read: " + type(e).__name__)
+
+
+def _erase_note(now: dict, names) -> None:
+    """What the next start of the server has to take up."""
+    try:
+        if names := [n for n in names if ERASE_STEPS[n][1]]:
+            sec.write_text(ERASE_NOTE, json.dumps({"at": now["at"], "steps": names, "slots": sorted(now["slots"]), "pids": sorted(now["pids"]),
+                                                  "late": sorted({*(c for c, _ in now["late"]), *now["owed"]})}))
+        else:
+            ERASE_NOTE.unlink(missing_ok=True)
+    except Exception as e:                               # noqa: BLE001
+        fixer_update._log("erase: what is left could not be noted: " + type(e).__name__)
+
+
+def _erase_told(line: str) -> None:
+    log.info("erase: %s", line)
+    fixer_update._log("erase: " + line)
+
+
+def _erase_all(now: dict) -> None:
+    """What the chat model holds, and the helper with the last photo's job: both are stopped. What was written to disk (sealed records of
+    code work, marks, the log) goes too. Kill first, wait later: from here on no program, folder or state begins (fixer_wall.ERASING)."""
+    until, names = now["until"] - 2.5, [n for n in ERASE_STEPS if n not in ERASE_LAST]
+    fixer_wall.ERASING.set()
+    try:
+        _erase_stop(now)
+        jobs = fixer_term.kill()
+        going = _erase_begin(now, ERASE_FIRST, until)
+        _erase_within(ERASE_S / 5, _erase_known, now)
+        now["late"] = now["answers"]                     # (for the note)
+        _erase_told(f"begins: {len(now['answers'])} answers, {jobs} jobs, {len(now['pids'])} projects")
+        _erase_within(ERASE_S / 15, _erase_note, now, ERASE_STEPS)
+        # their threads end before the erasing: none writes again after it. One that still runs then may, so once it has ended all of
+        # it is done again: now, or after the answer, which names it (_erase_answers)
+        _erase_ended(now, min(until, now["began"] + ERASE_S / 3))
+        now["late"], names, came = [x for x in now["late"] if not x[1]["done"].is_set()], [n for n in names if n not in ERASE_FIRST], []
+        going += _erase_begin(now, names, until)
+        if now["late"] and _erase_ended(now, until - ERASE_S / 6):
+            going += _erase_begin(now, names, until, came=came)
+        _erase_wait(going, until)
+        _erase_wait(_erase_begin(now, ["folders"], until + 0.5), until + 0.5)
+        now["done"]["answers"] = now["told"].is_set() and (not now["late"] or len(came) == len(names))
+        now["at"] = time.time()                          # what is made from here on is new
+        now["done"]["log"] = _clear_log()                # last: the steps above write to it
+    except Exception as e:                               # noqa: BLE001 - what is not done is said below
+        fixer_update._log("erase: stopped early (" + type(e).__name__ + ")")
+    finally:
+        fixer_wall.ERASING.clear()
+        done = dict(now["done"])
+        left = [n for n in ERASE_STEPS if not done.get(n)]
+        try:
+            now["said"] = _erase_said(now, done)
+        except Exception as e:                           # noqa: BLE001
+            fixer_update._log("erase: the report failed (" + type(e).__name__ + ")")
+        _erase_within(ERASE_S / 15, _erase_note, now, left)
+        _erase_told(f"{len(ERASE_STEPS) - len(left)} steps done, {len(left)} left{' (' + ', '.join(left) + ')' if left else ''}, "
+                    f"{time.monotonic() - now['began']:.1f} s")
+        now["over"].set()
+    _erase_rest(now, left)
+
+
+def _erase_said(now: dict, done: dict) -> dict:
+    """The answer to the phone. What is not finished is in "left" and never in "erased"."""
+    erased, left = [], []
+
+    def told(fine, *what: str, still: str = "") -> None:
+        (erased if fine else left).extend(what if fine or not still else (still,))
+    held, marks = "hand-over files and request text of changes to Fixer's code", "the list of chats that read outside things, and an open approval request"
+    helper, engine = done.get("picture helper") and not _worker_alive(), done.get("picture engine") and not COMFY.running()
+    told(done.get("chat model") and not LLAMA.alive(), "the chat model's memory of your conversations", still="the chat model is still running")
+    told(done.get("records"), "the computer's record of your chats", "the casebook")
+    told(done.get("scans") and not SCAN_MEMORY.exists(), "what video scans learned from your corrections")
+    told(done.get("memory"), "pictures, frames and files the chat was holding for you")
+    if helper and engine:
+        erased.append("the picture and video engine, with any photo, prompt or result it held")
+    if not helper:
         left.append("the picture helper is still running")
-    if COMFY.running():
+    if not engine:
         left.append("the picture engine is still running")
-    if COMFY_PRIVATE.exists() and any(COMFY_PRIVATE.rglob("*")):
-        left.append("files in the private temporary folder")
-    if SCAN_MEMORY.exists():
-        left.append("what video scans learned from your corrections")
-    if QUEUE.has_work():                               # (QUEUE.clear() ran on the loop just before this)
-        left.append("work still in the line")
-    if unread_kept:
-        erased.remove(reading)
-    if _clear_log():                                   # last: the steps above write to it
-        erased.append("the log")
+    told(done.get("speaker"), still="the speaker is still running")
+    told(not (COMFY_PRIVATE.exists() and any(COMFY_PRIVATE.rglob("*"))), "its private temporary folder", still="files in the private temporary folder")
+    told(not QUEUE.has_work(), "the line of pictures and videos, and any finished results it was holding", still="work still in the line")       # (QUEUE.clear() ran on the loop just before this)
+    told(done.get("projects"), "work that went on by itself: its plans, notes and reports",
+         still="code projects of your other modes, or records of work that went on by itself")
+    told(done.get("reading"), "what the chat read of its own code, and its notes about it")
+    if done.get("requests") or now["records"]:
+        records = now["records"]
+        erased += [x for x in (held, marks) if x not in records and not (x == held and "the request text in update records" in records)]
+        left += records
     else:
-        left.append("the log")
-    emit({"t": "info", "forgot": True, "erased": erased, "left": left})
+        left += [held, marks]
+    told(done.get("answers"), still="an answer that is still stopping")
+    told(done.get("jobs"), still="a program that is still stopping")
+    told(done.get("folders"), still="a folder that is still open to programs")
+    told(done.get("voices"), "voices you made, with their recordings")
+    told(done.get("skills"), "skills saved in your other modes")
+    told(done.get("fetched"), "files fetched from the web that were not put anywhere yet")
+    if done.get("projects") and now["stay"]:             # (not "left": he deletes a project by name)
+        erased.append(f"code projects of your other modes ({now['stay']} in Default stay)")
+    told(done.get("log"), "the log")
+    return {"t": "info", "forgot": True, "erased": erased, "left": left}
+
+
+def _erase_rest(now: dict, left: list[str]) -> None:
+    """After the answer: the steps that were not done are tried again, for a quarter of an hour. The next start takes up what is left then;
+    an answer that still runs is waited for as long as it does."""
+    if not left:
+        return
+    began, pause, left = time.monotonic(), ERASE_S / 5, list(left)
+    while left and (time.monotonic() - began < 900 or "answers" in left):
+        time.sleep(pause)
+        pause = min(60.0, pause * 2)
+        if ERASE.get("now") is not now:                  # a new erase does all of it
+            return
+        until = time.monotonic() + 30
+        _erase_wait(_erase_begin(now, left if until - began < 930 else ["answers"], until, again=True), until)
+        if ERASE.get("now") is not now:
+            return
+        if len(rest := [n for n in left if not now["done"].get(n)]) < len(left):
+            left = rest
+            _erase_note(now, left)
+    _erase_told(f"afterwards: {len(left)} steps left{' (' + ', '.join(left) + ')' if left else ''}, {time.monotonic() - now['began']:.0f} s")
+
+
+def _erase_owed() -> None:
+    """At the start of the server, before anything is served: what the last erase had not finished, and beside it the renamed folders of
+    deleted projects that could not be deleted."""
+    threading.Thread(target=lambda: _quietly(fixer_work._clear_aside), daemon=True, name="leftovers").start()
+    if not ERASE_NOTE.exists():
+        return
+    try:
+        d = sec.load_json_object(ERASE_NOTE)
+        now = _erase_new(at=float(d["at"]), slots=set(d["slots"]), pids=set(d["pids"]), owed=set(d.get("late") or []))
+        now["told"].set()
+        left = [n for n in d["steps"] if n in ERASE_STEPS and ERASE_STEPS[n][1]]
+    except Exception as e:                               # noqa: BLE001
+        fixer_update._log("erase: the note of what is left can't be read: " + type(e).__name__)
+        return
+    now["over"].set()
+    ERASE["now"] = now
+    until = time.monotonic() + 10
+    _erase_wait(_erase_begin(now, left, until, again=True), until)
+    left = [n for n in left if not now["done"].get(n)]
+    _erase_note(now, left)
+    _erase_told(f"taken up at the start: {len(left)} steps left")
+    threading.Thread(target=_erase_rest, args=(now, left), daemon=True, name="erase").start()
 
 
 # ---------------------------------------------------------------- LoRA library (add-ons)
@@ -18305,6 +18806,7 @@ async def _say_why(request: web.Request, handler):
 
 
 def app() -> web.Application:
+    _erase_owed()                                      # 12-26: before work of that time could go on
     a = web.Application(client_max_size=MAX_BODY, middlewares=[_say_why])
     a.cleanup_ctx.append(idle_unloader)
     a.cleanup_ctx.append(queue_runner)

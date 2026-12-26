@@ -601,9 +601,24 @@ def _keep_book(slot, book: dict) -> None:
         fu._log("the reading record was not saved: " + type(e).__name__)
 
 
-def forget_reading() -> bool:
-    """Clear everything: the record and notes of every chat. True when they are gone."""
+def forget_reading(before: float | None = None) -> bool:
+    """Clear everything: the record and notes of every chat. True when they are gone. `before`: only what is older than that, for the
+    rest of an erase that was not done in its time."""
     p = _book_file()
+    if before is not None and p.exists():
+        def put(d):
+            for k in [k for k, v in d.items() if not isinstance(v, dict) or float(v.get("at") or 0) <= before]:
+                del d[k]
+        try:
+            sec.update_json(p, put, indent=None)
+            return True
+        except sec.ConfigUnreadable:                         # nothing in it that can't be read again
+            pass
+        except Exception as e:                               # noqa: BLE001
+            fu._log("the reading record was not cleared: " + type(e).__name__)
+            return False
+    elif before is not None:
+        return True
     with _SAW_LOCK:
         _SAW.clear()
     try:
@@ -783,13 +798,23 @@ def tidy() -> None:
         pass
 
 
-def forget_records() -> list[str]:
-    """Clear everything: what self/ holds of the owner's words. Returns what is still there."""
+def forget_records(before: float | None = None) -> list[str]:
+    """Clear everything: what self/ holds of the owner's words. Returns what is still there. `before`: only what is older than that, for
+    the rest of an erase that was not done in its time (a mark or a request of a new chat stays)."""
+    def old_file(p: Path) -> bool:
+        try:
+            return before is None or p.stat().st_mtime <= before
+        except OSError:
+            return False
     left = []
     held = fu.SELF / "handover"
-    shutil.rmtree(held, ignore_errors=True)
-    if held.exists() and any(held.rglob("*")):
-        left.append("hand-over files")
+    if before is None:
+        shutil.rmtree(held, ignore_errors=True)
+    for p in [p for p in held.rglob("*") if p.is_file() and old_file(p)] if held.exists() else []:
+        try:
+            p.unlink()
+        except OSError:
+            left = ["hand-over files"]
     records = [fu.WORK / "meta.json", *fu.CANDS.glob("*/checked.json"), *fu.GENS.glob("*/manifest.json")]
     old = [p for p in records if isinstance(d := fu._load(p), dict) and d.get("ask")]
     o = fu.outcome()
@@ -809,13 +834,20 @@ def forget_records() -> list[str]:
         else:
             left.append("the request text in update records")
     try:
-        fu.drop_request()
+        if before is None or old_file(fu.SELF / "ask.json"):
+            fu.drop_request()
     except OSError:
         left.append("an open approval request")
-    _MARKED.clear()
     try:
-        _marks_file().unlink(missing_ok=True)
-    except OSError:
+        if before is None:
+            _MARKED.clear()
+            _marks_file().unlink(missing_ok=True)
+        elif _marks_file().exists():
+            def put(d):
+                for k in [k for k, at in d.items() if at <= before]:
+                    del d[k]
+            sec.update_json(_marks_file(), put, indent=None)
+    except (OSError, sec.ConfigUnreadable, sec.LockTimeout):
         left.append("the list of chats that read outside things")
     return left
 
@@ -957,25 +989,45 @@ class Turn:
 
     def _map_first(self, args: dict) -> tuple[str, dict]:
         """The map, before what the first step with its own code brings (again in a fresh part, whose memory is empty), and what that
-        step may still take. Steps that don't say what room there is, those with too little, and those of a job leave it to a later one."""
+        step may still take: at least half the room. Steps that don't say what room there is, those with too little, and those of a job leave it to a later one."""
         args = {k: v for k, v in args.items() if k != "_mapped"}
         room = args["_room"] if isinstance(args.get("_room"), int) else 0
         if self.whose != "my code" or args.get("action", "list") not in ("list", "search", "outline", "read", "map"):
             return "", args
         if args.get("action") == "map" and not str(args.get("text") or "").strip():
             return "", args                              # (it is the map itself)
+        bare = args.get("action", "list") == "list" and not args.get("path")      # (the map is all it brings)
         with self._lock:                                 # up to four steps at once: one of them brings it
-            if self._mapped or self._left():             # (a job says itself what to read next, and needs the room: the map comes after it)
+            if self._mapped or self._left() or room < MAP_LEAST * 2:     # (a job says itself what to read next, and needs the room: the map comes after it)
                 return "", args
             try:
-                got = code_map(self) if room >= MAP_LEAST * 2 else ""
+                more = self._given(room // 4) if bare else ""
+                got = code_map(self, min(MAP_CHARS, self._limit(args) - len(more) if bare else room // 2))
+                got += more if got else ""
             except Exception as e:                       # noqa: BLE001 - it never costs the step
                 fu._log("the map could not be made: " + type(e).__name__)
                 got = ""
-            if not got or room - len(got) < MAP_LEAST:
+            if not got:
                 return "", args
             self._mapped = True
-        return got, {**args, "_room": room - len(got) - 2, "_mapped": True}
+        return got, self._after_map(args, room, got)
+
+    def _after_map(self, args: dict, room: int, first: str) -> dict:
+        """The step with the room that is left beside the map or the layout. "_mapped": those took a part of it, so a read cut short goes on
+        with the next one."""
+        return {**args, "_room": room - len(first) - 2, "_mapped": True}
+
+    def _given(self, limit: int) -> str:
+        """His documents in work that goes on by itself, as a list names them: neither the map nor the layout has them."""
+        out, size = [], 0
+        for f in [f for f, (kind, _) in self.view().items() if kind == "given"]:
+            line = f"{f} ({len(_rows(self.text(f))):,} lines)"
+            size += len(line) + 1
+            if size > limit:
+                out.append("(more files: give part of a path)")
+                break
+            out.append(line)
+        return "\n\n" + "\n".join(out) if out else ""
 
     # ---- his yes
 
@@ -2309,6 +2361,8 @@ def approved(part: dict, ctx) -> str:
         chk = _kernel(["check"])
     finally:
         fu.work_unapprove()                              # his yes is used once: what is not installed now is asked about again
+    if ctx.cancel.is_set():                              # (he is told by the answer he stopped: fixer_hands.Hands._stopped)
+        return fixer_hands.Done("Stopped. Nothing was installed.")
     if chk.get("busy"):
         return once_more("Not installed yet: another check of Fixer's code is running now. Answer this when it has ended:", "Another check is running, so he is asked again.")
     if chk.get("needs_approval") and changed(part, [part]):
@@ -2323,11 +2377,15 @@ def approved(part: dict, ctx) -> str:
         said = "Not installed. The checks did not pass:\n" + bad[:1800]
         emit({"t": "text", "v": said + "\n\nThe change is kept. Reply **fix it** to have it put right.\n\n"})
         return fixer_hands.Done(said)
-    try:
-        fu.spawn_kernel(["apply", chk.get("candidate")])
-        said = f"The checks passed ({chk.get('suites', 0)} test suites). **Installing now.** Fixer restarts and tests itself. It takes a few minutes."
-    except fu.Trouble as e:
-        said = f"Not started: {e}."
+    with ctx.starting:                                   # from here on Stop comes too late
+        if ctx.cancel.is_set():
+            return fixer_hands.Done("Stopped. Nothing was installed.")
+        try:
+            fu.spawn_kernel(["apply", chk.get("candidate")])
+            ctx.begun = True
+            said = f"The checks passed ({chk.get('suites', 0)} test suites). **Installing now.** Fixer restarts and tests itself. It takes a few minutes."
+        except fu.Trouble as e:
+            said = f"Not started: {e}."
     emit({"t": "text", "v": said + "\n\n"})
     return fixer_hands.Done(said)
 

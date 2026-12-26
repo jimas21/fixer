@@ -33,6 +33,7 @@ import fixer_box as box
 import fixer_secure as sec
 import fixer_self as fs
 import fixer_update as fu
+import fixer_wall as wall
 
 NAMES = ("projects", "project_files", "change_file", "run_code")
 MOST, FILES, TOTAL, ONE, SNAPS = 20, 2000, 200 * 2 ** 20, 10 * 2 ** 20, 50      # projects; in each: files, bytes, a file, states kept
@@ -47,6 +48,8 @@ DEFAULT = "default"                                      # brain_memory.DEFAULT:
 _LOCK = threading.RLock()
 ENDS: list = []                                          # called with a project's id before its folder goes or moves (fixer_term)
 _AT: dict[str, str] = {}                                 # id -> its folder in Projects, "" = in work
+_GONE: set[str] = set()                                  # deleted projects: nothing of these is kept any more
+_ASIDE = threading.Lock()                                # the list of folders that are being deleted (_aside)
 
 
 class Trouble(Exception):
@@ -224,12 +227,17 @@ def _unlink(pid: str, rel: str) -> None:
         wall._k.CloseHandle(ctypes.c_void_p(h))
 
 
-def _wipe(folder: Path) -> None:
+def _wipe(folder: Path, until: float | None = None) -> None:
+    """`until`: the longest this waits (time.monotonic); the deleting goes on beside it then."""
     def again(do, path, _):
         with contextlib.suppress(OSError):
             os.chmod(path, stat.S_IWRITE)
             do(path)
-    shutil.rmtree(folder, onexc=again)
+    if until is None:
+        return shutil.rmtree(folder, onexc=again)
+    t = threading.Thread(target=shutil.rmtree, args=(folder,), kwargs={"onexc": again}, daemon=True)
+    t.start()
+    t.join(max(0.0, until - time.monotonic()))
 
 
 def unpack(data: bytes) -> tuple[list[tuple[str, bytes]], list[str]]:
@@ -296,15 +304,23 @@ def snaps(pid: str) -> list[dict]:
         raise Trouble("the earlier states of this project can't be opened right now") from e
 
 
-def snapshot(pid: str, why: str, pin: bool = False) -> int:
+def snapshot(pid: str, why: str, pin: bool = False, cancel=None) -> int:
     """Keeps the project as it is now, git's own folder with it, if that differs from the last state kept. Returns that state's
     number. Files that look untouched (size and time) are not read again. A big one gets a second name instead of a copy: that
     holds until a program writes into it. What could not be kept is named in the state ("left"): going back to it is partial.
-    `pin`: not let go when there are too many (unpin does)."""
+    `pin`: not let go when there are too many (unpin does). `cancel`: Stop, asked at each file. An erase of everything ends it as well,
+    and of a deleted project nothing is kept."""
+    def go_on() -> None:
+        if pid in _GONE:
+            raise Trouble("that project is gone")
+        if wall.ERASING.is_set() or (cancel is not None and cancel.is_set()):
+            raise Trouble("stopped")
+    go_on()
     kept = snaps(pid)
     last = kept[-1]["files"] if kept else {}
     now, left, room = {}, [], KEEP_BYTES
     for rel, st in files(pid, git=True).items():
+        go_on()
         was = last.get(rel)
         if was and was[1:] == [st.st_size, st.st_mtime_ns]:
             now[rel] = was
@@ -322,6 +338,7 @@ def snapshot(pid: str, why: str, pin: bool = False) -> int:
                     room -= st.st_size
             except (OSError, Trouble):                   # a program holds it
                 left.append(rel)
+    go_on()
     left = [len(left), *left[:20]] if left else None
     if kept and left == kept[-1].get("left") and {r: f[0] for r, f in now.items()} == {r: f[0] for r, f in last.items()}:
         if pin and not kept[-1].get("pin"):
@@ -460,19 +477,90 @@ def pack(pid: str, since: int | None = None, more: dict[str, str] | None = None)
 
 # ------------------------------------------------------------------ deleting
 
-def _drop(d: dict, pid: str) -> bool:
-    """One project, with everything kept of it. True when it is gone. (`d` is saved by the caller.)"""
+def _gone_file() -> Path:
+    return fu.SELF / "gone.json"
+
+
+def _leftovers() -> list[dict]:
+    """Whose the renamed folders are that could not be deleted yet: {"pid", "slots", "sealed"}, or {} when that was not noted."""
+    if not _gone_file().exists():
+        return []
+    d = sec.load_json_object(_gone_file())
+    return [(d.get("of") or {}).get(x) or {} for x in d.get("gone") or [] if os.path.lexists(fu.ROOT / x)]
+
+
+def _aside(p: Path, of: dict) -> bool:
+    """The folder gets a random name, which is noted first with whose it is (_leftovers): whatever still has the old one finds nothing
+    there. A program that is just ending can hold it for a moment."""
+    to = (box.place() if p.parent.name == "Projects" else p.parent) / ("gone-" + os.urandom(8).hex())
+    with _ASIDE:
+        name = to.relative_to(fu.ROOT).as_posix()
+        sec.update_json(_gone_file(), lambda g: g.update(gone=[*(g.get("gone") or []), name], of={**(g.get("of") or {}), name: of}), indent=None)
+        end = time.monotonic() + 2
+        while True:
+            try:
+                os.rename(p, to)
+                return True
+            except OSError as e:
+                if time.monotonic() > end:
+                    fu._log("a project's folder could not be renamed: " + type(e).__name__)
+                    return False
+            time.sleep(0.1)
+
+
+def _clear_aside(until: float | None = None) -> bool:
+    """Deletes what _aside renamed. True: nothing of it is left."""
+    if not _gone_file().exists():
+        return True
+    with _ASIDE:
+        names = sec.load_json_object(_gone_file()).get("gone") or []
+    for x in names:
+        p = fu.ROOT / x
+        if os.path.islink(p) or os.path.isjunction(p):   # the link alone, never where it leads
+            with contextlib.suppress(OSError):
+                os.rmdir(p)
+        elif p.exists():                                 # (written out in full, Windows takes a name that ends in a dot, or a long one)
+            _wipe(Path("\\\\?\\" + os.path.abspath(p)) if os.name == "nt" else p, until)
+    left = [x for x in names if os.path.lexists(fu.ROOT / x)]
+    if names:
+        def put(g):
+            g["gone"] = [x for x in g.get("gone") or [] if x in left or x not in names]
+            g["of"] = {x: o for x, o in (g.get("of") or {}).items() if x in g["gone"]}
+        with _ASIDE:
+            sec.update_json(_gone_file(), put, indent=None)
+    if left:
+        fu._log(f"{len(left)} folders of deleted projects are not deleted yet")
+    return not left
+
+
+def _put_away(d: dict, pid: str, until: float | None = None, slots=()) -> bool:
+    """One project leaves the list, and its folders their names. False: something holds one of them; what can be deleted of that is.
+    `slots`: the deleted chats it goes with."""
+    of = {"pid": pid, "slots": [s.casefold() for s in slots], "sealed": d["projects"][pid]["mode"] != DEFAULT}
     for end in ENDS:
         end(pid)
-    places = [_home(pid), _kept(pid), *([_at(pid)] if _at(pid).parent.name == "Projects" else [])]
-    for p in places:
-        if p.exists():
-            _wipe(p)
-    if any(p.exists() for p in places):
-        return False
+    for p in (*([_at(pid)] if _at(pid).parent.name == "Projects" else []), _home(pid), _kept(pid)):
+        if p.exists() and not _aside(p, of):
+            _wipe(p, until)
+            if p.exists():
+                return False
+    _GONE.add(pid)
     _AT.pop(pid, None)
     d["projects"].pop(pid, None)
     d["chats"] = {s: p for s, p in d["chats"].items() if p != pid}
+    return True
+
+
+def _drop(d: dict, pid: str) -> bool:
+    """One project, with everything kept of it. True when it is off the list, which is saved before anything is deleted. What could not
+    be deleted, of this one or an earlier one, is another matter (_leftovers) and is tried again at the next start."""
+    if not _put_away(d, pid):
+        return False
+    _store(d)
+    try:
+        _clear_aside()
+    except Exception as e:                               # noqa: BLE001
+        fu._log("the folders of a deleted project were not deleted: " + type(e).__name__)
     return True
 
 
@@ -488,32 +576,42 @@ def forget_chats(slots: set[str]) -> bool:
             for pid, p in list(d["projects"].items()):
                 mine = [s for s in p["slots"] if s.casefold() in slots]
                 p["slots"] = [s for s in p["slots"] if s not in mine]
-                if mine and not p["slots"] and p["mode"] != DEFAULT:
-                    fine = _drop(d, pid) and fine
+                if mine and not p["slots"] and p["mode"] != DEFAULT and not _put_away(d, pid, slots=mine):
+                    p["slots"], fine = mine, False       # (the next try finds it by them)
             d["chats"] = {s: p for s, p in d["chats"].items() if s.casefold() not in slots}
             _store(d)
-            return fine and done
+        _clear_aside()                                   # (also what an earlier try could not delete; only that of these chats counts)
+        return fine and done and not any(slots & set(o.get("slots") or ()) for o in _leftovers())
     except Exception as e:                               # noqa: BLE001
         fu._log("a chat's projects were not cleared: " + type(e).__name__)
         return False
 
 
-def forget_all() -> tuple[bool, int]:
+def forget_all(seconds: float | None = None, only: tuple[set[str], set[str]] | None = None) -> tuple[bool, int]:
     """Clear everything: every sealed mode's projects, all work that went on by itself, and which chat worked on what. (All of
-    that is gone, how many projects stay.)"""
-    done = forget_work(None)
-    if not _book().exists():
-        return done, 0
+    that is gone, how many projects stay.) `seconds`: the longest it takes. `only`: (project ids, chats in lower case), for the rest of
+    an erase that was not done in its time: what was made since stays."""
+    until = None if seconds is None else time.monotonic() + seconds
+    pids, slots = only or (None, None)
+    done, stay = forget_work(slots, seconds), 0
     try:
-        with _LOCK:
-            d, fine = _load(), True
-            for pid, p in list(d["projects"].items()):
-                p["slots"] = []
-                if p["mode"] != DEFAULT:
-                    fine = _drop(d, pid) and fine
-            d["chats"] = {}
-            _store(d)
-            return fine and done, sum(p["mode"] == DEFAULT for p in d["projects"].values())
+        if _book().exists():
+            if not _LOCK.acquire(timeout=-1 if until is None else max(0.0, until - time.monotonic())):
+                fu._log("the projects were not cleared: an answer holds them")
+                return False, 0
+            try:
+                d = _load()
+                for pid, p in list(d["projects"].items()):
+                    p["slots"] = [s for s in p["slots"] if slots is not None and s.casefold() not in slots]
+                    if p["mode"] != DEFAULT and (pids is None or pid in pids):
+                        done = _put_away(d, pid, until) and done
+                d["chats"] = {s: p for s, p in d["chats"].items() if slots is not None and s.casefold() not in slots}
+                _store(d)
+                stay = sum(p["mode"] == DEFAULT for p in d["projects"].values())
+            finally:
+                _LOCK.release()
+        _clear_aside(until)                              # (what is left of one he deleted in the ordinary mode is not of these)
+        return done and not any(o.get("sealed", True) for o in _leftovers()), stay
     except Exception as e:                               # noqa: BLE001
         fu._log("the projects were not cleared: " + type(e).__name__)
         return False, 0
@@ -533,7 +631,6 @@ def _hide(pid: str, p: dict) -> None:
     """A project that goes up to a sealed mode leaves the folder that shows its name."""
     if not p.get("dir"):
         return
-    import fixer_wall as wall
     src, to = _at(pid), _home(pid) / "files"
     for end in ENDS:
         end(pid)
@@ -739,14 +836,14 @@ class Work:
         room = args.get("_room") if isinstance(args.get("_room"), int) else fs.READ_CHARS      # set by brain_agent.run, never by the model
         self._outside = read_outside
         try:
-            if self.cancel is not None and self.cancel.is_set():
-                raise Trouble("stopped")
+            self._not_stopped()
             if name in ("start_work", "work"):
                 got = self._by_itself(name, args)
             elif name == "projects" and args.get("action") == "add_packages":
                 got = self._packages(args)               # (not under the lock: it asks the package index)
             elif name == "run_code":                     # (not under the lock: it can take minutes)
                 with _LOCK:
+                    self._not_stopped()
                     self._named()
                     self._busy_with()
                 got = self._run(args)
@@ -762,6 +859,7 @@ class Work:
                     if isinstance(args["_items"], str):
                         return args["_items"], False
                 with _LOCK:
+                    self._not_stopped()                  # (it may have waited long for its turn)
                     if name != "projects":
                         self._named()
                     if name == "change_file":
@@ -778,6 +876,10 @@ class Work:
         if len(got) > room:
             got = got[:max(0, room - 60)] + f"\n(Cut here: {len(got) - max(0, room - 60):,} more characters.)"
         return got, self.turn.outside
+
+    def _not_stopped(self) -> None:
+        if self.cancel is not None and self.cancel.is_set():
+            raise Trouble("stopped")
 
     def _busy_with(self) -> None:
         """While work goes on by itself in a project, a chat only reads it."""
@@ -914,9 +1016,10 @@ class Work:
             raise Trouble("that project is gone already")
         if not _drop(d, pid):
             raise Trouble("something still holds its files; try again in a moment")
-        _store(d)
         if self.turn.pid == pid:
             self.turn.pid, self.turn.name, self.turn._seen = "", "", None
+        if any(o.get("pid") == pid for o in _leftovers()):
+            return f"{name} is gone. Some of its files could not be deleted yet; that is tried again at the next start."
         return f"{name} is gone, with every earlier state of it."
 
     def _begin(self, args: dict, fill: bool) -> str:
@@ -959,7 +1062,6 @@ class Work:
             x for x in (name, *(f"{name}-{n}" for n in range(2, 999))) if not os.path.lexists(fu.ROOT / "Projects" / x))
         try:
             if made and folder:
-                import fixer_wall as wall
                 try:
                     wall.open_places()
                 except wall.Off as e:
@@ -998,15 +1100,17 @@ class Work:
         """What was asked. The first time in an answer, and again in a fresh part of it, the layout of the project comes before it."""
         t, room = self.turn, args["_room"] if isinstance(args.get("_room"), int) else 0
         now, first = (t.pid, self.me.part), ("", False)
+        args = {k: v for k, v in args.items() if k != "_mapped"}                 # (set below, never by the model)
+        bare = args.get("action", "list") == "list" and not args.get("path")
         self.emit({"t": "status", "v": f"Reading {t.name}"})
         if t._mapped != now and room > fs.MAP_LEAST:
-            first = fs.layout(t, {r: s.st_size for r, s in files(t.pid).items()}, min(fs.LAYOUT_CHARS, room - fs.MAP_LEAST))
+            first = fs.layout(t, {r: s.st_size for r, s in files(t.pid).items()}, min(fs.LAYOUT_CHARS, room // 2))
         first, whole = first
         if not first:
             return self._asked(args)
-        got = self._asked({**args, "_room": room - len(first) - 2})
+        got = self._asked(t._after_map(args, room, first))
         t._mapped = now
-        return first if args.get("action", "list") == "list" and not args.get("path") and whole else first + "\n\n" + got
+        return first + t._given(room // 4) if bare and whole else first + "\n\n" + got
 
     def _asked(self, args: dict) -> str:
         act, t = str(args.get("action") or "list"), self.turn
@@ -1178,7 +1282,7 @@ class Work:
         self.emit({"t": "status", "v": f"Running {'the tests of ' + t.name if what == 'tests' else label}"})
         with fixer_term.held(_LOCK, "projects", self.cancel) as lock:      # before it runs: what it writes may be read while it is still running
             self._taint()
-            a_ = snapshot(t.pid, f"before {label}") if real else 0
+            a_ = snapshot(t.pid, f"before {label}", cancel=self.cancel) if real else 0
             lock["files"] = lambda: len(files(t.pid))
         before = {r: (s.st_size, s.st_mtime_ns) for r, s in files(t.pid).items()}
         if real:
@@ -1438,12 +1542,23 @@ def moved(chat: str, mode: str) -> None:
                 _keep(s)
 
 
-def forget_work(slots: set[str] | None) -> bool:
-    """The work of deleted chats (`slots` in lower case; None: all of it), with what it asked. The projects are another matter."""
+def forget_work(slots: set[str] | None, seconds: float | None = None) -> bool:
+    """The work of deleted chats (`slots` in lower case; None: all of it), with what it asked. The projects are another matter.
+    `seconds`: the longest it waits for the projects' lock."""
     fine = True
-    for h in list(_heads().values()):
-        if slots is None or h["slot"].casefold() in slots:
-            fine = _erase(h["id"]) and fine
+    for live in list(LIVE.values()):                     # told first, for that no lock is needed
+        if slots is None or live.s["slot"].casefold() in slots:
+            live.cancel.set()
+    if _LOCK.acquire(timeout=-1 if seconds is None else max(0.0, seconds)):
+        try:
+            for h in list(_heads().values()):
+                if slots is None or h["slot"].casefold() in slots:
+                    fine = _erase(h["id"]) and fine
+        finally:
+            _LOCK.release()
+    else:
+        fu._log("work was not cleared: an answer holds the projects")
+        fine = False
     try:
         if _asks_file().exists():
             sec.update_json(_asks_file(), lambda d: d.update(asks=[a for a in d.get("asks") or [] if slots is not None
@@ -3022,7 +3137,7 @@ def tools(runs: bool = True) -> list[dict]:
     if runs:
         out.append(_fn(
             "run_code", "Run the project's tests, one of its Python files, or a short piece of Python, and get the exit code and the "
-            "output. It runs for real on my PC; in an isolated project shut in, without internet. "
+            "output. It runs for real on my PC, unseen: no window or plot shows on the screen, so save a picture as a file. In an isolated project it runs shut in, without internet. "
             "Never say something works or passes unless a run in this answer showed it.", {
                 "what": {"type": "string", "enum": ["tests", "file", "words"]},
                 "path": _s("file: which; tests: only this test file"), "text": _s("words: the code"),

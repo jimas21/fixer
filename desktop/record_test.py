@@ -412,6 +412,22 @@ R.sync(r, [me("x"), it("y"), me("z")])
 R.set_front(r, {"start": 1})
 check(not r.work and len(r.msgs) == 1 and not r.front and R.enter("chat:d", "default") is None, "a dead record takes nothing")
 
+# 12-26: the note that an answer ended early is the computer's own: no call of the model's
+R = bm.Records()
+r = R.enter("chat:early", "default")
+R.sync(r, [me("dig up otters")])
+for _ in range(bm.STUBS):
+    R.kept(r, 1, "web_search", {"query": "otters"}, "wet", True)
+R.kept(r, 1, fd.ENDED_EARLY, {}, "Stopped after 1 step.", False)
+R.sync(r, [me("dig up otters"), it("Stopped."), me("go on")])
+said = [R.look_back(r, a)[0] for a in ({}, {"message": 1}, {"text": "after 1 step"}, {"result": bm.STUBS + 1})]
+check(fd.ENDED_EARLY == bm.ENDED_EARLY and not any(bm.ENDED_EARLY in x for x in said) and "web_search" in said[0] and "web_search" in said[1]
+      and "not in the record" in said[2] and "There is no result" in said[3], f"look_back does not list it: {said}")
+text = R.piece(r, 9000, 9000)["text"]
+check("you used web_search" in text and bm.ENDED_EARLY not in text, f"nor is the writer told that it was used: {text}")
+stubs = R.stubs(r, 1)
+check(len(stubs) == 2 * bm.STUBS and not any(x.get("name") == bm.ENDED_EARLY for x in stubs), "and it takes no call's place")
+
 # ---------------------------------------------------------------- 8. caps and ageing
 R = bm.Records()
 R.limits(40, 0.05, 60)

@@ -297,7 +297,7 @@ CANT_FILE = "No file was attached in this chat."
 FROM_OUTSIDE = frozenset(("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video",
                           "read_file", "look_again", "scan_pictures", "work_on_picture"))
 # results that can hold the model's own words from before: no link in them becomes one that may be opened
-OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place", "settings", "terminal", "terminal_jobs", "keep_skill", "connections"))
+OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place", "models", "settings", "terminal", "terminal_jobs", "keep_skill", "connections"))
 # tool -> the phone's name for it. (`edit_photo` also turns "change" into the phone's "prompt".)
 PLAN = {"make_image": "make", "make_video": "video", "edit_photo": "redraw", "remove_from_photo": "remove",
         "cut_out": "cutout", "upscale_photo": "upscale", "another_take": "more", "watch_video": "watch_video",
@@ -373,7 +373,7 @@ ABOUT = (
     "under a key only my phone keeps; and my memories, which are on my phone alone. What you make or download for your own use (models, "
     "add-ons, training data and results, tools, code) stays inside Fixer's own folder on the PC, each kind in its place; my_code map "
     "shows which. Something leaves that folder only when I ask for it to be put or installed on the PC. The programs you start "
-    "run in the background, without a window on the PC's screen.")
+    "run in the background, without a window on the PC's screen unless I asked for one.")
 
 
 def _with_back(tools: list[dict], said: str) -> list[dict]:
@@ -644,6 +644,9 @@ SAY_REST = ("(Added automatically: no tool runs any more in this answer. What yo
             "the answer without one; say plainly what is not done.)")
 PROGRESS = " Beside the calls write one or two short sentences to me: what is done, and what comes next."
 NO_ANSWER = "Finished without an answer."
+STEP_LIMIT = "Reached the step limit for one answer."
+READ_LIMIT = "Reached the reading limit for one answer."
+WORK_LIMIT = "Reached the work limit for one answer."
 
 
 class Slow:
@@ -775,7 +778,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
 
     def live(name: str, args: dict) -> dict | None:
         """The step of something that can take minutes, shown while it runs."""
-        return steps.begin(step_of(name, args)) if name in ("terminal", "run_code") else None
+        steps.live = steps.begin(step_of(name, args)) if name in ("terminal", "run_code") else None
+        return steps.live
 
     def slowly(name: str, args: dict, call):
         return slow(call, step_of(name, args)["title"], steps.count())
@@ -832,8 +836,10 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             if not stuck and job.go_on():
                 return wrap_up()
             last = True
+            steps.limit = f"Stopped with {left:,} lines not read." if left else WORK_LIMIT
         else:
             last = full or rnd >= rounds - 1
+            steps.limit = "" if not last else READ_LIMIT if full else STEP_LIMIT
         if last:                                         # still offered but closed: with the list gone it wrote calls as text
             msgs.append({"role": "user", "content": job.closing() if job and (job.now or job.job_on) else
                          "(Added automatically: no more look-ups in this answer. Answer me now "
@@ -922,6 +928,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         for c in calls:
             name, args = c["name"], parsed[c["id"]]
             at, step = time.monotonic(), None
+            steps.now, steps.live = (name if name in names else "unknown", args or {}), None
             if args is None:
                 results[c["id"]] = "That call wasn't readable. Send it again with valid arguments."
                 continue
@@ -1086,9 +1093,12 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             if cancel.is_set():                          # nothing of a stopped answer is recorded, and nothing after it begins
                 return
             if step:                                     # it was shown while it ran
-                steps.end(step, results[c["id"]] if _worked(name, args, results[c["id"]]) else "That didn't work")
+                steps.end(step, results[c["id"]], not _worked(name, args, results[c["id"]]))
             elif c["id"] in told or c["id"] in ran:
                 steps.did(step_of(name, args), time.monotonic() - at, not _worked(name, args, results[c["id"]]), results[c["id"]])
+            if (step or c["id"] in told or c["id"] in ran) and not _worked(name, args, results[c["id"]]) and not results[c["id"]].startswith("Waits for my yes"):
+                steps.fails(name, args, results[c["id"]])
+        steps.now = steps.live = None
 
         def record_them(ids):
             for c in calls:
@@ -1177,6 +1187,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                     tail = "\n(Cut here: {:,} more characters.)"
                     kept = max(0, share_ - len(tail.format(len(got))))
                     got = got[:kept] + tail.format(len(got) - kept)
+                if got.startswith("That didn't work"):
+                    steps.fails(w[1], w[2], got)
                 results[w[0]] = got + end_
                 if w[1] in FROM_OUTSIDE or w[1] in cap_web:
                     brought.add(w[0])
@@ -1218,8 +1230,9 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     # 12-26: judged by how it ended, not by whether anything was said on the way. (Going on after a result, having nothing to add is fine.)
     if not (actions or drafts or went_back) and (calls or (not text.strip() and (called or not carried))):
         half = bool(text.strip())                        # words, and a call that could not run any more
-        if half:
+        if half:                                         # (the model has to see them to go on from them)
             emit({"t": "text", "v": "\n\n"})
+            msgs.append({"role": "assistant", "content": text})
         ask, asked = SAY_REST if half else SAY_IT, msgs[-1]
         if asked["role"] == "user" and isinstance(asked["content"], str):
             msgs[-1] = {**asked, "content": asked["content"] + "\n\n" + ask}
@@ -1230,7 +1243,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             return
         if text.strip():
             said.append(text.strip())
-        elif not half:                                   # (fixer_probe.py knows the first of these by its opening)
+        elif not half:
+            steps.wordless = True                        # (fixer_probe.py knows the first of these by its opening)
             emit({"t": "text", "v": NO_ANSWER if said else "I went round in circles on that one. Ask me again, maybe a bit differently?"})
     if went_back:                                        # first: the other actions work on it
         actions = [{"tool": "original"}, *actions]
@@ -1412,8 +1426,27 @@ def _worked(name: str, args: dict, got: str) -> bool:
     return not got.startswith(("That didn't work", "Not "))
 
 
+_TESTS_BAD = re.compile(r"\b[1-9]\d* of \d+ tests failed")
+_ENDED_BADLY = re.compile(r"Exit code (?!0\b)[\w-]+|Stopped after [\d.]+ (?:s\b|minutes)")
+_HIS = (("I'm", "you're"), ("I am", "you are"), ("I was", "you were"), ("I", "you"), ("me", "you"), ("my", "your"), ("mine", "yours"))
+
+
+def _why(got, most: int = 60) -> str:
+    """Why a tool failed: the first sentence of its own result, written to the model in his voice, turned round to him."""
+    text = str(got or "").split("\n", 1)[0].strip()
+    if kind := re.match(r"That didn't work \((\w+)\)", text):
+        return kind[1]
+    text = re.sub(r"^(?:That didn't work|Not \w+(?: \w+)?)(?:, [^:]*)?(?::\s+|\.?$)", "", text)
+    text = re.split(r"(?<=[.!?])\s", text, maxsplit=1)[0].rstrip(".")
+    for a, b in _HIS:
+        text = re.sub(rf"(?<![\w./\\-]){a}(?![\w/\\-]|\.\w)", b, text)
+    return _plain(text, most)
+
+
 class Steps:
-    """The steps of one answer, sent as they happen. Off for an app that doesn't know them. `about(step, got, over, failed)`: what
+    """The steps of one answer, sent as they happen. Off for an app that doesn't know them. How the answer went, for its last line
+    and the log: `now` the tool being carried out, `failed` the names of those that failed, `failure` the last of them and why,
+    `limit` the line of an answer that was told to finish, `wordless`: the model gave no answer. `about(step, got, over, failed)`: what
     the code page shows beyond that (fixer_code.About); it is sent only when `code`, and `keep(step, ref)` keeps the whole step."""
 
     def __init__(self, emit, on: bool = True, code: bool = False, about=None, keep=None):
@@ -1421,6 +1454,34 @@ class Steps:
         self.tag, self.n, self.left, self.open, self.cut = secrets.token_hex(3), 0, STEP_TEXT, STEP_OPEN, False
         self.titles: dict[str, str] = {}                 # of pages a search found, by link
         self.lock = threading.Lock()
+        self.now: tuple | None = None
+        self.live: dict | None = None                    # its row, where it is shown while it runs
+        self.failed: list[str] = []
+        self.failure = self.limit = ""
+        self.wordless = False
+
+    def fails(self, name: str, args: dict, got: str) -> None:
+        """A tool failed (also where no steps are shown)."""
+        self.failed.append(name)
+        title, why = step_of(name, args)["title"], _why(got)
+        self.failure = f"{title} failed" + (f" ({why})" if why else "")
+
+    def broke(self, got: str) -> None:
+        """The tool being carried out fell over, and the answer with it."""
+        name, args = self.now
+        self.fails(name, args, got)
+        if self.live:
+            self.end(self.live, got, True)
+        else:
+            self.did(step_of(name, args), 0, True, got)
+
+    @staticmethod
+    def _broken(step: dict, got) -> dict:
+        """A failed step's row: why comes first in it, and opens in full where it was cut."""
+        short, full = _why(got), _why(got, 300)
+        if not short:
+            return step
+        return {**step, "what": " · ".join(x for x in (short, step.get("what")) if x), **({"text": full} if full != short else {})}
 
     def _send(self, step: dict, got=None, **more) -> None:
         v, extra, ref = {**{k: v for k, v in step.items() if k[0] != "_"}, **more}, {}, {}
@@ -1449,14 +1510,14 @@ class Steps:
         self._send(step)
         return step
 
-    def end(self, step: dict | None, got=None) -> None:
-        """It is over. `got`: what the tool gave back, for the names of what was found."""
+    def end(self, step: dict | None, got=None, failed: bool = False) -> None:
+        """It is over. `got`: what the tool gave back, for the names of what was found, and why where it `failed`."""
         if step is None or (step["_n"] >= STEP_MOST and step["_n"] != self.n):       # (the last row shows a later one by now)
             return
         step = {k: v for k, v in step.items() if k != "text"}                          # (what the row holds by now stays)
         text = got[0] if isinstance(got, tuple) and got else got
-        if isinstance(text, str) and text.startswith("That didn't work"):
-            return self._send(step, got, failed=True, seconds=self._took(step))
+        if failed or (isinstance(text, str) and text.startswith("That didn't work")):
+            return self._send(self._broken(step, text), got, failed=True, seconds=self._took(step))
         more = {}
         if isinstance(text, str) and text.startswith("Waits for my yes"):
             return self._send({**step, "title": "Waits for Your Yes"}, got, seconds=self._took(step))
@@ -1464,6 +1525,8 @@ class Steps:
             head, _, said = text.partition("\n\n")
             rows = [_plain(re.sub(r"^\d+: ", "", x)) for x in said.split("\n") if x.strip()]
             more["text"] = "\n".join([head.split("\n")[0].split(" Job ")[0], *rows[-8:]])
+        if step.get("_name") in ("terminal", "run_code") and isinstance(text, str) and (how := _TESTS_BAD.search(head_ := text.split("\n", 1)[0]) or _ENDED_BADLY.search(head_)):
+            more["what"] = " · ".join(x for x in (how[0], step["what"]) if x)       # it ran, and did not end well
         if step["kind"] == "web" and isinstance(text, str) and (found := _FOUND.findall(text)):
             self.titles.update({url: title for title, url in found})
             more["text"] = "\n".join(f"{_plain(title, 120)} · {_site(url)}" for title, url in found[:10])
@@ -1479,7 +1542,7 @@ class Steps:
             if not self.on:
                 return
             step = self._row(step)
-        self._send(step if failed else {**step, "title": step.get("_done") or step["title"]}, got, seconds=round(max(0.0, seconds), 1),
+        self._send(self._broken(step, got) if failed else {**step, "title": step.get("_done") or step["title"]}, got, seconds=round(max(0.0, seconds), 1),
                    **({"failed": True} if failed else {}))
 
     def words(self, text: str) -> str:

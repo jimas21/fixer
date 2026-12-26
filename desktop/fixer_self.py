@@ -15,7 +15,7 @@ picture, an attached file or photo, a capability such as the browser, a video), 
 it is shown to him and waits for his yes, in the same chat. His plain "approve" (or yes, ok, go ahead) is acted on
 by this file before any model runs, so a page can ask for an install but never give that yes. Nothing written after
 outside text is run or installed before it. Packages and services always wait for his yes. A question in between does
-not cancel a request; his "no" does, and so does half an hour. So a chat that has read the web still makes the change
+not cancel a request; his "no" does, and so does a day. So a chat that has read the web still makes the change
 and calls install: the question is written here, and the texts the model gets say so (ASKS, ASK_NEXT).
 
 BIG CODE, SMALL MEMORY (12-25). my_code outlines a file and reads one function by name. For each chat the computer
@@ -1717,7 +1717,7 @@ def owner_said(text: str, emit, skills=None, slot=None):
         return skills.accept(a, emit)
     if a.get("slot") and str(slot or "chat") != str(a.get("slot")):
         # 12-25: his yes or no counts in the chat he was asked in, as a skill's always did. Before, an "ok" typed in any
-        # other chat within the half hour, about something else, let an install, packages or a service through.
+        # other chat meanwhile, about something else, let an install, packages or a service through.
         return False
     if said in NO_WORDS:
         fu.drop_request()

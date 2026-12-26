@@ -55,6 +55,7 @@ the model's working notes. Notes about the owner live on the phone; the computer
 | `self\memory\` | chat records and one casebook for each mode, sealed under the phone's keys, and the list of which chat is in which mode |
 | `run\` | files of running jobs, wiped at every start |
 | `work\` | the owner's code projects, each under a random name (`fixer_work.py`); their names and earlier states are sealed in `self\` |
+| `fetched\` | files the chat downloaded, each under a random id with a sealed card, until they are put where they belong (`fixer_fetch.py`) |
 | `self\sessions\` | sealed: work that goes on by itself, its plans, notes and reports (20 at most, 60 days) |
 | `box\` | the bare Python that runs their code (`fixer_box.py`), made at the first run |
 | `keys.json`, settings files, `server.log` | pairing keys, settings, the log (no request content) |
@@ -123,6 +124,9 @@ manage the computer's work and only opens links it was given.
 | `capabilities.py` | a registry of extra tools; today the headless browser (`browser_service.py`, optional) |
 | `video_scan.py` | finds what the owner asks for inside videos from a link |
 | `fixer_work.py` | code projects: from attached files or a public repository, changed with undo, run, handed back as a zip |
+| `fixer_hands.py` | the one place the tools that act on this PC are joined to a chat answer, and the one question before what needs a yes |
+| `fixer_fetch.py` | downloads any file by its link, with resume and checksums; large ones as a side job |
+| `fixer_yes.py` | the questions that wait for the owner, what his own words grant, and Ask After Web |
 
 A voice can be added from a link (`voices`, in Settings or by asking): a `.pt` file on huggingface.co or github.com, 2 MB at most,
 read in the speaker's own Python as numbers only and kept sealed. A link the model found itself needs a yes first.

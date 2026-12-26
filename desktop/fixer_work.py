@@ -483,6 +483,38 @@ class Work:
         _store(d)
         self.turn.outside = True
 
+    def bring(self, rel: str, src: Path) -> str:
+        """A fetched file into this chat's project (fixer_place.py). The project counts as outside from then on."""
+        with _LOCK:
+            pid = self._named()
+            self._busy_with()
+            rel = clean(rel)
+            if rel in files(pid):
+                raise Trouble(f"{self.turn.name} has a file called {rel} already; give another name")
+            _room_for(pid, {rel: src.stat().st_size})
+            _write(pid, rel, src.read_bytes())
+            snapshot(pid, f"{rel} brought in")
+            d = _load()
+            d["projects"][pid]["outside"] = True
+            _store(d)
+            self.turn.outside = True
+            self._touched([rel])
+            return f"{self.turn.name}/{rel}"
+
+    def take_out(self, rel: str) -> list[tuple[str, Path]]:
+        """A file or a folder of this chat's project: [(its name below what was asked for, where it is)]."""
+        pid = self._named()
+        rel = str(rel or "").strip().replace("\\", "/").strip("/")
+        rel = rel[len(self.turn.name) + 1:] if rel.startswith(self.turn.name + "/") else rel
+        got = files(pid)
+        if rel in got:
+            return [(rel.rsplit("/", 1)[-1], path_in(pid, rel))]
+        top = clean(rel)
+        found = [(f"{top.rsplit('/', 1)[-1]}/{r[len(top) + 1:]}", path_in(pid, r)) for r in got if r.startswith(top + "/")]
+        if not found:
+            raise Trouble(f"there is no {rel[:80]} in {self.turn.name}")
+        return found
+
     # ---- the tools
 
     names = (*NAMES, "start_work", "work")
@@ -866,7 +898,7 @@ STRETCH, ROUNDS, TALK = 100_000, 30, 3000                # of one stretch: chara
 SESSIONS, DAYS = 20, 60                                  # kept
 DOCS = 400_000                                           # characters of documents
 DIFF = 200_000                                           # of the changes in the report's card
-ASK_S, LOOSE_S = 24 * 3600, 1800                         # how long a request waits; how long a plain "ok" is taken for it
+ASK_S = 24 * 3600                                       # how long a request waits
 GOING = ("running", "paused", "waiting")
 LIVE: dict[str, "Session"] = {}                          # session -> the one that is going on in this program
 _DEAD: set[str] = set()                                  # forgotten: nothing of these is written any more
@@ -1156,29 +1188,34 @@ def _fetch(pid: str, a: dict) -> None:
         shutil.rmtree(new, ignore_errors=True)
 
 
-LATER_YES, LATER_NO = {"approve", "approved", "i approve", "yes approve"}, {"no thanks", "drop it", "don't", "dont"}
+def questions(slot) -> list[dict]:
+    """What waits here for his yes in this chat, for the yes book (fixer_yes.Source), newest first."""
+    said = lambda a: "Add " + a["what"] if a["kind"] == "packages" else a["what"].replace("copying", "Copy", 1)  # noqa: E731
+    return [{"id": a["id"], "at": a["at"], "text": f"**{said(a)}?**\n\nReply **yes** or **no**."}
+            for a in sorted(_asks(slot), key=lambda a: -a["at"]) if a["state"] == "open"]
 
 
-def owner_said(text: str, emit, slot, go_on=None):
-    """His yes or no to what was asked here, acted on before any model runs (fixer_self.owner_said does the rest). True: dealt with;
-    a Note: the answer carries on, told what he approved; False: he said no; None: nothing for this place. `go_on(session, its old job)`: takes up work that had
-    ended meanwhile. A plain "ok" counts for half an hour; after that only the word he was shown."""
-    waits = [a for a in _asks(slot) if a["state"] == "open"]
+def shown_again(ident: str) -> None:
+    sec.update_json(_asks_file(), lambda d: [a.update(at=time.time()) for a in d.get("asks") or [] if a["id"] == ident] and None, indent=None)
+
+
+def owner_said(text: str, emit, slot, go_on=None, only: str = ""):
+    """His yes or no to what was asked here, acted on before any model runs. It settles one question: `only`, which the yes book
+    (fixer_yes.owner_said) found to be the last he was shown, else the newest here. True: dealt with; a Note: the answer carries
+    on, told what he approved; False: he said no; None: nothing for this place. `go_on(session, its old job)`: takes up work that
+    had ended meanwhile."""
+    waits = sorted((a for a in _asks(slot) if a["state"] == "open" and only in ("", a["id"])), key=lambda a: -a["at"])[:1]
     if not waits:
         return None
-    other, said = fu.waiting(), fs._plain(text)
-    newest = max(a["at"] for a in waits)
-    if other and str(other.get("slot") or slot) == str(slot or "chat") and float(other.get("at") or 0) > newest:
-        return None                                      # he answers what he was shown last
-    late = time.time() - newest > LOOSE_S
-    if said in (LATER_NO if late else fs.NO_WORDS):
+    said = fs._plain(text)
+    if said in fs.NO_WORDS:
         for a in waits:
             _settle(a["id"], "no")
             if live := LIVE.get(a.get("sid") or ""):
                 live.heard(a, "no")
         emit({"t": "text", "v": "Dropped: " + "; ".join(a["what"] for a in waits) + ".\n\n"})
         return False                                     # the model hears the no as well
-    if said not in (LATER_YES if late else fs.YES_WORDS):
+    if said not in fs.YES_WORDS:
         return None
     good, notes, sids = [], [], []
     for a in waits:

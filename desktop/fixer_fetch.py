@@ -1,0 +1,790 @@
+"""Fetching anything from the web (12-25: one downloader for every kind of file, not one per kind).
+
+What is fetched goes into a holding place in the install, fetched/<random id>/: `part` while it comes in, `file` when it is whole,
+and a sealed card.json that says what it is and where it is from. Nothing in it is ever run from there; fixer_place.py puts it
+where it belongs. Up to 50 MB comes inside the answer, more as a side job with the work card, which goes on after a cut
+connection and after a restart from where it was.
+
+What asks him first (fixer_yes.py; the computer writes the question): a link the model put together itself, before anything is
+opened, and a download over 5 GB he did not link himself. A link he typed is its own yes. A site's refusal (401, 403, 429, a
+human check) is told as it is; nothing here tries to get around one. A checksum is only ever said to match when the site
+published one.
+
+The network is `env.open` (fixer_desktop._HandsEnv): https only, public addresses only, every redirect checked. Standard library only
+(brain_agent for the shape of a tool and what counts as one link)."""
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import unicodedata
+import urllib.parse
+from pathlib import Path
+
+import brain_agent
+import fixer_secure as sec
+import fixer_update as fu
+import fixer_yes
+
+NAMES, DOES = ("fetch",), ("get",)
+INLINE, ASK_FROM, SPARE = 50 * 2 ** 20, 5 * 10 ** 9, 2 * 10 ** 9     # comes inside the answer; asks him; stays free on the disk
+CHUNK, KEEP_DAYS, ROWS = 2 ** 20, 30, 200
+GOING = ("going",)
+ID = re.compile(r"[0-9a-f]{12}")
+LIVE: dict[str, "Live"] = {}                             # downloads that run in this process
+_LOCK = threading.RLock()
+
+
+class Trouble(Exception):
+    """Something he or the model can be told in plain words."""
+
+
+class Stopped(Exception):
+    pass
+
+
+class Several(Exception):
+    """A link to more than one file: the names to pick from."""
+
+    def __init__(self, title: str, rows: list[dict]):
+        super().__init__(title)
+        self.title, self.rows = title, rows
+
+
+# ---------------------------------------------------------------- words
+
+def clean_name(name: str) -> str:
+    """A file name from a site, as Windows can keep it and as he can trust it: no control or direction characters (they can make
+    an .exe read as a .jpg), 80 characters at most, the real ending always there."""
+    name = unicodedata.normalize("NFC", str(name or "")).replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(" " if unicodedata.category(c)[0] == "Z" else c for c in name if unicodedata.category(c)[0] != "C")
+    name = re.sub(r"\s+", " ", re.sub(r'[<>:"|?*`]', "", name)).strip().rstrip(". ")
+    stem, dot, end = name.rpartition(".")
+    if not dot or not stem or len(end) > 15:
+        stem, end = name, ""
+    stem = stem.strip() or "file"
+    if re.fullmatch(r"(?i)con|prn|aux|nul|com\d|lpt\d", stem.split(".")[0]):
+        stem = "_" + stem
+    return (stem[:80 - len(end) - 1].rstrip(". ") or "file") + ("." + end if end else "")
+
+
+def size_words(n) -> str:
+    if not n:
+        return "size not known"
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB" if n >= 1e6 else f"{max(1, round(n / 1e3)):,} KB"
+
+
+def site_of(link: str) -> str:
+    try:
+        u = urllib.parse.urlsplit(link)
+    except ValueError:
+        return "an unreadable address"
+    host = re.sub(r"^www\.", "", (u.hostname or "").lower())
+    if host in ("huggingface.co", "github.com"):         # whose it is matters there
+        parts = [p for p in u.path.split("/") if p and p not in ("datasets", "spaces")][:1]
+        host += "".join("/" + re.sub(r"[^\w.-]", "", p)[:60] for p in parts)
+    return host[:120]
+
+
+def link_words(link: str) -> str:
+    """A link as he is shown it: all of it, so that nothing it carries is hidden."""
+    link = "".join(c for c in link if c.isprintable() and unicodedata.category(c)[0] != "C").replace("`", "%60")
+    return f"`{link[:1500]}`" + (f" (and {len(link) - 1500:,} more characters)" if len(link) > 1500 else "")
+
+
+def checksum_words(card: dict) -> str:
+    return "Checksum published." if card.get("sha") else "No checksum published."
+
+
+# ---------------------------------------------------------------- the holding place
+
+def _top() -> Path:
+    return fu.ROOT / "fetched"
+
+
+def _dir(ident: str) -> Path:
+    if not ID.fullmatch(str(ident or "")):
+        raise Trouble("there is no such item")
+    return _top() / ident
+
+
+def held_file(card: dict) -> Path:
+    return _dir(card["id"]) / "file"
+
+
+def load(ident: str) -> dict | None:
+    try:
+        d = sec.load_json_object(_dir(ident) / "card.json")
+        return d if d.get("id") == ident else None
+    except Exception:                                    # noqa: BLE001 - gone, or not readable: not there
+        return None
+
+
+def save(card: dict) -> None:
+    with _LOCK:
+        d = _dir(card["id"])
+        if card.get("gone") or (not d.is_dir() and card.get("kept")):      # dropped meanwhile: it does not come back
+            return
+        d.mkdir(parents=True, exist_ok=True)
+        card["kept"] = True
+        sec.write_text(d / "card.json", json.dumps(card))
+
+
+def change(ident: str, **new) -> dict | None:
+    """Changes a card on disk, and the one a running download holds."""
+    with _LOCK:
+        live = LIVE.get(ident)
+        card = live.card if live else load(ident)
+        if card:
+            card.update(new)
+            save(card)
+        return card
+
+
+def cards(slot=None) -> list[dict]:
+    if not _top().is_dir():
+        return []
+    got = [c for p in _top().iterdir() if ID.fullmatch(p.name) and (c := load(p.name))]
+    return sorted((c for c in got if slot is None or c["slot"] == str(slot)), key=lambda c: c["at"])
+
+
+def new_card(slot, mode, phone, **more) -> dict:
+    card = {"id": os.urandom(6).hex(), "slot": str(slot or "chat"), "mode": mode, "phone": phone, "at": time.time(), "state": "asked",
+            "name": "file", "link": "", "url": "", "site": "", "size": 0, "sha": "", "got": "", "etag": "", "changed": "", "source": "",
+            "why": "", "then": None, "grant": {}, "job": "", "n": 0, "out": [], **more}
+    save(card)
+    return card
+
+
+def remove(ident: str) -> bool:
+    """An item, for good. A running one ends first."""
+    live = LIVE.get(ident)
+    if live:
+        live.card["gone"] = True
+        live.cancel.set()
+        end = time.monotonic() + 10
+        while ident in LIVE and time.monotonic() < end:
+            time.sleep(0.05)
+    d = _dir(ident)
+    shutil.rmtree(d, ignore_errors=True)
+    return not d.exists()
+
+
+def forget(slots: set[str] | None) -> bool:
+    """Deleted chats (lower case; None: all): what they fetched and did not put anywhere, and its cards."""
+    fine = True
+    if not _top().is_dir():
+        return True
+    for p in list(_top().iterdir()):
+        c = load(p.name) if ID.fullmatch(p.name) else None
+        if slots is None or c is None or c["slot"].casefold() in slots:
+            fine = (remove(p.name) if ID.fullmatch(p.name) else True) and fine
+    return fine
+
+
+def moved(chat: str, mode: str) -> None:
+    for c in cards():
+        if c["slot"].casefold() == chat:
+            change(c["id"], mode=mode)
+
+
+# ---------------------------------------------------------------- what a link is
+
+def _say(e: Exception, link: str) -> Trouble:
+    """The site's or the line's own refusal, in plain words."""
+    code, host = getattr(e, "code", None), urllib.parse.urlsplit(link).hostname or "The site"
+    if code in (401, 403):
+        return Trouble(f"{host} refused it ({code}): it wants a key, an account, or its terms accepted on its own page")
+    if code == 429:
+        return Trouble(f"{host} says there were too many requests (429); it can be tried again later")
+    if code == 404:
+        return Trouble(f"{host} has nothing at that link (404)")
+    if code:
+        return Trouble(f"{host} answered with an error ({code})")
+    if type(e).__name__ == "UserFacing":
+        return Trouble(str(e).rstrip("."))
+    return Trouble(f"{host} could not be reached ({type(e).__name__})")
+
+
+def _open(env, link: str, headers: dict | None = None):
+    try:
+        return env.open(link, headers or {})
+    except (Trouble, Stopped):
+        raise
+    except Exception as e:                               # noqa: BLE001
+        raise _say(e, link) from None
+
+
+def _json(env, link: str):
+    r = _open(env, link, {"Accept": "application/json"})
+    try:
+        return json.loads(r.read(16 * 2 ** 20) or b"null")
+    except ValueError:
+        raise Trouble("the site's list of files could not be read") from None
+    finally:
+        r.close()
+
+
+def _row(name: str, url: str, size=0, sha="") -> dict:
+    sha = str(sha or "").lower().removeprefix("sha256:")
+    return {"name": name, "url": url, "size": int(size or 0), "sha": sha if re.fullmatch(r"[0-9a-f]{64}", sha) else ""}
+
+
+def _hugging_face(u, env) -> tuple[str, list[dict], str]:
+    m = re.match(r"/((?:datasets/|spaces/)?)([\w.-]+/[\w.-]+)(?:/(tree|blob|resolve|raw)/([^/]+)(?:/(.*?))?)?/?$", u.path)
+    if not m or m[2].startswith(("api/", "docs/", "blog/", "papers/")):
+        return "", [], ""
+    kind, repo, how, rev, path = m[1], m[2], m[3], m[4] or "main", urllib.parse.unquote(m[5] or "")
+    q = urllib.parse.quote
+    api = f"https://huggingface.co/api/{(kind or 'models/')}{repo}/tree/{q(urllib.parse.unquote(rev), safe='')}"
+    folder = path.rpartition("/")[0] if how in ("blob", "resolve", "raw") else path
+    try:
+        got = _json(env, api + ("/" + q(folder) if folder else "") + ("" if how in ("blob", "resolve", "raw") else "?recursive=true"))
+    except Trouble:
+        if how not in ("blob", "resolve", "raw"):
+            raise
+        got = []                                         # the file itself may still come, only without its checksum
+    rows = [_row(x["path"], f"https://huggingface.co/{kind}{repo}/resolve/{rev}/{q(x['path'])}", x.get("size"), (x.get("lfs") or {}).get("oid"))
+            for x in got or [] if isinstance(x, dict) and x.get("type") == "file" and isinstance(x.get("path"), str)]
+    if how in ("blob", "resolve", "raw"):
+        rows = [r for r in rows if r["name"] == path] or [_row(path, f"https://huggingface.co/{kind}{repo}/resolve/{rev}/{q(path)}")]
+        return repo, rows, "file"
+    return repo, rows, ""
+
+
+def _github(u, env) -> tuple[str, list[dict], str]:
+    m = re.match(r"/([\w.-]+)/([\w.-]+?)(?:\.git)?(?:/(.*?))?/?$", u.path)
+    if not m or m[1] in ("features", "topics", "search", "orgs", "settings", "marketplace"):
+        return "", [], ""
+    repo, rest = f"{m[1]}/{m[2]}", m[3] or ""
+    if b := re.match(r"(?:blob|raw)/(.+)", rest):
+        return repo, [_row(b[1].rsplit("/", 1)[-1], f"https://raw.githubusercontent.com/{repo}/{b[1]}")], "file"
+    one = re.match(r"releases/download/([^/]+)/(.+)", rest)
+    tag = one[1] if one else t[1] if (t := re.match(r"releases/tag/([^/]+)", rest)) else ""
+    if rest and not one and not tag and rest not in ("releases", "releases/latest"):
+        return "", [], ""
+    source = _row(f"{m[2]}-source.zip", f"https://github.com/{repo}/archive/{tag or 'HEAD'}.zip")
+    try:
+        got = _json(env, f"https://api.github.com/repos/{repo}/releases/" + (f"tags/{tag}" if tag else "latest"))
+    except Trouble as e:
+        if one:
+            return repo, [_row(one[2], urllib.parse.urlunsplit(u))], "file"
+        if "404" not in str(e):
+            raise
+        got = {}                                         # no releases: its code can still be had
+    rows = [_row(x.get("name") or "", x.get("browser_download_url") or "", x.get("size"), x.get("digest")) for x in (got or {}).get("assets") or []]
+    if one:
+        return repo, [r for r in rows if r["name"] == urllib.parse.unquote(one[2])] or [_row(one[2], urllib.parse.urlunsplit(u))], "file"
+    return repo, [*rows, source], ""
+
+
+def _civitai(u, env) -> tuple[str, list[dict], str]:
+    v = re.search(r"/api/download/models/(\d+)|/model-versions/(\d+)", u.path)
+    version = (v[1] or v[2]) if v else (urllib.parse.parse_qs(u.query).get("modelVersionId") or [""])[0]
+    model = re.search(r"/models/(\d+)", u.path)
+    if not version and not model:
+        return "", [], ""
+    if not version:
+        got = _json(env, f"https://civitai.com/api/v1/models/{model[1]}")
+        version = ((got or {}).get("modelVersions") or [{}])[0].get("id")
+    got = _json(env, f"https://civitai.com/api/v1/model-versions/{version}") or {}
+    rows, bad = [], False
+    for x in got.get("files") or []:
+        if x.get("pickleScanResult") not in (None, "Success") or x.get("virusScanResult") not in (None, "Success"):
+            bad = True
+            continue
+        rows.append(_row(x.get("name") or "", x.get("downloadUrl") or "", (x.get("sizeKB") or 0) * 1024, (x.get("hashes") or {}).get("SHA256")))
+    if bad and not rows:
+        raise Trouble("Civitai's own safety scan has not passed that file")
+    return (got.get("model") or {}).get("name") or "Civitai", rows, "file" if v and len(rows) == 1 else ""
+
+
+def look_up(link: str, env) -> tuple[str, list[dict], bool]:
+    """(what it is called, its files, is it the link of one file). Three sites tell more than the link does: names, sizes and
+    checksums. Any other link is one file."""
+    try:
+        u = urllib.parse.urlsplit(link)
+        host = re.sub(r"^www\.", "", (u.hostname or "").lower())
+    except ValueError:
+        raise Trouble("that is not a link") from None
+    if u.scheme.lower() != "https" or not host:
+        raise Trouble("only whole https links can be fetched")
+    ask = {"huggingface.co": _hugging_face, "github.com": _github, "civitai.com": _civitai, "civitai.red": _civitai}.get(host)
+    title, rows, one = ask(u, env) if ask else ("", [], "")
+    rows = [r for r in rows if r["name"] and r["url"].startswith("https://")]
+    if not rows:
+        if title:
+            raise Trouble(f"there are no files at {title}")
+        return host, [_row(urllib.parse.unquote(u.path.rstrip("/").rsplit("/", 1)[-1]) or host, link)], True
+    return title, rows, bool(one)
+
+
+def pick(title: str, rows: list[dict], one: bool, want: str) -> dict:
+    """The one file that is meant, or Several."""
+    if want:
+        low = want.casefold().strip()
+        hits = [r for r in rows if r["name"].casefold() == low] or [r for r in rows if r["name"].casefold().rsplit("/", 1)[-1] == low]
+        if len(hits) == 1:
+            return hits[0]
+        raise Several(title, hits or rows)
+    if one or len(rows) == 1:
+        return rows[0]
+    raise Several(title, rows)
+
+
+def listing(title: str, rows: list[dict], want: str = "") -> str:
+    """Files to choose from. Names as the site gives them, cleaned part by part, so the model can name one again."""
+    if want and (some := [r for r in rows if want.casefold() in r["name"].casefold()]):
+        rows = some
+    out = [f"{title}: {len(rows)} files. To get one: fetch get with the same link and its name in item."]
+    for r in rows[:ROWS]:
+        name = "/".join(clean_name(x) for x in r["name"].split("/"))[-160:]
+        out.append(f"{name}  {size_words(r['size'])}" + ("" if r["sha"] else "  (no checksum)"))
+    if len(rows) > ROWS:
+        out.append(f"({len(rows) - ROWS:,} more; list with part of a name in item)")
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------- the bytes
+
+class Live:
+    """One download that runs."""
+
+    def __init__(self, card: dict, cancel):
+        self.card, self.cancel, self.have, self.paused, self.since = card, cancel, 0, False, time.monotonic()
+
+
+def _facts(r) -> dict:
+    h = r.headers
+    disp = h.get("Content-Disposition") or ""
+    name = ""
+    if m := re.search(r"filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)", disp):
+        name = urllib.parse.unquote(m[1])
+    elif m := re.search(r'filename\s*=\s*"?([^";]+)', disp):
+        name = m[1]
+    size = h.get("Content-Length") or ""
+    span = re.match(r"bytes (\d+)-\d+/(\d+)", h.get("Content-Range") or "")
+    return {"name": name, "size": int(span[2]) if span else int(size) if size.isdigit() else 0, "from": int(span[1]) if span else 0,
+            "etag": h.get("ETag") or "", "changed": h.get("Last-Modified") or "", "kind": (h.get("Content-Type") or "").split(";")[0].strip().lower(),
+            "status": getattr(r, "status", 200)}
+
+
+def _not_a_page(f: dict, link: str) -> None:
+    if f["kind"] in ("text/html", "application/xhtml+xml") and not f["name"] and not re.search(r"\.x?html?$", urllib.parse.urlsplit(link).path, re.I):
+        raise Trouble("that link is a page, not a file: read_page shows the links on it")
+
+
+def probe(card: dict, env) -> None:
+    """Name and size as the site says them, before anything is fetched."""
+    r = _open(env, card["url"])
+    try:
+        f = _facts(r)
+        final = r.geturl() if hasattr(r, "geturl") else card["url"]
+    finally:
+        r.close()
+    _not_a_page(f, card["url"])
+    if f["name"] and not card.get("listed"):
+        card["named"] = True                             # by the site, not by the link
+        card["name"] = clean_name(f["name"])
+    card.update(size=f["size"] or card["size"], final=urllib.parse.urlsplit(final).hostname or "")
+    save(card)
+
+
+def room_for(card: dict, env) -> None:
+    have = _part(card).stat().st_size if _part(card).exists() else 0
+    free = env.free()
+    if card["size"] and free < card["size"] - have + SPARE:
+        raise Trouble(f"there is not enough room: it is {size_words(card['size'])} and {size_words(free)} is free")
+
+
+def _part(card: dict) -> Path:
+    return _dir(card["id"]) / "part"
+
+
+def download(card: dict, env, cancel, tell=lambda have, size: None) -> None:
+    """Brings the whole file in, from where it was. Raises Trouble or Stopped; the part stays, unless it is of no use."""
+    part, sha, quiet = _part(card), hashlib.sha256(), 0
+    if part.exists():
+        with open(part, "rb") as f:
+            while b := f.read(8 * CHUNK):
+                if cancel.is_set():
+                    raise Stopped
+                sha.update(b)
+    while True:
+        have = part.stat().st_size if part.exists() else 0
+        if card["size"] and have == card["size"]:
+            break
+        before = have
+        mark = card["etag"] if card["etag"].startswith('"') else card["changed"]
+        if have and (not mark or (card["size"] and have > card["size"])):          # nothing to know it by: from the start
+            have, sha = 0, hashlib.sha256()
+        try:
+            r = _open(env, card["url"], {"Range": f"bytes={have}-", "If-Range": mark} if have else {})
+        except Trouble as e:
+            if have and "(416)" in str(e):               # nothing after what is here: another file than the one begun
+                part.unlink(missing_ok=True)
+                sha = hashlib.sha256()
+                card.update(etag="", changed="", size=0)
+                continue
+            if (quiet or before) and re.search(r"could not be reached|Couldn't re(?:ach|solve)|\(50\d\)", str(e)) and quiet < env.tune("fetch_tries", 30):
+                quiet += 1
+                _wait(cancel, min(60, 2 ** min(quiet, 6)) * env.tune("fetch_wait", 1))
+                continue
+            raise
+        try:
+            f = _facts(r)
+            _not_a_page(f, card["url"])
+            same = f["status"] == 206 and f["from"] == have and (not card["size"] or f["size"] == card["size"]) \
+                and (not card["etag"] or not f["etag"] or f["etag"] == card["etag"])
+            if have and f["status"] == 206 and not same:                           # another file than the one begun
+                r.close()
+                part.unlink(missing_ok=True)
+                sha = hashlib.sha256()
+                card.update(etag="", changed="", size=0)
+                quiet += 1
+                if quiet > 5:
+                    raise Trouble("the file kept changing while it was fetched")
+                continue
+            if not same:
+                have, sha = 0, hashlib.sha256()
+                card.update(etag=f["etag"], changed=f["changed"], size=f["size"] or card["size"])
+                save(card)
+                room_for(card, env)
+            cut = False
+            with open(part, "ab" if have else "wb") as out:
+                while True:
+                    live = LIVE.get(card["id"])
+                    while live and live.paused and not cancel.is_set():
+                        time.sleep(0.2)
+                    if cancel.is_set():
+                        raise Stopped
+                    try:
+                        b = r.read(CHUNK)
+                    except Exception:                    # noqa: BLE001 - the line was cut: on from here
+                        b, cut = b"", True
+                    if not b:
+                        break
+                    have += len(b)
+                    if card["size"] and have > card["size"]:
+                        raise Trouble("the site sent more than it said the file holds")
+                    if not card["size"] and env.free() < SPARE:
+                        raise OSError(errno.ENOSPC, "no room")
+                    out.write(b)
+                    sha.update(b)
+                    tell(have, card["size"])
+        except OSError as e:
+            if e.errno == errno.ENOSPC or getattr(e, "winerror", None) in (39, 112):
+                part.unlink(missing_ok=True)
+                raise Trouble("the disk is full, so what was fetched of it is deleted again") from None
+            raise Trouble(f"it could not be written ({type(e).__name__})") from None
+        finally:
+            r.close()
+        if not card["size"] and not cut:                 # it never said how long it is: this is all there is
+            card["size"] = have
+            break
+        if cut or have < card["size"]:                   # cut off
+            quiet = 1 if have > before else quiet + 1
+            if quiet > env.tune("fetch_tries", 30):
+                raise Trouble("the connection was cut again and again; fetch get with this item goes on from where it is")
+            _wait(cancel, min(60, 2 ** min(quiet, 6)) * env.tune("fetch_wait", 1))
+    card["got"] = sha.hexdigest()
+    if not card["size"]:
+        part.unlink(missing_ok=True)
+        raise Trouble("the file is empty")
+    if card["sha"] and card["sha"] != card["got"]:
+        part.unlink(missing_ok=True)
+        card.update(etag="", changed="")
+        raise Trouble("the checksum is not the one its page gives, so it is deleted again")
+    os.replace(part, held_file(card))
+
+
+def _wait(cancel, secs: float) -> None:
+    if cancel.wait(secs):
+        raise Stopped
+
+
+def bring(card: dict, env, cancel, tell=lambda have, size: None) -> None:
+    """download, with what became of it on the card."""
+    with _LOCK:
+        if card["id"] in LIVE:
+            raise Trouble("it is being fetched already")
+        LIVE[card["id"]] = live = Live(card, cancel)
+    card.update(state="going", why="")
+    save(card)
+
+    def on(have, size):
+        live.have = have
+        tell(have, size)
+    try:
+        download(card, env, cancel, on)
+        card["state"] = "ready"
+    except Stopped:
+        card["state"] = "stopped"
+        raise
+    except Trouble as e:
+        card.update(state="failed", why=str(e))
+        raise
+    finally:
+        with _LOCK:
+            save(card)
+            LIVE.pop(card["id"], None)
+
+
+# ---------------------------------------------------------------- the side job of a large one
+
+def frame_card(card: dict, kind: str) -> dict:
+    """What the phone's work card shows."""
+    live, state = LIVE.get(card["id"]), card["state"]
+    at = "paused" if live and live.paused else {"going": "running", "ready": "finished", "placed": "finished", "stopped": "stopped"}.get(state, "failed")
+    whole = state in ("ready", "placed")
+    steps = [{"n": 1, "title": "Download", "state": "done" if whole else "now" if state == "going" else "failed", "proven": True, "note": ""},
+             {"n": 2, "title": "Check", "state": "done" if whole else "open" if state == "going" else "left", "proven": bool(card["sha"]),
+              "note": "" if card["sha"] else "No checksum published"}]
+    if card.get("then"):
+        steps.append({"n": 3, "title": "Put in Place", "state": "done" if state == "placed" else "open" if state == "going" else "left", "proven": True, "note": ""})
+    return {"id": card["job"], "kind": kind, "title": card["name"], "state": at, "minutes": round((time.monotonic() - live.since) / 60) if live else 0,
+            "steps": steps, "changes": [], "cut": 0}
+
+
+def go(ident: str, env, emit, cancel) -> None:
+    """The job of a large download: fetches, checks, puts it where he said, and reports in the chat."""
+    card = load(ident)
+    if not card or card["state"] not in ("going",):
+        return
+    said = [0.0]
+
+    def tell(have, size):
+        now = time.monotonic()
+        if now - said[0] > 1:
+            said[0] = now
+            if size:
+                emit({"t": "progress", "v": round(min(0.99, have / size), 4)})
+            emit({"t": "status", "v": f"{size_words(have)} of {size_words(size)}" if size else size_words(have)})
+    emit({"t": "status", "v": "Starting…"})
+    emit({"t": "work", "v": frame_card(card, "now")})
+    try:
+        bring(card, env, cancel, tell)
+        text = f"**Downloaded:** `{card['name']}`, {size_words(card['size'])}, from {card['site']}. " + \
+            ("The checksum matches." if card["sha"] else "No checksum was published.")
+        if card.get("then"):
+            emit({"t": "status", "v": "Putting it in place"})
+            try:
+                text += "\n\n" + env.put(card, card["then"])
+            except Exception as e:                       # noqa: BLE001 - fetched all the same
+                text += f"\n\nNot put in place: {_words(e)}."
+    except Stopped:
+        return
+    except Trouble as e:
+        text = f"**Not downloaded:** `{card['name']}`. {str(e)[:1].upper()}{str(e)[1:]}."
+    card = load(ident) or card
+    if card.get("gone"):
+        return
+    card["n"] += 1
+    f = {"t": "info", "hunt": text, "work": frame_card(card, "report")}
+    card["out"] = [{**f, "n": card["n"]}]
+    save(card)                                           # kept until the phone has it, also over a restart
+    emit(f)
+
+
+def _words(e: Exception) -> str:
+    return str(e).rstrip(".") if isinstance(e, Trouble) or type(e).__name__ in ("UserFacing", "Trouble") else f"it failed ({type(e).__name__})"
+
+
+def unfinished() -> list[dict]:
+    """At the start of the server: downloads that were going on, and reports the phone does not have yet. What nobody put
+    anywhere for a month goes."""
+    out = []
+    for c in cards():
+        if c["state"] == "going" or c["out"]:
+            out.append(c)
+        elif time.time() - c["at"] > KEEP_DAYS * 86400:
+            remove(c["id"])
+    return out
+
+
+def collected(job: str) -> None:
+    for c in cards():
+        if c["job"] == job and c["out"]:
+            change(c["id"], out=[])
+
+
+def card_of(job: str) -> dict | None:
+    live = next((x for x in list(LIVE.values()) if x.card["job"] == job), None)
+    return frame_card(live.card, "now") if live else None
+
+
+def steer(job: str, do: str) -> str | None:
+    """Pause or resume from the phone."""
+    live = next((x for x in list(LIVE.values()) if x.card["job"] == job), None)
+    if not live or do not in ("pause", "resume"):
+        return None
+    live.paused = do == "pause"
+    return "paused" if live.paused else "running"
+
+
+# ---------------------------------------------------------------- the tool
+
+def tools() -> list[dict]:
+    _s = brain_agent._s
+    return [brain_agent._fn("fetch", "Download any file from the web to my computer: a model, a program, an archive, a document. Work from a link: mine, or one "
+                "a search or a page gave. get: one file. list: the files at a Hugging Face, GitHub or Civitai link; without a link, what this chat "
+                "has fetched. stop, drop: end one or throw it away. It waits in a holding place under an id; place puts it where it belongs. "
+                "The computer asks me when a yes is needed: never ask for it yourself.", {
+                    "action": {"type": "string", "enum": ["get", "list", "stop", "drop"]},
+                    "link": _s("the whole https link"),
+                    "item": _s("a file name from a list, or the id of something fetched"),
+                    "what_for": _s("get: what it is for, in a few words")}, ["action"])]
+
+
+def _mine(ctx, ident: str) -> dict:
+    """An item of this chat, by its id or its name."""
+    ident = str(ident or "").strip()
+    here = cards(ctx.slot)
+    c = next((c for c in here if c["id"] == ident), None) or next((c for c in reversed(here) if ident and c["name"].casefold() == ident.casefold()), None)
+    if not c:
+        raise Trouble("there is no such item in this chat; list shows them")
+    return c
+
+
+def _state(c: dict) -> str:
+    live = LIVE.get(c["id"])
+    return {"going": f"coming in, {size_words(live.have)} so far" if live else "coming in", "ready": "here", "asked": "waits for my yes",
+            "placed": "in place", "stopped": "stopped", "failed": f"failed: {c['why']}"}[c["state"]]
+
+
+def call(name: str, args: dict, ctx) -> tuple[str, bool]:
+    action, link, want = (str(args.get(k) or "").strip() for k in ("action", "link", "item"))
+    if action == "list" and not link:
+        rows = [f"{c['id']}  {c['name']}  {size_words(c['size'])}  {_state(c)}" for c in cards(ctx.slot)]
+        return "\n".join(rows) or "Nothing was fetched in this chat.", bool(rows)
+    if action in ("stop", "drop"):
+        c = _mine(ctx, want)
+        if action == "drop":
+            return ("It is thrown away." if remove(c["id"]) else "Something still holds it; try again in a moment."), False
+        if live := LIVE.get(c["id"]):
+            live.cancel.set()
+            return "Stopped. get with its id goes on from where it is.", False
+        return "It is not running.", False
+    if action == "list":
+        no = _unknown(link, ctx)
+        if no:
+            return no, False
+        ctx.emit({"t": "status", "v": f"Looking at {site_of(link)[:40]}"})
+        title, rows, _ = look_up(link, ctx.env)
+        return listing(title, rows, want), True
+    if action != "get":
+        raise Trouble("the actions are get, list, stop and drop")
+    if not link:
+        c = _mine(ctx, want)
+        if c["state"] in ("ready", "placed", "asked") or c["id"] in LIVE:
+            return f"{c['id']}, {c['name']}: {_state(c)}.", c["source"] != "him"
+        return start(c, ctx)
+    source = ctx.source(link)
+    if not source and not fixer_yes.always("site", site_of(link)):
+        c = new_card(ctx.slot, ctx.mode, ctx.phone, link=link, url="", site=site_of(link), name=clean_name(want or urllib.parse.unquote(
+            urllib.parse.urlsplit(link).path.rstrip("/").rsplit("/", 1)[-1]) or site_of(link)), want=want, grant=ctx.grant_kept())
+        ctx.need({"do": "get", "item": c["id"]}, "link", f"{link_words(link)}\nThis link was not in a message, a search or a page.",
+                 saves=[["site", site_of(link)]], ok=["link:" + brain_agent.Links._key(link)])
+        return _WAITS.format(id=c["id"]), False
+    c = known(link, want, source, ctx)
+    for old in cards(ctx.slot):
+        if old["id"] != c["id"] and old["url"] == c["url"] and old["state"] in ("ready", "going", "placed", "asked"):
+            remove(c["id"])
+            return f"It was fetched before: {old['id']}, {old['name']}: {_state(old)}.", True
+    own = source == "him" and (ctx.asked_for(link) or not ctx.said(link))
+    if c["size"] >= ctx.env.tune("fetch_ask_bytes", ASK_FROM) and not own and not fixer_yes.always("site", c["site"]):
+        room_for(c, ctx.env)
+        ctx.need({"do": "get", "item": c["id"]}, "size", "", saves=[["site", c["site"]]])
+        return _WAITS.format(id=c["id"]) + f" It is {c['name']}, {size_words(c['size'])}.", True
+    return start(c, ctx)
+
+
+_WAITS = ("Item {id} waits for my yes: the computer shows me the question under your answer, so don't ask it yourself. If it is to be put "
+          "somewhere or used, call place with this item now: then one yes covers both. Otherwise stop here.")
+
+
+def _unknown(link: str, ctx) -> str:
+    if ctx.source(link) or fixer_yes.always("site", site_of(link)):
+        return ""
+    return "Not opened: this link was not in a message of mine, a search or a page read in this chat. Search for it, or use get: then I am asked."
+
+
+def known(link: str, want: str, source: str, ctx, card: dict | None = None) -> dict:
+    """The card of a file at a link that may be opened."""
+    ctx.emit({"t": "status", "v": f"Looking at {site_of(link)[:40]}"})
+    title, rows, one = look_up(link, ctx.env)
+    row = pick(title, rows, one, want)
+    new = {"link": link, "url": row["url"], "site": site_of(link), "name": clean_name(row["name"]), "size": row["size"], "sha": row["sha"],
+           "source": source, "listed": bool(want) or not one}
+    if card:
+        card.update(new)
+        save(card)
+    else:
+        card = new_card(ctx.slot, ctx.mode, ctx.phone, grant=ctx.grant_kept(), **new)
+    try:
+        if not card["size"]:
+            probe(card, ctx.env)
+    except Trouble:
+        remove(card["id"])
+        raise
+    return card
+
+
+def start(c: dict, ctx) -> tuple[str, bool]:
+    """Fetches it: inside the answer, or as a side job. (what the model is told, did a site name it)."""
+    room_for(c, ctx.env)
+    outside = c["source"] != "him" or bool(c.get("named") or c.get("listed"))
+    if not 0 < c["size"] <= ctx.env.tune("fetch_inline_bytes", INLINE):
+        c.update(state="going", job=os.urandom(3).hex(), why="", out=[])
+        save(c)
+        if ctx.env.start(c):
+            return (f"{c['name']}, {size_words(c['size'])}, comes in by itself as item {c['id']}, with a card in the chat; its report comes there too. "
+                    "If I said where it goes or that it is to be used, call place with this item now. Then tell me in a sentence, and stop."), outside
+    said = [0.0]
+
+    def tell(have, size):
+        if time.monotonic() - said[0] > 0.7:
+            said[0] = time.monotonic()
+            ctx.emit({"t": "status", "v": f"Downloading {c['name'][:40]}: {size_words(have)}" + (f" of {size_words(size)}" if size else "")})
+    try:
+        bring(c, ctx.env, ctx.cancel, tell)
+    except Stopped:
+        return "Stopped.", outside
+    return (f"Fetched: item {c['id']}, {c['name']}, {size_words(c['size'])}, from {c['site']}. " +
+            ("Its checksum matches the published one. " if c["sha"] else "The site published no checksum, so say nothing about it being verified. ") +
+            "place puts it where it belongs."), outside
+
+
+def describe(part: dict, ctx) -> list[str]:
+    """The computer's lines about it in a question."""
+    c = load(part["item"])
+    if not c:
+        return []
+    if not c["url"]:
+        return []                                        # nothing is known before it is opened: the link itself is shown
+    return [f"`{c['name']}`, {size_words(c['size'])}, from {c['site']}. {checksum_words(c)} {size_words(ctx.env.free())} free on the disk."]
+
+
+def approved(part: dict, ctx, then: dict | None = None) -> str:
+    """After his yes: exactly that link or file. `then`: where it goes, in the same yes."""
+    c = load(part["item"])
+    if not c:
+        raise Trouble("it was thrown away meanwhile")
+    if then:
+        c = change(c["id"], then=then)
+    if not c["url"]:                                     # a link he was shown: it may be opened now
+        try:
+            c = known(c["link"], c.get("want") or "", "asked", ctx, c)
+        except Several as e:
+            remove(c["id"])
+            return listing(e.title, e.rows)
+    said, _ = start(c, ctx)
+    c = load(c["id"]) or c
+    if then and c["state"] == "ready":
+        said += " " + ctx.env.put(c, then)
+    return said

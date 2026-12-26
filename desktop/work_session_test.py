@@ -309,9 +309,8 @@ def case_packages():
         a = fw._asks()[0]
         fw._settle(a["id"], "open")
         sec.update_json(fw._asks_file(), lambda d: d["asks"][0].update(at=time.time() - 3600), indent=None)
-        check(fw.owner_said("ok", out.append, "chat:a") is None, "an ok an hour later is about something else")
-        got = fw.owner_said("Approve.", out.append, "chat:a", lambda s, old: went.append((s["id"], old)))
-        check(got is True and went and went[0][0] == sid and "Approved: fixdrillpkg==1.0 for tool" in out[-1]["v"], f"his yes fetches it and the work goes on: {got} {out}")
+        got = fw.owner_said("Ok.", out.append, "chat:a", lambda s, old: went.append((s["id"], old)))
+        check(got is True and went and went[0][0] == sid and "Approved: fixdrillpkg==1.0 for tool" in out[-1]["v"], f"his yes, an hour later, fetches it and the work goes on: {got} {out}")
         check((fw._home(s["pid"]) / "pkgs" / "on" / "fixdrillpkg" / "__init__.py").is_file(), "it is there")
         check(fw.owner_said("approve", out.append, "chat:a") is None, "a yes is used once")
         _, _, s = go(sid, [[write("test_pkg.py", "import fixdrillpkg\ndef test_p(): assert fixdrillpkg.VALUE == 7\n")], DONE, [("review", {"items": [{"need": "two", "result": "met"}]})], "x"])

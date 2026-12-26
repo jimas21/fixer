@@ -84,25 +84,27 @@ NO_WINDOW, BELOW_NORMAL = 0x08000000, 0x00004000
 SUITES = "checks"                # the test suites, beside the code in the install
 # only the owner changes these: what goes back, what proves, what holds the door, what decides which chat may install
 PROTECTED = {"fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_self.py", "fixer_secure.py", "pair.py",
-             "comfy_guard.py", "uninstall.ps1", "run_tests.py", "skill_store.py", "fixer_box.py", "fixer_work.py"}
+             "comfy_guard.py", "uninstall.ps1", "run_tests.py", "skill_store.py", "fixer_box.py", "fixer_work.py",
+             "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_courier.py"}     # 12-25: his yes, and what it lets out
 KERNEL_FILES = ("fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_secure.py", "pair.py")
 # suites the chat cannot change: the safety behaviour and the going-back itself (run from the frozen kernel's copies)
 PINNED = {"explicit_safe_test.py", "guard_test.py", "session_test.py", "lookup_test.py", "tray_test.py", "uninstall_test.py",
           "update_test.py", "self_test.py", "probe_test.py", "song_test.py", "browser_test.py",
-          "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py", "work_session_test.py"}     # 12-25: alone in testing _blocked and MANAGE
+          "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py", "work_session_test.py", "fetch_test.py"}     # 12-25: alone in testing _blocked and MANAGE
 NOT_SUITES = {"client_test.py", "trace_test.py", "video_scan_e2e.py"}      # tools that need the live server
 # parts of otherwise changeable files that stay exactly as the owner left them (compared without running anything)
-STATIC = {"brain_agent.py": ("MY_WORD", "owner_text", "_read_wording", "MANAGE", "_blocked"),
+STATIC = {"brain_agent.py": ("MY_WORD", "owner_text", "_read_wording", "MANAGE", "_blocked", "Links"),
           "fixer_desktop.py": ("handle", "_deny", "seal", "unseal", "Keys", "ReplayGuard", "confirm_pairing", "_from_this_pc", "_local_ok",
                                "_local_host_ok", "_url_host_local", "local_quit", "_safe_payload", "_words_explicit", "_explicit_rule",
                                "_song_host_public", "_SongNetGuard", "_install_song_net_guard", "_seal_configs_at_rest",
-                               "_ip_not_public", "_checked_peer", "_PrivatePeer")}
+                               "_ip_not_public", "_checked_peer", "_PrivatePeer",
+                               "_open_checked", "_his_links", "_HandsEnv", "_hands", "_yes_sources")}
 SEALED = ("keys.json", "macros.json", ".fixer-private/library.json", "civitai_token", "hf_token")
 NOT_OURS = re.compile(r"(token|secret|credential|[.]bak|[.]new$|[.]old$)", re.I)
 IN_FLIGHT = {"swapping", "probing", "reverting"}
 KEEP = 12
 PTH = "fixer_bundles.pth"        # in the venv's site-packages: one line per package bundle of the generation that runs
-ASK_S = 1800                     # how long a list of packages waits for the owner's approval
+ASK_S = 24 * 3600                # how long a request waits for the owner's yes (12-25: a late plain yes counts, fixer_yes.py)
 START_STUB = '''# Fixer's start (written by fixer_update; not edited by hand). The newest recovery code, else the one before, else the tray.
 import json, os, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__))
@@ -526,7 +528,7 @@ def ask_skill(slot: str, ident: str, name: str, commit: str, digest: str) -> Non
 
 
 def waiting() -> dict | None:
-    """The request that is waiting for the owner's yes, if one is (it waits for half an hour)."""
+    """The request that is waiting for the owner's yes, if one is (it waits for a day)."""
     a = _load(SELF / "ask.json")
     if not isinstance(a, dict) or time.time() - float(a.get("at") or 0) > ASK_S:
         return None
@@ -601,7 +603,7 @@ def approve() -> dict:
     a = waiting()
     drop_request()                                       # a request is used once, whatever comes of it
     if not a:
-        return {"ok": False, "why": "nothing is waiting for your yes (a request waits for half an hour)"}
+        return {"ok": False, "why": "nothing is waiting for your yes (a request waits for a day)"}
     kind = a.get("kind") or ("service" if a.get("service") else "packages")
     if kind not in ("install", "undo", "packages", "service"):      # a skill's yes is the server's own business; never a package
         return {"ok": False, "kind": kind, "why": "that request is not one that is approved here"}

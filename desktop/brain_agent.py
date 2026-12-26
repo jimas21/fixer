@@ -23,6 +23,7 @@ import re
 import secrets
 import threading
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, wait
 from html.parser import HTMLParser
 from pathlib import Path
@@ -287,6 +288,8 @@ CANT_FILE = "No file was attached in this chat."
 # What a result brings into the chat from outside (for the record's own mark).
 FROM_OUTSIDE = frozenset(("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video",
                           "read_file", "look_again", "scan_pictures", "work_on_picture"))
+# results that can hold the model's own words from before: no link in them becomes one that may be opened
+OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place"))
 # tool -> the phone's name for it. (`edit_photo` also turns "change" into the phone's "prompt".)
 PLAN = {"make_image": "make", "make_video": "video", "edit_photo": "redraw", "remove_from_photo": "remove",
         "cut_out": "cutout", "upscale_photo": "upscale", "another_take": "more", "watch_video": "watch_video",
@@ -456,6 +459,99 @@ def page_text(raw: str) -> str:
     return text[:PAGE_CHARS]
 
 
+LINKS_HEAD = "\n\nLinks on this page:\n"
+LINKS_MOST, LINKS_CHARS = 60, 4500
+_FILE = re.compile(r"\.(?:basalt|safetensors|gguf|onnx|pt|pth|bin|ckpt|zip|7z|rar|gz|tgz|xz|zst|tar|exe|msi|msix|appx|dmg|deb|rpm|apk|iso|img|jar|whl|"
+                   r"pdf|epub|docx?|xlsx?|pptx?|csv|json|xml|ya?ml|txt|md|mp3|wav|flac|ogg|m4a|mp4|mkv|webm|mov|png|jpe?g|webp|gif|svg|psd|blend|stl|"
+                   r"obj|glb|ttf|otf|woff2?|py|js|ps1|bat|cmd|sh|lua|vbs)$", re.I)
+
+
+class _Links(HTMLParser):
+    SKIP = {"nav", "footer", "script", "style", "template", "noscript"}
+
+    def __init__(self, base: str):
+        super().__init__(convert_charrefs=True)
+        self.base, self.skip, self.out, self.open = base, 0, [], None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag in self.SKIP:
+            self.skip += 1
+        elif tag == "base" and a.get("href"):
+            self.base = urllib.parse.urljoin(self.base, a["href"])
+        elif tag == "a" and a.get("href"):
+            try:
+                url = urllib.parse.urljoin(self.base, a["href"].strip()).split("#")[0]
+            except ValueError:
+                return
+            if re.match(r"https?://[^\s<>\"]+$", url, re.I) and len(url) <= 400:
+                self.open = [url, "", bool(self.skip), "download" in a]
+                self.out.append(self.open)
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP:
+            self.skip = max(0, self.skip - 1)
+        elif tag == "a":
+            self.open = None
+
+    def handle_data(self, data):
+        if self.open and len(self.open[1]) < 200:
+            self.open[1] += " " + data
+
+
+def page_links(raw: str, base: str) -> str:
+    """The links of a page, numbered, files and downloads first ("" = none). The words of a page hold no addresses."""
+    p = _Links(base)
+    try:
+        p.feed(raw)
+    except Exception:                                    # noqa: BLE001 - what was read so far counts
+        pass
+    rows: dict[str, tuple] = {}
+    for i, (url, text, aside, load) in enumerate(p.out):
+        u = urllib.parse.urlsplit(url)
+        words = " ".join(text.split())[:80]
+        first = 0 if load or _FILE.search(u.path) else 1 if re.search(r"download|release|/resolve/|/files?\b", url + " " + words, re.I) else 3 if aside else 2
+        if url not in rows and url.rstrip("/") != base.split("#")[0].rstrip("/"):
+            rows[url] = (first, i, words)
+    out, size = [], 0
+    for url, (_, _, words) in sorted(rows.items(), key=lambda x: x[1][:2])[:LINKS_MOST]:
+        line = f"{len(out) + 1}. {words + ': ' if words else ''}{url}"
+        size += len(line) + 1
+        if size > LINKS_CHARS:
+            break
+        out.append(line)
+    return LINKS_HEAD + "\n".join(out) if out else ""
+
+
+class Links:
+    """The links this chat knows, each whole, with where it came from: "him" (his own message), "search", or "page" (what a tool
+    read in this chat). A link the model wrote itself is never one of them: an address can carry words away."""
+    FIND = re.compile(r"(?:https?://|\bwww\.)[^\s<>\"'\u201c\u201d\\]+", re.I)
+
+    def __init__(self, his=()):
+        self.by: dict[str, str] = {}
+        for u in his:
+            self.by.setdefault(self._key(u), "him")
+
+    @staticmethod
+    def _key(link: str) -> str:
+        link = str(link).strip().split("#")[0].rstrip(".,;:!?*")
+        while link.endswith((")", "]", "}")) and link.count(link[-1]) > link.count({")": "(", "]": "[", "}": "{"}[link[-1]]):
+            link = link[:-1].rstrip(".,;:!?*")           # a bracket around the link, not one of its own
+        host, slash, rest = re.sub(r"^(?:https?://)?(?:www\.)?", "", link, flags=re.I).partition("/")
+        return (host.lower() + slash + rest).rstrip("/")
+
+    def add(self, text: str, source: str) -> None:
+        for u in self.FIND.findall(text or ""):
+            self.by.setdefault(self._key(u), source)
+
+    def source(self, link: str) -> str:
+        return self.by.get(self._key(link), "") if str(link or "").strip() else ""
+
+    def __contains__(self, link) -> bool:
+        return bool(self.source(link))
+
+
 def action(name: str, args: dict) -> dict:
     """One tool call as the phone's action."""
     a = {k: v for k, v in args.items() if v is not None}
@@ -514,11 +610,11 @@ def _pictures(shown: list) -> dict:
 
 def _blocked(name: str, args: dict, read_web: bool, known: str, web_readers: frozenset = frozenset()) -> str | None:
     if name == "read_page" and read_web and str(args.get("url") or "").strip() not in known:
-        return "Not opened: only links from the search results or from me. Search for it instead."
+        return "Not opened: only whole links from me, a search or a page read in this chat. Search for it instead."
     # a capability that opens the web (the browser) obeys the same rule as read_page: once the turn has read the web, it
     # may only open a link that came from a search result or from me, never one a page handed it.
     if name in web_readers and read_web and str(args.get("url") or "").strip() not in known:
-        return "Not opened: only links from the search results or from me. Search for it instead."
+        return "Not opened: only whole links from me, a search or a page read in this chat. Search for it instead."
     if name in ("find_pictures", "get_from_video", "send_to_me", "hunt_pictures") and read_web:
         links = [args.get("page"), args.get("url"), *(args.get("items") or []), *(args.get("sites") or [])] if all(
             isinstance(args.get(k) or [], list) for k in ("items", "sites")) else [""]
@@ -538,7 +634,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         caps=None, cap_names: frozenset = frozenset(), cap_web: frozenset = frozenset(), used=None, notes=None,
         skills=None, keep=None, resume: dict | None = None, job=None, record=None, rest=None, hidden: str = "",
         original: list | None = None, sees: bool = True, look_first: bool = True,
-        unseen: set | None = None, book=None, work_on=None, steps=None) -> dict | None:
+        unseen: set | None = None, book=None, work_on=None, steps=None, hands=None, his=None) -> dict | None:
     """One answer. `turn(messages, tools, closed)` streams the model's words to the phone itself and returns (text, tool calls),
     each call {"id", "name", "arguments"}, and after those, if it has it, the thinking behind them. The rest are the helpers behind the research tools (text in, text out).
     `photo`: the open pictures as message parts (photo 1 first), shown when the model asks to look or is about to change one.
@@ -551,6 +647,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     memory for reading its own code is full and there is work left, the state for a fresh part is returned (else None).
     `record`: this answer's place in the chat record: `look_back(args)` and `kept(tool, args, result, outside)`.
     `work_on`: my code projects (fixer_work.Work): `names` and `call(name, args, read_outside)` -> (text, is it outside text).
+    `hands`: fetching and putting things in place (fixer_hands.Hands): `names` and `call(name, args, read_outside, links)`, as
+    work_on. `his`: the links in the messages I typed myself (None: every link in a message of mine counts as mine).
     `rest(name)`: "" or why that tool can't work right now. `hidden`: words added to my message that are not mine, so no
     link in them counts as one I gave. `book`: the answer's brain_memory.Casebook. `steps`: tells the phone what was done (Steps)."""
     steps = steps or Steps(emit, False)
@@ -564,14 +662,17 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     read_web, spent, rounds = False, 0, ROUNDS
     asked_which = False
     seen_outside = False                                 # it has read a file or looked at a picture: not my words
-    # Links that may be opened after the web has been read in this answer: any that stand word for word in the
-    # conversation so far, in a search result, or in a page already read (added below as results come in). So research
-    # can follow links from page to page. What is refused is a link the model put together itself in this answer,
-    # which is how something could be carried out inside a link. (Earlier answers still count, so "open the fourth one
-    # too" works; once the thread memory keeps where each link came from, only links that came from outside should.)
-    known = json.dumps([m["content"] for m in msgs if m["role"] != "system"], ensure_ascii=False) if msgs else ""
-    if hidden:
-        known = known.replace(json.dumps(hidden, ensure_ascii=False)[1:-1], "")
+    # Links that may be opened after the web has been read in this answer: whole ones that I typed, that a search found or that
+    # stand on something read in this chat (added below as results come in). So research can follow links from page to page.
+    # What is refused is a link the model put together itself, in this answer or an earlier one: that is how something could
+    # be carried out inside a link.
+    known = Links(his or ())
+    for m in msgs if not resume else ():
+        words = m["content"] if isinstance(m["content"], str) else "\n".join(x.get("text") or "" for x in m["content"] or [] if x.get("type") == "text")
+        if m["role"] == "user":
+            known.add(words.replace(hidden, "") if hidden else words, "him" if his is None else "page")
+        elif m["role"] == "tool" and m.get("name") not in OWN_WORDS_BACK:
+            known.add(words, "search" if m.get("name") == "web_search" else "page")
     closed_making = False                                # the last look: judged in words, nothing more is made
     part = bool(resume and resume.get("part"))           # a fresh part of the same answer (nothing came back from outside)
     carried = bool(resume) and (not part or bool(resume.get("carried")))     # the phone brought a picture back
@@ -672,6 +773,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         ran: set[str] = set()                            # calls that did something: they go into the record
         strange: set[str] = set()                        # calls of the casebook that brought words from outside back
         foreign: set[str] = set()                        # ...and brought back outside text, whatever the tool
+        brought: set[str] = set()                        # calls whose links may be opened: what they say was not the model's
         if desk and desk.moved:                          # a picture it handed over took the open one's place: that was seen
             photo = None
         able = {c["name"] for c in calls if parsed[c["id"]] is not None and c["name"] in names and c["id"] not in refused}
@@ -721,6 +823,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 results[c["id"]], outside = record.look_back(args)
                 told.add(c["id"])
                 if outside:                              # old web text brought back counts as a fresh page does
+                    if args.get("result"):               # (its first line is the call: the model's own words)
+                        known.add(results[c["id"]].partition("\n")[2], "page")
                     read_web = seen_outside = True
                     if used:
                         used(name)
@@ -741,23 +845,34 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 rounds = max(rounds, DESK_ROUNDS)
                 seen_outside = seen_outside or skills.outside(args)
                 results[c["id"]] = skills.open(args, room - spent - sum(map(len, results.values())))
+                brought.add(c["id"])
                 ran.add(c["id"])
             elif skills and skills.shop and name in skills.shop.tool_names:
                 rounds = max(rounds, DESK_ROUNDS)
                 seen_outside = True                      # what strangers wrote about their skills
                 results[c["id"]] = skills.shop.handle(name, args, skills.slot, emit)
+                brought.add(c["id"])
                 ran.add(c["id"])
             elif work_on and name in work_on.names:      # my code projects: one after another, in the order asked, never "you have that"
                 rounds = CODE_ROUNDS
                 link = str(args.get("from") or "").strip()
                 if re.match(r"https?://", link, re.I) and link not in known:
-                    results[c["id"]] = "Not opened: only links from the search results or from me. Search for it instead."
+                    results[c["id"]] = "Not opened: only whole links from me, a search or a page read in this chat. Search for it instead."
                     continue
                 share = max(1500, min(RESULT_CHARS, room - spent - sum(map(len, results.values()))))
                 results[c["id"]], outside = work_on.call(name, {**args, "_room": share}, read_web or seen_outside)
                 spent += len(c["arguments"] or "")
                 ran.add(c["id"])
                 if outside:
+                    read_web = seen_outside = True
+                    foreign.add(c["id"])
+                    brought.add(c["id"])
+            elif hands and name in hands.names:          # fetching, putting in place: in the order asked, it asks him itself
+                rounds = max(rounds, DESK_ROUNDS)
+                results[c["id"]], outside = hands.call(name, args, read_web or seen_outside, known)
+                spent += len(c["arguments"] or "")
+                ran.add(c["id"])
+                if outside:                              # (what it lists goes in as names: its links are the computer's to follow)
                     read_web = seen_outside = True
                     foreign.add(c["id"])
             elif name == "look_at_photo":
@@ -859,7 +974,6 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                     msgs.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"],
                                  "content": results.get(c["id"], NOT_RUN)})
                     spent += len(msgs[-1]["content"])
-                    known += msgs[-1]["content"]
                 if shown:
                     msgs.append(_pictures(shown))
                 parked = keep({"msgs": msgs, "tools": tools, "pending": made, "spent": spent, "read_web": read_web,
@@ -910,11 +1024,18 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 if isinstance(got, tuple):
                     got, pictures = got
                     looks += pictures
-                if len(got) > share:                     # said, never cut without a word
+                body, head, links = got.partition(LINKS_HEAD) if w[1] == "read_page" else (got, "", "")
+                if len(got) > share and links and len(links) < share // 2:      # the links at the end stay whole
+                    got, end_, share_ = body, head + links, share - len(head + links)
+                else:
+                    end_, share_ = "", share
+                if len(got) > share_:                    # said, never cut without a word
                     tail = "\n(Cut here: {:,} more characters.)"
-                    kept = max(0, share - len(tail.format(len(got))))
+                    kept = max(0, share_ - len(tail.format(len(got))))
                     got = got[:kept] + tail.format(len(got) - kept)
-                results[w[0]] = got
+                results[w[0]] = got + end_
+                if w[1] in FROM_OUTSIDE or w[1] in cap_web:
+                    brought.add(w[0])
                 seen_outside = seen_outside or w[1] in ("read_file", "look_again", "scan_pictures", "work_on_picture")
                 read_web = read_web or w[1] in ("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video") or w[1] in cap_web
             record_them({w[0] for w in work})
@@ -926,7 +1047,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         for c in calls:
             msgs.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": results[c["id"]]})
             spent += len(results[c["id"]])
-            known += results[c["id"]]
+            if c["id"] in brought:
+                known.add(results[c["id"]], "search" if c["name"] == "web_search" else "page")
         if text.strip() and not quiet:                   # those words are on the phone: the next round goes on from them
             msgs[-1]["content"] += "\n\n" + GO_ON
             spent += len(GO_ON)

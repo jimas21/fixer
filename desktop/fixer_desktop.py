@@ -179,6 +179,9 @@ import skill_store  # noqa: E402
 import capabilities  # noqa: E402
 import fixer_self  # noqa: E402
 import fixer_work  # noqa: E402
+import fixer_yes  # noqa: E402
+import fixer_fetch  # noqa: E402
+import fixer_hands  # noqa: E402
 brain_memory.RECORDS.disk = brain_memory.Disk(ROOT / "self" / "memory")   # 12-25: chats, sealed under the phone's key
 fixer_self.BOOKS = brain_memory.RECORDS
 import fixer_update  # noqa: E402
@@ -4651,13 +4654,13 @@ def _chat_turn(p: dict, emit, cancel):
     # he was asked to approve (an install written after outside text, packages, a service), which no model may give.
     mine = next((m.get("text") or "" for m in reversed(as_sent.get("messages") or [])
                  if isinstance(m, dict) and m.get("role") != "assistant"), "")
-    # 12-25: first what his projects asked for here (fixer_work): None = nothing of that kind is waiting
-    said = fixer_work.owner_said(mine, emit, as_sent.get("slot"), _WorkStart(as_sent, emit).go_on)
-    if said is None:
-        said = fixer_self.owner_said(mine, emit, STORE, as_sent.get("slot"))
+    # 12-25: whatever asked, it is the question he was shown last that a yes or no answers, and only that one (fixer_yes)
+    asked_by = _yes_sources(as_sent, emit, cancel)
+    voice_last = max((a["at"] for a in asked_by[2].open()), default=0) >= max((a["at"] for s in asked_by for a in s.open()), default=0)
+    said = fixer_yes.owner_said(mine, emit, asked_by, lambda text: fixer_self.owner_said(text, emit, STORE, as_sent.get("slot")))
     if said is True:
         return
-    if not said:                                         # (a yes to something else is not one to a voice)
+    if not said and not fixer_yes.answers(mine) and voice_last:      # the name of one of several voices, or a longer yes
         _voice_answer(mine, as_sent.get("slot"))
     if isinstance(said, str):                            # his yes, and the answer carries on as one he approved
         msgs = [dict(m) if isinstance(m, dict) else m for m in as_sent.get("messages") or []]
@@ -4866,8 +4869,8 @@ def _chat_carry(p: dict, emit, cancel) -> None:
                room=max(ctx["room"], spent + 8000),
                # a picture is not my words: this answer asks before it installs
                me=(me := fixer_self.Turn(new.get("slot"), ctx["me"].ask, timed, outside=True, approved=False)),
-               work_on=_work_on(new, me, timed, cancel))
-    resume = {**state, "spent": spent, "known": state["known"] + result, "closed": final,
+               work_on=(work := _work_on(new, me, timed, cancel)), hands=_hands(new, me, timed, cancel, work))
+    resume = {**state, "spent": spent, "closed": final,
               "seen_outside": state["seen_outside"] or bool(images)}
     emit({"t": "info", "model": repo, "model_name": repo.split("/", 1)[-1].replace("-", " ")})
     emit(_agent_frame(p))
@@ -5607,7 +5610,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     if chatrec:
         tools = tools + brain_agent.RECORD + (brain_memory.CASEBOOK if book else [])
     cap_on = {"browser"} if BROWSER.available() else set()      # extra capabilities (capabilities.py); browser when installed
-    tools = tools + capabilities.extra_tools(cap_on) + ([VOICE_TOOL] if _voices_on(p) else []) + _project_tools() + notes.tools() + skills.tools()
+    tools = tools + capabilities.extra_tools(cap_on) + ([VOICE_TOOL] if _voices_on(p) else []) + _project_tools() \
+        + (fixer_hands.tools() if _hands_on(p) else []) + notes.tools() + skills.tools()
 
     now = _asked(turn_.get("text"))
 
@@ -5663,7 +5667,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
            "base": list(msgs), "reading": len(reading), "hidden": newer, "has_photo": bool(last.get("image")),
            "record": brain_memory.Answer(brain_memory.RECORDS, chatrec, numbers[-1]) if chatrec else None,
            "left_line": left_line, "start": start, "window": _chat_ctx(repo), "book": book,
-           "work_on": _work_on(p, me, emit, cancel)}
+           "work_on": (work := _work_on(p, me, emit, cancel)), "hands": _hands(p, me, emit, cancel, work)}
     _agent_run(ctx, emit, cancel, port)
 
 
@@ -5761,6 +5765,8 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                 out += filed
                 log.info("casebook: %d lines filed by itself", len(filed))
             out += book.under("".join(replies) + more)
+        if (hands := ctx.get("hands")) and (question := hands.question()):      # last: it is what his next words answer
+            out.append(question)
         return "\n\n".join(out)
 
     def rest(name: str) -> str:
@@ -5868,13 +5874,13 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                    cap_names=frozenset(capabilities.tool_names(cap_on) | {"voices"}),
                                    cap_web=frozenset(capabilities.web_names(cap_on)),
                                    # (making a voice brings no words in; a project from outside marks the chat itself)
-                                   used=lambda name: None if name == "voices" or name in fixer_work.NAMES else me.used(name),
+                                   used=lambda name: None if name == "voices" or name in fixer_work.NAMES or name in fixer_hands.NAMES else me.used(name),
                                    notes=notes, skills=skills,
                                    keep=keep, resume=resume, job=me, record=answer, rest=rest, hidden=ctx.get("hidden", ""),
                                    book=book,
                                    original=ctx.get("original"), sees=bool(LLAMA.vision), unseen=unseen,
                                    look_first=_tune("look_before_edit", 1) >= 1,      # 0 = off: one short round less a change
-                                   work_on=ctx.get("work_on"), steps=steps)
+                                   work_on=ctx.get("work_on"), steps=steps, hands=ctx.get("hands"), his=_his_links(p))
             if not more or cancel.is_set():
                 break
             note = me.next_part()
@@ -5906,6 +5912,94 @@ def _project_tools() -> list[dict]:
 
 def _project_note(p: dict) -> str:
     return fixer_work.note(p.get("slot"), _mode_of(p), _says_mode(p)) if _tune("code_projects", 1) >= 1 else ""
+
+
+class _HandsEnv:
+    """What fetching and putting in place need from this server (fixer_hands.Hands.env). `p`: the chat's request; None in a side job."""
+
+    def __init__(self, p: dict | None = None, emit=None):
+        self.p, self.emit = p or {}, emit
+
+    tune = staticmethod(lambda name, default: _tune(name, default))
+    open = staticmethod(lambda link, headers: _open_checked(link, headers=headers))
+    free = staticmethod(lambda: shutil.disk_usage(ROOT).free)
+
+    def start(self, card: dict) -> bool:
+        """A large download as a side job of its own, with the work card. False: this chat can't have one."""
+        loop = self.p.get("_loop")
+        if loop is None or not self.p.get("_phone") or not str(card["slot"]).startswith("chat:"):
+            return False
+        job = _fetch_job(card)
+        loop.call_soon_threadsafe(QUEUE.start_side, job, loop)
+        self.emit({"t": "started", "id": job.id, "kind": "work" if "work" in (self.p.get("caps") or []) else "hunt", "label": job.label})
+        return True
+
+
+def _hands_on(p: dict | None = None) -> bool:
+    return _tune("hands", 1) >= 1
+
+
+def _hands(p: dict, me, emit, cancel, work, said: str | None = None):
+    """The hands of one answer (fixer_hands.py); None when they are switched off (local.json hands 0)."""
+    if not _hands_on(p):
+        return None
+    return fixer_hands.Hands(p.get("slot"), _mode_of(p), str(p.get("_phone") or ""), me.ask if said is None else said, me, emit, cancel,
+                             _HandsEnv(p, emit), work)
+
+
+def _yes_sources(p: dict, emit, cancel) -> list:
+    """Everything that can have asked him something in this chat, for fixer_yes.owner_said: his projects, Fixer's own code and
+    skills, a voice, the hands."""
+    slot = str(p.get("slot") or "chat")
+    chat = _chat_of(slot).casefold()
+
+    def own():
+        a = fixer_update.waiting()
+        return [{"id": "own", "at": float(a.get("at") or 0), "text": f"**{fixer_self._request_words(a)[:1].upper()}{fixer_self._request_words(a)[1:]}**"
+                 "\n\nReply **yes** or **no**."}] if a and str(a.get("slot") or slot) == slot else []
+
+    def own_again(_):
+        if a := fixer_update.waiting():
+            fixer_update._save(fixer_update.SELF / "ask.json", {**a, "at": time.time()})
+
+    def voice():
+        v = VOICE_ASKED.get(chat)
+        return [{"id": "voice", "at": v["at"], "text": "**Add that voice?**\n\nReply **yes** or **no**."}] if v and not v["ok"] else []
+
+    def hands(text, ask, always):
+        me = fixer_self.Turn(slot, "", emit)
+        return _hands({**p, "slot": slot}, me, emit, cancel, _work_on(p, me, emit, cancel), "").answer(text, ask, always)
+    return [fixer_yes.Source(lambda: fixer_work.questions(slot),
+                             lambda text, a, _: fixer_work.owner_said(text, emit, slot, _WorkStart(p, emit).go_on, a["id"]) or False,
+                             lambda a: fixer_work.shown_again(a["id"])),
+            fixer_yes.Source(own, lambda text, a, _: fixer_self.owner_said(text, emit, STORE, slot), own_again),
+            fixer_yes.Source(voice, lambda text, a, _: bool(_voice_answer(text, slot)), lambda a: VOICE_ASKED[chat].update(at=time.time())),
+            fixer_yes.Source(lambda: fixer_yes.open_asks(slot) if _hands_on(p) else [], hands, lambda a: fixer_yes.shown_again(a["id"]))]
+
+
+def _fetch_job(card: dict) -> Job:
+    """The side job of a large download, under the id the phone knows, with the report it has not collected."""
+    job = Job("fetch", {"slot": f"{card['slot']}:get-{card['id']}", "item": card["id"], "ack": True, "label": card["name"], "mode": card["mode"]}, card["phone"])
+    job.id, job.count, job.results = card["job"], card["n"], list(card["out"])
+    return job
+
+
+def job_fetch(p: dict, emit, cancel):
+    fixer_fetch.go(p["item"], _HandsEnv(), emit, cancel)
+
+
+def _fetch_again() -> None:
+    """At the start of the server (on the loop): downloads go on from where they were, and a report not collected waits again."""
+    for card in fixer_fetch.unfinished():
+        if not card["job"]:                              # a small one, cut off inside its answer: get with its id goes on
+            fixer_fetch.change(card["id"], state="stopped")
+            continue
+        job = _fetch_job(card)
+        if card["state"] == "going":
+            QUEUE.start_side(job, QUEUE.loop)
+        else:
+            job.loop, job.state, job.finished = QUEUE.loop, "ready", time.monotonic()
+            QUEUE.side.append(job)
 
 
 def _work_on(p: dict, me, emit, cancel):
@@ -6112,7 +6206,7 @@ def _read_page(url: str, cancel=None) -> str:
                                                               "Accept": "text/html,text/plain"}), timeout=12) as r:
             kind = (r.headers.get_content_type() or "").lower()
             if not (kind.startswith("text/") or "xhtml" in kind or "json" in kind):
-                raise UserFacing(f"that link is a file ({kind}), not a page")
+                raise UserFacing(f"that link is a file ({kind}), not a page: fetch gets files")
             data, end = b"", time.monotonic() + 15          # the timeout above is per read; this is for the whole page
             while len(data) < 1_500_000 and time.monotonic() < end and not (cancel is not None and cancel.is_set()):
                 more = r.read1(65536)
@@ -6120,7 +6214,8 @@ def _read_page(url: str, cancel=None) -> str:
                     break
                 data += more
             raw = data.decode(r.headers.get_content_charset() or "utf-8", "replace")
-    return brain_agent.page_text(raw) if "html" in kind else raw[:brain_agent.PAGE_CHARS]
+            at = r.geturl()
+    return brain_agent.page_text(raw) + brain_agent.page_links(raw, at) if "html" in kind else raw[:brain_agent.PAGE_CHARS]
 
 
 # ---------------------------------------------------------------- browser capability (12-23)
@@ -7138,10 +7233,15 @@ def _sound_wav(data: bytes) -> tuple[bytes, float]:
     return out.getvalue(), total / rate
 
 
+def _his_links(p: dict) -> list[str]:
+    """The links in the messages he typed himself, without what the phone adds to them in brackets."""
+    return [u for m in p.get("messages") or [] if isinstance(m, dict) and m.get("role") != "assistant" and not str(m.get("text") or "").startswith("(")
+            for u in fixer_yes.links_in(str(m.get("text") or "").split("\n(")[0])]
+
+
 def _his_link(link: str, p: dict) -> bool:
     """Does this link stand in one of his own messages? The whole link: a piece of one can name another place."""
-    mine = [str(m.get("text") or "") for m in p.get("messages") or [] if isinstance(m, dict) and m.get("role") != "assistant"]
-    return link in {u.rstrip(".,;:!?)]}>\"'") for m in mine for u in re.findall(r"https?://\S+", m, re.I)}
+    return link in brain_agent.Links(_his_links(p))
 
 
 def _voice_answer(text: str, slot) -> None:
@@ -9532,6 +9632,7 @@ def _move_up(chat: str, mode: str) -> None:
             if j.op != "chat" and isinstance(j.payload, dict) and "mode" in j.payload:
                 j.payload["mode"] = mode                 # one still waiting starts in the new mode
     fixer_work.moved(chat, mode)
+    fixer_fetch.moved(chat, mode)
     for r in list(TIMINGS):
         if r.get("chat") == chat:
             r["room"] = (r["room"][0], mode)
@@ -13620,6 +13721,7 @@ def job_forget(p: dict, emit, cancel):
     unread_kept = not fixer_self.forget_reading()      # 12-25: what chats read of its own code, and their notes
     records = fixer_self.forget_records()             # 12-25: hand-over files, request text, marks, approval requests
     projects_gone, projects_stay = fixer_work.forget_all()   # the sealed modes' code projects; the ordinary mode's stay
+    fetched_gone = fixer_fetch.forget(None) & fixer_yes.forget(None)      # files from the web that were not put anywhere, open questions
     TIMINGS.clear()                                    # the speed numbers hold no words, but "nothing is held" means nothing
     for f in (SCAN_MEMORY, SCAN_MEMORY.with_suffix(".tmp")):   # 12-21: what video scans learned from corrections
         try:
@@ -13649,6 +13751,7 @@ def job_forget(p: dict, emit, cancel):
             erased.remove(x)
             left.append(x)
     (erased if voices_gone else left).append("voices you made, with their recordings")
+    (erased if fetched_gone else left).append("files fetched from the web that were not put anywhere yet")
     if not projects_gone:
         left.append("code projects of your other modes, or records of work that went on by itself")
         erased.remove("work that went on by itself: its plans, notes and reports")
@@ -13718,6 +13821,8 @@ def _lora_headers(url: str) -> dict:
     tok = _civitai_token()
     if tok and _is_civitai_host(urllib.parse.urlsplit(url).hostname or ""):   # key only to Civitai, never a redirect host
         h["Authorization"] = f"Bearer {tok}"
+    if (urllib.parse.urlsplit(url).hostname or "").lower() == "huggingface.co" and os.environ.get("HF_TOKEN"):     # the same: only there
+        h["Authorization"] = f"Bearer {os.environ['HF_TOKEN']}"
     return h
 
 
@@ -13738,9 +13843,11 @@ def _public_host(host: str) -> None:
             raise UserFacing("That link points inside a private network and was refused.")
 
 
-def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6):
-    """An https GET with every redirect re-checked: scheme https only, host must be public, Civitai key only on a
-    Civitai host. Returns the response for the caller to read. Raises UserFacing on any refusal."""
+def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers: dict | None = None):
+    """An https GET with every redirect re-checked: scheme https only, host must be public (looked up here for the words, and
+    again at the connection itself, so the address that was checked is the one connected to), a key only on its own
+    site. `headers`: more of them (Range). Returns the response for the caller to read. Raises UserFacing on any refusal, with
+    the site's number for it in `code`."""
     import urllib.error
     import urllib.parse
     import urllib.request
@@ -13748,16 +13855,17 @@ def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6):
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *a, **k):            # don't auto-follow: a 3xx surfaces as HTTPError below
             return None
-    opener = urllib.request.build_opener(_NoRedirect)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
     seen = 0
     while True:
         p = urllib.parse.urlsplit(url)
         if p.scheme != "https":
             raise UserFacing("Only secure (https) links are allowed.")
         _public_host(p.hostname or "")
-        req = urllib.request.Request(url, headers=_lora_headers(url), method="GET")
+        req = urllib.request.Request(url, headers={**(headers or {}), **_lora_headers(url)}, method="GET")
         try:
-            return opener.open(req, timeout=timeout)     # 2xx
+            with _SongNetGuard():
+                return opener.open(req, timeout=timeout)     # 2xx
         except urllib.error.HTTPError as e:
             if e.code in (301, 302, 303, 307, 308):
                 loc = e.headers.get("Location")
@@ -13771,8 +13879,12 @@ def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6):
             if e.code in (401, 403) and _is_civitai_host(p.hostname or ""):
                 raise UserFacing("A free Civitai key is needed for this one. Add one in Settings; it stays on your "
                                  "computer.") from None
-            raise UserFacing(f"That link returned an error ({e.code}).") from None
+            refused = UserFacing(f"That link returned an error ({e.code}).")
+            refused.code = e.code
+            raise refused from None
         except (urllib.error.URLError, OSError) as e:
+            if isinstance(e, _PrivatePeer) or isinstance(getattr(e, "reason", None), _PrivatePeer):
+                raise UserFacing("That link points inside a private network and was refused.") from None
             raise UserFacing("Couldn't reach that link.") from e
 
 
@@ -15208,7 +15320,8 @@ CHATS_ACTIVE = 0                      # chats answering right now (the idle stop
 
 LAST_SEEN = time.monotonic()          # 11-17: the last request of any kind from a phone (chat, job, warm-up, queue)
 LEFT_AT: float | None = None          # 11-18: when a phone said "leave" (app went to the background); None = someone is here
-SIDE_OPS = {"chat", "hunt", "work"}   # 12-23: run beside the line (they need the chat model, not the card), phone there or not
+KEPT_OPS = {"work": fixer_work, "fetch": fixer_fetch}      # they go on by themselves; what the phone has not collected is on disk
+SIDE_OPS = {"chat", "hunt", *KEPT_OPS}   # 12-23: run beside the line (they need the chat model, not the card), phone there or not
 CHAT_TYPES = {"text", "thought", "step", "agent", "plan", "started", "info", "memory", "read"}      # a reply's frames, all kept until it is collected
 HIDDEN_OPS = {"warm"}                 # make warm-ups: never listed, never noted, never wait
 QUEUED_OPS = {"image", "video", "cutout", "upscale", "comfy_run", "remove_model", "warm", "song", "album", "artwork",
@@ -15232,6 +15345,8 @@ def _job_prompt(p: dict) -> str:
 
 
 def _job_kind(op: str, p: dict) -> str:
+    if op == "fetch":                                    # 12-25: to the phone a large download is work, with its card
+        return "work"
     if op in ("video", "cutout", "upscale", "warm", "song", "album", "artwork", "video_scan", "chat", "hunt", "voice", "work"):
         return op
     if op == "remove_model":
@@ -15317,7 +15432,7 @@ class Job:
             self.progress = obj.get("v")
         elif t == "status":
             self.status = obj.get("v") or ""
-        if t in RESULT_TYPES or (t == "info" and self.op in ("remove_model", "video_scan", "hunt", "work")) or (
+        if t in RESULT_TYPES or (t == "info" and self.op in ("remove_model", "video_scan", "hunt", *KEPT_OPS)) or (
                 self.op == "chat" and t in CHAT_TYPES):
             self.count += 1
             obj = {**obj, "n": self.count}
@@ -15365,7 +15480,7 @@ class JobQueue:
         return self.running() is not None
 
     def has_work(self) -> bool:
-        return any(not j.hidden and j.state in ("waiting", "running", "ready", "failed")
+        return any(not j.hidden and j.op != "fetch" and j.state in ("waiting", "running", "ready", "failed")
                    and (j.op != "work" or (j.state == "running" and fixer_work.active())) for j in self.all())   # (a paused one, or a report on disk, holds nothing)
 
     def position(self, job: Job) -> int | None:
@@ -15406,7 +15521,7 @@ class JobQueue:
                 eta = self.eta_running()
                 if eta:
                     d["eta_s"] = eta
-            if j.state in ("ready", "failed") and j.finished is not None and j.op != "work":
+            if j.state in ("ready", "failed") and j.finished is not None and j.op not in KEPT_OPS:
                 d["keep_s"] = max(0, int(j.finished + keep - now))
             if j.state == "failed":
                 d["error"] = j.error
@@ -15530,13 +15645,13 @@ class JobQueue:
             job.acked = True                                 # dropped the moment it ends
         elif job.state in ("ready", "failed"):
             self._drop(job, "Already collected.")
-            if job.op == "work":
-                fixer_work.collected(job.id)
+            if job.op in KEPT_OPS:
+                KEPT_OPS[job.op].collected(job.id)
 
     def expire(self):
         now = time.monotonic()
         for j in list(self.held()):
-            if j.op == "work":                               # kept on disk until the phone has it
+            if j.op in KEPT_OPS:                             # kept on disk until the phone has it
                 continue
             # 12-20: a video scan runs while the phone is away; its findings wait hours, not minutes
             mins = _tune("scan_keep_minutes", 360) if j.op == "video_scan" or j.op in SIDE_OPS else _tune("keep_minutes", 30)
@@ -15584,8 +15699,8 @@ class JobQueue:
             drop, why = watching, "It didn't work, and the reason was already shown."
         elif job.acks:
             drop, why = job.acked, "Already collected."
-            if drop and job.op == "work":
-                fixer_work.collected(job.id)
+            if drop and job.op in KEPT_OPS:
+                KEPT_OPS[job.op].collected(job.id)
         else:
             drop, why = watching, "Already collected."
         if drop:
@@ -15598,6 +15713,7 @@ class JobQueue:
 QUEUE = JobQueue()
 SIDE_POOL = concurrent.futures.ThreadPoolExecutor(12, thread_name_prefix="side")
 WORK_POOL = concurrent.futures.ThreadPoolExecutor(fixer_work.SESSIONS, thread_name_prefix="work")   # (one that waits or is paused holds its thread)
+FETCH_POOL = concurrent.futures.ThreadPoolExecutor(3, thread_name_prefix="fetch")      # large downloads at once
 
 
 class _Pieces:
@@ -15634,11 +15750,11 @@ async def _run_side(job: Job) -> None:
     global CHATS_ACTIVE, LAST_CHAT
     loop, err = asyncio.get_running_loop(), None
     pieces = _Pieces(job.publish, loop)
-    chat = job.op != "work"                              # work that goes on by itself is no chat: it waits for them
+    chat = job.op not in KEPT_OPS                        # work that goes on by itself is no chat: it waits for them
     CHATS_ACTIVE += chat                                 # keeps the chat model loaded, and the computer from freeing it
     LAST_CHAT = time.monotonic() if chat else LAST_CHAT
     try:
-        await loop.run_in_executor(SIDE_POOL if chat else WORK_POOL, JOBS[job.op], job.payload,
+        await loop.run_in_executor(SIDE_POOL if chat else FETCH_POOL if job.op == "fetch" else WORK_POOL, JOBS[job.op], job.payload,
                                    lambda obj: loop.call_soon_threadsafe(pieces.add, obj), job.cancel)
     except Exception as e:                               # noqa: BLE001
         log.warning("%s job failed: %s", job.op, e.__class__.__name__)
@@ -15669,6 +15785,7 @@ def job_hunt(p: dict, emit, cancel):
 
 JOBS["hunt"] = job_hunt
 JOBS["work"] = job_work
+JOBS["fetch"] = job_fetch
 
 
 def _tool_words(tools: list[dict]) -> str:
@@ -15696,7 +15813,7 @@ def instruction_sections() -> list[dict]:
     cfg = _phone_cfg()
     every: dict[str, dict] = {}
     for t in (brain_agent.toolbox(True, False, True, True, original=True) + brain_agent.toolbox(True, True, True, True) + brain_files.TOOLS + brain_memory.TOOLS
-              + brain_agent.RECORD + brain_memory.CASEBOOK + brain_skills.TOOLS + skill_store.TOOLS + capabilities.extra_tools({"browser"}) + [VOICE_TOOL] + fixer_work.tools()
+              + brain_agent.RECORD + brain_memory.CASEBOOK + brain_skills.TOOLS + skill_store.TOOLS + capabilities.extra_tools({"browser"}) + [VOICE_TOOL] + fixer_hands.tools() + fixer_work.tools()
               + fixer_work._start_tools()):
         every.setdefault(t["function"]["name"], t)
     S = lambda group, title, note, text: {"group": group, "title": title, "note": note, "text": str(text)}  # noqa: E731
@@ -16103,6 +16220,10 @@ async def queue_runner(app):
         _work_again()
     except Exception as e:                                   # noqa: BLE001 - the server starts whatever is wrong with them
         log.warning("work that was going on was not taken up: %s", e.__class__.__name__)
+    try:
+        _fetch_again()
+    except Exception as e:                                   # noqa: BLE001
+        log.warning("downloads that were going on were not taken up: %s", e.__class__.__name__)
     yield
     task.cancel()
 
@@ -16111,7 +16232,7 @@ async def _watch(job: Job, send, phone: str, reattach: bool = False, after: int 
     """Streams one job to one phone connection. The job never depends on this connection (11-17)."""
     q: asyncio.Queue = asyncio.Queue()
     job.subs.add(q)
-    if after and job.op in ("hunt", "work") and job.phone == phone:      # it has these: a long hunt needn't hold or send them again
+    if after and job.op in ("hunt", *KEPT_OPS) and job.phone == phone:      # it has these: a long hunt needn't hold or send them again
         job.results = [r for r in job.results if r["n"] > after]
         if job.op == "work":
             fixer_work.collected(job.id, after)
@@ -16127,7 +16248,7 @@ async def _watch(job: Job, send, phone: str, reattach: bool = False, after: int 
             await send(first)
         if job.enhanced:                           # a watcher that came after the improved prompt was announced
             await send({"t": "enhanced", "v": job.enhanced})
-        if job.op == "work" and job.phone == phone and (card := fixer_work.card_of(job.id)):
+        if job.op in KEPT_OPS and job.phone == phone and (card := KEPT_OPS[job.op].card_of(job.id)):
             await send({"t": "work", "v": card})
         for r in list(job.results):                # results published before this watcher (re-attach)
             if r["n"] > after:
@@ -16223,7 +16344,7 @@ async def _op_queue(payload: dict, send, phone: str) -> bool:
         await send({"t": "info", "cancelled": n})
     elif action == "work":                         # pause and go on (12-25); stop is the ordinary cancel
         j = QUEUE.find(str(payload.get("id") or ""))
-        state = fixer_work.steer(j.id, str(payload.get("do") or "")) if j is not None and j.phone == phone and j.op == "work" else None
+        state = KEPT_OPS[j.op].steer(j.id, str(payload.get("do") or "")) if j is not None and j.phone == phone and j.op in KEPT_OPS else None
         await send({"t": "info", "work_state": state} if state else {"t": "error", "v": "That work isn't going on any more."})
         return state is None
     elif action == "finish":
@@ -16510,6 +16631,9 @@ def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | 
     if not fixer_work.forget_chats(set(chats)):
         for i in chats.values():
             left.setdefault(i, []).append("its code project")
+    if not (fixer_fetch.forget(set(chats)) & fixer_yes.forget(set(chats))):
+        for i in chats.values():
+            left.setdefault(i, []).append("files it fetched")
     for k in brain_memory.RECORDS.disk.forget(set(chats)):
         left.setdefault(chats[k], []).append("the computer's record of it")
     lines, well = brain_memory.RECORDS.settle(keys or {})
@@ -16988,7 +17112,7 @@ async def local_state(request: web.Request) -> web.Response:
                               "llama_asleep": LLAMA.asleep,
                               "pictures_ram_gb": round(COMFY.ram_gb, 1),
                               # 12-23: for the updater (fixer_update.py); held = finished, not collected by the phone yet
-                              "gen": _code_gen(), "chatting": CHATS_ACTIVE, "held": sum(j.op != "work" for j in QUEUE.held()),   # (work's reports are on disk)
+                              "gen": _code_gen(), "chatting": CHATS_ACTIVE, "held": sum(j.op not in KEPT_OPS for j in QUEUE.held()),   # (work's reports are on disk)
                               "free_after_min": FREE_AFTER_MIN,
                               # 11-18: true = proven at start, false = started without (knob 0), null = not running
                               "comfy_guarded": COMFY.guard_state(), "llama_keyed": LLAMA.key_state(), "closed": CLOSED})

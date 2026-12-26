@@ -363,7 +363,7 @@ def case_in_the_loop():
         check(len(ran) == 2 and "Made." in told[1] and not any("already have" in t for t in told), f"in order, and the same run again: {told}")
         check(not fs.is_outside("chat:a"), "its own project keeps the chat clean")
         told = talk([[("projects", {"action": "bring_in", "name": "far", "from": "https://github.com/a/b"})], "done"], c)
-        check("only links" in told[0], "a link nobody gave")
+        check("only whole links" in told[0], "a link nobody gave")
         told = talk([[("projects", {"action": "bring_in", "name": "far", "from": "https://github.com/a/b"})], "done"], c, "take https://github.com/a/b please")
         check("Brought in" in told[0], f"a link he gave: {told}")
     finally:

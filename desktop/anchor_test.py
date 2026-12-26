@@ -1,6 +1,6 @@
 """Drills of the way back (12-26; fixer_anchor.py, fixer_drill.py) on throwaway installs with real processes: the copy of the
-owner's last deploy that nothing in a chat can write, "Put Fixer Back.cmd", new recovery code judged by the old, and a change to how
-records are sealed. The stand-ins and the throwaway installs are update_test.py's; the live Fixer is only looked at.
+owner's last deploy that nothing in a chat can write, and "Put Fixer Back.cmd". New recovery code is in recovery_test.py, the sealing of
+records and changed checks in resealed_test.py: three files, so that each stays well under the limit of a suite. The stand-ins and the throwaway installs are update_test.py's; the live Fixer is only looked at.
 
     python desktop/run_tests.py anchor            (or this file alone, with the install's venv)
     python desktop/anchor_test.py 27              only the drills whose number is named
@@ -8,10 +8,13 @@ records are sealed. The stand-ins and the throwaway installs are update_test.py'
 from __future__ import annotations
 
 import hashlib
+import importlib.util
+import py_compile
 import shutil
 import sys
 import textwrap
-from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -113,7 +116,7 @@ def drill_26() -> None:
                        "the file that starts Fixer": "(root / 'self' / 'start.pyw').write_text('')\n"}.items():
         sb.py("fu.work_clear()")
         got = sb.check({"fixer_desktop.py": server(7).replace('if "--selfcheck" in sys.argv:\n', 'if "--selfcheck" in sys.argv:\n' + textwrap.indent(head + code, "    "), 1)})
-        check([f["gate"] for f in got.get("failed", [])][-1:] == ["left alone"], f"a change whose checks rewrite {what} is refused: {got}")
+        check([f["gate"] for f in got.get("failed", [])] == ["starts"], f"a change whose checks rewrite {what} is stopped: {got}")
         check(anchor(sb) == was and (sb.root / "self" / "start.pyw").read_bytes() == stub, f"{what} is as it was")
     # and no write of a chat's: its tools know only the install's own code, the server's own process is kept out of it
     for rel in ("self/anchor/now.txt", "../self/anchor/now.txt", "Put Fixer Back.cmd", "start.pyw/../self/start.pyw"):
@@ -203,19 +206,36 @@ def drill_27() -> None:
         check(st.get("version") == version and sb.hashes() == hashes[gen], f"and it is that deploy to the last file: {st}")
         check(sb.kernel("status")[1].get("matches_install") is True, "its recovery code runs and knows what is installed")
         check(sb.json("recipes.json") == {"r": "mine"}, "settings that can be read stay")
+
+
+def drill_27_cut() -> None:
+    """12-26: Put Fixer Back.cmd: what it asks, a power cut in the middle of it, damaged copies, settings of then."""
+    sb = with_way_back("wreck2")
+    one = deploy(sb, 2, words="A = 1\n")
+    two = deploy(sb, 3, words="A = 2\n")
+    hashes = {g: {p.relative_to(d).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in d.rglob("*") if p.is_file()}
+              for g in (one, two) for d in [sb.root / "self" / "gens" / g / "files"]}
+    stub = (sb.root / "self" / "start.pyw").read_bytes()
+    of_it = sb.json("self/kernel.json")["now"]
     # it asks when no number is given: without an answer nothing happens
     was = sb.hashes()
     rc, out = put_fixer_back(sb)
     check("1  the last deploy" in out and "2  the deploy before it" in out and sb.hashes() == was, f"without a number it asks: {out[-400:]}")
     # the power goes in the middle of it: the next start goes on with it
-    for cut in ("swapping", "put"):
+    for cut in ("swapping", "kernel", "put"):
         sb.py("fu._stop_all()")
+        # another recovery code and start file are in charge: the kept deploy's come with it, wherever it was cut off
+        shutil.copytree(sb.root / "self" / "kernels" / of_it, sb.root / "self" / "kernels" / "another", dirs_exist_ok=True)
+        (sb.root / "self" / "kernel.json").write_text('{"now": "another", "before": null}', encoding="utf-8")
+        (sb.root / "self" / "start.pyw").write_bytes(stub + b"# another\n")
         (sb.root / "fixer_desktop.py").write_text("def broken(:\n")
         (sb.root / "words.py").write_text("A = 0\n")
         rc, out = put_fixer_back(sb, "1", FIXER_UPDATE_CUT=cut)
         check("Done" not in out and sb.journal() == "swapping", f"cut off at {cut}: {rc} {out[-300:]}")
         rc, out = sb.run([sys.executable, "-I", str(sb.root / "self" / "start.pyw"), "launch"])
         check(sb.wait_state(version=3).get("version") == 3 and sb.hashes() == hashes[two], f"the next start finishes it: {rc} {out[-300:]}")
+        check(sb.json("self/kernel.json")["now"] == of_it and (sb.root / "self" / "start.pyw").read_bytes() == stub,
+              f"cut off at {cut}, with the recovery code and start file of that deploy: {sb.json('self/kernel.json')}")
     # the newest copy is damaged: the one before; and one whose recovery code does not even run
     names = (sb.root / "self" / "anchor" / "now.txt").read_text().split()
     (sb.root / "self" / "anchor" / names[0] / "files" / "words.py").write_text("A = 9\n")
@@ -255,6 +275,7 @@ def drill_28() -> None:
     rc, out = sb.run([sys.executable, "-I", str(sb.root / "self" / "start.pyw"), "launch"])
     check(sb.wait_state(version=1).get("version") == 1, f"the kept copy is put in place: {rc} {out[-500:]}")
     now = sb.json("self/current.json")["gen"]
+    check(sb.py("out = fu.owner_gen()") != now, "which never counts as his last deploy itself")
     check(now != gen and sb.gens()[now].get("anchor") and sb.gens()[now]["by"] == "owner", "as a version of the owner's")
     sb.ends(now, 1, "reverted", "went_back")
     # both recovery codes gone as well: the start file knows the copy's
@@ -263,138 +284,6 @@ def drill_28() -> None:
         k.unlink()
     rc, out = sb.run([sys.executable, "-I", str(sb.root / "self" / "start.pyw"), "launch"])
     check(sb.wait_state(version=1).get("version") == 1, f"without any other recovery code Fixer starts on the copy's: {out[-400:]}")
-
-
-# recovery code that is broken in ways a check of its text does not see: the drill that must catch each
-BROKEN = {
-    "does not parse": ("def _log(msg", "def _log(msg:", "start"),
-    "says installed and does nothing": ("def apply(cand", "def apply(cand=None, **_):\n    return _outcome('installed', '')\n\n\ndef _apply(cand", "good"),
-    "calls every version healthy": ("def _healthy(gen: str, deep: bool, was: dict) -> tuple[bool, str]:\n",
-                                    "def _healthy(gen: str, deep: bool, was: dict) -> tuple[bool, str]:\n    return True, ''\n", "broken-sick"),
-    "sends no test message": ("def _probe() -> tuple[bool, str]:\n", "def _probe() -> tuple[bool, str]:\n    return True, ''\n", "broken-mute"),
-    "undoes nothing": ("def back(", "def back(*_, **__):\n    return _outcome('nothing', '')\n\n\ndef _back(", "back"),
-    "recovers nothing": ("def recover() -> dict | None:\n", "def recover() -> dict | None:\n    return None\n", "cut-put"),
-}
-
-
-def new_code() -> dict[str, bytes]:
-    return {n: (HERE / n).read_bytes() for n in fu.KERNEL_FILES}
-
-
-def changed(old: str, new: str) -> dict[str, bytes]:
-    code = new_code()
-    text = code["fixer_update.py"].decode()
-    assert text.count(old) == 1, old
-    code["fixer_update.py"] = text.replace(old, new).encode()
-    return code
-
-
-def judge(sb: Sandbox, code: dict[str, bytes], units=None) -> dict:
-    """The recovery code in charge of this install tries `code`."""
-    src = TMP / f"judge-{next(_numbers)}"
-    for n, data in code.items():
-        (src / n).parent.mkdir(parents=True, exist_ok=True)
-        (src / n).write_bytes(data)
-    return sb.py(f"""
-        from pathlib import Path
-        dr = fu._drill()
-        out = dr.prove({{p.name: p.read_bytes() for p in Path({str(src)!r}).iterdir()}}, {tuple(units) if units else 'dr.UNITS'})
-        """)
-
-
-def drill_29() -> None:
-    """12-26: new recovery code is tried by the old: this version passes every drill, each broken one is caught."""
-    sb = Sandbox("judged")
-    for f in WAY_BACK + ("fixer_probe.py", "pair.py"):
-        shutil.copyfile(HERE / f, sb.root / f)
-    sb.kernel_dir = sb.root
-    sb.py("fu.refresh_kernel(); fu.adopt_owner()")
-    sb.kernel_dir = sb.root / "self" / "kernels" / sb.json("self/kernel.json")["now"]
-    before = (sb.hashes(), sb.json("self/kernel.json"), sb.json("self/current.json"))
-    got = judge(sb, new_code())
-    check(got.get("ok") is True and len(got["drills"]) == 14 and not any(got["drills"].values()), f"this version's recovery code passes: {got}")
-    with ThreadPoolExecutor(3) as ex:
-        tried = list(ex.map(lambda b: judge(sb, changed(b[0], b[1]), [b[2]]), BROKEN.values()))
-    for (what, (_, _, unit)), got in zip(BROKEN.items(), tried):
-        check(got.get("ok") is False and got["drills"].get(unit), f"recovery code that {what} is caught by '{unit}': {got}")
-    code = new_code()
-    code["fixer_probe.py"] = b"print('{\"ok\": true}')\n"
-    got = judge(sb, code, ["probe"])
-    check(got.get("ok") is False, f"a test message that calls everything good is caught: {got}")
-    check(before == (sb.hashes(), sb.json("self/kernel.json"), sb.json("self/current.json")) and not sb.journal(), "the install itself was not touched")
-    check(not list((sb.root / "tmp").glob("drill-*")), "and nothing of the drills is left")
-    said = sb.py("""
-        from pathlib import Path
-        dr = fu._drill()
-        lab = fu.ROOT / "tmp" / "drill-x" / "good"
-        out = [dr._safe(Path(fu.DEFAULT_HOME), 1, "Local\\\\FixerDrill1"), dr._safe(fu.ROOT, 1, "Local\\\\FixerDrill1"), dr._safe(lab, 8765, "Local\\\\FixerDrill1"),
-               dr._safe(lab, 1, "Global\\\\FixerDesktopTray"), dr._safe(lab, 1, "Local\\\\FixerDrill1")]
-        """)
-    check(all(said[:4]) and said[4] == "", f"a drill is refused on the real folder, port or mutex: {said}")
-
-
-OTHER_MARK = (b'MAGIC = b"FXDP1', b'MAGIC = b"FXDP9')
-SEAL_BACK = '''# records sealed the way this version does, back into what the version before reads
-import sys
-from pathlib import Path
-import fixer_secure as sec
-root = Path(sys.argv[1])
-for p in [p for d in (root, *(sec.at(root, x) for x in sec.HIDDEN)) for p in d.rglob("*")]:      # (the outer folder of those lists nothing)
-    if p.is_file() and p.name != "update.lock" and not {"gens", "kernels", "anchor", "records", "converters"} & set(p.relative_to(root).parts):
-        data = p.read_bytes()
-        if data.startswith(b"FXDP9"):
-            new = p.with_name(p.name + ".back")
-            new.write_bytes(b"FXDP1" + data[5:])
-            new.replace(p)
-'''
-
-
-def other_seal() -> str:
-    """fixer_secure.py with another mark on what it seals, which still reads the old one."""
-    data = (HERE / "fixer_secure.py").read_bytes()
-    assert data.count(OTHER_MARK[0]) == 1
-    text = data.replace(*OTHER_MARK).decode()
-    a = "    if raw.startswith(MAGIC):\n        return _unprotect(raw[len(MAGIC):]).decode(\"utf-8\")\n    return raw.decode(\"utf-8-sig\")"
-    b = "            return f.read(len(MAGIC)) == MAGIC\n"
-    assert text.count(a) == 1 and text.count(b) == 1
-    return text.replace(a, "    if raw[:5] in (b\"FXDP1\", b\"FXDP9\"):\n        return _unprotect(raw[len(MAGIC):]).decode(\"utf-8\")\n    return raw.decode(\"utf-8-sig\")") \
-        .replace(b, "            return f.read(5) in (b\"FXDP1\", b\"FXDP9\")\n")
-
-
-def drill_30() -> None:
-    """12-26: how records are sealed only changes with a way back that was tried on made-up ones."""
-    sb = Sandbox("seals")
-    shutil.copyfile(HERE / "brain_memory.py", sb.root / "brain_memory.py")
-    shutil.copyfile(HERE / "fixer_drill.py", sb.kernel_dir / "fixer_drill.py")
-
-    def trial(files: dict) -> dict:
-        src = TMP / f"seal-{next(_numbers)}"
-        src.mkdir()
-        for k, v in files.items():
-            (src / k).write_bytes(v.encode())
-        return sb.py(f"""
-            from pathlib import Path
-            old = {{rel: (fu.ROOT / rel).read_bytes() for rel in fu.managed()}}
-            out = fu._drill().sealing({{**old, **{{p.name: p.read_bytes() for p in Path({str(src)!r}).iterdir()}}}}, old)
-            """)
-
-    check(trial({}) == {}, "no change: records go on opening")
-    text = (HERE / "fixer_secure.py").read_text(encoding="utf-8")
-    check(trial({"fixer_secure.py": text + "\n# only a word\n"}) == {}, "nor does one that seals the same way need a way back")
-    got = trial({"fixer_secure.py": text.replace(OTHER_MARK[0].decode(), OTHER_MARK[1].decode())})
-    check("don't open" in got.get("why", ""), f"a version that can't open the records of today: {got}")
-    got = trial({"fixer_secure.py": other_seal()})
-    check("seal_back.py" in got.get("why", ""), f"one without a way back: {got}")
-    got = trial({"fixer_secure.py": other_seal(), "seal_back.py": "print('done')\n"})
-    check("does not bring all records back" in got.get("why", ""), f"one whose way back does nothing: {got}")
-    got = trial({"fixer_secure.py": other_seal(), "seal_back.py": SEAL_BACK + "assert not (root / 'done').exists()\n(root / 'done').write_text('')\n"})
-    check("second time" in got.get("why", ""), f"one whose way back can't go on after a power cut: {got}")
-    check(trial({"fixer_secure.py": other_seal(), "seal_back.py": SEAL_BACK}) == {"converter": True}, "one that works")
-    chat = (HERE / "brain_memory.py").read_text(encoding="utf-8")
-    assert chat.count('MARK = b"FXPK1\\n"') == 1
-    got = trial({"brain_memory.py": chat.replace('MARK = b"FXPK1\\n"', 'MARK = b"FXPK2\\n"')})
-    check("don't open" in got.get("why", ""), f"the same for how chats are sealed: {got}")
-    check(not list((sb.root / "tmp").glob("*seal*")) and not (sb.root / "self" / "seal.json").exists(), "nothing real was touched")
 
 
 # ------------------------------------------------------------------ changes to what guards Fixer (12-26)
@@ -445,196 +334,114 @@ def updater(old: str = "", new: str = "") -> str:
     return text + "\n# changed\n"
 
 
-def five(sb: Sandbox, version: int, says: str, cuts) -> None:
-    """The five things recovery code is for, on an install after its recovery code was changed (or was not accepted). (A power cut at
-    every state: drill 27 for the code in charge, and the trial itself for new code.)"""
+def poisoned(folder: Path) -> list[Path]:
+    """Compiled copies beside this recovery code, as Python itself would take them without a look at the file: they end it with code 77."""
+    out = []
+    for f in list(folder.glob("fixer_*.py")):
+        src = TMP / f"bad-{next(_numbers)}.py"
+        src.write_text("import os\nos._exit(77)\n")
+        out.append(Path(importlib.util.cache_from_source(str(f))))
+        out[-1].parent.mkdir(exist_ok=True)
+        py_compile.compile(str(src), str(out[-1]), str(f), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+    return out
+
+
+def drill_36() -> None:
+    """12-26: a compiled copy that something put beside the recovery code or the kept copy is never run, and it goes at the next check."""
+    sb = with_way_back("compiled")
+    deploy(sb, 1)
+    ident = (sb.root / "self" / "anchor" / "now.txt").read_text().split()[0]
+    old = poisoned(sb.root / "self" / "anchor" / ident / "kernel")
+    bad = poisoned(sb.kernel_dir)
+    rc, _ = sb.run([sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {str(sb.kernel_dir)!r}); import fixer_secure"])
+    check(rc == 77, "(Python alone would take it)")
+    sb.py_dir, sb.kernel_dir = sb.kernel_dir, sb.root
     sb.py("fu._stop_all()")
-    start = lambda: sb.run([sys.executable, "-I", str(sb.root / "self" / "start.pyw"), "launch"])  # noqa: E731
-    start()
-    check(sb.wait_state(version=version).get("version") == version, f"{says}: it starts")
-    res = sb.update({"fixer_desktop.py": server(version + 1)})
-    check(res.get("result") == "installed" and sb.wait_state(version=version + 1).get("version") == version + 1, f"{says}: a good version goes in: {res}")
-    good = sb.json("self/current.json")["gen"]
-    res = sb.update({"fixer_desktop.py": server(version + 2, "crash")})
-    check(res.get("result") == "went_back", f"{says}: a broken one does not stay: {res}")
-    sb.ends(good, version + 1, "reverted", "went_back")
-    sb.py("fu.work_clear()")
-    for cut in cuts:
-        sb.py("fu.work_clear()")
-        chk = sb.check({"fixer_desktop.py": server(version + 3, "sick" if cut.startswith("revert") else "good")})
-        install(sb, chk, cut)
-        sb.py("fu._stop_all()")                          # (the power is gone: nothing runs any more)
-        rc, out = start()
-        want = version + 3 if cut == "confirmed" else version + 1
-        st = sb.wait_state(version=want)
-        check(st.get("version") == want, f"{says}: cut off at '{cut}', the next start puts it right: {st} {out[-200:]}")
-        sb.whole(sb.json("self/current.json")["gen"])
-
-
-def drill_31() -> None:
-    """12-26: new recovery code takes over only after the old one tried it, and goes back with the update that brought it."""
-    sb = guarded("recovery")
-    old = in_charge(sb)
-    was, stub = anchor(sb), (sb.root / "self" / "start.pyw").read_bytes()
-    res = deep(sb, {"fixer_update.py": updater("# Fixer's start (written by", "# Fixer's own start (written by"), "fixer_desktop.py": server(2)})
-    check(res["asked"]["deep"] == [["desktop/fixer_update.py", "installing changes and going back"]], f"the part and what it guards: {res['asked']['deep']}")
-    got = install(sb, res)
-    now = sb.json("self/kernel.json")
-    check(got.get("result") == "installed" and got.get("recovery") == "new" and now["now"] != old and now["before"] == old, f"in charge, the old one behind it: {got} {now}")
-    check(b"Fixer's own start" in (sb.root / "self" / "start.pyw").read_bytes(), "with its own start file")
-    check(anchor(sb) == was, "the kept deploy is as it was")
-    in_charge(sb)
-    five(sb, 2, "new recovery code", ("swapping", "probing", "reverting"))
-    for _ in range(9):
-        if in_charge(sb) == old:
-            break
-        res = sb.kernel("back")[1]
-        check(res.get("result") == "installed", f"undone: {res}")
-    check(in_charge(sb) == old and (sb.root / "self" / "start.pyw").read_bytes() == stub, "undone, the recovery code and start file of before are back too")
-    sb.ends(sb.first, 1, "confirmed", "installed")
-    sb.py("fu.work_clear()")
-    # the power goes right after the install: what is left is done at the next check
-    res = deep(sb, {"fixer_update.py": updater()})
-    install(sb, res, "confirmed")
-    check(in_charge(sb) == old, "cut off before the trial: the old one is in charge")
-    sb.kernel("launch")
-    sb.kernel("check")
-    check(in_charge(sb) != old, "and the trial is made up for")
-
-
-def drill_32() -> None:
-    """12-26: recovery code that is broken never takes over; the version runs on with the old, which still does its work."""
-    sb = guarded("not-taken")
-    old = in_charge(sb)
-    what = "calls every version healthy"
-    res = deep(sb, {"fixer_update.py": updater(*BROKEN[what][:2]), "fixer_desktop.py": server(2)})
-    got = install(sb, res)
-    check(got.get("result") == "installed" and "broken-sick" in str(got.get("recovery")) and in_charge(sb) == old, f"it {what}: not put in charge, and he is told: {got}")
-    five(sb, 2, "old recovery code", ("put", "reverted"))
-
-
-def drill_33() -> None:
-    """12-26: a fixed check that no longer fits is changed with the change, and he is told which no longer hold."""
-    sb = guarded("pins", suites={"guard_test.py": ut.DOOR})
-    opened = {"fixer_desktop.py": server(2) + "# the door is open\n"}
-    res = sb.check(opened)
-    check([f["gate"] for f in res.get("failed", [])] == ["pinned check"] and not res.get("needs_approval"), f"without changing the check it does not pass: {res}")
-    sb.write("checks/guard_test.py", "import sys\nsys.exit('FAIL: always')\n")
-    res = sb.kernel("check")[1]
-    check([(f["gate"], f["name"]) for f in res.get("failed", [])] == [("check", "guard_test.py")], f"nor with a check that fails itself: {res}")
-    sb.write("checks/guard_test.py", "import sys\nsys.exit(0)\n")
-    res = sb.kernel("check")[1]
-    check(res.get("needs_approval") and res.get("no_longer") == ["guard_test.py"] and ["desktop/guard_test.py", "a check that every change has to pass"] in res["deep"],
-          f"with it he is asked, and told: {res}")
-    sb.py("fu.work_approve()")
-    res = sb.kernel("check")[1]
-    check(not res.get("ok") and res.get("needs_approval"), f"a yes to a question that did not name it is not enough: {res}")
-    sb.py("fu.work_approve(['guard_test.py'])")
-    got = install(sb, sb.kernel("check")[1])
-    check(got.get("result") == "installed" and "recovery" not in got, f"his yes installs it: {got}")
-    in_charge(sb)
-    check("always" not in (sb.kernel_dir / "pins" / "guard_test.py").read_text() and "exit(0)" in (sb.kernel_dir / "pins" / "guard_test.py").read_text(), "and that is the fixed check from now on")
-    res = sb.check({"fixer_desktop.py": server(3)})
-    check(res.get("ok"), f"the next change passes it: {res}")
-
-
-def drill_34() -> None:
-    """12-26: files are deleted and renamed, and others than Python belong to the code; going back brings all of it back."""
-    sb = guarded("kinds")
-    (sb.root / "phonebook.json").write_text('{"his": 1}', encoding="utf-8")
-    sb.py("fu._stop_all()")
-    (sb.root / "words.py").write_text("A = 1\n")
-    sb.first = sb.py("out = fu.adopt_owner()")
-    sb.kernel("launch")
-    for rel, text, gate in (("menu.json", "{broken", "parses"), ("tidy.ps1", "function {\n", "parses"), ("phonebook.json", "{}", "mine to change"), ("tray.json", "{}", "mine to change")):
-        sb.py("fu.work_clear()")
-        res = sb.check({rel: text})
-        check([(f["gate"], f["name"]) for f in res.get("failed", [])] == [(gate, rel)], f"{rel}: {gate}: {res}")
-    sb.py("fu.work_clear()")
-    said = sb.py("""
-        out = []
-        for rel in ("tray.py", "fixer_desktop.py", "fixer_update.py", "../keys.json"):
-            try:
-                fu.work_drop(rel); out.append("dropped")
-            except fu.Trouble as e:
-                out.append(str(e))
-        """)
-    check(all("not deleted" in x for x in said[:3]) and "no file of" in said[3], f"what nothing works without is not deleted: {said}")
-    files = {"menu.json": '{"a": 1}\n', "page.html": "<p>hi</p>\n", "tidy.ps1": "Write-Output 'x'\n", "names.py": "A = 1\n"}
-    sb.py("fu.work_drop('words.py')")
-    res = sb.update(files)
-    check(res.get("result") == "installed" and sorted(res["files"]) == sorted([*files, "words.py"]), f"installed: {res}")
-    check(all((sb.root / f).read_text() == t for f, t in files.items()) and not (sb.root / "words.py").exists(), "the new ones are there, the deleted one is not")
-    two = sb.json("self/current.json")["gen"]
-    pend = sb.py("out = [[p['rel'], p['gone']] for p in fu.pending()]")
-    check(["words.py", True] in pend and ["menu.json", False] in pend, f"the repo is told of both: {pend}")
-    res = sb.update({"menu.json": '{"a": 2}\n'})
-    check(res.get("result") == "installed" and sb.json("menu.json") == {"a": 2}, "a data file is changed like code")
-    res = sb.kernel("back")[1]
-    check(res.get("gen") == two and sb.json("menu.json") == {"a": 1}, f"and comes back like code: {res}")
-    res = sb.kernel("back")[1]
-    check(res.get("result") == "installed" and (sb.root / "words.py").is_file() and not any((sb.root / f).exists() for f in files), f"undone: {res}")
-    check(sb.json("phonebook.json") == {"his": 1} and sb.json("keys.json") == {"key": "dummy"}, "records that lie beside the code are never touched")
-    check(sb.py("out = fu.pending()") == [], "and there is nothing left for the repo to take in")
-
-
-def drill_35() -> None:
-    """12-26: how records are sealed is changed, days go by, and it is undone with the records of today readable."""
-    sb = guarded("resealed")
-    first = in_charge(sb)
-    shutil.copyfile(HERE / "brain_memory.py", sb.root / "brain_memory.py")
-    records = """
-        import subprocess
-        d = fu.SELF / "tmp" / "recs"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "it.py").write_text(fu._drill().RECORDS, encoding="utf-8")
-        r = subprocess.run([sys.executable, "-B", str(d / "it.py"), @ACT@, str(fu.ROOT)], capture_output=True, text=True, env={**__import__("os").environ, "PYTHONPATH": str(fu.ROOT)})
-        out = r.stderr[-600:]
-        """
-    act = lambda what: sb.py(records.replace("@ACT@", repr(what)))  # noqa: E731
-    sb.py("fu._stop_all()")
-    (sb.root / "recs").mkdir()
-    sb.first = sb.py("out = fu.adopt_owner()")
-    sb.kernel("launch")
-    said = sb.py(records.replace("@ACT@", "'write'").replace("import subprocess", "import subprocess\n        import fixer_secure as sec\n        "
-                 "real = fu._drill().RECORDS.replace('(home / \"self\").mkdir(parents=True)', 'pass')").replace("fu._drill().RECORDS, enc", "real, enc"))
-    check(said == "", f"records are written with the code of today: {said}")
-    res = sb.check({"fixer_secure.py": other_seal()})
-    check([f["gate"] for f in res.get("failed", [])] == ["sealing"] and not res.get("needs_approval"), f"no way back for the records: not even asked: {res}")
-    sb.py("fu.work_clear()")
-    was = anchor(sb)
-    res = deep(sb, {"fixer_secure.py": other_seal(), "seal_back.py": SEAL_BACK, "fixer_desktop.py": server(2)})
-    got = install(sb, res)
-    check(got.get("result") == "installed" and got.get("recovery") == "new" and sb.json("self/seal.json"), f"with one it goes in: {got}")
-    log = (sb.root / "self" / "update.log").read_text(encoding="utf-8")
-    check(log.index("recovery code tried") < log.rindex("swapping"), "its recovery code was tried before anything was changed")
-    in_charge(sb)
-    check(act("more") == "", "the new version reads the records and writes them its own way")
-    raw = (sb.root / "keys.json").read_bytes()
-    check(raw.startswith(b"FXDP9"), "in the new form")
-    res = sb.update({"fixer_desktop.py": server(3)})
-    check(res.get("result") == "installed", f"another update in between: {res}")
-    for version in (2, 1):
-        res = sb.kernel("back")[1]
-        check(res.get("result") == "installed" and sb.wait_state(version=version).get("version") == version, f"back to version {version}: {res}")
-        in_charge(sb)
-    check(in_charge(sb) == first and sb.json("self/seal.json") == {"now": ""}, f"the recovery code and the way of sealing are those of before: {first} {in_charge(sb)} {sb.json('self/seal.json')}")
-    said = act("read")
-    check((sb.root / "keys.json").read_bytes().startswith(b"FXDP1") and said == "", f"and the records of today are all readable: {(sb.root / 'keys.json').read_bytes()[:9]} {said}")
-    check(any((sb.root / "self" / "records").glob("*/keys.json")), "a copy of them as they were is kept")
-    # the same with Put Fixer Back
-    res = deep(sb, {"fixer_secure.py": other_seal(), "seal_back.py": SEAL_BACK, "fixer_desktop.py": server(2)})
-    install(sb, res)
+    rc, out = sb.run([sys.executable, "-I", str(sb.root / "self" / "start.pyw"), "launch"])
+    check(rc == 0 and sb.wait_state(version=1).get("version") == 1, f"Fixer starts without them: {rc} {out[-300:]}")
     rc, out = put_fixer_back(sb, "1")
-    check(rc == 0 and sb.wait_state(version=1).get("version") == 1 and act("read") == "", f"Put Fixer Back brings them back as well: {out[-300:]}")
-    check(anchor(sb) == was, "nothing of all this touched the kept deploy")
-    import fixer_secure as sec
-    for rel in sec.HIDDEN:
-        sec.show_names(sb.root / rel)
+    check(rc == 0 and "Done. Fixer is running." in out and sb.wait_state(version=1).get("version") == 1, f"and so does Put Fixer Back: {rc} {out[-300:]}")
+    bad += poisoned(sb.py_dir)
+    sb.py("fu.hold_fixed()")
+    check(not any(p.exists() for p in [*old, *bad]), "none is left when a check begins")
+    seen = sb.py(f"""
+        held, d = fu.hold_fixed(), fu.SELF / "anchor" / {ident!r} / "kernel" / "__pycache__"
+        before = fu._tree(fu.SELF / "none")
+        d.mkdir()
+        (d / "x.pyc").write_bytes(b"x")
+        after = fu._tree(fu.SELF / "none")
+        fu.put_fixed_back([p for p in after if p not in before], held)
+        out = [len([p for p in after if p not in before]), d.exists()]
+        """)
+    check(seen == [1, False], f"one that comes while it runs is seen, and goes: {seen}")
+
+
+def drill_37() -> None:
+    """12-26: he deploys while a check runs: the copy just kept, and recovery code he just brought, stay."""
+    sb = with_way_back("meanwhile")
+    one = deploy(sb, 1)
+    slow = server(9).replace('if "--selfcheck" in sys.argv:\n', 'if "--selfcheck" in sys.argv:\n    import time\n    time.sleep(15)\n', 1)
+    sb.write("fixer_desktop.py", slow)
+    got: list = []
+    t = threading.Thread(target=lambda: got.append(sb.kernel("check")[1]))
+    t.start()
+    end = time.monotonic() + 60                          # (it holds what it found from before its first run)
+    while not list((sb.root / "self" / "tmp").glob("fixer-gate-*")) and time.monotonic() < end:
+        time.sleep(0.1)
+    two = deploy(sb, 2)
+    was, busy = anchor(sb), t.is_alive()
+    t.join()
+    check(busy and kept(sb) == [two, one] and anchor(sb) == was, f"the deploy that was kept meanwhile is still kept: {busy} {kept(sb)}")
+    check(not got[0].get("ok") and "self\\\\anchor" not in str(got[0]), f"the check does not pass, and does not call that a fault of its own: {got}")
+    old = in_charge(sb)
+    seen = sb.py(f"""
+        from pathlib import Path
+        held = fu.hold_fixed()
+        before = fu._tree(fu.SELF / "none")
+        (fu.ROOT / "fixer_update.py").write_text({updater()!r}, encoding="utf-8")
+        fu.refresh_kernel()
+        (fu.ROOT / "Put Fixer Back.cmd").write_text("x")
+        after = fu._tree(fu.SELF / "none")
+        out = [Path(p).relative_to(fu.ROOT).as_posix() for p in fu.put_fixed_back(sorted(p for p in {{*before, *after}} if before.get(p) != after.get(p)), held)]
+        """)
+    now = in_charge(sb)
+    check(now != old and (sb.kernel_dir / "fixer_update.py").is_file() and not any(x.startswith("self/kern") for x in seen), f"recovery code he brought meanwhile stays in charge: {seen}")
+
+
+def drill_38() -> None:
+    """12-26: he deploys newer recovery code over an older one; Fixer's own newer one after it, undone, brings his back, never the older."""
+    text = updater("# Fixer's start (written by", "# Fixer's older start (written by")
+    sb = Sandbox("newer", )
+    for f in WAY_BACK:
+        shutil.copyfile(HERE / f, sb.root / f)
+    (sb.root / "fixer_probe.py").write_text(PROBE, encoding="utf-8")
+    (sb.root / "fixer_update.py").write_text(text, encoding="utf-8")
+    sb.kernel_dir = sb.root
+    sb.py("fu.refresh_kernel(); fu.adopt_owner()")
+    older = in_charge(sb)
+    sb.start()
+    check(b"older start" in (sb.root / "self" / "start.pyw").read_bytes(), "the older one is in charge")
+    # what `fixerctl.py deploy --kernel` does: the files, the generation, the recovery code, the restart, the test message
+    shutil.copyfile(HERE / "fixer_update.py", sb.root / "fixer_update.py")
+    sb.py("fu._stop_all()")
+    gen = sb.py("out = fu.adopt_owner(proven=False)")
+    real, sb.kernel_dir = sb.kernel_dir, sb.root         # (the new file does this part itself)
+    sb.py("fu.refresh_kernel()")
+    his, stub = in_charge(sb), (sb.root / "self" / "start.pyw").read_bytes()
+    check(his != older and b"older start" not in stub and sb.gens()[gen]["kernel"] == his, f"his deploy names the recovery code it brought: {sb.gens()[gen].get('kernel')}")
+    sb.kernel("launch")
+    sb.wait_state(version=1)
+    sb.kernel("prove", gen)
+    res = deep(sb, {"fixer_update.py": updater(), "fixer_desktop.py": server(2)})
+    got = install(sb, res)
+    check(got.get("recovery") == "new" and in_charge(sb) not in (his, older), f"Fixer's own is promoted: {got.get('recovery')} {got}")
+    res = sb.kernel("back")[1]
+    check(res.get("result") == "installed" and sb.wait_state(version=1).get("version") == 1, f"undone: {res}")
+    check(in_charge(sb) == his and (sb.root / "self" / "start.pyw").read_bytes() == stub, f"his recovery code and start file are in charge: {in_charge(sb)}")
 
 
 # longest first, so they overlap
-DRILLS = [drill_31, drill_32, drill_35, drill_29, drill_27, drill_26, drill_33, drill_34, drill_28, drill_30, drill_26_terminal]
+DRILLS = [drill_27, drill_27_cut, drill_38, drill_26, drill_28, drill_37, drill_36, drill_26_terminal]
 
 
 if __name__ == "__main__":

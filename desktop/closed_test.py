@@ -116,8 +116,10 @@ def case_process() -> None:
         # The stated limit: threads are not closed. If this ever fails, they were closed: change what is said below with it.
         for which, tid in (("a thread it had", main_thread), ("one started afterwards", int(new_thread))):
             check(thread_opens(tid), f"not stopped, and said so: {which} still opens with every right")
-        said_limit = fd.close_process.__doc__, (HERE / "README.md").read_text(encoding="utf-8").split("- **Memory** (`process_lock`")[1].split("\n- ")[0]
-        check("NOT its threads" in said_limit[0] and "threads stay open" in said_limit[1], "the function and the README both say the threads stay open")
+        check("NOT its threads" in fd.close_process.__doc__, "the function says the threads stay open")
+        if (HERE / "README.md").is_file():               # (it stays in the repository)
+            said_limit = (HERE / "README.md").read_text(encoding="utf-8").split("- **Memory** (`process_lock`")[1].split("\n- ")[0]
+            check("threads stay open" in said_limit, "and so does the README")
         name, alive, helper = said()
         check((name, alive) == ("KeyError", "True"), f"the picture helper starts, takes a job and answers ({name}, {alive})")
         row = next((d for d in fx.process_rows(HERE) or [] if d["pid"] == int(helper)), {})

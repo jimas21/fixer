@@ -56,6 +56,11 @@ def check(ok, what: str) -> None:
         print("FAIL:", what)
 
 
+def bare(folder) -> bool:
+    """No mark that opens it. (Where these checks are themselves on trial behind a wall, everything has the mark of that.)"""
+    return not wall._low(wall._marked(folder)) and (wall.MINE < 0x2000 or wall._marked(folder) == "")
+
+
 def run(argv, seconds: float = 60, env=None) -> tuple[int | None, str]:
     r, w = os.pipe()
     out = bytearray()
@@ -143,7 +148,7 @@ def case_writes():
     check(got == [["read"]], f"through a link in the project: {got}")
     os.path.isjunction(PROJECT / "way") and os.rmdir(PROJECT / "way")
     code, _ = run(["icacls.exe", str(HOME / "code"), "/setintegritylevel", "L"])
-    check(code != 0 and wall._marked(HOME / "code") == "", "a program can't open a folder by itself")
+    check(code != 0 and bare(HOME / "code"), "a program can't open a folder by itself")
 
 
 def case_grant():
@@ -154,7 +159,7 @@ def case_grant():
         g.end()
         check(could(BESIDE) == [ALL], "a second yes keeps it open")
         two.end()
-    check(could(BESIDE) == [["read"]] and wall._marked(BESIDE) == "", "after the job it is shut again")
+    check(could(BESIDE) == [["read"]] and bare(BESIDE), "after the job it is shut again")
     inner = BESIDE / "in" / "ner"
     inner.mkdir(parents=True)
     for first, last in ((BESIDE, inner), (inner, BESIDE)):
@@ -182,7 +187,7 @@ def case_grant():
                 Path(os.environ["SystemRoot"]), BESIDE / "none", Path(r"\\127.0.0.1\C$")):
         check(off(lambda: wall.Grant(bad)), f"never opened: {bad}")
     with wall.Grant(BESIDE):
-        check(wall._marked(HOME / "code") == "", "a link in an open folder opens nothing")
+        check(bare(HOME / "code"), "a link in an open folder opens nothing")
     os.rmdir(BESIDE / "way")
     check(not (HOME / "wall" / "open.json").exists(), "the list is empty")
 
@@ -203,7 +208,7 @@ def case_cut_off():
     while wall._born(pid) and time.monotonic() < until:
         time.sleep(0.05)
     check(not wall._born(pid), "its program is gone")
-    check(wall.sweep() == [] and wall._marked(BESIDE) == "", "the folder is shut")
+    check(wall.sweep() == [] and bare(BESIDE), "the folder is shut")
 
 
 def _python_of(pid: int) -> int:
@@ -243,7 +248,7 @@ def case_launcher():
     r = cli("--", sys.executable, "-c", tell, str(f))
     check(r.returncode == 1 and not f.exists() and "PermissionError" in r.stderr, "shut without a yes")
     r = cli("--allow", str(BESIDE), "--", sys.executable, "-c", tell, str(f))
-    check(r.returncode == 0 and f.exists() and wall._marked(BESIDE) == "", f"open with one, and shut after it: {r}")
+    check(r.returncode == 0 and f.exists() and bare(BESIDE), f"open with one, and shut after it: {r}")
     r = cli("--allow", str(HOME / "code"), "--", sys.executable, "-c", tell, str(f))
     check(r.returncode == 125 and "part of Fixer" in r.stderr, f"never Fixer itself: {r}")
     check(cli("--", "no-such-program").returncode == 125 and cli("--allow").returncode == 2, "a program that is not there, a line that is wrong")
@@ -255,10 +260,10 @@ def case_reading():
     (HOME / "yes" / "later.txt").write_text("x", encoding="utf-8")
     code, out = py("import os, sys\nfor f in (os.listdir, lambda d: open(d + '/a.txt'), lambda d: open(d + '/later.txt')):\n    try: f(sys.argv[1]); print('could')\n"
                    "    except OSError: print('no')", str(HOME / "yes"))
-    check(out.split() == ["no"] * 3, f"a closed folder can't be read: {out}")
+    check(wall.closed(HOME / "yes") and out.split() == ["no"] * 3, f"a closed folder can't be read: {out}")
     check((HOME / "yes" / "a.txt").read_text(encoding="utf-8") == "x", "Fixer itself still can")
     wall.open_reading(HOME / "yes")
-    check(wall._marked(HOME / "yes") == "", "and it is opened again")
+    check(wall.closed(HOME / "code") is False and bare(HOME / "yes") and not wall.closed(HOME / "yes"), "and it is opened again")
 
 
 def case_moved():

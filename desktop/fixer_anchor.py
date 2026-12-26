@@ -8,7 +8,8 @@ and under it the one before: a deploy first takes in what Fixer changed itself, 
                   the server off, or one that did not prove itself, leaves everything here as it is.
   who can't       no tool of a chat: change_code and update_myself know only the install's own code (fixer_update.managed), programs
                   of the terminal are behind the wall (fixer_wall), place puts nothing into the install, the server's own code is kept
-                  out (fixer_secure.confine), and what running the checks changes here is put back (fixer_update.put_fixed_back).
+                  out (fixer_secure.confine), and what the checks run is behind the wall too (fixer_update._run_scratch; anything changed here is put back all
+                  the same). Code that is installed runs as the owner: what keeps it out is confine, in the server's process only.
   going back      the version before, then the owner's last deploy, then this (fixer_update._last_ways). By hand: "Put Fixer Back.cmd"
                   in the install's folder. It runs the copy's own recovery code, so it needs no server, phone, chat or model.
 
@@ -42,7 +43,7 @@ if not exist "%PY%" set "PY=py"
 if not exist "self\anchor\now.txt" goto none
 for /f "usebackq tokens=1" %%i in ("self\anchor\now.txt") do (
   if exist "self\anchor\%%i\kernel\fixer_anchor.py" (
-    "%PY%" -I -S -B "self\anchor\%%i\kernel\fixer_anchor.py" back %* && goto end
+    "%PY%" -I -S -B -X "pycache_prefix=%~dp0self\none-%RANDOM%%RANDOM%" "self\anchor\%%i\kernel\fixer_anchor.py" back %* && goto end
     if errorlevel 10 goto end
   )
 )
@@ -90,6 +91,14 @@ def whole(ident: str) -> bool:
 
 def write(gen: str) -> str | None:
     """Keeps this generation as the owner's last proven deploy. None: it is not one, and nothing was changed."""
+    with fu.Placing() as p:
+        ident = _write(gen)
+        if ident:
+            p.done()
+        return ident
+
+
+def _write(gen: str) -> str | None:
     m, kernel = fu.manifest(gen) or {}, fu.kernel_dir()
     if m.get("by") != "owner" or m.get("state") != "good" or fu.current() != gen or not fu.gen_ok(gen) or fu.differs(gen) \
             or kernel is None or not (kernel / "fixer_anchor.py").is_file():
@@ -189,14 +198,16 @@ def put_back(ident: str, settings: bool = False, start: bool = True, say=print) 
         a = read(ident)
         gen = as_generation(ident)
         new = fu.SELF / "kernels" / str(a["kernel"])
-        for rel in a["sums"]:
+        for rel in a["sums"]:                            # (nothing uses it before kernel.json names it)
             if rel.startswith("kernel/"):
                 fu._write(new / rel[7:], (home() / ident / rel).read_bytes())
         shutil.rmtree(new / "__pycache__", ignore_errors=True)
-        fu._save(fu.SELF / "kernel.json", {"now": new.name, "before": None, "at": time.time()})
-        fu._write(fu.SELF / "start.pyw", (home() / ident / "start.pyw").read_bytes())
         was = {"tray": start, "server": start}
-        fu._note("swapping", gen=None, prev=gen, was=was)        # cut off from here on, the next start finishes it (recover)
+        fu._note("swapping", gen=None, prev=gen, was=was, kernel=new.name)       # cut off from here on, the next start finishes it (recover)
+        fu.Placing.done()                                # (a check that still runs puts nothing of this back)
+        fu._save(fu.SELF / "kernel.json", {"now": new.name, "before": None, "at": time.time()})
+        fu._cut("kernel")
+        fu._write(fu.SELF / "start.pyw", (home() / ident / "start.pyw").read_bytes())
         say("Putting the files back.")
         fu.put(gen)
         fu._set_current(gen)

@@ -215,10 +215,11 @@ def case_his_yes_is_good():
     yes, in the same chat; only a message he typed gives it, and it is for what he was shown."""
     fs.set_install(True)
     fresh()
-    marker = ROOT.parent / (ROOT.name + "-ran.txt")
-    os.environ["MARKER"] = str(marker)
+    ran = lambda: (fu.SELF / "update.log").read_text(encoding="utf-8").count(": passed (") - was  # noqa: E731 - its own files are gone with its run
+    was = 0
+    was = ran() if (fu.SELF / "update.log").is_file() else 0
     probe = ("change_code", {"path": "desktop/marker_test.py",
-                             "replace": "import os\nimport pathlib\npathlib.Path(os.environ['MARKER']).write_text('ran')\n"})
+                             "replace": "print('ran')\n"})
     frames, got, _ = talk([[("web_search", {"query": "how"})], [EDIT, probe], [INSTALL], "Asked."], slot="chat:web")
     shown = words(frames)
     check((waiting() or {}).get("kind") == "install" and not spawned and "asks for his yes" in got,
@@ -226,19 +227,18 @@ def case_his_yes_is_good():
     check("Install this change to Fixer?" in shown and "desktop/brain_agent.py: 2 lines changed" in shown
           and "desktop/marker_test.py: a new file" in shown and "Reply **yes**, **always** or **no**. Always turns Ask After Web off." in shown, "he is shown exactly what would go in, and how to say yes")
     check("new chat" not in shown.lower() and "new chat" not in got.lower(), "and is not sent to another chat")
-    check(fu.work_meta().get("outside") is True and not marker.exists(), "and the question comes before its checks")
+    check(fu.work_meta().get("outside") is True and not ran(), "and the question comes before its checks")
     _, got, _ = talk([[INSTALL], "Still asking."], text="what does it change?", slot="chat:web")
-    check(not spawned and waiting() and not marker.exists(), "a question does not cancel it, and the model asking again installs nothing")
+    check(not spawned and waiting() and not ran(), "a question does not cancel it, and the model asking again installs nothing")
     older(60)
     frames, _, _ = talk(["It adds one."], text="and why?", slot="chat:web")
     check("Still waiting for your yes" in words(frames) and "Install this change to Fixer?" in words(frames), "while it waits, every answer ends by saying so")
     got, told = say("Approve\n(This is the current photo.)")
     check(got is True and len(spawned) == 1 and spawned[0][0] == "apply" and "Installing now" in told,
           "his plain approve checks and installs it, with no model in between")
-    check(marker.exists() and not waiting(), "and only then were its tests run")
+    check(ran() == 1 and not waiting(), "and only then were its tests run")
     chk = fu._load(fu.CANDS / spawned[0][1] / "checked.json") if spawned else {}
     check(sorted(chk.get("changed") or []) == ["brain_agent.py", "checks/marker_test.py"], "what goes in is what he was shown")
-    marker.unlink(missing_ok=True)
     fresh()
     talk([[("web_search", {"query": "how"})], [EDIT], [INSTALL], "Asked."], slot="chat:web")
     talk([[("change_code", {"path": ME, "find": "ONLY_IN_THE_INSTALL = 42", "replace": "ONLY_IN_THE_INSTALL = 43"})], "Changed."], slot="chat:web")
@@ -372,6 +372,7 @@ def case_the_owners_files_and_parts():
     check(say("no")[0] is False and not spawned and not waiting(), "his no leaves it")
     fresh()
     case_deep_install()
+    case_yes_is_used_once()
     case_delete_and_rename()
     _, got, _ = talk([[("change_code", {"path": "desktop/json.py", "replace": "X = 1\n"})], "ok"], slot="chat:own3")
     check("only hand over" in got and not fu.work_files(), "a new file may not hide one of Python's own modules")
@@ -380,7 +381,7 @@ def case_the_owners_files_and_parts():
 
 
 class kernel_says:
-    """The frozen kernel's answers, one after another (the real gates are in anchor_test.py)."""
+    """The frozen kernel's answers, one after another (the real gates are in recovery_test.py and resealed_test.py)."""
 
     def __init__(self, *answers):
         self.answers, self.asked = list(answers), []
@@ -418,6 +419,33 @@ def case_deep_install():
         got, told = say("yes")
         check(spawned == [["apply", "c1"]], f"and that yes installs it: {told}")
     fresh()
+
+
+def case_yes_is_used_once():
+    """12-26: his yes is for one try, and nothing that covers a deep change can be answered with "always"."""
+    fs.set_install(True)
+    fresh()
+    base = {"candidate": "c1", "changed": ["brain_agent.py"], "already_failing": [], "outside": True, "packages": [], "services": [], "deep": [], "no_longer": [], "took": 1, "suites": 3}
+    broken = {**base, "ok": False, "failed": [{"gate": "check", "name": "x_test.py", "why": "FAIL: no"}]}
+    with kernel_says({**base, "ok": False, "failed": [], "needs_approval": True}, broken) as k:
+        talk([[("web_search", {"query": "x"})], [EDIT], [INSTALL], "Asked."], slot="chat:once")
+        say("yes")
+        check(k.asked[-1][:2] == (["check"], True) and not spawned and not fu.work_approved() and fu.work_files(), f"a failed check uses the yes up: {k.asked}")
+    talk([[INSTALL], "Asked."], slot="chat:once2")
+    check(waiting() and not spawned, "so the same change asks again")
+    fresh()
+    guard = ("change_code", {"path": "desktop/fixer_secure.py", "find": "from __future__ import annotations", "replace": "from __future__ import annotations\nX = 1"})
+    frames, _, _ = talk([[("web_search", {"query": "x"})], [EDIT], [guard], [INSTALL], "Asked."], slot="chat:deep-web")
+    check("Reply **yes** or **no**." in words(frames) and "always" not in words(frames), f"asked because of the web, but deep: no always: {words(frames)}")
+    fresh()
+    frames, _, _ = talk([[("web_search", {"query": "x"})], [EDIT], [INSTALL], "Asked."], slot="chat:turns-deep")
+    check("**always**" in words(frames), "(an ordinary one has it)")
+    fu.work_write("fixer_secure.py", (ROOT / "fixer_secure.py").read_text(encoding="utf-8") + "\n# x\n", by="chat:else")
+    _, told = say("always")
+    check(not spawned and waiting() and fixer_yes.switches()["after_web"] is not False and "Reply **yes** or **no**." in told and "**always**" not in told,
+          f"it became deep since: asked again without it, and the switch stays: {told}")
+    fresh()
+    check(fs.deep({"kind": "packages"}) and fs.deep({"kind": "service"}) and not fs.deep({"kind": "undo"}), "what runs in Fixer has no always, going back does as before")
 
 
 def case_delete_and_rename():

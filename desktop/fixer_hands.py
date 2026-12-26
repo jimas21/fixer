@@ -202,7 +202,7 @@ class Hands:
         if "web" in whys and (saw := fs._SAW.get(self.slot)):
             lines.append("Read in this chat: " + ", ".join(saw) + ".")
         saves: list = []                                 # (no "always" where an old file goes, a stranger's program comes in, or it is deep)
-        for x in (x for n in needs for x in n["saves"]) if not whys & {"replace", "program", "deep"} else ():
+        for x in (x for n in needs for x in n["saves"]) if not (whys & {"replace", "program", "deep"} or self._deep(parts)) else ():
             saves += [x] if x not in saves else []
         tail = "\n\nReply **yes** or **no**."
         if saves:
@@ -212,6 +212,11 @@ class Hands:
         text = f"**{head}**\n" + "\n".join(dict.fromkeys(lines)) + tail
         fixer_yes.ask(self.slot, parts, text, head, saves, ok, self.pid, at)
         return text
+
+    @staticmethod
+    def _deep(parts: list[dict]) -> bool:
+        """Does it change what guards Fixer, as things are now? Whatever it was first asked for, there is no "always" to it."""
+        return any(getattr(_hand(p["do"]), "deep", lambda p: False)(p) for p in parts)
 
     @staticmethod
     def _head(parts: list[dict]) -> str:
@@ -241,7 +246,7 @@ class Hands:
             return False
         if any(m.changed(p, parts) for p in parts if hasattr(m := _hand(p["do"]), "changed")):
             return self._renew(ask)
-        if always:
+        if always and not self._deep(parts):
             for kind, what in ask["saves"]:
                 fixer_yes.switch(kind, False if kind == "after_web" else what, self.mode)
         fixer_yes.agree(self.slot, ask["ok"], ask.get("pid") or self.pid)

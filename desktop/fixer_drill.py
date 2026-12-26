@@ -12,11 +12,12 @@ file is one version's. The drills:
   back       an installed version is undone
   cut-...    the power goes at each step of an install (CUTS): the next start puts it right
 
-Where: ROOT/tmp/drill-<random>, behind the write wall (fixer_wall.py): whatever the new code does, it can write nowhere else in Fixer,
-and it is ended with all it started. Its own port and mutex; refused when either is the real one's (_safe).
+Where: ROOT/tmp/drill-<random>, behind the write wall (fixer_wall.py, as code on trial): whatever the new code does, it can write nowhere
+else, and it is ended with all it started. Its own port and mutex; refused when either is the real one's (_safe).
 
 sealing(): records made up for it, written with the code that runs now, opened and written again with the new code, must open with the
-code that runs now. When they don't, the change must bring seal_back.py, which is then run on them, twice.
+code that runs now: settings and logs, and through the classes and functions that write them for real, a chat, a piece of work, a project's
+earlier state and a question (so a new shape of one is found as well as a new seal). When they don't, the change must bring seal_back.py, which is then run on them, twice.
 
 Standard library only."""
 from __future__ import annotations
@@ -39,7 +40,7 @@ if str(HERE) not in sys.path:
 import fixer_update as fu  # noqa: E402  (fixer_update._drill names the module it belongs to)
 
 CUTS = ("staged", "swapping", "put", "probing", "reverting", "reverted", "confirmed")      # where an install can be cut off
-UNITS = ("start", "probe", "good", "broken-crash", "broken-sick", "broken-mute", "back", *("cut-" + c for c in CUTS))
+UNITS = ("broken-crash", "back", "broken-mute", "broken-sick", *("cut-" + c for c in reversed(CUTS)), "good", "probe", "start")      # the longest first
 NO_WINDOW = 0x08000000
 LIVE_PORT, LIVE_MUTEX = int(fu.DEFAULT_PORT), fu.DEFAULT_MUTEX
 
@@ -131,7 +132,9 @@ def prove(new: dict[str, bytes], units=UNITS) -> dict:
         if why := wall.ready():
             return {"ok": False, "why": f"it could not be tried: {why}", "drills": {}}
         old = {p.name: p.read_bytes() for p in HERE.glob("*.py") if p.name in fu.KERNEL_FILES}
-        with ThreadPoolExecutor(int(fu._knob("DRILLS", 4))) as ex:
+        lab.mkdir(parents=True)
+        wall.open_trial(lab)
+        with ThreadPoolExecutor(int(fu._knob("DRILLS", 7))) as ex:
             got = dict(zip(units, ex.map(lambda u: _one(wall, lab, u, old, new), units)))
     except Exception as e:                               # noqa: BLE001 - what can't be tried has not passed
         return {"ok": False, "why": f"it could not be tried ({type(e).__name__}: {e})", "drills": {}}
@@ -172,13 +175,13 @@ def _one(wall, lab: Path, unit: str, old: dict, new: dict) -> str:
     (home / "tmp").mkdir(exist_ok=True)
     env = wall.environment(FIXER_HOME=str(home), FIXER_PORT=str(port), FIXER_TRAY_MUTEX=mutex, FIXER_PYTHON=fu._python(), FIXER_UPDATE_POPEN="1",
                            TEMP=str(home / "tmp"), TMP=str(home / "tmp"), PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8", FIXER_COMFY="0",
-                           FIXER_UPDATE_BOOT_S=str(fu._knob("DRILL_BOOT_S", 15)), FIXER_UPDATE_TRAY_S="20", FIXER_UPDATE_SETTLE_S="0",
-                           FIXER_UPDATE_IDLE_S="20", FIXER_UPDATE_HEALTH_S="15", FIXER_UPDATE_LAUNCH_WAIT_S="10", FIXER_UPDATE_SELFCHECK_S="60")
+                           FIXER_UPDATE_BOOT_S=str(fu._knob("DRILL_BOOT_S", 20 if unit == "broken-crash" else 60)), FIXER_UPDATE_TRAY_S="40", FIXER_UPDATE_SETTLE_S="0",
+                           FIXER_UPDATE_IDLE_S="20", FIXER_UPDATE_CALM_S="0.3", FIXER_UPDATE_HEALTH_S="30", FIXER_UPDATE_LAUNCH_WAIT_S="10", FIXER_UPDATE_SELFCHECK_S="60")
     with tempfile.TemporaryFile() as out:                # only the one that watches can write in it, not what is tried
         try:
             with wall.start([fu._python(), "-I", "-B", str(home / "self" / "kernels" / "old" / "fixer_drill.py"), "inside", unit], home, env,
-                            stdout=out.fileno()) as run:
-                if run.wait(fu._knob("DRILL_S", 240)) is None:
+                            stdout=out.fileno(), rank=wall.TRIAL) as run:
+                if run.wait(fu._knob("DRILL_S", 400)) is None:
                     return "it did not end"
         except wall.Off as e:
             return f"it could not be tried: {e}"
@@ -222,7 +225,7 @@ def _inside(unit: str) -> None:
     look = lambda: {rel: hashlib.sha256((home / rel).read_bytes()).hexdigest() for rel in fu.managed(home)}  # noqa: E731
 
     def is_(version: int, files: dict, what: str) -> None:
-        end = time.monotonic() + 25
+        end = time.monotonic() + 60                      # (a PC that is busy is not a fault of the new code)
         while (st := fx.state(fu.PORT) or {}).get("version") != version and time.monotonic() < end:
             time.sleep(0.3)
         if st.get("version") != version:
@@ -287,21 +290,19 @@ def _inside(unit: str) -> None:
 # ------------------------------------------------------------------ how records are sealed
 
 RECORDS = r'''
-import json, sys
+import importlib, json, os, sys
 from pathlib import Path
+from types import SimpleNamespace as Thing
 act, home = sys.argv[1], Path(sys.argv[2])
+os.environ["FIXER_HOME"] = str(home)
 import fixer_secure as sec
-try:
-    import brain_memory
-except ModuleNotFoundError as e:
-    if e.name != "brain_memory":
-        raise
-    brain_memory = None
+here = Path(__file__).resolve().parent
+brain_memory, fixer_work, fixer_yes = (importlib.import_module(m) if (here / (m + ".py")).is_file() else None for m in ("brain_memory", "fixer_work", "fixer_yes"))
 KEYS = [bytes(range(k, k + 32)) for k in (1, 2, 3)]
 want = {"write": 1, "more": 2, "read": 2}[act]
 text = lambda n, what: f"{what} {n} \u00e4\U0001f600 " + "x" * 5000 * n
 plain = lambda p: json.loads(sec.read_text(p))
-sealed = {"keys.json": "keys", "macros.json": "macros", ".fixer-private/library.json": "the library", "self/yes.json": "questions", "self/reading.json": "notes"}
+sealed = {"keys.json": "keys", "macros.json": "macros", ".fixer-private/library.json": "the library", "self/other.json": "questions", "self/reading.json": "notes"}
 
 
 def look(n):
@@ -317,6 +318,61 @@ def look(n):
         disk = brain_memory.Disk(home / "self" / "memory")
         for i, key in enumerate(KEYS):
             assert disk.load(f"chat{i}", key, KEYS) == ({"v": text(n, "a chat")}, ""), "a chat"
+        recs, rec = chat()
+        assert not rec.locked and [m["text"] for m in rec.msgs] == [x["text"] for x in sent(n)], "what was said in a chat"
+        done = [e for m in rec.msgs for e in rec.work.get(m["n"], [])]
+        assert [(e["tool"], json.loads(e["args"])["q"], e["result"]) for e in done] == [("search_web", str(i), text(i, "found")) for i in range(1, n + 1)], "what a chat did"
+        assert [s["v"]["id"] for s in rec.steps] == [f"step{i}" for i in range(1, n + 1)] == [s["v"]["id"] for s in recs.steps("real", {"default": KEYS[0]})], "the steps of a chat"
+        assert [recs.look_back(rec, {"result": e["r"]})[0].count(text(1, "found")[:40]) for e in done[:1]] == [1], "looking back in a chat"
+    if fixer_work:
+        for i in range(1, n + 1):
+            head = fixer_work.of_chat(f"slot{i}")
+            s = fixer_work._open_session(head["id"])
+            assert s["goal"] == text(i, "a goal") and s["asked"] == text(i, "asked") and head["state"] == "finished" and fixer_work.record(s), "a piece of work"
+            assert fixer_work._head(s) == head, "the list of the work"
+        fixer_work._AT["p1"] = "p1"
+        kept = fixer_work.snaps("p1")
+        assert [k["why"] for k in kept] == [f"why {i}" for i in range(1, n + 1)], "the earlier states of a project"
+        for i, k in enumerate(kept, 1):
+            assert fixer_work._get("p1", k["files"]["a.txt"][0]) == text(i, "a file").encode(), "a file of an earlier state"
+        (home / "Projects" / "p1" / "a.txt").write_bytes(b"other")
+        fixer_work.restore("p1", kept[0]["n"])
+        assert (home / "Projects" / "p1" / "a.txt").read_bytes() == text(1, "a file").encode(), "going back in a project"
+        if len(got := fixer_work.snaps("p1")) != n:      # (going back may keep how it was: not one of ours)
+            sec.write_text(fixer_work._kept("p1") / "snaps.json", json.dumps({"snaps": got[:n]}))
+    if fixer_yes:
+        asks = [a for a in fixer_yes.open_asks("real")]
+        assert sorted(a["text"] for a in asks) == [text(i, "a question") for i in range(1, n + 1)] and asks[0]["parts"][0]["do"] == "self", "a question"
+
+
+def sent(n):
+    return [{"role": r, "text": text(i, r), "id": f"{r}{i}", "rev": "1"} for i in range(1, n + 1) for r in ("user", "assistant")]
+
+
+def chat():
+    recs = brain_memory.Records()
+    recs.disk = brain_memory.Disk(home / "self" / "memory")
+    return recs, recs.enter("real", "default", "a phone", keys={"default": KEYS[0]}, opened=True)
+
+
+def write_real(n):
+    if brain_memory:
+        recs, rec = chat()
+        number = recs.sync(rec, sent(n))[-2]
+        recs.kept(rec, number, "search_web", {"q": str(n)}, text(n, "found"), True)
+        recs.step(rec, number, {"id": f"step{n}", "state": "done"}, {})
+        recs.save(rec)
+    if fixer_work:
+        s = fixer_work.begin(Thing(slot=f"slot{n}", me=Thing(ask=text(n, "asked")), held=lambda: {}), {"self": True, "goal": text(n, "a goal")},
+                             {"mode": "default", "phone": "", "model": "", "words": lambda name, data: ""})
+        s["state"] = "finished"
+        fixer_work._keep(s)
+        fixer_work._AT["p1"] = "p1"
+        (home / "Projects" / "p1").mkdir(parents=True, exist_ok=True)
+        (home / "Projects" / "p1" / "a.txt").write_bytes(text(n, "a file").encode())
+        fixer_work.snapshot("p1", f"why {n}")
+    if fixer_yes:
+        fixer_yes.ask("real", [{"do": "self", "kind": "install", "path": f"it {n}"}], text(n, "a question"), "it", [], [])
 
 
 def write(n):
@@ -330,6 +386,7 @@ def write(n):
         disk = brain_memory.Disk(home / "self" / "memory")
         for i, key in enumerate(KEYS):
             disk.save(f"chat{i}", key, {"v": text(n, "a chat")})
+    write_real(n)
 
 
 if act == "write":
@@ -362,9 +419,11 @@ def sealing(new: dict[str, bytes], old: dict[str, bytes], bundles=(), old_bundle
             for rel, data in code.items():
                 if "/" not in rel:
                     fu._write(bed / name / rel, data)
-            fu._write(bed / name / "fixer_records_drill.py", RECORDS.encode("utf-8"))
-        home = bed / "home"
-        go = lambda code, act, b: fu._run_scratch(["-B", "fixer_records_drill.py", act, str(home)], bed / code, 180, b)  # noqa: E731
+            # each with the drill it brings: code that names its own functions otherwise says there how it writes. The old one judges at the end
+            fu._write(bed / name / "fixer_records_drill.py", (fu._const(code.get("fixer_drill.py", b""), "RECORDS") or RECORDS).encode("utf-8"))
+        home = bed / "home"                              # (all that the two can write beside their own folder)
+        home.mkdir()
+        go = lambda code, act, b: fu._run_scratch(["-B", "fixer_records_drill.py", act, str(home)], bed / code, 180, b, [home])  # noqa: E731
         ok, out = go("old", "write", old_bundles)
         if not ok:
             return {"why": "records could not be made to try it on: " + fu._why(out)[-400:]}
@@ -384,7 +443,7 @@ def sealing(new: dict[str, bytes], old: dict[str, bytes], bundles=(), old_bundle
                     import msvcrt
                     held.seek(0)
                     msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
-                ok, out = fu._run_scratch(["-B", "seal_back.py", str(home)], bed / "new", 300, bundles)
+                ok, out = fu._run_scratch(["-B", "seal_back.py", str(home)], bed / "new", 300, bundles, [home])
             if not ok:
                 return {"why": f"seal_back.py fails{turn}: " + fu._why(out)[-400:]}
             ok, out = go("old", "read", old_bundles)

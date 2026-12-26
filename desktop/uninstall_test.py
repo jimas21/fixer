@@ -19,7 +19,7 @@ def check(ok, what):
 
 
 home = Path(tempfile.mkdtemp(prefix="fxhome-"))
-fd.ROOT = home
+fd.ROOT, fd.WINDOWS_TEMP = home, home.parent
 calls = []
 fd._schedule_uninstall = lambda script, task: calls.append((Path(script), task))
 

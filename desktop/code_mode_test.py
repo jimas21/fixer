@@ -582,7 +582,7 @@ def case_sealed():
 
 def case_brought():
     check("fixer_code.py" in fu.PROTECTED and "code_mode_test.py" in fu.PINNED, "a deep file, with its suite")
-    for f in ("fixerctl.py", "install.ps1"):
+    for f in ("fixerctl.py", *(["install.ps1"] if (HERE / "install.ps1").is_file() else [])):        # (that one stays in the repository)
         check('"fixer_code.py"' in (HERE / f).read_text(encoding="utf-8"), f"{f} brings it")
     check("code" in fd.JOBS and "code" in fd.IMMEDIATE and "ask" in fd.CHAT_TYPES, "the op answers beside the line")
 

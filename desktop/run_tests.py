@@ -14,26 +14,29 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LIVE = {"client_test.py", "trace_test.py"}
 VENV = Path(r"C:\FixerDesktop\venv\Scripts\python.exe")
-AT_ONCE, LIMIT_S = 5, 240
+AT_ONCE, LIMIT_S, MANY_S = 5, 240, 480                  # (MANY_S: for those of MANY, which take 160 to 230 s beside the others)
+# these start whole throwaway installs, many at a time: never more than two beside each other, or their waits run out (as fixer_update.MANY)
+MANY = {"update_test.py", "anchor_test.py", "recovery_test.py", "recovery_cuts_test.py", "resealed_test.py"}
 
 
 def run(suite: Path) -> tuple[str, bool, float, str]:
     home = tempfile.mkdtemp(prefix="fixer-tests-")
     env = {**os.environ, "FIXER_HOME": home, "TEMP": home, "TMP": home, "FIXER_COMFY": "0", "FIXER_GPU_VIDEO": "0", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
-    t = time.time()
+    t, limit = time.time(), MANY_S if suite.name in MANY else LIMIT_S
     try:
-        r = subprocess.run([str(VENV if VENV.is_file() else sys.executable), str(suite)], cwd=HERE, env=env, timeout=LIMIT_S,
+        r = subprocess.run([str(VENV if VENV.is_file() else sys.executable), str(suite)], cwd=HERE, env=env, timeout=limit,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
         ok, out = r.returncode == 0, r.stdout + r.stderr
     except subprocess.TimeoutExpired as e:
-        ok, out = False, f"{e.stdout or ''}\nstill running after {LIMIT_S} s: stopped"
+        ok, out = False, f"{e.stdout or ''}\nstill running after {limit} s: stopped"
     except Exception as e:                               # noqa: BLE001 - one suite that can't be started is one failure,
         ok, out = False, f"FAIL: could not be run: {type(e).__name__}: {e}"   # not the end of the whole run
     finally:
@@ -49,8 +52,24 @@ def main() -> int:
         print("no such suite")
         return 2
     bad = 0
+    many, rest, busy, lock = [s for s in suites if s.name in MANY], [s for s in suites if s.name not in MANY], [0], threading.Lock()
+    got = {s: Future() for s in suites}
+
+    def work() -> None:
+        while True:
+            with lock:
+                heavy = bool(many) and busy[0] < 2
+                if not heavy and not rest:
+                    return                               # (what is left of MANY is taken by those that run one)
+                s = (many if heavy else rest).pop(0)
+                busy[0] += heavy
+            got[s].set_result(run(s))
+            with lock:
+                busy[0] -= heavy
     with ThreadPoolExecutor(AT_ONCE) as ex:
-        for name, ok, took, out in ex.map(run, suites):
+        for _ in range(AT_ONCE):
+            ex.submit(work)
+        for name, ok, took, out in (got[s].result() for s in suites):
             lines = [x for x in out.splitlines() if x.strip()]
             print(f"{'ok  ' if ok else 'FAIL'} {name:24} {took:5.1f} s  {next((x for x in reversed(lines) if re.search(r'\d+ failed|passed|^ok$', x)), '')[:90]}", flush=True)
             if not ok:

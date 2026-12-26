@@ -176,7 +176,7 @@ def _set_keys(how) -> None:
     d = _keys_file().parent
     if not d.is_dir():
         d.mkdir(parents=True)
-    if not wall._marked(d):                              # before a key is in it
+    if not wall.closed(d):                               # before a key is in it
         try:
             wall.close_reading(d)
         except wall.Off as e:
@@ -782,7 +782,7 @@ def _room(c: dict, mode: str) -> Path:
 
 def _shut(room: Path) -> None:
     try:
-        if room.is_dir() and not wall._marked(room).endswith(";ME)"):
+        if room.is_dir() and not wall.closed(room):
             wall.close_reading(room)
     except wall.Off:                                     # gone meanwhile
         pass

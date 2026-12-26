@@ -886,7 +886,7 @@ def cmd_undo(args) -> int:
     if k is None:
         print("there is no frozen recovery code in this install yet (deploy --kernel)")
         return 1
-    r = subprocess.run([fu._python(), "-I", str(k / "fixer_update.py"), "--home", str(ROOT), "--port", str(PORT),
+    r = subprocess.run([fu._python(), *fu.fresh_python(), str(k / "fixer_update.py"), "--home", str(ROOT), "--port", str(PORT),
                         "--mutex", TRAY_MUTEX, "back", *args], creationflags=NO_WINDOW)
     return r.returncode
 
@@ -1252,7 +1252,11 @@ def in_a_job() -> bool:
     if not ok:
         return True
     sid = P(P.from_buffer(buf).value)
-    return a.GetSidSubAuthority(sid, a.GetSidSubAuthorityCount(sid)[0] - 1)[0] < 0x2000
+    if a.GetSidSubAuthority(sid, a.GetSidSubAuthorityCount(sid)[0] - 1)[0] >= 0x2000:
+        return False
+    # the checks of a change run behind the wall as well (fixer_update._run_scratch): there it works on their throwaway install, and no other
+    here = Path(os.path.realpath(ROOT))
+    return not any(p.name.startswith("fixer-gate-") and p.parent.name == "tmp" and p.parent.parent.name == "self" for p in here.parents)
 
 
 def main(argv=None) -> int:

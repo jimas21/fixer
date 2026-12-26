@@ -205,6 +205,10 @@ def case_run_code():
     got = c.do("run_code", what="tests")
     check("1 of 1" in got or "failed" in got, f"a failing one: {got}")
     check(c.work.failing and any("did not go well" in x for x in c.me._carried()), "is carried into a fresh part")
+    import fixer_wall
+    if fixer_wall.MINE < 0x2000:
+        print("(not looked at here: a project that is shut in. Behind the wall Windows does not let the box be set up)")
+        return
     off = fw.Work("chat:a", "default", fs.Turn("chat:a", "", lambda f: None), lambda f: None, threading.Event(), held=dict, fetch=None, moved=True)
     ready, run, went = box.ready, box.run, []
     box.ready, box.run = (lambda: None), lambda pid, home, argv, **k: went.append(pid) or box.Ran(0, "exit", 0.1, "x", 0, None)
@@ -466,6 +470,9 @@ def case_old():
 
 
 def case_isolated():
+    if wall.MINE < 0x2000:
+        print("(not looked at here: isolated projects. Behind the wall Windows does not let the box be set up)")
+        return
     fresh()
     c = project("shut", {"a.py": "print('in')\n"}, isolated=True)
     check(c.top == ROOT / "work" / c.work.turn.pid / "files" and ", isolated" in c.do("projects", "list"), "isolated keeps its hidden folder")

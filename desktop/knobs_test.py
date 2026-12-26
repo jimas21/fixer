@@ -417,7 +417,7 @@ def case_joined_up():
     check(names.count("settings") == 1 and len(json.dumps(fk.tools())) < 1100, f"one short tool: {len(json.dumps(fk.tools()))}")
     check(fk.SERVER is fd._HandsEnv, "what puts a setting back has the server")
     check("fixer_knobs.py" in fu.PROTECTED and "knobs_test.py" in fu.PINNED, "a deep file, with its suite")
-    for f in ("fixerctl.py", "install.ps1"):
+    for f in ("fixerctl.py", *(["install.ps1"] if (HERE / "install.ps1").is_file() else [])):        # (that one stays in the repository)
         check('"fixer_knobs.py"' in (HERE / f).read_text(encoding="utf-8"), f"{f} brings it")
     check(ba.step_of("settings", {"action": "set", "name": "Creativity"})["title"] == "Changing a Setting", "its step has a title")
     for i in range(fk.KEEP + 20):

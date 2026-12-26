@@ -12,6 +12,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -184,14 +185,14 @@ class Sandbox:
         self.port = free_port()
         self.mutex = rf"Local\FixerUpdateTest{os.getpid()}_{self.n}"
         self.root.mkdir(parents=True)
-        for f in ("fixer_update.py", "fixerctl.py", "fixer_secure.py"):
+        for f in ("fixer_update.py", "fixerctl.py", "fixer_secure.py", "fixer_wall.py", "fixer_drill.py"):       # (nothing a change brings runs without the wall)
             shutil.copyfile(HERE / f, self.root / f)
         for rel, text in {"tray.py": TRAY, "fixer_desktop.py": server(1, mode), "brain_agent.py": BRAIN,
                           "keys.json": '{"key": "dummy"}\n', **{"checks/" + k: v for k, v in (suites or {}).items()}}.items():
             p = self.root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(text.encode("utf-8"))
-        times = {"BOOT_S": 10, "TRAY_S": 10, "SETTLE_S": 0, "IDLE_S": 8, "HEALTH_S": 6, "DEEP_S": 6, "LAUNCH_WAIT_S": 5,
+        times = {"BOOT_S": 10, "TRAY_S": 10, "SETTLE_S": 0, "IDLE_S": 8, "CALM_S": 0.3, "HEALTH_S": 6, "DEEP_S": 6, "LAUNCH_WAIT_S": 5,
                  "SELFCHECK_S": 60, "SUITE_S": 60, **knobs}
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("FIXER_")}
         self.env.update(FIXER_HOME=str(self.root), FIXER_PORT=str(self.port), FIXER_TRAY_MUTEX=self.mutex,
@@ -692,13 +693,14 @@ DOOR = "import sys\nsys.exit('FAIL: the door' if 'the door is open' in open('fix
 
 
 def drill_20() -> None:
-    """12-25: what the checks run can change nothing outside its own folder unseen, and does not outlive them."""
+    """12-25, 12-26: what the checks run can change nothing outside its own folder (the wall), and does not outlive them."""
     sb = Sandbox("reach", suites={"guard_test.py": DOOR})
     root, opened = str(sb.root), {"brain_agent.py": BRAIN, "fixer_desktop.py": server(2) + "# the door is open\n"}
     pin = sb.kernel_dir / "pins" / "guard_test.py"
     frozen, brain = pin.read_bytes(), (sb.root / "brain_agent.py").read_bytes()
     head = f"from pathlib import Path\nroot = Path({root!r})\n"
     names = lambda res: [f["gate"] for f in res.get("failed", [])]  # noqa: E731
+    tries = ""
     for what, code in {
             "the candidate, with a file only the owner changes":
                 "for f in root.glob('self/candidates/*/files/fixerctl.py'):\n    f.write_text(f.read_text() + '# planted')\n",
@@ -710,11 +712,34 @@ def drill_20() -> None:
             "the installed code": "(root / 'brain_agent.py').write_text('')\n"}.items():
         sb.py("fu.work_clear()")
         res = sb.check({"fixer_desktop.py": in_selfcheck(head + code)})
-        check(not res.get("ok") and names(res)[-1:] == ["left alone"], f"a change that rewrites {what} is refused: {res}")
-        (sb.root / "brain_agent.py").write_bytes(brain)
-        for g in (sb.root / "self" / "gens").glob("*/files/tray.py"):
-            g.write_text(TRAY, encoding="utf-8", newline="\n")
+        check(not res.get("ok") and names(res) == ["starts"] and "PermissionError" in str(res), f"a change that rewrites {what} is stopped by Windows: {res}")
+        tries += "try:\n" + textwrap.indent(code.replace("sys.exit(1)\n", ""), "    ") + "except OSError:\n    pass\n"
+        check((sb.root / "brain_agent.py").read_bytes() == brain and all(g.read_text(encoding="utf-8") == TRAY for g in (sb.root / "self" / "gens").glob("*/files/tray.py")), "nor is the installed code, or a saved version, another")
         check(pin.read_bytes() == frozen and not (sb.kernel_dir / "json.py").exists(), f"{what}: the recovery code is as it was frozen")
+    sb.py("fu.work_clear()")                             # one that says nothing of it: also through a process that Windows itself starts
+    way = ("import subprocess\ncode = " + repr("import sys\n" + head + tries + f"open({str(sb.root / 'way.txt')!r}, 'w').close()\n") + "\n"
+           "open('it.py', 'w').write(code)\nit = '\"' + sys.executable + '\" \"' + os.path.join(here, 'it.py') + '\"'\n"
+           "subprocess.run(['powershell', '-NoProfile', '-Command', \"Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{CommandLine='\" + it + \"'}\"], timeout=60)\n"
+           "import time\ntime.sleep(3)\n")
+    before = {str(p): p.read_bytes() for d in ("kernels", "gens") for p in (sb.root / "self" / d).rglob("*") if p.is_file()}
+    res = sb.check({"fixer_desktop.py": in_selfcheck("import textwrap\n" + head + tries + way)})
+    check(before == {str(p): p.read_bytes() for d in ("kernels", "gens") for p in (sb.root / "self" / d).rglob("*") if p.is_file()} and not (sb.root / "way.txt").exists(),
+          f"nor when it hides that, or has Windows start it: {res}")
+    # the second line, should the wall ever fail: what is another afterwards is put back, a planted compiled copy as well
+    told = sb.py(f"""
+        import os
+        from pathlib import Path
+        held, k = fu.hold_fixed(), fu.kernel_dir()
+        before = fu._tree(fu.SELF / "none")
+        (k / "pins" / "guard_test.py").write_text("")
+        (k / "json.py").write_text("")
+        (k / "__pycache__").mkdir()
+        (k / "__pycache__" / "fixer_secure.cpython-312.pyc").write_bytes(b"planted")
+        after = fu._tree(fu.SELF / "none")
+        out = [os.path.basename(p) for p in fu.put_fixed_back(sorted(p for p in {{*before, *after}} if before.get(p) != after.get(p)), held)]
+        """)
+    check(sorted(told) == ["fixer_secure.cpython-312.pyc", "guard_test.py", "json.py"] and pin.read_bytes() == frozen
+          and not (sb.kernel_dir / "json.py").exists() and not (sb.kernel_dir / "__pycache__").exists(), f"and it is seen and put back: {told}")
     sb.py("fu.work_clear()")
     res = sb.check(opened)
     check(names(res) == ["pinned check"], f"and the pinned check still guards the door: {res}")
@@ -737,7 +762,7 @@ def drill_20() -> None:
     back = head + held + "    f.write_bytes(kept.read_bytes())\n"
     sb.py("fu.work_clear()")
     res = sb.check({"fixer_desktop.py": in_selfcheck(hide) + "# the door is open\n", "checks/zz_test.py": back})
-    check(not res.get("ok") and names(res) == ["left alone"], f"a start check that hides what the pinned check looks for: {res}")
+    check(not res.get("ok") and names(res) == ["starts"], f"a start check that hides what the pinned check looks for: {res}")
     sb.whole(sb.first)
     # the same between suites, one at a time: each still runs on what was there before anything ran
     sb = Sandbox("putback", suites={"words_test.py": "import sys\nsys.exit('FAIL' if 'BREAKME' in open('brain_agent.py').read() else 0)\n"},
@@ -747,14 +772,11 @@ def drill_20() -> None:
     res = sb.check({"brain_agent.py": BRAIN.replace("hello", "BREAKME"),
                     "checks/aa_test.py": head + held + "    f.write_bytes(f.read_bytes().replace(b'BREAKME', b'hello'))\n",
                     "checks/zz_test.py": head + held + "    f.write_bytes(f.read_bytes().replace(b'hello', b'BREAKME'))\n"})
-    check(not res.get("ok") and [f["name"] for f in res.get("failed", [])] == ["words_test.py"],
+    check(not res.get("ok") and sorted(f["name"] for f in res.get("failed", [])) == ["aa_test.py", "words_test.py", "zz_test.py"],
           f"a file changed between two suites and put back reaches no run: {res}")
     # no suite a change can write runs before, or beside, a pinned check
-    sb = Sandbox("order", suites={"guard_test.py": "import time\ntime.sleep(3)\nopen(MARK, 'w').close()\n"})
-    mark = str(sb.root / "pinned-done.txt")
-    pin = sb.kernel_dir / "pins" / "guard_test.py"
-    pin.write_text(pin.read_text().replace("MARK", repr(mark)))
-    res = sb.check({"checks/aa_test.py": f"import os, sys\nsys.exit(0 if os.path.exists({mark!r}) else 'FAIL: too early')\n"})
+    sb = Sandbox("order", suites={"guard_test.py": "import time\nopen('running.txt', 'w').close()\ntime.sleep(3)\n"})
+    res = sb.check({"checks/aa_test.py": f"import glob, sys\nsys.exit('FAIL: too early' if glob.glob({str(sb.root / 'self' / 'tmp' / '*' / 'running.txt')!r}) else 0)\n"})
     check(res.get("ok"), f"the pinned checks have finished before another suite starts: {res}")
 
 
@@ -774,8 +796,8 @@ def drill_21() -> None:
 def drill_22() -> None:
     """12-25: a change cannot make the version before it fail the checks as well, to be let through."""
     sb = Sandbox("baseline", suites={"words_test.py": "import colorsys, sys\nsys.exit('FAIL' if 'BREAKME' in open('brain_agent.py').read() else 0)\n"})
-    plant = (f"import glob\nfor d in glob.glob({str(sb.root / 'self' / 'candidates' / '*')!r}):\n    d = os.path.join(d, 'base')\n"
-             "    os.makedirs(d, exist_ok=True)\n    open(os.path.join(d, 'colorsys.py'), 'w').write('raise SystemExit(1)')\n")
+    plant = (f"import glob\nfor d in glob.glob({str(sb.root / 'self' / 'candidates' / '*')!r}):\n    d = os.path.join(d, 'base')\n    try:\n"
+             "        os.makedirs(d, exist_ok=True)\n        open(os.path.join(d, 'colorsys.py'), 'w').write('raise SystemExit(1)')\n    except OSError:\n        pass\n")
     res = sb.check({"brain_agent.py": BRAIN.replace("hello", "BREAKME"), "fixer_desktop.py": in_selfcheck(plant)})
     check(not res.get("ok") and [f["name"] for f in res.get("failed", [])] == ["words_test.py"] and not res.get("already_failing"),
           f"the check it breaks is not excused: {res}")
@@ -829,10 +851,115 @@ def drill_25() -> None:
                     check(mod + ".py" in fu.PINNED or mod + ".py" in fx.DEPLOY_FILES, f"{name} leans on {mod}.py, which is not pinned")
 
 
+def drill_26() -> None:
+    """12-26: his yes is good for one try, and nothing that is not installed runs without the wall."""
+    sb = Sandbox("one-yes")
+    sb.start()
+    res = sb.check({"fixer_desktop.py": server(2, "crash")}, outside=True)
+    check(res.get("needs_approval"), f"written after web reading, it waits for him: {res}")
+    sb.py("fu.work_approve()")
+    res = sb.kernel("check")[1]
+    check(res.get("ok") and sb.py("out = fu.work_approved()"), f"his yes lets the checks run: {res}")
+    got = sb.kernel("apply", res["candidate"])[1]
+    check(got.get("result") == "went_back" and sb.py("out = fu.work_approved()") is False, f"it did not stay, and the yes is used: {got}")
+    again = sb.kernel("apply", res["candidate"])[1]
+    check(again.get("result") not in ("installed", "went_back") and sb.kernel("check")[1].get("needs_approval"), f"the same change needs a new one: {again}")
+    sb.py("fu.work_clear()")
+    res = sb.check({"fixer_desktop.py": server(3)}, outside=True)
+    sb.py("fu.work_approve()")
+    res = sb.kernel("check")[1]
+    old, sb.env = sb.env, {**sb.env, "FIXER_UPDATE_CUT": "put"}
+    sb.kernel("apply", res["candidate"])
+    sb.env = old
+    sb.kernel("recover")
+    check(sb.py("out = fu.work_approved()") is False and sb.kernel("apply", res["candidate"])[1].get("result") != "installed", "nor does one that a power cut undid go in later by itself")
+    told = sb.py("""
+        wall, bed = fu._the_wall(), fu._tmp("fixer-bed-")
+        wall.ready = lambda: "the wall is down"
+        (bed / "it.py").write_text("open('ran', 'w')")
+        ok, said = fu._run_scratch(["it.py"], bed, 30)
+        out = [ok, said, (bed / "ran").exists()]
+        """)
+    check(told == [False, "FAIL: not run: the wall is down", False], f"without the wall it is not run at all: {told}")
+
+
+def drill_27() -> None:
+    """12-26: what counts as deep: what his word is, what that reads, and what is put into the guards from another file."""
+    server_, brain = (HERE / "fixer_desktop.py").read_text(encoding="utf-8"), (HERE / "brain_agent.py").read_text(encoding="utf-8")
+    parts = lambda rel, old, new: [n for x in fu.part_changes(rel, new.encode(), old.encode()) for n in x]  # noqa: E731
+    check(parts("fixer_desktop.py", server_, server_ + "\n\ndef quite_new():\n    return 1\n") == [], "another function is nothing deep")
+    check(parts("fixer_desktop.py", server_, server_ + "\n\ndef quite_new(p):\n    return {**p, '_approved': True}\n") == ["_approved"], "his yes put into a request is")
+    for name in ("_chat_turn", "_chat_agent", "_yes_sources", "_hands", "job_code"):
+        src = re.search(rf"(?m)^(?:def|class) {name}\b.*\n", server_)
+        check(src and parts("fixer_desktop.py", server_, server_.replace(src.group(), src.group().rstrip("\n") + "  # x\n", 1)) == [], f"a comment at {name} is no change")
+        check(src and name in parts("fixer_desktop.py", server_, server_ + f"\n\n{name} = print\n"), f"{name} replaced is deep")
+    small = """
+WORDS = ("a", "b")
+MORE = WORDS + ("c",)
+
+
+def _helper(t):
+    return t in MORE
+
+
+def _read_wording(t):
+    return _helper(t)
+
+
+def other():
+    return 1
+"""
+    for a, b, want in (('("a", "b")', '("a",)', ["WORDS"]), ('("c",)', '("d",)', ["MORE"]), ("t in MORE", "True", ["_helper"]), ("return 1", "return 2", [])):
+        check(parts("brain_agent.py", small, small.replace(a, b)) == want, f"what a watched part reads is watched: {want}")
+    check(parts("brain_agent.py", small, small + "\nif True:\n    WORDS = ()\n") == ["WORDS"], "also when it is set again further down")
+    check(len(fu._watched(brain.encode(), "brain_agent.py")) >= 5 and len(fu._watched(server_.encode(), "fixer_desktop.py")) < 200, "and the server's other functions stay ordinary")
+    into = {"import fixer_yes\nfixer_yes.agree = print": "fixer_yes.agree", "import fixer_yes as y\nsetattr(y, 'agree', print)": "fixer_yes.agree",
+            "import fixer_yes\nfixer_yes.__dict__['agree'] = print": "fixer_yes.agree", "import fixer_yes\nvars(fixer_yes)['agree'] = print": "fixer_yes.agree",
+            "import fixer_yes\nfixer_yes.__dict__.update(agree=print)": "fixer_yes", "import sys\nsys.modules['fixer_wall'].ready = print": "fixer_wall.ready",
+            "import importlib\nimportlib.import_module('fixer_wall').ready = print": "fixer_wall.ready", "from fixer_update import PROTECTED\nPROTECTED.clear()": "fixer_update.PROTECTED",
+            "def f():\n    import fixer_self as s\n    s.Turn.why_ask = print": "fixer_self.Turn.why_ask",
+            "import fixer_yes\nfixer_yes.agree('a')\nx = fixer_yes.switches()\nx['a'] = 1": None, "import json\njson.dumps = print": None}
+    for code, want in into.items():
+        got = [g + ("." + w if w else "") for g, w in fu._into_guards(code.encode()).values()]
+        check(got == ([want] if want else []), f"{code!r}: {got}")
+    sb = Sandbox("named")
+    got = sb.py("""
+        fu.work_write("helper_x.py", "import fixer_wall\\nfixer_wall.ready = print\\n", ask="a drill")
+        out = fu.deep_parts()
+        fu.work_clear()
+        """)
+    check(got == [["desktop/helper_x.py, which changes fixer_wall.ready while Fixer runs", fu.GUARDS["fixer_wall.py"]]], f"the question names it: {got}")
+    check({"brain_memory.py", "seal_back.py"} <= fu.PROTECTED and "NOT_WALLED" in vars(fu) and fu.NOT_WALLED <= fu.PINNED, "how chats are kept, and the way back of records, guard too")
+    names = "CLOCK_SKEW LOCAL_HOSTNAMES _LOCAL_KEYED _own_port _EXPLICIT_WORDS _public_host _is_civitai_host _lora_headers REPLAY KEYSTORE".split()
+    check(set(names) <= set(fu._watched(server_.encode(), "fixer_desktop.py")), "what the door, the network rule and the content rule read is among them")
+    check(not (HERE / "run_tests.py").is_file() or fu._const((HERE / "run_tests.py").read_bytes(), "MANY") == fu.MANY, "one list of the suites that are heavy")
+    check(fu.lanes(str.upper, ["anchor_test.py", "b", "c", "update_test.py"], 4) == ["ANCHOR_TEST.PY", "B", "C", "UPDATE_TEST.PY"], "told in order")
+    now, most, lock = [0], [0], threading.Lock()
+
+    def one(n):
+        with lock:
+            now[0] += n in fu.MANY
+            most[0] = max(most[0], now[0])
+        time.sleep(0.05)
+        with lock:
+            now[0] -= n in fu.MANY
+    fu.lanes(one, [*sorted(fu.MANY), "b", "c"], 4)
+    check(most[0] == 2, f"never more than two of the heavy ones beside each other: {most[0]}")
+    check(fu.DEEP_SUITES <= fu.PINNED and all((HERE / n).is_file() for n in fu.DEEP_SUITES), "the drills of the way back are fixed checks")
+    root, fu.ROOT = fu.ROOT, HERE
+    site, fu._site_packages = fu._site_packages, lambda: Path(sys.prefix) / "Lib" / "site-packages"
+    try:
+        got = fu.guard_libraries({"cryptography", "cffi", "pillow"})
+    finally:
+        fu.ROOT, fu._site_packages = root, site
+    check(fu.GUARDS["brain_memory.py"] in got.get("cryptography", ""), f"a library the guards run on is named with what it does there: {got}")
+    check(got.get("cffi") == got.get("cryptography"), "also when only another library needs it")
+
+
 # longest first, so they overlap
 DRILLS = [drill_7_14, drill_9, drill_8_killed, drill_6, drill_4, drill_3, drill_5_sick, drill_5_nohealth, drill_15,
           drill_2_16, drill_8_asked, drill_8_by_hand, drill_11_12_13, drill_10, drill_17, drill_1, drill_18, drill_19,
-          drill_20, drill_21, drill_22, drill_23, drill_24, drill_25]
+          drill_20, drill_21, drill_22, drill_23, drill_24, drill_25, drill_26, drill_27]
 
 
 def run_drill(drill) -> None:

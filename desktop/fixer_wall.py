@@ -42,10 +42,6 @@ from pathlib import Path
 HOME = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
 OPEN = ("Projects", "tools", "tmp")                      # in HOME: programs may always write here
 GRANTED = ("work", "run")                                # in HOME: folders of one job in it can be granted. Nothing else of HOME
-RANK = 0x1F00                                            # just under the ordinary one (0x2000), above a browser's shut-in parts (0x1000)
-ABOVE = 0x1F80                                           # for a program that holds a key (fixer_links.py): the others can't look into it
-_LOW = f"S:(ML;OICI;NW;;;S-1-16-{RANK})"
-_SHUT = "S:(ML;OICI;NWNRNX;;;ME)"                        # ordinary rank, and nothing lower may read it either
 _PROVED: list = []                                       # what ready() found: once for each start
 _PROVED_ABOVE: list = []                                 # the same of ready_above()
 
@@ -55,6 +51,31 @@ for _f in (_k.GetCurrentProcess, _k.CreateJobObjectW, _k.OpenProcess, _k.CreateF
     _f.restype = P
 _k.LocalFree.argtypes = [P]
 _BAD = P(-1).value
+
+
+def _my_rank() -> int:
+    """The rank of this very program: the ordinary one, unless it is itself on trial behind a wall."""
+    token, need = P(), D()
+    if not _a.OpenProcessToken(P(_k.GetCurrentProcess()), 8, ctypes.byref(token)):
+        return 0x2000
+    try:
+        room = ctypes.create_string_buffer(64)
+        if not _a.GetTokenInformation(token, 25, room, 64, ctypes.byref(need)):
+            return 0x2000
+        return ctypes.cast(P(struct.unpack_from("<Q", room)[0] + 8), ctypes.POINTER(D))[0]      # (the one number of S-1-16-x)
+    finally:
+        _k.CloseHandle(token)
+
+
+# The ordinary rank is 0x2000, a browser's shut-in parts have 0x1000. What runs on trial (12-26: Fixer's own code before it is installed) is
+# below the programs behind the wall, so not even their folders are open to it. A wall made in there stands below that in turn.
+MINE = min(_my_rank(), 0x2000)
+RANK = MINE - 0x100                                      # programs behind the wall
+ABOVE = MINE - 0x80                                      # for a program that holds a key (fixer_links.py): the others can't look into it
+TRIAL = MINE - 0x200                                     # code on trial (fixer_update._run_scratch, fixer_drill)
+_ME = f"S-1-16-{MINE}"
+_LOW = f"S:(ML;OICI;NW;;;S-1-16-{RANK})"
+_SHUT = f"S:(ML;OICI;NWNRNX;;;{_ME})"                    # the rank of this program, and nothing lower may read it either
 
 
 class Off(Exception):
@@ -127,6 +148,13 @@ def left_open(folder: str | Path, but: tuple | list = ()) -> list[str]:
     return got
 
 
+def closed(folder: str | Path) -> bool:
+    """Is it closed to reading for every program behind the wall?"""
+    got = _marked(folder).partition("(ML;")[2].partition(")")[0].split(";")
+    who = got[-1]
+    return "NR" in "".join(got[1:2]) and (who == "ME" or who.startswith("S-1-16-") and int(who[7:]) >= MINE)
+
+
 def close_reading(folder: str | Path) -> None:
     """Programs behind the wall can't list or read this folder from now on. For everything else of the owner's nothing changes."""
     if not _mark(folder, _SHUT):
@@ -144,10 +172,16 @@ def open_above(folder: str | Path) -> None:
         raise Off(f"Windows did not open {folder}")
 
 
+def open_trial(folder: str | Path) -> None:
+    """This one folder is for code on trial (rank TRIAL): all it can write."""
+    if not _mark(folder, f"S:(ML;OICI;NW;;;S-1-16-{TRIAL})"):
+        raise Off(f"Windows did not open {folder}")
+
+
 def guard_me() -> bool:
     """This process can't be ended or looked into by a program behind the wall. (Without it they can end it: Windows lets any
     program of the same user do that.)"""
-    return _mark("", "S:(ML;;NWNRNX;;;ME)", P(_k.GetCurrentProcess()))
+    return _mark("", f"S:(ML;;NWNRNX;;;{_ME})", P(_k.GetCurrentProcess()))
 
 
 def open_places() -> None:

@@ -45,7 +45,6 @@ import sys
 import textwrap
 import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 
 import fixer_secure as sec
 import fixer_update as fu
@@ -1397,6 +1396,7 @@ class Turn:
             fu.work_approve()                            # the kernel runs nothing written after outside text without this word
         self.emit({"t": "status", "v": "Checking my changes…"})
         res = _kernel(["check"])
+        fu.work_unapprove()                              # (that word was for this run)
         if not res.get("ok") and not res.get("needs_approval"):
             if res.get("nothing"):
                 return "The working copy is the same as what is running: there is nothing to install."
@@ -1642,8 +1642,7 @@ def _kernel(command: list[str], limit: float = 2400) -> dict:
 def run_tests(only: list[str]) -> dict:
     """{"suites": [{"name", "ok", "secs", "out", "already"}]} or {"why"}. What fixer_update.check does with the workbench, without a
     candidate: the same files refused, the fixed suites from the frozen kernel (one that was changed as it is now), each run in
-    a folder of its own, and what must not be touched looked at afterwards (the kernel is put back). These runs are not shut in:
-    they are kept to a throwaway folder only by what they are given (fixer_box is for projects, and has none of my packages)."""
+    a folder of its own behind the wall (fixer_update._run_scratch), and what must not be touched looked at afterwards."""
     kernel, pins = fu.kernel_dir(), fu.pins_dir()
     if kernel is None or pins is None:
         return {"why": "the checks are not set up on this computer yet."}
@@ -1666,9 +1665,11 @@ def run_tests(only: list[str]) -> dict:
                 pinned[rel.rsplit("/", 1)[-1]] = data
         code[rel] = data
     names = sorted(n for n in {rel.rsplit("/", 1)[-1] for rel in code} | set(pinned)
-                   if re.fullmatch(r".*_test[.]py|test_.*[.]py", n) and n not in fu.NOT_SUITES)
+                   if re.fullmatch(r".*_test[.]py|test_.*[.]py", n) and n not in fu.NOT_SUITES | fu.NOT_WALLED)
     want = [w.lower().replace("desktop/", "") for w in only if w.strip()]
-    pick = [n for n in names if not want or any(w in n for w in want)]
+    pick = [n for n in names if (any(w in n for w in want) if want else n not in fu.DEEP_SUITES or fu.deep_parts())]
+    if not pick and any(w in n for w in want for n in fu.NOT_WALLED):
+        return {"why": ", ".join(sorted(fu.NOT_WALLED)) + " can't run behind the wall, and nothing that is not installed runs without it."}
     if not pick:
         return {"why": "no suite is called that. There are: " + ", ".join(names) + "."}
     limit, at_once = fu._knob("SUITE_S", 900), int(fu._knob("AT_ONCE", 4))
@@ -1680,11 +1681,9 @@ def run_tests(only: list[str]) -> dict:
         ok, out = fu._in_bed(code, pinned, [n], limit, mine)
         already = not ok and n in {r.rsplit("/", 1)[-1] for r in installed} and not fu._in_bed(installed, pinned, [n], limit, fu.installed_bundles())[0]
         return {"name": n, "ok": ok, "secs": time.monotonic() - t, "out": "" if ok else fu._why(out), "already": already}
-    with ThreadPoolExecutor(at_once) as ex:
-        got = list(ex.map(one, pick))
+    got = fu.lanes(one, pick, at_once)
     after = fu._tree(fu.WORK / "files")
-    if touched := sorted(p for p in {*before, *after} if before.get(p) != after.get(p)):
-        fu.put_fixed_back(touched, fixed)
+    if touched := fu.put_fixed_back(sorted(p for p in {*before, *after} if before.get(p) != after.get(p)), fixed):
         got.append({"name": "files outside the tests", "ok": False, "secs": 0.0, "already": False, "out": "these changed while the tests "
                     "ran, which must touch nothing but their own folder: " + ", ".join(os.path.relpath(p, fu.ROOT) for p in touched)[:600]
                     + "; tell the owner exactly this"})
@@ -1779,6 +1778,8 @@ def _guarded(part: dict) -> list[str]:
     out = ["This changes what guards Fixer:", *(f"- {what}: {guards}" for what, guards in deep)]
     if part.get("no_longer"):
         out.append("These checks no longer hold: " + ", ".join(part["no_longer"]) + ".")
+    if left := fu.untested():
+        out.append("Not tested before it goes in: " + ", ".join(left) + " can't run behind the wall.")
     if any(r in fu.KERNEL_FILES for r in fu.work_rels()):
         out.append("New recovery code is tried on throwaway copies before it takes over.")
     return out
@@ -1850,13 +1851,19 @@ def describe(part: dict, ctx) -> list[str]:
         was = a.get("replaces") or {}
         rows = [(x, was.get(fu._norm(x))) for x in a["packages"]]
         return ["Exactly these, from the package index:", *("- " + (x.replace("==", f" {old} → ") if old else x) for x, old in rows),
-                *(["The versions of now are kept for going back."] if was else [])]
+                *(["The versions of now are kept for going back."] if was else []),
+                *(["This touches what guards Fixer:", *(f"- {name} is used by {used}" for name, used in guards.items())] if (guards := fu.guard_libraries(set(was))) else [])]
     if kind == "service":
         x = a["service"]
         if x["script"].startswith("tools/"):
             return [f"{' '.join([x['script'], *(x.get('args') or [])])} keeps running as \"{x['name']}\" on port {x['port']}, on this PC only, behind the wall."]
         return [f"desktop/{x['script']} keeps running as \"{x['name']}\" on port {x['port']}, on this PC only."]
     return ["The version before it comes back."] if kind == "undo" else [*_changes(), "Nothing of it is kept."]
+
+
+def deep(part: dict) -> bool:
+    """No "always" to this one: it changes what guards Fixer, or what runs in it (fixer_hands)."""
+    return part["kind"] in ("packages", "service") or (part["kind"] == "install" and bool(fu.deep_parts()))
 
 
 def changed(part: dict, parts: list[dict]) -> bool:
@@ -1904,9 +1911,12 @@ def approved(part: dict, ctx) -> str:
         emit({"t": "text", "v": got + ".\n\n"})
         return got + (". Your checks can use them." if kind == "packages" else ". The next install starts it.") + " Carry on and install it; that yes covers it."
     # an install: his yes is for exactly what is on the workbench (changed). Checked now, then installed, without any model.
-    fu.work_approve(part.get("no_longer"))
     emit({"t": "status", "v": "Checking the change…"})
-    chk = _kernel(["check"])
+    fu.work_approve(part.get("no_longer"))
+    try:
+        chk = _kernel(["check"])
+    finally:
+        fu.work_unapprove()                              # his yes is used once: what is not installed now is asked about again
     if chk.get("needs_approval"):                        # nothing of it ran before his yes, so only now is it known which checks no longer hold
         ctx.needs = []
         ctx.need(_install_part(chk.get("no_longer")), "deep")

@@ -413,14 +413,14 @@ def case_own_tests():
     frames.clear()
     check(line(t).endswith("(before the last change)"), line(t))
     check("There are: guard_test.py, old_test.py, tool_test.py" in chat().update({"action": "test", "only": ["nope"]}), "no such suite: it lists them")
-    # what reaches out of its folder is seen, and the kernel is put back
+    # it can't reach out of its folder
     (ROOT / "checks" / "tool_test.py").write_text(f"open({str(kernel / 'pins' / 'guard_test.py')!r}, 'w').write('1')\n", encoding="utf-8")
     said = chat().update({"action": "test", "only": ["tool"]})
-    check("files outside the tests: failed" in said and (kernel / "pins" / "guard_test.py").read_text() == "print('ok')\n", f"put back: {said}")
-    (ROOT / "checks" / "tool_test.py").write_text("open(r'" + str(ROOT / "ran") + "', 'w')\n", encoding="utf-8")
+    check("tool_test.py: failed" in said and "PermissionError" in said and "files outside" not in said and (kernel / "pins" / "guard_test.py").read_text() == "print('ok')\n", f"refused by Windows: {said}")
+    (ROOT / "checks" / "tool_test.py").write_text("open('ran', 'w')\n", encoding="utf-8")
     fu.work_write("tool.py", "x = 1\n", outside=True, by="chat:out")
     said = chat("chat:out", outside=True).update({"action": "test"})
-    check("suites ran" in said and (ROOT / "ran").exists() and not fu.work_approved(), f"a copy written after outside text is tested too; installing it is what asks: {said}")
+    check("tool_test.py: passed" in said and not (ROOT / "ran").exists() and not fu.work_approved(), f"a copy written after outside text is tested too; installing it is what asks: {said}")
     fu.work_clear()
     t = chat()
     said = t.change({"path": "desktop/fixer_work.py", "find": "", "replace": "x = 1\n"})

@@ -1430,6 +1430,115 @@ said, _, shown_ = bm.RECORDS.casebook(g.record(), False).handle({"action": "save
 del DISK._write
 check("could not be read or written" in said and not shown_ and book_of("default")["rev"] == n, "a full disk: nothing is claimed or shown")
 
+# ---- the phone's screen (12-25)
+def ask(action="list", mode="default", vault=True, **more):
+    """One request of the screen, as handle() passes it on: (the casebook it answers with, or None; the error he is shown)."""
+    p, got = {"action": action, "mode": mode, **({"vault": {mode: WIRE[mode]} if vault is True else vault} if vault else {}), **more}, []
+    try:
+        fd.JOBS["casebook"](p, got.append, threading.Event())
+    except fd.UserFacing as e_:
+        return None, str(e_)
+    check("vault" not in p and len(got) == 1 and got[0]["t"] == "info", "one frame, and the key is taken out of the request")
+    return got[0]["casebook"], ""
+
+
+def by_name(seen, name):
+    return next((e_ for e_ in seen["entries"] if e_["name"] == name), None)
+
+
+check("casebook" in fd.IMMEDIATE and "casebook" not in fd.QUEUED_OPS and fd._phone_config_for_send().get("casebook") == 1, "the op, and the mark for the app")
+TUNE["chat_record"] = 0
+check("casebook" not in fd._phone_config_for_send() and ask()[0]["state"] == "locked", "without records: no mark, and nothing is opened")
+TUNE.clear()
+c1 = Phone()
+do(c1, "cedar boards", cb("save", name="Screen plan", about="the new deck", text="cedar boards"))
+one_ = book_of("default")["change"] - 1
+low = bm._find(book_of("default"), "Screen plan")[1]["lines"][0]["l"]
+do(c1, "composite boards", cb("save", name="Screen plan", text="composite boards", kind="decided", replaces=low))
+do(c1, "x", cb("save", name="Screen plan", text="ask [[Supplier]] or [[Nobody]]", kind="open"))
+top = book_of("default")["next"] - 1
+do(c1, "x", cb("save", name="Screen permits", about="the town", text="needs a drawing"))
+seen_, why_ = ask()
+row = by_name(seen_, "Screen plan")
+check(not why_ and seen_["mode"] == "default" and seen_["state"] == "open" and "entry" not in seen_ and "done" not in seen_
+      and len(seen_["entries"]) == len(book_of("default")["entries"]) and seen_["entries"][0]["name"] == "Screen permits", f"the list: every entry, the latest first: {why_}")
+check({k: row[k] for k in ("about", "count", "open", "outside")} == {"about": "the new deck", "count": 2, "open": 1, "outside": False}
+      and row["date"] == datetime.date.today().isoformat() and isinstance(row["id"], str), f"an entry's row: {row}")
+mine_ = [c_ for c_ in seen_["changes"] if "Screen plan" in c_["text"]]
+check([c_["undo"] for c_ in mine_] == [True, True, False] and mine_[-1]["n"] == one_ and "(was: cedar boards)" in mine_[1]["text"]
+      and [c_["n"] for c_ in seen_["changes"]] == sorted((c_["n"] for c_ in seen_["changes"]), reverse=True), "the changes, the newest first; one under a newer one can't be undone yet")
+for c_ in seen_["changes"]:                              # the mark is what undo_change would say
+    try:
+        ok_ = bool(bm.undo_change(book_of("default"), c_["n"]))
+    except bm._No as e_:
+        ok_ = "another entry called" in str(e_)
+    if ok_ != c_["undo"]:
+        check(False, f"undo of {c_}")
+rev_ = book_of("default")["rev"]
+one_entry = ask("open", id=row["id"])[0]["entry"]
+check(book_of("default")["rev"] == rev_, "looking changes nothing")
+check([(x["text"], x["kind"], x["mine"], x["replaced"]) for x in one_entry["lines"]] == [("composite boards", "decided", True, 0),
+      ("ask [[Supplier]] or [[Nobody]]", "open", False, 0), ("cedar boards", "fact", True, one_entry["lines"][0]["n"])], f"an entry opened: now, open, replaced: {one_entry['lines']}")
+check(one_entry["links"] == {"Supplier": bm._find(book_of("default"), "Supplier")[0]} and one_entry["changes"] == [c_["n"] for c_ in mine_], "its links and its changes")
+check("entry" not in ask("open", id="e99999")[0] and "entry" not in ask("open", id=["x"])[0], "an entry that isn't there")
+
+now_ = one_entry["lines"][0]["n"]
+seen_, _ = ask("remove", id=row["id"], lines=[now_])
+check([x["n"] for x in seen_["entry"]["lines"]] == [top] and seen_["changes"][0]["n"] == seen_["done"]
+      and seen_["changes"][0]["text"] == "removed 1 line from Screen plan: composite boards", f"a line goes with what it had replaced: {seen_['changes'][0]}")
+c1.say("after the phone")
+check(front_word() == "casebook", "and the index in front of a chat is made anew")
+back_ = ask("undo", id=row["id"], change=seen_["done"])[0]
+check([x["text"] for x in back_["entry"]["lines"]] == [x["text"] for x in one_entry["lines"]] and back_["done"] == seen_["done"] + 1
+      and next(c_ for c_ in back_["changes"] if c_["n"] == seen_["done"]) | {"date": ""} == {"n": seen_["done"], "date": "", "text": seen_["changes"][0]["text"], "undone": True, "undo": False},
+      "undone from the phone: both lines are back")
+gone_ = ask("remove", id=row["id"])[0]
+check("entry" not in gone_ and by_name(gone_, "Screen plan") is None and gone_["changes"][0]["text"] == "removed Screen plan", "an entry whole")
+check("no entry called Screen plan" in do(c1, "x", cb("open", name="Screen plan")), "a chat finds it no more")
+restart()
+check(by_name(ask("undo", change=gone_["done"])[0], "Screen plan")["count"] == 2, "undone after a restart, without a chat")
+rev_ = book_of("default")["rev"]
+for call_ in (dict(action="undo", change=99999), dict(action="undo", change="x"), dict(action="undo"), dict(action="undo", change=gone_["done"]), dict(action="undo", change=one_),
+              dict(action="remove"), dict(action="remove", id="e99999"), dict(action="remove", id=row["id"], lines=[]), dict(action="remove", id=row["id"], lines=[99999]),
+              dict(action="remove", id=row["id"], lines=[top, 99999]), dict(action="remove", id=row["id"], lines=["x"]), dict(action="remove", id=row["id"], lines="all"), dict(action="wipe")):
+    got_ = ask(**call_)
+    check(got_[0] is None and got_[1] and book_of("default")["rev"] == rev_, f"not done, said, nothing changed: {call_} {got_[1]!r}")
+
+# one mode only
+s9 = Phone("private", 2)
+do(s9, "x", cb("save", name="Hidden plan", about="x", text=f"only here {BOOKMARK}"))
+check("Hidden plan" not in json.dumps(ask()[0]) and by_name(ask(mode="private")[0], "Hidden plan") and by_name(ask(mode="private")[0], "Screen plan") is None, "nothing of another mode")
+for mode_, vault_ in (("private", None), ("private", {"default": WIRE["default"]}), ("private", {"private": "short"}), ("", {"default": WIRE["default"]})):
+    got_ = ask(mode=mode_, vault=vault_)[0]
+    check(got_["state"] == "locked" and not got_["entries"] and not got_["changes"], f"without that mode's key: {mode_!r}")
+both = ask(mode="private", vault={r: WIRE[r] for r in ("default", "private")}, action="remove", id=by_name(ask(mode="private")[0], "Hidden plan")["id"])[0]
+check(both["mode"] == "private" and by_name(both, "Hidden plan") is None and by_name(ask()[0], "Screen plan"), "a second key changes nothing in its book")
+check(ask("undo", mode="private", change=both["done"])[0]["entries"], "(back)")
+forget_with(s9, vault=False)
+check("Hidden plan" not in json.dumps(ask(mode="private")[0]) and "only here" not in raw_books("private"), "what a deleted chat owed goes before the screen shows anything")
+bm.RECORDS.gone_at.clear()
+
+# beside a chat that is saving; a disk that takes nothing; a damaged book
+sv = Phone()
+sv.say("x")
+writer_ = bm.RECORDS.casebook(sv.record(), False)
+t_ = threading.Thread(target=lambda: [writer_.handle({"action": "save", "name": "Screen plan", "text": f"added meanwhile {j_}"}) for j_ in range(8)])
+t_.start()
+ask("remove", id=by_name(ask()[0], "Screen permits")["id"])
+t_.join()
+check(sum("added meanwhile" in x for x in current("default", "Screen plan")) == 8 and current("default", "Screen permits") is None, "a removal while a chat saves: neither is lost")
+kept_write, DISK._write = DISK._write, lambda *a_: (_ for _ in ()).throw(OSError("full"))
+n = book_of("default")["rev"]
+got_ = ask("remove", id=row["id"])
+del DISK._write
+check(got_[0] is None and "Nothing was changed" in got_[1] and book_of("default")["rev"] == n and current("default", "Screen plan"), "a full disk: he is told, and it is still there")
+aside_ = {x: FILE("default", x).read_bytes() for x in "ab"}
+for x in "ab":
+    FILE("default", x).write_bytes(b"FXPK1\nrubbish" + b"x" * 40)
+check(ask()[0]["state"] == "locked" and ask("remove", id=row["id"])[0].get("done") is None and FILE("default").read_bytes().startswith(b"FXPK1\nrubbish"), "both copies damaged: locked, nothing written over")
+for x in "ab":
+    FILE("default", x).write_bytes(aside_[x])
+
 # ---- time: 30 days
 real_date = datetime.date
 
@@ -1441,6 +1550,13 @@ class Later(datetime.date):
 
 
 check("undo" in book_of("default") and book_of("default")["undo"] and any(x["old"] for e in book_of("default")["entries"].values() for x in e["lines"]), "before")
+bm.datetime.date, TUNE["casebook_undo_days"] = Later, 60
+bm.RECORDS.undo_days = 30.0
+try:
+    check(ask()[0]["changes"] and book_of("default")["undo"], "the owner's own number of days counts from the first request on, not from the first chat")
+finally:
+    bm.datetime.date, bm.RECORDS.undo_days = real_date, 30.0
+    TUNE.clear()
 bm.datetime.date = Later
 try:
     old = book_of("default")

@@ -1086,6 +1086,20 @@ class Records:
                 rec.say_book, rec.told_book = not rec.told_book, True
                 return None
 
+    def on_phone(self, key: bytes, mode: str, action: str, i="", lines=None, number=0) -> dict:
+        """One request of the phone's casebook screen: "list", "open", "remove" or "undo". Raises as read_book() does; _No = not done, and why."""
+        with self.lock:
+            text, held, _ = self.read_book(key, mode)
+            book, done = json.loads(text), 0
+            if action == "remove":
+                what, out = take_out(book, i, lines)
+                done = self.change(key, text, held, book, what, gone=True, out=out)
+            elif action == "undo":
+                what = undo_change(book, number if type(number) is int else 0)
+                out = next(c["out"] for c in book["undo"] if c["c"] == number)
+                done = self.change(key, text, held, book, what, gone=True, out=out, of=number)
+            return {**screen(book, i), **({"done": done} if done else {})}
+
     def settle(self, keys: dict) -> tuple[int, bool]:
         """Erases what is owed to the casebooks these keys open. Returns (how many lines, whether all of it could be done)."""
         went, well = 0, True
@@ -1631,6 +1645,50 @@ def undo_change(book: dict, number: int, name: str = "") -> str:
         back["undone"] = 0                               # an undo that is undone: that change stands again
     c["undone"] = book["change"]
     return f"undid {number} ({c['what']})"
+
+
+def take_out(book: dict, i, lines) -> tuple[str, bool]:
+    """What he removes on the phone: these lines with the older ones they had replaced, or (None) the entry whole. Returns what was
+    removed, and whether any of it came from outside."""
+    e = book["entries"].get(i) if isinstance(i, str) else None
+    if e is None:
+        raise _No("That entry isn't there any more.")
+    have = {x["l"] for x in e["lines"]}
+    want = set(have) if lines is None else {n for n in lines if type(n) is int} if isinstance(lines, list) else set()
+    if not want or want - have or (lines is not None and len(want) != len(lines)):
+        raise _No("That line isn't there any more.")
+    n = len(want)
+    while more := {x["l"] for x in e["lines"] if x["old"] in want} - want:
+        want |= more
+    gone = [x for x in e["lines"] if x["l"] in want]
+    e["lines"] = [x for x in e["lines"] if x["l"] not in want]
+    what = e["name"] if not e["lines"] else f"{n} line{'s' * (n != 1)} from {e['name']}" + (f": {gone[-1]['text']}" if n == 1 else "")
+    return f"removed {what}", e["out"] or any(x["out"] for x in gone)
+
+
+def screen(book: dict, i="") -> dict:
+    """The casebook as the phone shows it: every entry, every change that is kept, and the entry `i` with its lines."""
+    def head(k: str, e: dict) -> dict:
+        now = _current(e)
+        return {"id": k, "name": e["name"], "about": e["about"], "count": len(now), "open": sum(x["kind"] == "open" for x in now),
+                "date": max(x["date"] for x in e["lines"]), "outside": bool(e["out"])}
+    changes, over = [], set()
+    for c in reversed(book["undo"]):                     # `over`: what later changes that stand have touched (see undo_change)
+        mine = c["lines"].keys() | c["heads"].keys()
+        changes.append({"n": c["c"], "date": c["at"], "text": c["what"], "undone": bool(c["undone"]), "undo": not c["undone"] and not mine & over})
+        if not c["undone"] and not c["of"]:
+            over |= mine
+    out = {"entries": [head(k, e) for k, e in sorted(book["entries"].items(), key=lambda x: -max(y["l"] for y in x[1]["lines"]))],
+           "changes": changes}
+    e = book["entries"].get(i) if isinstance(i, str) else None
+    if e:
+        names = {e["name"], *e["old"]}
+        lines = sorted(e["lines"], key=lambda x: (bool(x["old"]), x["kind"] == "open" and not x["old"], x["l"]))
+        out["entry"] = {**head(i, e), "changes": [c["c"] for c in reversed(book["undo"]) if names & set(c["names"])],
+                        "links": {n: k for x in lines for n in _links(x["text"]) if (k := _find(book, n)[0]) not in ("", i)},
+                        "lines": [{"n": x["l"], "text": x["text"], "date": x["date"], "kind": x["kind"], "mine": bool(x["me"]), "outside": bool(x["out"]),
+                                   "maybe": bool(x["maybe"]) and not x["old"], "replaced": x["old"]} for x in lines]}
+    return out
 
 
 def wipe(book: dict, dead) -> tuple[int, bool]:

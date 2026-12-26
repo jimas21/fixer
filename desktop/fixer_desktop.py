@@ -38,6 +38,9 @@ Protocol (version "fixer1"):
                   skills_inspect {"id"} or {"name"}; skills_get {"id","commit","digest"} (my yes: "installed" or, when
                   the text is not what I was shown, "changed"); skills_update {"action": check|preview|apply|skip,
                   "name","digest","replace_edited"}; skills_options {"action": get|set,"values"}.
+  casebook        the linked notes of one mode, for the phone's screen: {"action": list|open|undo|remove,"mode","vault",
+                  "id","lines","change"}; every one answers {"t":"info","casebook":{"mode","state","entries","changes",
+                  "entry","done"}} (job_casebook).
   free_memory     stop everything and unload every model (ComfyUI, the chat model, the helper); reports the figures.
   chat "caps":["queue"] adds the queue tools and a live note of the line to that chat turn.
   chat "caps":["carry"] (with "agent") lets the model ask to see what it makes: the plan then has "back":<id>. Once the
@@ -4213,6 +4216,7 @@ def _stop_answers(chats=None, phone: str = "") -> list[tuple[str, dict]]:
 def _take_keys(p: dict) -> dict[str, bytes]:
     """The phone's keys, out of the request before anything copies or keeps it: {mode: 32 bytes}. Never stored, never logged."""
     p.pop("_opened", None)                               # ours alone
+    brain_memory.RECORDS.undo_days = max(1.0, _tune("casebook_undo_days", 30))      # before any book is opened with one
     said, out = p.pop("vault", None), {}
     for room, key in list(said.items())[:20] if isinstance(said, dict) and _tune("chat_record", 1) >= 1 else ():
         try:
@@ -4222,6 +4226,27 @@ def _take_keys(p: dict) -> dict[str, bytes]:
         if len(raw) == 32:
             out[brain_memory.mode_key(room)] = raw
     return out
+
+
+def job_casebook(p: dict, emit, cancel):
+    """The casebook of the mode the phone is in: {"action": "list"|"open"|"undo"|"remove", "mode", "vault", "id", "lines", "change"}.
+    Every one answers with the whole list, and with the entry named by "id". Only that mode's key is used, and nothing is logged."""
+    action, keys = p.get("action") or "list", _take_keys(p)
+    if action not in ("list", "open", "undo", "remove"):
+        raise UserFacing("Your computer doesn't know that request.")
+    mode = brain_memory.mode_key(p["mode"]) if _says_mode(p) else ""
+    out = {"mode": mode, "state": "locked", "entries": [], "changes": []}
+    if mode in keys:
+        try:
+            out = {"mode": mode, "state": "open",
+                   **brain_memory.RECORDS.on_phone(keys[mode], mode, action, p.get("id"), p.get("lines"), p.get("change"))}
+        except brain_memory._No as e:
+            raise UserFacing(str(e))
+        except ValueError:                               # both copies damaged, or a later version's: nothing is written over them
+            pass
+        except (OSError, RuntimeError):
+            raise UserFacing("Your computer couldn't open the casebook just now. Nothing was changed. Try again.")
+    emit({"t": "info", "casebook": out})
 
 
 def _from_record(p: dict, chat: str, keys: dict, emit) -> bool:
@@ -4258,7 +4283,6 @@ def job_chat(p: dict, emit, cancel):
     _filing_stop()
     keys = _take_keys(p)                                 # 12-25: first of all
     _enter_room(p, keys)                                 # 12-25: before anything reads the chat
-    brain_memory.RECORDS.undo_days = max(1.0, _tune("casebook_undo_days", 30))
     if keys:                                             # what chats that are gone, or went up, left in a sealed mode's casebook
         brain_memory.RECORDS.settle(keys)
     chat = _chat_of(p.get("slot")).casefold()
@@ -11398,6 +11422,7 @@ def _phone_config_for_send() -> dict:
         cfg["make_explicit_groups"] = own                # 12-25: Make's Explicit section: the owner's own groups
     if _tune("chat_record", 1) >= 1:
         cfg["record"] = 1                                # 12-25: takes the phone's keys and the short request
+        cfg["casebook"] = 1                              # and shows a mode's casebook ("casebook" 0 stops only the chats' use of it)
     return cfg
 
 
@@ -14154,14 +14179,14 @@ JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job
         "macros_get": job_macros_get, "macros_set": job_macros_set, "describe_photo": job_describe_photo,
         "analyze_macro": job_analyze_macro, "recommend_macros": job_recommend_macros, "song": job_song,
         "song_write": job_song_write, "album": job_album, "artwork": job_artwork, "video_scan": job_video_scan,
-        "voices": job_voices, "voice": job_voice, "speak": _no_job,
+        "voices": job_voices, "voice": job_voice, "speak": _no_job, "casebook": job_casebook,
         "stop_all": _no_job, "queue": _no_job, "free_memory": _no_job, "forget_chat": _no_job,   # these answer on the event loop
         "leave": _no_job, "uninstall": job_uninstall}
 # 11-17: never wait for the line, stream as before. (comfy_recipes never needed the card: it waited behind videos and
 # left Make on "Asking your computer..." for minutes.)
 IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_recipes", "chat", "installed", "model_settings", "chat_slots", "skills",
              "skills_search", "skills_inspect", "skills_get", "skills_update", "skills_options",
-             "song_write", "uninstall", "macros_get", "voices",
+             "song_write", "uninstall", "macros_get", "voices", "casebook",
              "lora_search", "lora_thumb", "lora_inspect",   # 11-21: read-only lookups, never queue behind a job
              "describe_photo", "analyze_macro", "recommend_macros"}   # brain prompt slot, like chat
 ASYNC_OPS = {"queue", "stop_all", "free_memory", "leave", "forget_chat", "speak"}

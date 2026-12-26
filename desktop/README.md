@@ -210,5 +210,6 @@ the copy. A plain file put in its place also works.
   who said them, their chat and message, and what the last 30 days changed. In every mode but Default a line is erased from both
   copies with the chat it came from, also when that chat's record ages out. If the key did not come with the deletion, a print of the
   chat waits in the list and the lines go before the book is next read. In a chat that has read nothing from outside a detail may go
-  into a web search; in one that has, the lines read in that answer are held back, the index is not.
+  into a web search; in one that has, the lines read in that answer are held back, the index is not. The phone's screen (op `casebook`)
+  sees and changes the book of the mode it is in, with that mode's key; what is removed there can be undone as in a chat.
 - **Never deploy a checkout without this sealing over a sealed install** without `open-up` first.

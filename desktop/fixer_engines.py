@@ -64,12 +64,14 @@ KINDS = {
         "env_without": ["LLAMA_"], "can": []},                                                    # (a stray one of these would change its flags)
 }
 # For fixer_tools.engine_in: how a fetched archive is known and tried. `version`: where its answer says it (llama.cpp's also names its
-# compiler). `folder`: its place among the engines. `lies`: the maker's archive has the program at its top, not in bin.
+# compiler and, since 1.2.0, a version of three numbers before its build). `folder`: its place among the engines. `lies`: the maker's
+# archive has the program at its top, not in bin. `beside`: what must be with it, by name; `serves`: instead of names, what it is started
+# with, without a model, to see that it is complete: it is, when it answers its health path (so no library's name is assumed).
 ENGINES = (
     {"name": "basalt", "said": "Basalt {0}", "program": "bin/basalt.exe", "ask": "--version", "version": "", "folder": "basalt-v{0}-windows-x64",
      "beside": ("bin/cublas64_13.dll", "bin/cublasLt64_13.dll"), "lies": False},
-    {"name": "llamacpp", "said": "llama.cpp b{0}", "program": "bin/llama-server.exe", "ask": "--version", "version": r"version:\s*b?(\d[\d.]*)",
-     "folder": "llamacpp-b{0}-windows-x64", "beside": ("bin/cudart64_13.dll", "bin/cublas64_13.dll", "bin/cublasLt64_13.dll"), "lies": True},
+    {"name": "llamacpp", "said": "llama.cpp b{0}", "program": "bin/llama-server.exe", "ask": "--version", "version": r"\(build\s+b?(\d+)\b|version:\s*b?(\d+)\s*(?:\(|$)",
+     "folder": "llamacpp-b{0}-windows-x64", "beside": (), "lies": True, "serves": ("--host", "127.0.0.1", "--port", "{port}", "--offline")},
 )
 VALUES = {"context", "running", "vision", "kv", "spec", "stall_s", "conversation_cache_mib", "elastic", "ram_reserve_mib", "vram_reserve_mib", "layers"}
 FIXED = {"program", "model", "port", "key_file"}

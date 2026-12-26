@@ -14,11 +14,13 @@ they come from an address in OFFICIAL.
 Standard library only."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import posixpath
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import tarfile
@@ -97,11 +99,10 @@ def find(name: str, env) -> dict:
     want = str(s.get("version") or "")
     try:
         if s["from"] == "github":
-            title, rows, _ = ff.look_up(f"https://github.com/{s['repo']}/releases/" + (f"tag/{want}" if want else "latest"), env)
-            newest = lambda like: max((r for r in rows if re.fullmatch(like, r["name"])), key=lambda r: [int(x) for x in re.findall(r"\d+", r["name"])], default=None)  # noqa: E731
-            row, more = newest(s["file"]), [newest(x) for x in s.get("with") or ()]
-            if row and more:                             # it is of no use without them
-                row = {**row, "more": more} if all(more) else None
+            if s.get("nightly") and not want:
+                row = _nightly(s, env)
+            else:
+                row = _fits(s, ff.look_up(f"https://github.com/{s['repo']}/releases/" + (f"tag/{want}" if want else "latest"), env)[1])
         elif s["from"] == "node":
             got = [x for x in ff._json(env, "https://nodejs.org/dist/index.json") if x.get("version") == want or not want and x.get("lts")]
             at = re.fullmatch(r"v[\d.]+", got[0]["version"])[0] if got else ""
@@ -117,6 +118,35 @@ def find(name: str, env) -> dict:
     if any(official(r["url"]) != name for r in (row, *row.get("more", ()))):
         raise Trouble(f"{name} is listed at an address that is not its maker's")
     return row if row["sha"] else {**row, "sha": published_sum(row["url"], env)}
+
+
+def _fits(s: dict, rows: list[dict]) -> dict | None:
+    """The starter's file among those of a release, with the others it needs: it is of no use without them."""
+    newest = lambda like: max((r for r in rows if re.fullmatch(like, r["name"])), key=lambda r: [int(x) for x in re.findall(r"\d+", r["name"])], default=None)  # noqa: E731
+    row, more = newest(s["file"]), [newest(x) for x in s.get("with") or ()]
+    return row and ({**row, "more": more} if all(more) else None) if more else row
+
+
+def _nightly(s: dict, env) -> dict | None:
+    """12-26: the builds are in prereleases named b<number>, and the newest release only names its own in a small file. That one, else
+    the newest with every file it needs."""
+    top = f"https://github.com/{s['repo']}/releases/"
+    try:
+        rows = ff.look_up(top + "latest", env)[1]
+        if row := _fits(s, rows):                        # (as it was before)
+            return row
+        note = next((r["url"] for r in rows if r["name"] == s["nightly"]), "")
+        if note and official(note) and (tag := re.search(r"(?<![\w.-])b\d+(?![\w.-])", _text(env, note, 4096))):
+            if row := _fits(s, ff.look_up(top + "tag/" + tag[0], env)[1]):
+                return row
+    except Trouble:
+        pass                                             # the list of all of them is asked then
+    got = ff._json(env, f"https://api.github.com/repos/{s['repo']}/releases?per_page=30")
+    for x in sorted((x for x in got if re.fullmatch(r"b\d+", str(x.get("tag_name") or "")) and not x.get("draft")), key=lambda x: -int(x["tag_name"][1:])):
+        rows = [ff._row(a["name"], a["browser_download_url"], a.get("size"), a.get("digest")) for a in x.get("assets") or []]
+        if row := _fits(s, rows):
+            return row
+    return None
 
 
 def published_sum(url: str, env) -> str:
@@ -658,10 +688,13 @@ def engine_in(src: Path, card: dict, env) -> tuple[str, dict]:
                                   ("" if kind["name"] == "basalt" else "; fetched by its name, llama.cpp, it comes with it"))
                 shutil.copyfile(have, root / rel)
         code, words = behind([str(root.joinpath(*kind["program"].split("/"))), kind["ask"]], root)
-        version = (m[1] if (m := re.search(kind["version"], words)) else "") if kind["version"] else _version(words)
+        version = (m[m.lastindex] if (m := re.search(kind["version"], words, re.M)) else "") if kind["version"] else _version(words)
         if code != 0 or not version:
             raise Trouble("the engine does not answer when it is asked for its version, so it is not put in place")
         _libraries(root, others, room)
+        if kind.get("serves") and not _serves(root, kind):
+            raise Trouble("the engine does not start here, or a library is missing, so it is not put in place" +
+                          ("" if card.get("more") else "; fetched by its name, llama.cpp, it comes with NVIDIA's libraries"))
         fe.write(root)
         if wall.left_open(root):
             raise Trouble("a part of it could still be changed by other programs, so it is not put in place")
@@ -688,11 +721,42 @@ def _more(root: Path, kind: dict, card: dict, room: Path, free: int) -> None:
         if not src.is_file():
             continue
         (room / f"more-{i}").mkdir()
-        top = unpack(src, room / f"more-{i}", free)
-        for rel in kind["beside"]:
-            got = next((p for p in top.rglob(Path(rel).name) if p.is_file()), None)
-            if got and not (root / rel).exists():
-                shutil.move(got, root / rel)
+        got = [p for p in unpack(src, room / f"more-{i}", free).rglob("*") if p.is_file() and p.suffix.lower() == ".dll"]
+        if not got:
+            raise Trouble("the archive that comes with it holds no libraries, so it is not put in place")
+        for p in got:                                    # whatever they are called this time
+            if not (to := (root / kind["program"]).with_name(p.name)).exists():
+                shutil.move(p, to)
+
+
+def _serves(root: Path, kind: dict, seconds: float = 90) -> bool:
+    """Is it complete? Started behind the wall without a model and with the graphics card hidden (a chat may be using it), it has to answer
+    its health path; it is ended at once then."""
+    class Up(Exception):
+        pass
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    health = fe.KINDS[kind["name"]]
+
+    def look() -> None:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            c.request("GET", health["health"]["path"])
+            r = c.getresponse()
+            up = fe.is_ready(health, r.status, r.read(65536))
+        except (OSError, http.client.HTTPException):
+            return
+        finally:
+            c.close()
+        if up:
+            raise Up
+    try:
+        behind([str(root.joinpath(*kind["program"].split("/"))), *(x.format(port=port) for x in kind["serves"])], root, seconds=seconds, look=look,
+               CUDA_VISIBLE_DEVICES="-1")
+    except Up:
+        return True
+    return False
 
 
 def _libraries(root: Path, others: list[Path], room: Path) -> None:

@@ -5,6 +5,7 @@ engine, one engine at a time, and Basalt's converter. Made-up engines and files,
 from __future__ import annotations
 
 import contextlib
+import http.server
 import json
 import os
 import re
@@ -431,29 +432,70 @@ def case_get_llama_cpp():
     site, env = fresh()
     tt.engine("0.11.0")
     put("Old-1.basalt", t.pack())
-    top = "https://github.com/ggml-org/llama.cpp/releases/download/b7531/"
-    main, libs = zipped({"llama-server.exe": b"MZ", "ggml-cuda.dll": b"c"}), zipped({"cudart64_13.dll": b"n1", "cublas64_13.dll": b"n2", "cublasLt64_13.dll": b"n3", "other.exe": b"x"})
-    files = {"llama-b7531-bin-win-cuda-13.1-x64.zip": main, "cudart-llama-bin-win-cuda-13.1-x64.zip": libs, "llama-b7531-bin-win-cuda-12.4-x64.zip": b"no", "llama-b7531-bin-win-cpu-x64.zip": b"no"}
-    listed = {"assets": [{"name": n, "size": len(d), "digest": "sha256:" + t.SHA(d), "browser_download_url": top + n} for n, d in files.items()]}
-    site.put("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest", json.dumps(listed).encode())
+    api = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
+    top = "https://github.com/ggml-org/llama.cpp/releases/download/b13368/"
+    main, libs = zipped({"llama-server.exe": b"MZ", "ggml-cuda.dll": b"c"}), zipped({"bin/cudart64_135.dll": b"n1", "bin/cublas64_13.dll": b"n2", "nvJitLink_130_0.dll": b"n3", "other.exe": b"x"})
+    files = {"llama-b13368-bin-win-cuda-13.5-x64.zip": main, "cudart-llama-bin-win-cuda-13.5-x64.zip": libs, "llama-b13368-bin-win-cuda-12.4-x64.zip": b"no", "llama-b13368-bin-win-cpu-x64.zip": b"no"}
+    listed = {"tag_name": "b13368", "prerelease": True, "assets": [{"name": n, "size": len(d), "digest": "sha256:" + t.SHA(d), "browser_download_url": top + n} for n, d in files.items()]}
+    # as it is since 12-16: the newest release has one small file, the builds are prereleases
+    note = "https://github.com/ggml-org/llama.cpp/releases/download/v1.2.0/nightly-tag.txt"
+    stable = {"tag_name": "v1.2.0", "prerelease": False, "assets": [{"name": "nightly-tag.txt", "size": 7, "digest": None, "browser_download_url": note}]}
+
+    def other(n, drop=0):                                # another build, with all its files or not
+        return json.loads(json.dumps({**listed, "tag_name": f"b{n}", "assets": listed["assets"][drop:]}).replace("13368", str(n)))
+    site.put(api + "/latest", json.dumps(stable).encode())
+    site.put(note, b"b13368\n")
+    site.put(api + "/tags/b13368", json.dumps(listed).encode())
+    site.put(api + "?per_page=30", json.dumps([other(13402, 1), other(13401), stable, other(9999), listed]).encode())
     for n, d in files.items():
         site.put(top + n, d)
     h = chat("get llama.cpp so I can use GGUF models", env=env)
     check("for GGUF models" in use(h, "fetch", action="list") and "llama.cpp" in use(h, "fetch", action="list"), "it is offered")
     said = use(h, "fetch", action="get", item="llama.cpp")
     c = ff.cards(CHAT)[-1]
-    check("Fetched" in said and [x for x, _ in site.asked if "/download/" in x] == [top + n for n in list(files)[:2]] and ff.held_file(c, 1).read_bytes() == libs, f"with NVIDIA's libraries, both by their checksums: {said}")
+    check("Fetched" in said and [x for x, _ in site.asked if "/download/b" in x] == [top + n for n in list(files)[:2]] and ff.held_file(c, 1).read_bytes() == libs, f"with NVIDIA's libraries, both by their checksums: {said}")
     check("Waits for my yes" in place(h, c["id"], "tool") and not ft.in_use(), "it is an engine, whatever it is called")
     q = h.question()
     check("To: the chat engines" in q and "the others stay with Basalt" in q, f"always asks: {q}")
     real = ft.behind
-    ft.behind = lambda argv, *a, **k: (0, "version: 7531 (a1b2c3d)\nbuilt with Clang 19.1.5 for Windows") if argv[0].endswith("llama-server.exe") else real(argv, *a, **k)
+    up, runs = [False], []
+
+    class Health(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            ok = self.path == "/health"
+            self.send_response(200 if ok else 404)
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}' if ok else b"")
+
+        def log_message(self, *a):
+            pass
+
+    def behind(argv, *a, look=None, **k):
+        if not argv[0].endswith("llama-server.exe"):
+            return real(argv, *a, look=look, **k)
+        runs.append((argv[1:], k))
+        if argv[1:] == ["--version"]:
+            return 0, "version: 1.2.0-dev (build 13368, commit a1b2c3d)\nbuilt with Clang 19.1.5 for Windows"
+        if not up[0]:
+            return 0xC0000135, ""                        # Windows: a library is not found
+        with http.server.HTTPServer(("127.0.0.1", int(argv[argv.index("--port") + 1])), Health) as s:
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            try:
+                look()
+            finally:
+                s.shutdown()
+        return None, ""
+    ft.behind = behind
     try:
         said = yes(env)[0]
+        check("does not start here" in said and not list(ENGINES.glob("llama*")), f"one that does not serve is not put in place: {said}")
+        up[0] = True
+        said = place(h, c["id"], "engine")               # (his yes to this program still holds)
     finally:
         ft.behind = real
-    d = ENGINES / "llamacpp-b7531-windows-x64"
-    check("**llama.cpp b7531** is with the chat engines" in said and ".gguf" in said and sorted(p.name for p in (d / "bin").iterdir()) == ["cublas64_13.dll", "cublasLt64_13.dll", "cudart64_13.dll", "ggml-cuda.dll", "llama-server.exe"], f"in place: {said}")
+    check("--host" in runs[-1][0] and "127.0.0.1" in runs[-1][0] and "--model" not in runs[-1][0] and runs[-1][1].get("CUDA_VISIBLE_DEVICES") == "-1", f"tried without a model or the card: {runs[-1]}")
+    d = ENGINES / "llamacpp-b13368-windows-x64"
+    check("**llama.cpp b13368** is with the chat engines" in said and ".gguf" in said and sorted(p.name for p in (d / "bin").iterdir()) == sorted(["cublas64_13.dll", "cudart64_135.dll", "nvJitLink_130_0.dll", "ggml-cuda.dll", "llama-server.exe"]), f"in place: {said}")
     check(json.loads((d / "engine.json").read_text(encoding="utf-8"))["packs"] == [".gguf"] and env.engine_now().name.startswith("basalt") and env.engine_now(".gguf") == d, "Basalt stays the engine of its own models")
     check("only chat engine" in why(lambda: ft.engine_back(next(ENGINES.glob("basalt*")), env)), "Basalt can't go because another is there")
     # a cut in the second file: on from there
@@ -464,8 +506,22 @@ def case_get_llama_cpp():
     check("Fetched" in said and ff.held_file(c, 1).read_bytes() == libs and ff.held_file(c).read_bytes() == main, f"cut and resumed: {said}")
     # one of the two is not listed
     ff.forget(None)
-    listed["assets"].pop(1)
-    site.put("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest", json.dumps(listed).encode())
+    s = ft.tool_starters.STARTERS["llama.cpp"]
+    site.put(note, b"soon")
+    check(ft.find("llama.cpp", env)["name"].startswith("llama-b13401-") and ft.find("llama.cpp", env)["sha"] == t.SHA(main), "no build named: the newest with both files, by its number")
+    site.put(note, b"b13368")
+    site.put(api + "/tags/b13368", json.dumps(other(13368, 1)).encode())
+    check(ft.find("llama.cpp", env)["name"].startswith("llama-b13401-"), "the named one lacks a file: the same")
+    site.put(api + "/latest", json.dumps({**stable, "assets": []}).encode())
+    check(ft.find("llama.cpp", env)["name"].startswith("llama-b13401-"), "the small file is missing: the same")
+    site.put(api + "/latest", json.dumps(listed).encode())
+    check(ft.find("llama.cpp", env)["name"].startswith("llama-b13368-") and s["version"] == "", "the builds in the newest release itself, as before: taken there")
+    says = next(k for k in fe.ENGINES if k["name"] == "llamacpp")["version"]
+    for words, want in (("version: 1.2.0 (build 13368, commit a1b2c3d)", "13368"), ("ggml: x\nversion: 1.2.0-dev (build 13370, commit a)\nbuilt", "13370"), ("version: 7531 (a1b2c3d)\nbuilt with Clang 19.1.5", "7531"), ("version: b7531", "7531"), ("version: 1.2.0", "")):
+        m = re.search(says, words, re.M)
+        check((m[m.lastindex] if m else "") == want, f"the build in {words!r}")
+    site.put(api + "/latest", json.dumps(stable).encode())
+    site.put(api + "?per_page=30", json.dumps([other(13402, 1), stable]).encode())
     check("doesn't look as expected" in use(chat("again", env=env), "fetch", action="get", item="llama.cpp"), "without its libraries it is of no use")
 
 

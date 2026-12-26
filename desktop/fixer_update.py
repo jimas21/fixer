@@ -1761,7 +1761,8 @@ def _run_bed(code: dict[str, bytes], pins: dict[str, bytes], bed: Path) -> None:
 
 
 _SUITE = re.compile(r"(.*_test|test_.*)[.]py")
-_ENDED = re.compile(r"\d+ (checks|passed), 0 failed\b.*|(\d+)/\2 passed\b.*|ok( \(.*\))?")
+_ENDED = re.compile(r"\d+ (checks|passed), 0 failed\b.*|(\d+)/\2 passed\b.*|(ok|OK)( \(.*\))?"
+                    r"|=* ?\d+ passed(, \d+ (skipped|deselected|xfailed|warnings?))* in [\d.]+s( \(.*\))? ?=*")   # unittest's OK, pytest's last line
 
 
 _NO_COUNT = "FAIL: it ended without its count"
@@ -1774,7 +1775,7 @@ def failed_before(name: str, out: str, installed: dict, pins: dict, limit: float
 
 
 def _says_passed(out: str) -> bool:
-    """Does it end with the count of a suite that ran to its end, and none failed ("12 checks, 0 failed", "12 passed, 0 failed", "13/13 passed", "ok")?"""
+    """Does it end with the count of a suite that ran to its end, and none failed ("12 checks, 0 failed", "12 passed, 0 failed", "13/13 passed", "ok", unittest's "OK", pytest's "3 passed in 0.1s")?"""
     return any(_ENDED.fullmatch(x) for x in [x.strip() for x in out.splitlines() if x.strip()][-3:])
 
 

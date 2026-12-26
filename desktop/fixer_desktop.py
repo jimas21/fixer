@@ -12961,7 +12961,7 @@ def _wait_for_the_card(repo: str, status, cancel) -> None:
     _warm_ups_aside()
     if not _card_busy(repo):
         return                                           # it was only a warm-up: nothing to say
-    status("Finishing a picture first…")
+    status("Finishing another job first…")      # a picture, an edit, a voice being made: whatever has the card
     end = time.monotonic() + _tune("glimmer_wait_s", 90)
     while _card_busy(repo) and not VIDEO_BUSY.is_set() and not cancel.is_set() and time.monotonic() < end:
         time.sleep(0.25)

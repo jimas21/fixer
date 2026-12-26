@@ -928,7 +928,7 @@ except fd.UserFacing as err:
 said = []
 t = bg(fd._wait_for_the_card, BIG, said.append, threading.Event())
 time.sleep(0.5)
-check(t.is_alive() and said == ["Finishing a picture first…"], "a chat waits those seconds")
+check(t.is_alive() and said == ["Finishing another job first…"], "a chat waits those seconds")
 fd.QUEUE.jobs = []
 t.join(3)
 check(not t.is_alive(), "until it is done")

@@ -492,7 +492,7 @@ fd.QUEUE.busy = lambda: RUNNING[0] is not None
 heard: list = []
 threading.Timer(0.6, lambda: RUNNING.__setitem__(0, None)).start()
 fd._wait_for_the_card(BIG, heard.append, threading.Event())
-check(heard == ["Finishing a picture first…"] and RUNNING[0] is None, f"waits: {heard}")
+check(heard == ["Finishing another job first…"] and RUNNING[0] is None, f"waits: {heard}")
 start()
 check(L.running(), "then starts")
 reset()

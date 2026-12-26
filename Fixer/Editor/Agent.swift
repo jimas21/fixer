@@ -98,6 +98,8 @@ enum Agent {
     private static func made(_ action: String, words: String?, pc: Bool, info: PCImageInfo? = nil, rules: Rules) -> Made {
         let desktop = Desktop.shared
         var m = Made(action: action, words: words)
+        m.did = action
+        m.change = words
         m.choice = rules.chatModelChoice
         if pc, action == "make" || action == "edit" || action == "remove" {
             let got = info ?? PCImageInfo(seed: desktop.lastImageSeed, recipe: desktop.lastImageRecipe,
@@ -203,7 +205,9 @@ enum Agent {
                 var removed = made("remove", words: names(targets), pc: got.info != nil, info: got.info, rules: rules)
                 removed.enhanced = infoNow.words.isEmpty ? nil : infoNow.words     // the next change still knows the picture
                 removed.fromPhoto = infoNow.fromPhoto
-                chat.commit(done, caption: "Removed \(names(targets) ?? "the selected area").", made: removed,
+                removed.maker = infoNow.maker
+                let said = "Removed \(names(targets) ?? "the selected area")."
+                chat.commit(done, caption: got.info?.caption ?? said, made: removed,
                             into: job?.conversation)
                 shown.pictures.append((image: done, fresh: false))
                 photoNow = done
@@ -229,8 +233,11 @@ enum Agent {
                     guard let out = Subjects.cutOut(photo, mask: m) else { throw ToolError.model("Cut-out failed.") }
                     return out
                 }.value
-                chat.commit(out, caption: "Cut out \(names(targets) ?? "the subject").",
-                            made: made("cutout", words: names(targets), pc: false, rules: rules), into: job?.conversation)
+                var cut = made("cutout", words: names(targets), pc: false, rules: rules)
+                cut.enhanced = infoNow.words.isEmpty ? nil : infoNow.words
+                cut.fromPhoto = infoNow.fromPhoto
+                cut.maker = infoNow.maker
+                chat.commit(out, caption: "Cut out \(names(targets) ?? "the subject").", made: cut, into: job?.conversation)
                 shown.pictures.append((image: out, fresh: false))
                 photoNow = out
 
@@ -260,6 +267,7 @@ enum Agent {
                 var bigger = made("upscale", words: nil, pc: false, rules: rules)
                 bigger.enhanced = infoNow.words.isEmpty ? nil : infoNow.words
                 bigger.fromPhoto = infoNow.fromPhoto
+                bigger.maker = infoNow.maker
                 chat.commit(done, caption: "Upscaled to \(done.width)×\(done.height)." + (note.isEmpty ? "" : " " + note),
                             made: bigger, into: job?.conversation)
                 shown.pictures.append((image: done, fresh: false))
@@ -302,11 +310,14 @@ enum Agent {
                     edited.enhanced = base.words.isEmpty ? nil : base.words
                 }
                 edited.fromPhoto = base.fromPhoto && got.info?.how != "fresh"
-                chat.commit(out, caption: more != nil ? "More like it." :
-                                "Edited \(names(targets) ?? (m == nil ? "the photo" : "the selected area")).",
-                            made: edited, into: job?.conversation)
+                edited.maker = got.info?.how == "fresh" ? got.info?.recipe : base.maker
+                edited.did = more == nil ? "edit" : "more"
+                edited.change = more == nil && !prompt.isEmpty ? prompt : nil
+                let place = names(targets) ?? (m == nil ? "the photo" : "the selected area")
+                let said = more == nil ? "Edited \(place)." : "More like it."
+                chat.commit(out, caption: got.info?.caption ?? said, made: edited, into: job?.conversation)
                 shown.pictures.append((image: out, fresh: false))
-                infoNow = PCChange(words: edited.enhanced ?? "", fromPhoto: edited.fromPhoto ?? true)
+                infoNow = PCChange(words: edited.enhanced ?? "", fromPhoto: edited.fromPhoto ?? true, maker: edited.maker)
                 photoNow = out
 
             case .search:
@@ -321,13 +332,14 @@ enum Agent {
                     try await Generator.shared.make(track(settings(prompt, remote, true, flag("chat.enhance", true)), got),
                                                     filter: rules.newFilter, progress: r.progress)
                 }
-                // No caption: the words it was made from are kept in the picture's details (Library / viewer).
+                // No caption of its own: the words it was made from are kept in the picture's details (Library / viewer).
                 var drawn = made("make", words: prompt, pc: got.info != nil, info: got.info, rules: rules)
                 if drawn.enhanced?.isEmpty != false { drawn.enhanced = prompt }
                 drawn.fromPhoto = false
-                chat.commit(out, caption: "", made: drawn, into: job?.conversation)
+                drawn.maker = got.info?.recipe
+                chat.commit(out, caption: got.info?.caption ?? "", made: drawn, into: job?.conversation)
                 shown.pictures.append((image: out, fresh: true))
-                infoNow = PCChange(words: drawn.enhanced ?? prompt, fromPhoto: false)
+                infoNow = PCChange(words: drawn.enhanced ?? prompt, fromPhoto: false, maker: drawn.maker)
                 photoNow = out
 
             case .video(let prompt, let fromPhoto):
@@ -348,6 +360,8 @@ enum Agent {
                 var info = Made(action: fromPhoto ? "animate" : "video", words: prompt.isEmpty ? nil : prompt)
                 info.model = rules.pcVideoID
                 info.explicitVideo = explicitWord
+                info.did = info.action
+                info.change = info.words
                 chat.commitVideo(data, made: info, into: job?.conversation)
                 shown.video = true
             }

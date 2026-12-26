@@ -263,6 +263,8 @@ struct Plan {
     var actions: [Action]
     /// "line_up": true -> this chat's new job waits behind its unfinished one instead of replacing it (11-17).
     var lineUp = false
+    /// The computer goes back to my own photo first; the actions then work on that.
+    var original = false
     /// 12-23: for each edit in order, which of the photos added beside the first it takes something from (2, 3…); empty =
     /// it didn't say.
     var photos: [[Int]] = []
@@ -486,6 +488,7 @@ struct Plan {
         plan.videoScan = scan
         plan.scanControl = control
         plan.back = obj["back"] as? String
+        plan.original = list.contains { $0["tool"] as? String == "original" }
         plan.lineUp = list.contains { $0["line_up"] as? Bool == true }
         plan.explicit = list.compactMap { $0["explicit"] as? Bool }.first
         // one entry per .redraw above, "more like this" included, so the order matches

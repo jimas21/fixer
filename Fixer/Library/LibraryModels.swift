@@ -63,6 +63,10 @@ struct Made {
     var explicitVideo: String?
     var enhanced: String?
     var parent: UUID?
+    // For the chat's message only, not kept in the Library: see `Message`.
+    var did: String? = nil
+    var change: String? = nil
+    var maker: String? = nil
 
     func meta(kind: LibraryKind, conversation: UUID?, mode: String) -> LibraryMeta {
         var m = LibraryMeta(kind: kind, source: source, action: action)

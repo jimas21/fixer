@@ -72,6 +72,9 @@ struct Message: Identifiable, Codable, Equatable {
     var aspect: Double? = nil           // width over height of `image`, so its place is right before it is read
     var take: VoiceTake? = nil          // `file` is a voice to listen to
     var read: String? = nil             // the computer's own line: what was read for this answer. Never part of `text`
+    var did: String? = nil              // how this picture or clip came about: make, edit, more, remove, undo, original…
+    var change: String? = nil           // the words of that change, as the plan gave them
+    var maker: String? = nil            // the recipe that drew the picture this one began as (nil: my photo, or unknown)
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -644,6 +647,7 @@ final class Chat: ObservableObject {
     private var filesNow: [FileToSend] = []      // 12-23: the files that go with this message
     private var messageNow: UUID?          // the message this turn answers; nil for the app's own follow-ups
     private var photoAdded = false         // this message came with a photo, or with an area painted on the open one
+    private var photoOwn = false           // the photo that goes with this message is one of mine, unchanged
     private var agentTurn = false          // the computer's agent is answering this turn
     @Published var scanChoice: ScanChoice?
     private var scanJobID: String?
@@ -933,10 +937,21 @@ final class Chat: ObservableObject {
     /// 12-17: what is known about the picture being worked on: the words it was drawn from (its running description,
     /// "" when unknown) and whether it began as one of the owner's own photos (assumed, unless it was made from words).
     var photoInfo: PCChange {
-        guard let id = photoLibraryID, let m = conversation.messages.last(where: { $0.libraryID == id }) else {
-            return PCChange(words: "", fromPhoto: true)
-        }
-        return PCChange(words: m.enhanced ?? "", fromPhoto: m.fromPhoto ?? true)
+        var known: Message?
+        if let id = photoLibraryID { known = conversation.messages.last(where: { $0.libraryID == id }) }
+        // After an undo: the message the picture first came with.
+        if known == nil, let file = photoFile { known = conversation.messages.first(where: { $0.image == file }) }
+        guard let m = known else { return PCChange(words: "", fromPhoto: true) }
+        return PCChange(words: m.enhanced ?? "", fromPhoto: m.fromPhoto ?? true, maker: m.maker)
+    }
+
+    /// My newest photo in this chat (photo 1 of its message).
+    private var myPhoto: Message? { conversation.messages.last(where: { $0.role == .me && $0.image != nil }) }
+
+    /// The open picture is exactly one of my own photos.
+    private var ownPhotoOpen: Bool {
+        guard let file = photoFile else { return false }
+        return conversation.messages.contains(where: { $0.role == .me && $0.image == file })
     }
     var messages: [Message] { conversation.messages }
 
@@ -1337,7 +1352,9 @@ final class Chat: ObservableObject {
             if t.isEmpty { continue }
             if t.count > budget { break }
             budget -= t.count
-            out.append(PastMessage(id: m.id, role: m.role == .me ? "user" : "assistant", text: t))
+            let shown = m.role == .fixer && media != nil
+            out.append(PastMessage(id: m.id, role: m.role == .me ? "user" : "assistant", text: t,
+                                did: shown ? m.did : nil, change: shown && m.did != nil ? m.change : nil))
         }
         return out.reversed()
     }
@@ -1361,6 +1378,9 @@ final class Chat: ObservableObject {
             var m = Message(role: .fixer, text: caption, image: History.store(ui, in: conv))
             m.enhanced = made?.enhanced
             m.fromPhoto = made?.fromPhoto
+            m.did = made?.did
+            m.change = made?.change
+            m.maker = made?.maker
             if let made {
                 m.libraryID = LibraryStore.shared.add(picture: ui, meta: made.meta(kind: .picture, conversation: conv,
                                                                                    mode: mode ?? roomOf(conv)))
@@ -1380,6 +1400,9 @@ final class Chat: ObservableObject {
         photoFile = m.image
         m.enhanced = made?.enhanced
         m.fromPhoto = made?.fromPhoto
+        m.did = made?.did
+        m.change = made?.change
+        m.maker = made?.maker
         if let made {
             var info = made
             info.parent = info.parent ?? photoLibraryID
@@ -1401,6 +1424,8 @@ final class Chat: ObservableObject {
             guard History.canReceive(conv) else { return }        // gone (a locked one still takes it, see `post`)
             let name = History.storeVideo(data, in: conv)
             var m = Message(role: .fixer, text: name == nil ? "Couldn't save the video." : "", video: name)
+            m.did = made?.did
+            m.change = made?.change
             if let made {
                 m.libraryID = LibraryStore.shared.addVideo(data, meta: made.meta(kind: .video, conversation: conv,
                                                                                  mode: mode ?? roomOf(conv)),
@@ -1412,6 +1437,8 @@ final class Chat: ObservableObject {
         }
         let name = History.storeVideo(data, in: conversation.id)
         var m = Message(role: .fixer, text: name == nil ? "Couldn't save the video." : "", video: name)
+        m.did = made?.did
+        m.change = made?.change
         if let made {
             var info = made
             info.parent = info.parent ?? photoLibraryID
@@ -1467,14 +1494,34 @@ final class Chat: ObservableObject {
         photoLibraryID = nil
         clearMask()
         photoUnseen = true
-        append(Message(role: .fixer, text: "Went back to the previous version.", image: kept))
+        var note = Message(role: .fixer, text: "Went back to the previous version.", image: kept)
+        note.did = "undo"
+        append(note)
         save()
     }
 
-    func usePhoto(_ m: Message) {
-        guard let name = m.image else { return }
+    /// The computer's "original" step: my newest photo here is the open picture again, as picking it does, so one undo
+    /// goes back. The photos beside it stay: they came with it.
+    private func backToOriginal() -> Bool {
+        let beside = otherPhotos
+        guard let m = myPhoto, usePhoto(m) else {
+            say("The original is gone.")
+            save()
+            return false
+        }
+        otherPhotos = beside
+        var back = Message(role: .fixer, text: "Went back to the original.", image: m.image)
+        back.did = "original"
+        append(back)
+        save()
+        return true
+    }
+
+    @discardableResult
+    func usePhoto(_ m: Message) -> Bool {
+        guard let name = m.image else { return false }
         let unwritten = History.isArriving(name, in: conversation.id)
-        guard let ui = History.image(name, in: conversation.id) else { return }
+        guard let ui = History.image(name, in: conversation.id) else { return false }
         keepForUndo()
         photo = ImageKit.upright(ui)               // a found file may be stored on its side: paint is made upright
         photoFile = name
@@ -1483,6 +1530,7 @@ final class Chat: ObservableObject {
         photoLibraryID = m.libraryID
         clearMask()
         photoUnseen = true
+        return true
     }
 
     /// Runs one action on a picture picked in the viewer: that picture becomes the one being worked on (unless it
@@ -1520,6 +1568,9 @@ final class Chat: ObservableObject {
 
     /// Starts a plan's picture/video work on the computer as a background job: the conversation stays usable meanwhile.
     func startJob(_ plan: Plan, answer: UUID? = nil) {
+        if plan.original {                                  // before anything reads the open picture
+            guard backToOriginal(), !plan.actions.isEmpty else { return }
+        }
         let conv = conversation.id
         let slot = plan.lineUp ? "chat:\(conv.uuidString):\(UUID().uuidString.prefix(8))" : "chat:\(conv.uuidString)"
         if !plan.lineUp {                                   // same place: the computer replaces it; drop our watcher
@@ -1694,7 +1745,7 @@ final class Chat: ObservableObject {
             if case .search = a { return true }
             return a.isQueueControl
         }
-        let go = !plan.actions.isEmpty && carryScene.map { unchanged($0) } == true
+        let go = (!plan.actions.isEmpty || plan.original) && carryScene.map { unchanged($0) } == true
         update(id, text: plan.say.isEmpty ? (go ? "On it." : "") : plan.say)
         dropIfEmpty(id)                                // nothing to add (or the turn was gone): no empty bubble
         if !control.isEmpty { await Agent.control(control, chat: self, said: !plan.say.isEmpty) }
@@ -1855,7 +1906,8 @@ final class Chat: ObservableObject {
             } catch PCError.dropped { return                 // the inbox tries again later
             } catch { if full.isEmpty, !carried { return } }
             let plan = isAgent ? Plan.parseAgent(full) : Plan.parse(full)
-            let nothing = carried || (plan.actions.isEmpty && plan.videoScan == nil)
+            let wants = !plan.actions.isEmpty || plan.original || plan.videoScan != nil
+            let nothing = carried || !wants
             let words = plan.say.isEmpty ? (nothing ? "" : "On it.") : plan.say
             let open = conv == conversation.id
             let messages = open ? conversation.messages : History.load(conv)?.messages ?? []
@@ -1903,7 +1955,7 @@ final class Chat: ObservableObject {
                 m.partial = replyPlace(id)
                 post(m, to: conv)
             }
-            if !carried, !plan.actions.isEmpty || plan.videoScan != nil, let mine = messages.last(where: { $0.role == .me })?.text, !mine.isEmpty {
+            if !carried, wants, let mine = messages.last(where: { $0.role == .me })?.text, !mine.isEmpty {
                 var m = Message(role: .fixer, text: "Not started.")
                 m.error = true
                 m.retry = mine
@@ -1936,7 +1988,15 @@ final class Chat: ObservableObject {
             case "image":
                 guard let cg = UIImage(data: data)?.cgImage, !Detector.blocks(cg, filter) else { continue }
                 let action = (kind == "edit" || kind == "change") ? "edit" : kind == "upscale" ? "upscale" : "make"
-                commit(cg, caption: "", made: Made(action: action, words: note), into: conv, mode: mine)
+                let how = f["how"] as? String ?? ""
+                var made = Made(action: action, words: note)
+                made.did = how == "more" ? "more" : action
+                if action == "make" || how == "fresh", let drawn = f["words"] as? String, !drawn.isEmpty {
+                    made.enhanced = drawn
+                    made.fromPhoto = false
+                    made.maker = f["recipe"] as? String
+                }
+                commit(cg, caption: f["caption"] as? String ?? "", made: made, into: conv, mode: mine)
             case "video":
                 if await ContentGate.blocksVideo(data, filter) { continue }
                 commitVideo(data, made: Made(action: "video", words: note), into: conv, mode: mine)
@@ -2004,8 +2064,14 @@ final class Chat: ObservableObject {
         // (no 20-60 s wait for the computer's cold start) and the computer warms up meanwhile, taking the next turn.
         // An iPhone with no model of its own yet waits for the computer, as before. Work (pictures, edits, videos)
         // still goes to the computer whenever it's on: `pcOn` below.
-        let pc = pcOn && (toComputer || Desktop.shared.pcBrainReady || !Brain.shared.hasLocalModel || !files.isEmpty)
+        // With a photo open the computer's model always takes it, however long it needs to start.
+        let pc = pcOn && (toComputer || photo != nil || Desktop.shared.pcBrainReady || !Brain.shared.hasLocalModel
+                          || !files.isEmpty)
         if pcOn, !pc { Desktop.shared.warmUp() }      // at most once a minute: wakes it if the last try found it off
+        let ownOpen = ownPhotoOpen
+        // A Retry of a message whose photo is still the open one is that same message: its photo came with it.
+        let again = isRetry && photoFile != nil
+            && conversation.messages.first(where: { $0.id == retryOf })?.image == photoFile
         // The PC keeps nothing between turns, so it gets the conversation and the current photo every time.
         let image = pc ? cgImage : (photoUnseen ? cgImage : nil)
         let history = pc ? pcHistory(without: isRetry ? retryOf : msg.id) : []
@@ -2041,7 +2107,8 @@ final class Chat: ObservableObject {
                 if pc && image != nil { own += "\n(This is the current photo.)" }
                 if let note = scanNote() { own += "\n\n" + note }
                 plainPrompt = own
-                photoAdded = attachment != nil || painted
+                photoAdded = attachment != nil || painted || again
+                photoOwn = ownOpen
                 agentTurn = false
                 filesNow = files
                 messageNow = isRetry ? retryOf : msg.id
@@ -2162,11 +2229,12 @@ final class Chat: ObservableObject {
                 // 12-25: the computer ended the turn with nothing (seen when its chat model was swapped under the
                 // request). That was drawn as a bare "…" for ever; now it is an error with Retry, and waiting
                 // messages hold. Replies that are only a file, a memory, a skill question or a hunt are not empty.
-                if pc, plan.say.isEmpty, plan.actions.isEmpty, conversation.messages.last?.id == replyID,
+                if pc, plan.say.isEmpty, plan.actions.isEmpty, !plan.original, conversation.messages.last?.id == replyID,
                    conversation.messages.last?.skill == nil, !jobs.contains(where: { $0.conversation == conversation.id }) {
                     throw PCError.server("No answer came back.")
                 }
-                update(replyID, text: plan.say.isEmpty ? (plan.actions.isEmpty ? "…" : "On it.") : plan.say)
+                let nothing = plan.actions.isEmpty && !plan.original
+                update(replyID, text: plan.say.isEmpty ? (nothing ? "…" : "On it.") : plan.say)
                 answered = true
                 if conversation.messages.first(where: { $0.id == replyID })?.onPhone == true {
                     readReply(replyID, ["text": plan.say], in: conversation.id)     // no reply on the computer to read
@@ -2177,7 +2245,7 @@ final class Chat: ObservableObject {
                 work.actions.removeAll { $0.isQueueControl }
                 if !control.isEmpty { await Agent.control(control, chat: self, said: !plan.say.isEmpty) }
                 try Task.checkCancellation()
-                if !work.actions.isEmpty {
+                if !work.actions.isEmpty || work.original {
                     // Photo changes just run. Only a video (minutes of the computer's time) asks first.
                     let hasVideo = work.actions.contains { if case .video = $0 { return true } else { return false } }
                     if Rules.shared.askBeforeVideo, hasVideo {
@@ -2579,9 +2647,10 @@ final class Chat: ObservableObject {
             catch let e as PCError where e.isUnreachable {
                 try Task.checkCancellation()           // stopped (new chat / clear everything): no phone fallback
                 Desktop.shared.noteBrain(ready: false)
+                if image != nil { throw e }            // about an open photo: only the computer's model takes it
                 busy = "Your computer isn't reachable. Answering on this iPhone…"
             }
-            catch PCError.paused where Brain.shared.hasLocalModel {
+            catch PCError.paused where Brain.shared.hasLocalModel && image == nil {
                 // 11-19: the computer paused its chat for a video: answer here rather than failing the turn
                 try Task.checkCancellation()
                 Desktop.shared.noteBrain(ready: false)
@@ -2622,6 +2691,8 @@ final class Chat: ObservableObject {
         if pc {
             let conv = conversation.id
             let running = JobIDBox()
+            var original: (name: String, chat: UUID)?      // my own photo, when what is open is something else
+            if image != nil, !photoOwn, let name = myPhoto?.image { original = (name: name, chat: conv) }
             stream = try await Desktop.shared.chat(history: history, text: prompt, image: image,
                                              mode: { Modes.shared.mode(in: roomOf(conv)) },
                                              rooms: { roomsBefore(conv) },
@@ -2631,6 +2702,7 @@ final class Chat: ObservableObject {
                                              attached: photoAdded,
                                              files: filesNow.map { (name: $0.name, data: $0.data) },
                                              others: image == nil ? [] : otherPhotos.compactMap { ImageKit.cgImage($0) },
+                                             own: image == nil ? nil : photoOwn, original: original,
                                              carry: carry,
                                              hold: hold,
                                              status: { [weak self] s in

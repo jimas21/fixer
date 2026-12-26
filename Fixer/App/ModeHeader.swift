@@ -5,14 +5,17 @@ import UIKit
 /// the right. A tap on the name opens the menu of modes (`modeMenu`, on the screen's root view).
 struct ModeHeader<Trailing: View, Below: View>: View {
     private let subtitle: String
+    private let photo: Bool             // a picture is open in the chat
     @Binding private var menuOpen: Bool
     private let trailing: Trailing
     private let below: Below
     @ObservedObject private var modes = Modes.shared
     @ObservedObject private var desktop = Desktop.shared
 
-    init(subtitle: String, menuOpen: Binding<Bool>, @ViewBuilder trailing: () -> Trailing, @ViewBuilder below: () -> Below) {
+    init(subtitle: String, menuOpen: Binding<Bool>, photo: Bool = false, @ViewBuilder trailing: () -> Trailing,
+         @ViewBuilder below: () -> Below) {
         self.subtitle = subtitle
+        self.photo = photo
         self._menuOpen = menuOpen
         self.trailing = trailing()
         self.below = below()
@@ -23,7 +26,7 @@ struct ModeHeader<Trailing: View, Below: View>: View {
             HStack(spacing: Space.tight) {
                 // The computer's readiness goes stale on its own, so where the next answer comes from is looked at
                 // again every 30 s.
-                TimelineView(.periodic(from: .now, by: 30)) { _ in who(desktop.answerSource) }
+                TimelineView(.periodic(from: .now, by: 30)) { _ in who(desktop.answerSource(photo: photo)) }
                 Spacer(minLength: 0)
                 trailing
             }
@@ -73,8 +76,8 @@ struct ModeHeader<Trailing: View, Below: View>: View {
 }
 
 extension ModeHeader where Below == EmptyView {
-    init(subtitle: String, menuOpen: Binding<Bool>, @ViewBuilder trailing: () -> Trailing) {
-        self.init(subtitle: subtitle, menuOpen: menuOpen, trailing: trailing, below: { EmptyView() })
+    init(subtitle: String, menuOpen: Binding<Bool>, photo: Bool = false, @ViewBuilder trailing: () -> Trailing) {
+        self.init(subtitle: subtitle, menuOpen: menuOpen, photo: photo, trailing: trailing, below: { EmptyView() })
     }
 }
 

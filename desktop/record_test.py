@@ -887,6 +887,12 @@ check("vault" not in c.payload and "check" not in c.payload, "no key is left in 
 # ---- the short request: the record is what the model is given
 c.say("three", short=True)
 check(c.told() == [{"sealed": True}] and all(x in c.read() for x in ("one", "found it", "two", "three")), "a short request: the model has the whole chat")
+kept = bm.Records()
+rec = kept.enter("pictures", bm.DEFAULT)
+sent = [{"id": "p", "rev": "a", "role": "assistant", "text": "(a picture)", "did": "edit", "change": "a red hat"},
+        {"id": "q", "rev": "b", "role": "user", "text": "bigger"}]
+kept.sync(rec, sent)
+check(kept.whole(rec, {"count": 1, "hash": bm.check_of(sent[:1])}, sent[1:]) == sent, "a short request keeps how a picture came about")
 c.say("four", short=True)
 check(len(c.payload["messages"]) == len(c.history) - 1 and [m["n"] for m in c.record().msgs] == sorted(m["n"] for m in c.record().msgs), "and the record follows")
 was = c.record().msgs

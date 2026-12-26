@@ -379,9 +379,11 @@ final class Desktop: ObservableObject {
     /// A chat turn on the PC's brain. A computer that keeps the chat's record gets only the end of the conversation and a
     /// mark of the rest, and asks for all of it when the two don't agree; any other gets the conversation so far.
     /// `rooms`: the modes the chat was in before. `messageID`: the message `text` is, nil when it is none of his.
+    /// `own`: the open picture is one of my photos, unchanged (nil = none is open). `original`: the file of my own photo.
     func chat(history: [PastMessage], text: String, image: CGImage?, mode home: () -> AppMode,
               rooms past: () -> [String] = { [] }, messageID: UUID? = nil, slot: String? = nil, plain: String? = nil, scanning: Bool = false, attached: Bool = false,
               files: [(name: String, data: Data)] = [], others: [CGImage] = [],
+              own: Bool? = nil, original: (name: String, chat: UUID)? = nil,
               carry: [String: Any]? = nil,
               hold: ReplyHold? = nil,
               status: @escaping (String) -> Void,
@@ -397,7 +399,13 @@ final class Desktop: ObservableObject {
         guard let link else { throw PCError.notPaired }
         let rules = Rules.shared
         let keeps = Self.keepsRecords
-        var messages: [[String: Any]] = history.map { ["role": $0.role, "text": $0.text] }
+        var messages: [[String: Any]] = []
+        for m in history {
+            var one: [String: Any] = ["role": m.role, "text": m.text]
+            if let did = m.did { one["did"] = did }
+            if let change = m.change { one["change"] = change }
+            messages.append(one)
+        }
         var turn: [String: Any] = ["role": "user", "text": text]
         var lines: [String] = []                    // each earlier message's id and mark
         if keeps {
@@ -409,21 +417,25 @@ final class Desktop: ObservableObject {
             }
             if let messageID { turn["id"] = messageID.uuidString }
         }
-        let side: CGFloat = others.isEmpty || !attached ? 1280 : 1024
-        let extra: [CGImage] = attached ? Array(others.prefix(9)) : []
+        let side: CGFloat = others.isEmpty ? 1280 : 1024
+        let extra: [CGImage] = Array(others.prefix(9))
         let extraSide: CGFloat = others.count > 2 ? 768 : 1024
         let datas: [Data] = files.map { $0.data }
-        let packed = await Self.away { () -> (image: String?, more: [String], files: [String]) in
-            (image.flatMap { Desktop.jpeg($0, longest: side) },
-             extra.compactMap { Desktop.jpeg($0, longest: extraSide) },
-             datas.map { $0.base64EncodedString() })
+        let packed = await Self.away { () -> (image: String?, more: [String], files: [String], original: String?) in
+            var first: String?
+            if let original, let ui = History.preview(original.name, in: original.chat, side: 1024),
+               let cg = ImageKit.cgImage(ui) { first = Desktop.jpeg(cg, longest: 1024) }
+            return (image.flatMap { Desktop.jpeg($0, longest: side) },
+                    extra.compactMap { Desktop.jpeg($0, longest: extraSide) },
+                    datas.map { $0.base64EncodedString() }, first)
         }
         try Task.checkCancellation()                // Stop was pressed meanwhile: nothing is sent
         let mode = home()                   // read now: the chat may have gone up while the pictures were packed
         // Never another mode's model. It ends like any failed send, so the chat says so and offers Retry.
         guard mode.room == Modes.shared.room else { throw PCError.server("Not started.") }
         if let jpeg = packed.image { turn["image"] = jpeg }
-        if attached, !others.isEmpty { turn["images"] = packed.more }
+        if !others.isEmpty { turn["images"] = packed.more }
+        if let first = packed.original { turn["original"] = first }
         if !files.isEmpty { turn["files"] = zip(files, packed.files).map { ["name": $0.0.name, "v": $0.1] } }
         messages.append(turn)
         if carry != nil { messages = [] }       // 12-24: not a message of mine: the computer goes on with the turn it kept
@@ -442,12 +454,14 @@ final class Desktop: ObservableObject {
         payload["scan"] = scanning
         payload["extra_photos"] = others.count
         payload["attached"] = attached          // added with this message; otherwise the picture is only still open
+        if let own { payload["own_photo"] = own }
         payload["device"] = Self.deviceFacts()       // 11-17: what the computer says when asked about this phone
         // 11-17: this phone can run the line actions the brain may ask for; 12-23: and show pictures, clips and files it hands over
         // 12-23: "pick": the model named above is the one selected in my list, and the computer runs exactly that one.
         // 12-24: "carry": this phone can bring a finished picture back to the model.
         // 12-25: "voices": this phone can play the takes of a voice being made.
-        payload["caps"] = ["queue", "agent", "files", "pick"] + (rules.lookAtResults ? ["carry"] : [])
+        // "original": this phone can go back to my own photo.
+        payload["caps"] = ["queue", "agent", "files", "pick", "original"] + (rules.lookAtResults ? ["carry"] : [])
             + (Voices.shared.here ? ["voices"] : [])
         if let carry { payload["carry"] = carry }
         payload["mode"] = mode.room
@@ -650,7 +664,10 @@ final class Desktop: ObservableObject {
         } else if let change {
             payload["refine"] = "auto"
             payload["base_prompt"] = change.words
+        }
+        if start != nil, let change {               // what is being changed: a photo of mine, or what a model drew
             payload["from_photo"] = change.fromPhoto
+            if !change.fromPhoto, let maker = change.maker { payload["made_with"] = maker }
         }
         if let start {
             // A big noisy photo as PNG can pass the computer's upload limit: send it as a high-quality JPEG instead.
@@ -678,7 +695,8 @@ final class Desktop: ObservableObject {
                 lastImageSeed = (f["seed"] as? NSNumber)?.intValue
                 lastImageRecipe = f["recipe"] as? String
                 produced(PCImageInfo(seed: lastImageSeed, recipe: lastImageRecipe, enhanced: enhancedHere,
-                                     words: f["words"] as? String, how: f["how"] as? String))
+                                     words: f["words"] as? String, how: f["how"] as? String,
+                                     caption: f["caption"] as? String))
                 return cg
             default: break
             }
@@ -1597,9 +1615,10 @@ final class Desktop: ObservableObject {
 
     /// 11-19: where the NEXT chat answer comes from — the same rule `Chat.send` uses, so the light never disagrees.
     enum AnswerSource { case computer, iPhoneWarming, iPhone }
-    var answerSource: AnswerSource {
+    /// `photo`: a picture is open in the chat.
+    func answerSource(photo: Bool) -> AnswerSource {
         guard isOn else { return .iPhone }
-        if pcBrainReady || !Brain.shared.hasLocalModel { return .computer }
+        if photo || pcBrainReady || !Brain.shared.hasLocalModel { return .computer }
         return .iPhoneWarming
     }
 
@@ -1997,6 +2016,8 @@ struct PastMessage: Sendable {
     let id: UUID
     let role: String              // "user" or "assistant"
     let text: String
+    var did: String? = nil        // how a picture or clip of Fixer's came about
+    var change: String? = nil     // the words of that change
 }
 
 final class JobIDBox: @unchecked Sendable {
@@ -2035,6 +2056,7 @@ struct PCImageInfo: Sendable {
     var enhanced: String?
     var words: String? = nil        // 12-17: exactly what it was drawn from (the picture's running description)
     var how: String? = nil          // how a change was made: edit, camera, redraw or fresh
+    var caption: String? = nil      // the line for its message, in place of the app's own
 }
 
 /// 12-17: a change to the picture in the chat. The computer merges the change into `words` (the picture's description)
@@ -2042,6 +2064,7 @@ struct PCImageInfo: Sendable {
 struct PCChange: Sendable {
     var words: String
     var fromPhoto: Bool
+    var maker: String? = nil        // the recipe that drew the picture it began as
 }
 
 /// One entry of the computer's line, as the computer reports it (11-17).

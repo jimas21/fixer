@@ -304,7 +304,7 @@ def places() -> list[tuple[str, str]]:
         (s + fu.WORK.name + "/, " + s + fu.CANDS.name + "/, " + s + fu.GENS.name + "/", "the working copy of its code; checked copies; the versions installed before"),
         (s + fu.SOURCE.name + "/, " + s + fu.OWN.name + "/", "a copy of the phone app's code and notes to read; its own changes, kept for the owner's next deploy"),
         (s + "kernels/, " + s + "anchor/, " + s + "converters/, " + s + "records/", "the way back: recovery code and the last good version"),
-        (s + fu.SITE.name + "/", "Python packages it added to itself"),
+        (s + fu.SITE.name + "/, " + s + "uv/", "Python packages it added to itself; the installer's cache for them"),
         (s + "undo/, " + s + "handover/, " + s + "rooms/, " + s + "links/", "what a placed file replaced; changes handed over; the connections' folders and keys"),
         (s + "*.json, " + s + "tmp/", "its switches, questions, notes on code, tools in use, and small state"),
     ]

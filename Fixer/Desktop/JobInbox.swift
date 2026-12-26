@@ -12,6 +12,7 @@ final class JobInbox {
     /// 12-23: a chat reply or a picture hunt that runs, or finished, with nobody on this phone following it.
     var follow: ((_ conversation: UUID, _ kind: String, _ id: String, _ label: String, _ said: String?) -> Void)?
     private var sweeping = false
+    private static let followed: Set<String> = ["chat", "hunt", "voice", "work"]
 
     private init() {}
 
@@ -20,12 +21,12 @@ final class JobInbox {
         sweeping = true
         defer { sweeping = false }
         guard let q = try? await Desktop.shared.queueList() else { return }
-        for job in q.jobs where job.mine && ["chat", "hunt", "voice"].contains(job.kind) {
+        for job in q.jobs where job.mine && Self.followed.contains(job.kind) {
             guard let follow, !(await Desktop.live.contains(job.id)), let slot = job.slot, slot.hasPrefix("chat:"),
                   let conv = UUID(uuidString: String(slot.dropFirst(5).prefix(36))) else { continue }
             follow(conv, job.kind, job.id, job.label, job.mode ?? JobRooms.room(job.id))
         }
-        for job in q.jobs where job.mine && job.state == "ready" && !["chat", "hunt", "voice"].contains(job.kind) {
+        for job in q.jobs where job.mine && job.state == "ready" && !Self.followed.contains(job.kind) {
             if job.kind == "cutout" { continue }                          // its mask frame is not filed here: let it expire
             if await Desktop.live.contains(job.id) { continue }       // a screen on this phone is still following it
             // Only take it when the screen that asked for it can file it; otherwise it waits for the next sweep.

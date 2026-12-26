@@ -17,6 +17,7 @@ private struct RowFacts: Equatable, @unchecked Sendable {
     let hasQueue: Bool
     let skillOpen: Bool
     let canAnswer: Bool
+    let workOpen: Bool
 }
 
 /// A row that is drawn again only when its facts change. MessageView takes closures, which never compare equal, so every
@@ -419,8 +420,14 @@ struct ChatScreen: View {
                     .id("working")
             }
             ForEach(chat.jobs.filter { $0.conversation == chat.conversation.id }) { job in
-                JobCard(job: job, stop: { chat.cancelJob(job.id) }, showLine: { showQueue = true })
-                    .id(job.id)
+                if job.kind == "work" {
+                    WorkJobCard(job: job, pause: { chat.pauseWork(job.id, $0) }, stop: { chat.cancelJob(job.id) },
+                                showLine: { showQueue = true })
+                        .id(job.id)
+                } else {
+                    JobCard(job: job, stop: { chat.cancelJob(job.id) }, showLine: { showQueue = true })
+                        .id(job.id)
+                }
             }
             videoQuestion
             Color.clear.frame(height: 1).id("bottom")
@@ -461,6 +468,7 @@ struct ChatScreen: View {
         var worked: Set<UUID> = []
         var quiet: [UUID: QuietInfo] = [:]
         var skill: UUID?                // the newest skill question in the chat
+        var work: UUID?                 // the open question of work that goes on by itself
     }
 
     private var answerMarks: Marks {
@@ -479,6 +487,11 @@ struct ChatScreen: View {
         }
         close()
         marks.skill = chat.messages.last(where: { $0.skill != nil })?.id
+        // Open until my answer, a newer question or the report came after it.
+        if let at = chat.messages.lastIndex(where: { $0.work != nil }), let ask = chat.messages[at].work?.ask, let yes = ask.yes,
+           !chat.messages[at...].contains(where: { $0.role == .me && ($0.text == yes || $0.text == ask.no) }) {
+            marks.work = chat.messages[at].id
+        }
         return marks
     }
 
@@ -505,7 +518,8 @@ struct ChatScreen: View {
                              progress: now != nil ? downloadProgress : nil,
                              hasQueue: working && desktop.isOn,
                              skillOpen: m.id == marks.skill && Date().timeIntervalSince(m.date) < SkillAsk.lasts,
-                             canAnswer: m.skill != nil && chat.canSend && desktop.isOn)
+                             canAnswer: (m.skill != nil || m.work != nil) && chat.canSend && desktop.isOn,
+                             workOpen: m.id == marks.work)
         SteadyRow(facts: facts) { f in
             MessageView(message: f.message, conversation: f.conversation, worked: f.worked, quiet: f.quiet, live: f.live,
                         job: f.job, busy: f.busy, progress: f.progress,
@@ -518,7 +532,8 @@ struct ChatScreen: View {
                         onSkill: { chat.answerSkill(f.message.id, yes: $0) },
                         onSpeak: { words in
                             Speaker.shared.say(words, message: f.message.id) { line in chat.notice = line }
-                        })
+                        },
+                        workOpen: f.workOpen, onWork: { chat.answerWork(f.message.id, yes: $0) })
         }
         .equatable()
         .id(m.id)

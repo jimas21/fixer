@@ -77,6 +77,7 @@ struct Message: Identifiable, Codable, Equatable {
     var maker: String? = nil            // the recipe that drew the picture this one began as (nil: my photo, or unknown)
     var origin: String? = nil           // made, redrawn or edited: the computer's word, kept as it came
     var tool: String? = nil             // what did it, by the computer's name for it
+    var work: WorkCard? = nil           // a question or the report of work that goes on by itself
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -486,6 +487,11 @@ enum History {
         return SealedFiles.write(data, to: folder(id).appendingPathComponent(name)) ? name : nil
     }
 
+    /// The words of a file `storeFile` sealed. nil when it can't be read right now. Reads a file: off the main thread.
+    static func words(_ file: String, in id: UUID) -> String? {
+        SealedFiles.read(folder(id).appendingPathComponent(file)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
     static func storeVideo(_ data: Data, in id: UUID) -> String? {
         let name = UUID().uuidString + ".mp4"
         return SealedFiles.write(data, to: folder(id).appendingPathComponent(name)) ? name : nil
@@ -698,6 +704,8 @@ final class Chat: ObservableObject {
         let started = Date()
         var answer: UUID? = nil             // the answer that started it: its time and step go there
         var sound = false                   // it makes a voice: its card has no place for a picture
+        var kind = ""                       // "work": it goes on by itself and has a card of its own
+        var work: WorkCard? = nil           // how that work stands
     }
     @Published private(set) var jobs: [Job] = []
     @Published private(set) var phoneWork = false {     // the phone itself is drawing (computer unreachable)
@@ -1783,6 +1791,20 @@ final class Chat: ObservableObject {
         send(yes ? "yes" : "no", attachments: [], toComputer: true)
     }
 
+    /// My tap on a question of work that goes on by itself: the computer's own words for yes or no, sent as my message.
+    func answerWork(_ id: UUID, yes: Bool) {
+        guard canSend, Desktop.shared.isOn, let ask = conversation.messages.first(where: { $0.id == id })?.work?.ask,
+              let words = yes ? ask.yes : ask.no, maySend() else { return }
+        send(words, attachments: [], toComputer: true)
+    }
+
+    func pauseWork(_ id: UUID, _ paused: Bool) {
+        guard let pc = jobs.first(where: { $0.id == id })?.pcID else { return }
+        Task {
+            do { try await Desktop.shared.setWork(pc, paused: paused) } catch { notice = error.localizedDescription }
+        }
+    }
+
     private func setSkill(_ id: UUID, _ frame: [String: Any]) {
         if let i = conversation.messages.firstIndex(where: { $0.id == id }) {
             conversation.messages[i].skill = SkillAsk(frame: frame)
@@ -1803,19 +1825,33 @@ final class Chat: ObservableObject {
         }
     }
 
-    /// A picture hunt runs on the computer by itself. This only collects: each find goes into the chat it belongs to, and
-    /// after a lost connection or a restart it goes on after the last one this phone has.
+    /// A message of work that goes on by itself. Its question or its changes are kept with it, the changed lines in a
+    /// sealed file of their own beside the chat.
+    private func workMessage(_ text: String, _ value: Any?, in conv: UUID) -> Message {
+        var m = Message(role: .fixer, text: text)
+        guard var card = WorkCard(value), card.kind == "report" || card.ask?.yes != nil, exists(conv) else { return m }
+        if let diff = (value as? [String: Any])?["diff"] as? String, !diff.isEmpty {
+            card.diff = History.storeFile(Data(diff.utf8), ext: "diff", in: conv)
+        }
+        m.work = card
+        return m
+    }
+
+    /// A picture hunt, or work, runs on the computer by itself. This only collects: each find or message goes into the
+    /// chat it belongs to, and after a lost connection or a restart it goes on after the last one this phone has.
     /// 12-25: a voice being made is followed the same way; its takes are the results.
     private func followHunt(_ id: String, kind: String = "hunt", label: String, in conv: UUID, said: String? = nil) {
-        guard kind == "hunt" || kind == "voice" else { return }
+        guard kind == "hunt" || kind == "voice" || kind == "work" else { return }
         guard !jobs.contains(where: { $0.pcID == id }), let link = Desktop.shared.link else { return }
-        let voice = kind == "voice"
-        let title = voice ? "Making Voice" : label.isEmpty ? "Finding pictures" : "Finding: \(label)"
+        let voice = kind == "voice", works = kind == "work"
+        let title = works ? (label.isEmpty ? "Work" : "Work: \(label)")
+            : voice ? "Making Voice" : label.isEmpty ? "Finding pictures" : "Finding: \(label)"
         var made = Job(conversation: conv, slot: "chat:\(conv.uuidString):\(kind)", mode: roomOf(conv, said: said, job: id),
                        title: title)
         made.pcID = id
         made.sound = voice
-        made.status = voice ? "Starting…" : "Looking…"
+        made.kind = kind
+        if !works { made.status = voice ? "Starting…" : "Looking…" }
         let job = made
         jobs.append(job)
         jobTasks[job.id] = Task {
@@ -1831,18 +1867,37 @@ final class Chat: ObservableObject {
                                            place: "none", title: f["title"] as? String ?? "", link: f["url"] as? String ?? ""), in: conv)
                         }
                     case "info":
-                        if let text = f["hunt"] as? String { post(Message(role: .fixer, text: text), to: conv) }
+                        if let text = f["hunt"] as? String { post(workMessage(text, f["work"], in: conv), to: conv) }
+                    case "work":
+                        if let card = WorkCard(f["v"]), let i = jobs.firstIndex(where: { $0.id == job.id }) { jobs[i].work = card }
                     default: break
                     }
                     if let n = (f["n"] as? NSNumber)?.intValue { Got.set(id, n) }
                 }
-                Got.set(id, nil)
+                // Work stays on the computer until it knows this phone has it: should that word get lost, the number says
+                // that nothing is to be filed again.
+                if !works { Got.set(id, nil) }
             } catch is CancellationError {
             } catch PCError.stopped(_) {                    // stopped, or replaced by a changed hunt
             } catch PCError.dropped {                       // still on the computer: the inbox follows it again later
-            } catch { fail(error, retry: nil, in: conv) }
+            } catch {
+                if works { await workFailed(id, error, in: conv, link: link) } else { fail(error, retry: nil, in: conv) }
+            }
             endJob(job.id)
         }
+    }
+
+    /// Work that failed stays on the computer until this phone has collected it, and every look at it says why again.
+    /// So its reason is shown once and then it is collected. An error of the line or the clock is not the work's end:
+    /// only the computer's list says that, and work it still runs is never collected (its report would be lost).
+    private func workFailed(_ id: String, _ error: Error, in conv: UUID, link: PCLink) async {
+        let ended = (try? await Desktop.shared.queueList())?.jobs.contains { $0.id == id && $0.state == "failed" } == true
+        let told = UserDefaults.standard.stringArray(forKey: "jobs.failed") ?? []
+        if !told.contains(id) { fail(error, retry: nil, in: conv) }
+        guard ended else { return }
+        if !told.contains(id) { UserDefaults.standard.set(Array((told + [id]).suffix(20)), forKey: "jobs.failed") }
+        await Desktop.live.markCollected(id)
+        Desktop.shared.ack(id, link: link)
     }
 
     /// Where the reply of a job is being written, so that a restart can finish the same bubble.

@@ -370,6 +370,8 @@ struct MessageView: View {
     var canAnswer = false
     var onSkill: (Bool) -> Void = { _ in }
     var onSpeak: (String) -> Void = { _ in }
+    var workOpen = false                // the open question of work that goes on by itself
+    var onWork: (Bool) -> Void = { _ in }
     @State private var selecting = false        // the words on a page of their own, to select any part
 
     /// The words as they read, without the ** and # of the formatting.
@@ -432,6 +434,9 @@ struct MessageView: View {
             if let ask = message.skill {
                 SkillAskCard(ask: ask, open: skillOpen && Date().timeIntervalSince(message.date) < SkillAsk.lasts,
                              canAnswer: canAnswer, onAnswer: onSkill)
+            }
+            if let work = message.work {
+                WorkAnswer(card: work, conversation: conversation, open: workOpen, canAnswer: canAnswer, onAnswer: onWork)
             }
             if let quiet { QuietLine(info: quiet, message: message.id, conversation: conversation, onSpeak: onSpeak) }
         }

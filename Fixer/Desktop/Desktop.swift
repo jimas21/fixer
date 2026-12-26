@@ -471,7 +471,8 @@ final class Desktop: ObservableObject {
         // 12-24: "carry": this phone can bring a finished picture back to the model.
         // 12-25: "voices": this phone can play the takes of a voice being made.
         // "original": this phone can go back to my own photo.
-        payload["caps"] = ["queue", "agent", "files", "pick", "original"] + (rules.lookAtResults ? ["carry"] : [])
+        // "work": this phone knows work that goes on by itself as its own kind.
+        payload["caps"] = ["queue", "agent", "files", "pick", "original", "work"] + (rules.lookAtResults ? ["carry"] : [])
             + (Voices.shared.here ? ["voices"] : [])
         if let carry { payload["carry"] = carry }
         payload["mode"] = mode.room
@@ -1851,7 +1852,7 @@ final class Desktop: ObservableObject {
     /// What the computer is making, what waits, what is held, and how full its memory is.
     func queueList() async throws -> PCQueue {
         guard let link else { throw PCError.notPaired }
-        let ask: [String: Any] = ["action": "list", "mode": Modes.shared.room,
+        let ask: [String: Any] = ["action": "list", "caps": ["work"], "mode": Modes.shared.room,
                                   "mode_level": Modes.shared.current.level]
         for try await f in call("queue", ask, link: link) where f["t"] as? String == "info" {
             if let q = f["queue"] as? [String: Any] { return PCQueue(q) }
@@ -1866,6 +1867,12 @@ final class Desktop: ObservableObject {
             return (f["cancelled"] as? NSNumber)?.intValue ?? 0
         }
         return 0
+    }
+
+    /// Pauses work that goes on by itself, or lets it go on. How it stands then comes with the work's own frames.
+    func setWork(_ id: String, paused: Bool) async throws {
+        guard let link else { throw PCError.notPaired }
+        for try await _ in call("queue", ["action": "work", "id": id, "do": paused ? "pause" : "resume"], link: link) {}
     }
 
     /// Stops what one place (a chat, a Make card) has unfinished on the computer. Fire and forget; an older computer

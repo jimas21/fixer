@@ -196,14 +196,20 @@ struct HistoryScreen: View {
             || chat.scanLive?.conversation == c.id
     }
 
+    /// Its work goes on only after my yes.
+    private func waitsForMe(_ c: ChatSummary) -> Bool {
+        chat.jobs.contains { $0.conversation == c.id && $0.work?.state == "waiting" }
+    }
+
     private func needsReply(_ c: ChatSummary) -> Bool {
+        if waitsForMe(c) { return true }
         if chat.pendingPlan != nil, chat.pendingPlanChat == c.id { return true }
         guard let asked = c.asked else { return false }
         return Date().timeIntervalSince(asked) < SkillAsk.lasts
     }
 
     @ViewBuilder private func status(_ c: ChatSummary) -> some View {
-        if isWorking(c) {
+        if isWorking(c), !waitsForMe(c) {
             Text("Working").font(FxFont.small).foregroundStyle(Fx.text)
         } else if needsReply(c) {
             Text("Needs Reply").font(FxFont.small).foregroundStyle(Fx.pending)

@@ -44,6 +44,8 @@ Protocol (version "fixer1"):
                   result is in the chat the phone sends chat with "messages":[] and "carry":{"turn":id,"outcome":
                   shown|blocked|failed,"why","images":[up to 3 JPEG],"video"} and the same answer goes on; a turn that
                   is no longer there answers {"t":"info","carry":"gone"}.
+  chat reply      {"t":"read","v":"Read desktop/pair.py, all 210 lines"}, at most once, near the end: what the computer
+                  recorded as read of Fixer's own code for this answer. Absent = nothing was read. Never sent back.
   11-18 additions:
   leave           POST /v1/leave {}: the phone app went to the background. Replies {"t":"info","leaving":true}, done.
                   Once the line is empty and leave_free_minutes (local.json, default 5; 0 = off) have passed with no
@@ -648,6 +650,8 @@ def _pack_name(pack: Path) -> str:
 # What each family of model starts with and is sent, from its developer's own pages. A file beside the pack
 # ("<pack file name>.settings.json", every key optional) sits on top of that, and the owner's changes on top of both, kept
 # apart so the developer's values are always there to go back to. No list of files: the pack says which family it is.
+# "start" is what works on this computer. "recommended" is only shown beside it: what the engine's own page advises for
+# every file of the family (docs/models, 0.11.0); a file's own maker's advice goes in the file beside it ("recommended").
 MODEL_SETTINGS = ROOT / "model_settings.json"    # the owner's changes, keyed by model
 SETTINGS_LOCK = threading.Lock()
 FAMILIES = {
@@ -657,7 +661,8 @@ FAMILIES = {
               # 12-24, measured here: this model holds 24.5 GB of the 64 GB of RAM and the photo editor's models 23 GB,
               # which leaves about 2 GB. Told to keep 4 GB free, the engine refused every request after the first
               # edit ("RAM low ... request stopped"). 1 GB is what Mistral already runs with on this computer.
-              "start": {"kv": "nvfp4", "context": BASALT_CTX, "elastic": True, "ram_reserve_mib": 1024}},
+              "start": {"kv": "nvfp4", "context": BASALT_CTX, "elastic": True, "ram_reserve_mib": 1024},
+              "recommended": {"kv": "int8", "vision": True}},
     "museglimmer": {"maker": "Meta", "efforts": ["low", "medium", "high", "xhigh"], "effort": "xhigh",
                     "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
                     # a dense 30B that sits on the card whole. 12-25, running here: 192,144 tokens with the drafter (16),
@@ -665,7 +670,7 @@ FAMILIES = {
                     # load, the second try leaves the drafter out
                     "start": {"kv": "int8", "context": 192144, "spec": 16, "spare_mib": 300,
                               "conversation_cache_mib": 6144, "whole_card": True},
-                    "context_most": 192144,
+                    "context_most": 192144, "recommended": {"kv": "int8"},
                     "knobs": {"context": "glimmer_ctx", "spec": "glimmer_spec", "spare_mib": "glimmer_spare_mib"}},
     # the engine refuses nvfp4 for it, and it can't resize without elastic, so it steps aside for pictures. 12-24, measured
     # here (64 GB RAM, SATA disk): the first read of the chat's 3,100-token instructions took 77 s, and the engine's own
@@ -763,7 +768,7 @@ def _developer(pack: Path | None) -> dict:
     base = FAMILIES[family]
     cfg = {"family": family, "maker": base["maker"], "efforts": list(base["efforts"]), "effort": base["effort"],
            "thinking": dict(base.get("thinking", {})), "not_thinking": dict(base.get("not_thinking", {})),
-           "start": dict(base["start"]),
+           "start": dict(base["start"]), "recommended": dict(base.get("recommended", {})),
            "stock": side["stock"] if type(side.get("stock")) is bool else None}   # only ever said by a file beside it
     if isinstance(side.get("maker"), str):
         cfg["maker"] = side["maker"]
@@ -777,8 +782,9 @@ def _developer(pack: Path | None) -> dict:
     for block in ("thinking", "not_thinking"):
         if isinstance(side.get(block), dict):
             cfg[block].update({k: v for k, v in side[block].items() if k in SAMPLING and type(v) in (int, float)})
-    if isinstance(side.get("start"), dict):
-        cfg["start"].update({k: v for k, v in side["start"].items() if type(v) is _START_TYPES.get(k)})
+    for block in ("start", "recommended"):
+        if isinstance(side.get(block), dict):
+            cfg[block].update({k: v for k, v in side[block].items() if type(v) is _START_TYPES.get(k)})
     for key, knob in base.get("knobs", {}).items():
         cfg["start"][key] = int(_tune(knob, cfg["start"][key]))
     if pack is None:
@@ -1005,6 +1011,38 @@ def _chat_packs() -> dict[str, Path]:
     return out
 
 
+# The start values the phone shows and can't change: the setting, the engine's flag for it, the label.
+START_ROWS = (("kv", "--kv", "Memory Format"), ("spec", "--spec", "Drafting"), ("vision", "--vision", "Photos"),
+              ("spare_mib", "--vram-reserve-mib", "Card Kept Free"), ("ram_reserve_mib", "--ram-reserve-mib", "RAM Kept Free"),
+              ("conversation_cache_mib", "--conversation-cache-mib", "RAM for Chats"))
+
+
+def _start_said(key: str, v) -> str:
+    """A start value as the phone shows it."""
+    if key == "kv":
+        return str(v).upper()
+    if key == "vision":
+        return "On" if v else "Off"
+    n = int(v)
+    if key == "spec":
+        return str(n) if n else "Off"
+    return f"{n // 1024} GB" if n and n % 1024 == 0 else f"{n:,} MB"
+
+
+def _start_rows(pack: Path, recommended: dict) -> list[dict]:
+    """What the engine is started with, read off its real command line, beside what the maker recommends (left out where
+    nothing is stated). A flag that isn't given is the engine's own choice."""
+    args = _basalt_args(_engine() or Path("basalt.exe"), pack, 0, Path("key"))
+    given = {a: args[i + 1] for i, a in enumerate(args[:-1]) if a.startswith("--")}
+    rows = []
+    for key, flag, label in START_ROWS:
+        if flag in given or key in recommended or key == "vision":    # photos off is said, not left out
+            now = _start_said(key, given.get(flag)) if flag in given or key == "vision" else "Automatic"
+            rows.append({"key": key, "label": label, "set": now,
+                         **({"recommended": _start_said(key, recommended[key])} if key in recommended else {})})
+    return rows
+
+
 def _settings_entry(model_id: str, packs: dict[str, Path]) -> dict:
     pack = packs[model_id]
     developer, current = _developer(pack), _model_settings(pack=pack)
@@ -1019,7 +1057,8 @@ def _settings_entry(model_id: str, packs: dict[str, Path]) -> dict:
             **({} if current["stock"] is None else {"stock": current["stock"]}),
             **({"from_memory": True} if _from_memory(pack=pack) else {}),
             "efforts": current["efforts"], "developer": view(developer),
-            "current": view(current), "changed": changed,
+            "current": view(current), "changed": changed, "start_rows": _start_rows(pack, developer["recommended"]),
+            **({"recommended_context": developer["recommended"]["context"]} if "context" in developer["recommended"] else {}),
             "keys": {k: {"min": lo, "max": hi} for k, (lo, hi, _) in _ranges(developer).items()}}
 
 
@@ -13641,7 +13680,7 @@ CHATS_ACTIVE = 0                      # chats answering right now (the idle stop
 LAST_SEEN = time.monotonic()          # 11-17: the last request of any kind from a phone (chat, job, warm-up, queue)
 LEFT_AT: float | None = None          # 11-18: when a phone said "leave" (app went to the background); None = someone is here
 SIDE_OPS = {"chat", "hunt"}           # 12-23: run beside the line (they need the chat model, not the card), phone there or not
-CHAT_TYPES = {"text", "thought", "agent", "plan", "started", "info", "memory"}      # a reply's frames, all kept until it is collected
+CHAT_TYPES = {"text", "thought", "agent", "plan", "started", "info", "memory", "read"}      # a reply's frames, all kept until it is collected
 HIDDEN_OPS = {"warm"}                 # make warm-ups: never listed, never noted, never wait
 QUEUED_OPS = {"image", "video", "cutout", "upscale", "comfy_run", "remove_model", "warm", "song", "album", "artwork",
               "video_scan", "voice"}   # warm: for "make" only

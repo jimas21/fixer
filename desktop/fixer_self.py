@@ -64,6 +64,7 @@ READ_CHARS = 14000            # of one my_code result
 NOTE_CHARS = 1200             # of one note
 NOTES_CHARS = 16000           # of one chat's notes together; the oldest go first
 NOTES_MOST = 60
+PROOF_FILES = 12              # named in the line under an answer; the rest are counted
 BOOK_CHATS, BOOK_FILES, BOOK_RANGES, BOOK_DAYS = 20, 40, 60, 14     # the record: chats, files a chat, pieces a file, days
 JOB_ITEMS, JOB_PLACES = 20, 400
 READING = "(Added automatically: your work on your own code in this chat."     # heads the note; _with_reading finds it by this
@@ -477,6 +478,7 @@ class Turn:
         self._lock = threading.RLock()                   # up to four reads run at once
         self._book = None                                # this chat's record, notes and job, read when first needed
         self.now: dict[str, dict] = {}                   # read in this answer: path -> {"h", "n", "r"}
+        self.shown: dict[str, dict] = {}                 # the same without the lines it wrote itself: the line under the answer
         self.job_on = False                              # a job was set or taken up in this answer
         self.part, self.parts_most, self.until = 1, 1, 0.0      # fresh parts of this answer (_agent_run sets the limits)
         self.moved = False                               # this part read a line new to this answer, or changed something
@@ -746,8 +748,8 @@ class Turn:
                 del files[path]
             _keep_book(self.slot, self._book)
 
-    def _mark(self, path: str, text: str, a: int, b: int) -> None:
-        """Lines a..b of this version of the file were put in front of the model."""
+    def _mark(self, path: str, text: str, a: int, b: int, wrote: bool = False) -> None:
+        """Lines a..b of this version of the file were put in front of the model, or written by it (`wrote`)."""
         h, n, now = _print(text), len(_rows(text)), time.time()
         had = self.now.get(path)
         if not had or had["h"] != h or _add(had["r"], a, b) != had["r"]:
@@ -756,6 +758,8 @@ class Turn:
         stores = [self.now, self._my().setdefault("files", {})]
         if job and not job.get("done") and path in job.get("files", {}):
             stores.append(job["files"])
+        if not wrote:
+            stores.append(self.shown)
         for store in stores:
             e = store.get(path)
             if not e or e.get("h") != h:                 # another version of the file: its ranges start over
@@ -767,7 +771,7 @@ class Turn:
         with self._lock:
             self.moved = True
             if old is None:
-                self._mark(path, new, 1, len(_rows(new)))
+                self._mark(path, new, 1, len(_rows(new)), wrote=True)
                 return self._save()
             text = old.replace(find, new)
             was, h, n = _print(old), _print(text), len(_rows(text))
@@ -778,7 +782,7 @@ class Turn:
             added = new.count("\n") + (0 if ended else 1)
             job = self._my().get("job") or {}
             done: list = []
-            for store in (self.now, self._my().get("files") or {}, job.get("files") or {}):
+            for store in (self.now, self._my().get("files") or {}, job.get("files") or {}, self.shown):
                 e = store.get(path)
                 if not e or e.get("h") != was or any(e is x for x in done):
                     continue
@@ -789,7 +793,7 @@ class Turn:
                         r = _add(r, x, min(y, a - 1))
                     if aligned and y >= a + removed:
                         r = _add(r, max(x, a + removed) + added - removed, min(n, y + added - removed))
-                if aligned and added:
+                if aligned and added and store is not self.shown:
                     r = _add(r, a, min(n, a + added - 1))
                 e.update(h=h, n=n, r=r)
             if done:
@@ -1021,6 +1025,16 @@ class Turn:
                 + (", say plainly where you stopped, and that I can say go on for the rest.)" if left
                    else " and say plainly where you stopped.)"))
 
+    def proof(self) -> str:
+        """The line under the answer: what `read` really gave the model in it ("" = nothing). Written here, sent as a frame of
+        its own and never as text, so nothing the model writes can pass for it and it never comes back as the model's words."""
+        with self._lock:
+            out = [f"{p}, " + (f"all {e['n']:,} lines" if e["r"] == [[1, e["n"]]] else
+                               f"{_count(e['r']):,} of {e['n']:,} lines ({_said(e['r'])})")
+                   for p, e in self.shown.items() if e["r"]]
+        more = len(out) - PROOF_FILES
+        return "Read " + "; ".join(out[:PROOF_FILES]) + (f"; and {more} more files" if more > 0 else "") if out else ""
+
     def progress(self, args: dict) -> str:
         """The status line while it reads."""
         with self._lock:
@@ -1245,6 +1259,8 @@ class Turn:
     def finish(self, cancelled: bool = False) -> None:
         if cancelled:
             return
+        if line := self.proof():
+            self.emit({"t": "read", "v": line})
         try:
             if self.draft or (self.touched and not self.install):
                 self._hand_over()

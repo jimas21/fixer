@@ -86,7 +86,8 @@ phone asks for a slot (`slot:<name>`) or a model. Anything else gets the active 
 
 **Settings per model**, later ones winning: the family's values (`FAMILIES` in `fixer_desktop.py`), then
 `<pack file name>.settings.json` beside the pack, then the owner's changes from the app (`model_settings.json`, which
-also holds the slots).
+also holds the slots). `"recommended"` (family or settings file; the same names as `"start"`) changes nothing: it is what the
+maker advises, shown on the phone beside what is set.
 
 | Family | Effort (default) | Start |
 |---|---|---|

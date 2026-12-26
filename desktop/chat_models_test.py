@@ -366,6 +366,48 @@ check(got["current"]["effort"] == "low" and got["current"]["thinking"]["temperat
 got = op(action="reset", model=ODD)[0]
 check(got["current"] == got["developer"] and got["changed"] == [], "reset restores all of it")
 
+# 12-25: the start values beside what the maker recommends: shown, never used, and left out where nothing is stated
+rows = {r["key"]: r for r in got["start_rows"]}
+check(rows["kv"] == {"key": "kv", "label": "Memory Format", "set": "NVFP4", "recommended": "INT8"}
+      and rows["vision"]["set"] == rows["vision"]["recommended"] == "On" and rows["ram_reserve_mib"]["set"] == "1 GB"
+      and "recommended" not in rows["ram_reserve_mib"] and "spec" not in rows and "recommended_context" not in got,
+      f"Qwen4's family: {got['start_rows']}")
+kept = side.read_text(encoding="utf-8")
+before = fd._basalt_args(Path("e"), q, 1, Path("k"))
+side.write_text(json.dumps({**json.loads(kept), "recommended": {"context": 65536, "spec": 16, "spare_mib": 300, "kv": 8, "odd": 1}}),
+                encoding="utf-8")
+got = op(action="get", model=ODD)[0]
+rows = {r["key"]: r for r in got["start_rows"]}
+check(got["recommended_context"] == 65536 and got["current"]["start"] == {"context": 40960} == got["developer"]["start"]
+      and rows["spec"] == {"key": "spec", "label": "Drafting", "set": "Automatic", "recommended": "16"}
+      and rows["spare_mib"]["recommended"] == "300 MB" and rows["kv"]["recommended"] == "INT8" and "odd" not in rows,
+      f"the file beside the pack says what its maker recommends: {got}")
+check(fd._basalt_args(Path("e"), q, 1, Path("k")) == before, "and nothing of it reaches the engine")
+side.write_text(kept, encoding="utf-8")
+# the advice added beside the installed packs: added to what a settings file already holds, it shows and changes nothing else
+for path, name, advice, shown in (
+        (q, ODD, {"context": 65536}, {}),
+        (q, ODD, {"context": 131072, "ram_reserve_mib": 4096, "spare_mib": 300},
+         {"kv": "INT8", "vision": "On", "ram_reserve_mib": "4 GB", "spare_mib": "300 MB"}),
+        (g, UNBOUND, {"context": 131072}, {"kv": "INT8"})):
+    file = path.parent / (path.name + ".settings.json")
+    had = file.read_text(encoding="utf-8") if file.exists() else None
+    plain, args = op(action="get", model=name)[0], fd._basalt_args(Path("e"), path, 1, Path("k"))
+    file.write_text(json.dumps({**json.loads(had or "{}"), "recommended": advice}), encoding="utf-8")
+    got = op(action="get", model=name)[0]
+    rows = {r["key"]: r["recommended"] for r in got["start_rows"] if "recommended" in r}
+    check(got["recommended_context"] == advice["context"] and shown.items() <= rows.items()
+          and got["current"] == plain["current"] and got["developer"] == plain["developer"]
+          and fd._basalt_args(Path("e"), path, 1, Path("k")) == args, f"advice {advice} for {name}: {got}")
+    if had is None:
+        file.unlink()
+    else:
+        file.write_text(had, encoding="utf-8")
+check({"key": "vision", "label": "Photos", "set": "Off"} in fd._start_rows(m, {}), "Mistral starts without photos, and the page says so")
+rows = {r["key"]: r["set"] for r in op(action="get", model=UNBOUND)[0]["start_rows"]}
+check(rows == {"kv": "INT8", "spec": "16", "vision": "On", "spare_mib": "300 MB", "conversation_cache_mib": "6 GB"},
+      f"Glimmer's, as the engine is really started: {rows}")
+
 # only a start flag restarts the engine, and only for the model that is loaded
 L.proc = Alive()
 op(action="set", model=ODD, values={"thinking": {"top_p": 0.9}})

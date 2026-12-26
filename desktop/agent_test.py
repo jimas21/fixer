@@ -1261,11 +1261,49 @@ def case_speed_of_a_carried_turn():
           f"a carried turn starts a new count: {list(fd.SPEED)[-1:]}")
 
 
+def case_proof():
+    """The line under an answer comes from the computer's record: only what `read` returned, as a frame of its own."""
+    def line(frames) -> list:
+        return [f["v"] for f in frames if f["t"] == "read"]
+    turn = lambda: fixer_self.Turn("chat:proof", "", lambda f: None)  # noqa: E731
+    claim = f"Read {BIG}, all 1,767 lines"
+    with big():
+        frames, _, _ = talk([[("my_code", {"action": "read", "path": BIG, "line": 1, "to": 100}),
+                              ("my_code", {"action": "read", "path": BIG, "line": 201, "to": 250})], claim], slot="chat:proof")
+        check(line(frames) == [f"Read {BIG}, 150 of 1,767 lines (1 to 100, 201 to 250)"] and text_of(frames) == claim,
+              f"what was read, once, never as text, whatever the answer claims: {line(frames)}")
+        frames, _, _ = talk([claim], slot="chat:proof")
+        check(line(frames) == [], "an answer that read nothing has no line, though the chat read before")
+        frames, _, _ = talk([[("my_code", {"action": "search", "text": "row_00005"})],
+                             [("my_code", {"action": "outline", "path": BIG})], "ok"], slot="chat:proof")
+        check(line(frames) == [], "a search and an outline are not reading")
+        frames, _, _ = talk(reader(), "review all of it", slot="chat:proof")
+        check(line(frames) == [claim], f"an answer in several parts has one line for all of them: {line(frames)}")
+        t = turn()
+        t.tool({"action": "read", "path": BIG, "line": 1, "to": 20})
+        t.tool({"action": "change", "path": BIG, "find": "row_00010 = 10  # padding padding padding\n",
+                "replace": "row_00010 = 10\nrow_new = 0\nrow_newer = 0\n"})
+        check(t.proof() == f"Read {BIG}, 19 of 1,769 lines (1 to 9, 13 to 22)", f"lines it wrote itself were not read: {t.proof()}")
+        t = turn()
+        t.tool({"action": "change", "path": "desktop/brand_new.py", "replace": "a = 1\nb = 2\n"})
+        check(t.proof() == "", "nor is a file it wrote")
+        t.tool({"action": "read", "path": "desktop/brand_new.py"})
+        check(t.proof() == "Read desktop/brand_new.py, all 2 lines", f"until it reads it back: {t.proof()}")
+        fu.work_clear()
+        out: list = []
+        t.emit = out.append
+        t.finish(cancelled=True)
+        check(not out, "a stopped answer gets nothing")
+        t.shown = {f"desktop/f{i}.py": {"h": "", "n": 9, "r": [[1, 9]]} for i in range(fixer_self.PROOF_FILES + 3)}
+        check(t.proof().endswith("all 9 lines; and 3 more files"), "a long list says how many more")
+    check("read" in fd.CHAT_TYPES, "the line waits for a phone that was away")
+
+
 for case in (case_one_voice_and_readings, case_no_figures_in_my_message, case_speed, case_speed_of_a_carried_turn, case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
              case_several_photos, case_stop, case_show_prompt, case_own_words, case_engine_gives_up, case_room_for_chat, case_fits_the_model, case_switch_waits_for_an_answer, case_thinking_kept, case_pictures_in_history,
              case_boilerplate_and_repeats, case_turn_log, case_carry_is_off_without_an_app_that_can, case_carry_goes_on,
              case_carry_without_a_look, case_carry_count, case_carry_one_try_at_a_time, case_carry_is_dropped, case_carry_waits, case_carry_holds_the_rules,
-             case_carry_history, case_carry_goes_up, case_one_opening, case_parts_go_on, case_no_early_answer, case_parts_end, case_parts_hold_the_rules,
+             case_carry_history, case_carry_goes_up, case_one_opening, case_parts_go_on, case_proof, case_no_early_answer, case_parts_end, case_parts_hold_the_rules,
              case_forget):
     try:
         case()

@@ -69,6 +69,9 @@ for line in sys.stdin.buffer:
         say(pcm=b64(b"\0\0" * 24000))
     elif a["do"] in ("convert", "mix"):
         say(pack=b64(json.dumps({k: a[k] for k in a if k != "wav"}).encode()))
+    elif a["do"] == "check":
+        good = b"a voice" in base64.b64decode(a["file"])
+        say(**({"pack": b64(b"numbers")} if good else {"bad": True}))
     say(end=True)
 os._exit(0)
 '''
@@ -110,8 +113,49 @@ if ps1.is_file():                                        # on his PC: everything
 os.environ["HF_TOKEN"] = "secret"
 env = fd._voice_env("kokoro")
 check("HF_TOKEN" not in env and env["HF_HUB_OFFLINE"] == "1" and all(
-    env[k].startswith(str(fd.VOICE_DIR / "kokoro")) for k in ("TEMP", "HOME", "HF_HOME", "LOCALAPPDATA")), "offline, inside its folder, without the sign-in")
+    env["BLIS_NUM_THREADS"] == "1" and env[k].startswith(str(fd.VOICE_DIR / "kokoro")) for k in ("TEMP", "HOME", "HF_HOME", "LOCALAPPDATA")), "offline, inside its folder, without the sign-in")
 os.environ.pop("HF_TOKEN")
+
+# the speaker's real check of a voice file, in the real torch, with a stand-in for kokoro alone
+try:
+    import torch
+except ImportError:
+    torch = None
+if torch:
+    (STUBS / "k").mkdir()
+    (STUBS / "k/kokoro.py").write_text("class KModel:\n    def __init__(s, **k):\n        pass\n    def to(s, d):\n        return s\n    def eval(s):\n        return s\n"
+                                       "class KPipeline:\n    def __init__(s, **k):\n        pass\n    def __call__(s, *a, **k):\n        return []\n")
+    fd._voice_command = lambda tool, script: [sys.executable, "-P", "-c",
+                                              "import runpy, sys; sys.path.insert(0, sys.argv[1]); runpy.run_path(sys.argv[2])", str(STUBS / "k"), str(script)]
+
+    def saved(x) -> bytes:
+        f = io.BytesIO()
+        torch.save(x, f)
+        return f.getvalue()
+
+    class Evil:
+        def __reduce__(self):
+            return os.mkdir, (str(STUBS / "ran"),)
+    voice = torch.rand(510, 1, 256)
+    (fd.VOICE_DIR / "kokoro/model/voices/af_heart.pt").write_bytes(saved(voice))
+    (fd.VOICE_DIR / "kokoro/model/voices/af_bella.pt").write_bytes(saved(voice))
+    prog = fd._VoiceProgram("kokoro", real["kokoro"])
+    check(prog.next(120).get("ready"), "the speaker's real text starts")
+
+    def verdict(data: bytes) -> dict:
+        prog.tell({"do": "check", "file": base64.b64encode(data).decode()})
+        out = prog.next(60)
+        check(prog.next(60) == {"end": True}, "one answer, then the end")
+        return out
+    good = saved(voice)
+    check(base64.b64decode(verdict(good)["pack"]) == voice.numpy().astype("<f4").tobytes() and fd._plain_zip(good), "a voice file becomes its numbers")
+    holed = voice.clone()
+    holed[3, 0, 3] = float("nan")
+    for what, bad in (("shape", torch.rand(511, 1, 256)), ("whole numbers", voice.int()), ("a hole", holed), ("a list", [voice]), ("a program", Evil())):
+        check(verdict(saved(bad)) == {"bad": True}, f"refused: {what}")
+    check(verdict(b"junk") == {"bad": True} and not (STUBS / "ran").exists(), "junk too; nothing in a file is run")
+    prog.end()
+fd._voice_command = lambda tool, script: [sys.executable, "-P", str(script)]
 
 # ---------------------------------------------------------------- the program
 import psutil  # noqa: E402
@@ -250,9 +294,10 @@ def ask(**p) -> dict:
     return out[-1]
 
 
-check([v["name"] for v in ask()["voices"]] == ["Bella", "Heart"] and ask()["speech"] == {"v": 1, "on": False, "voice": "af_heart"}, "the stock voices, English ones")
+CAN = {"voice_links": True, "voice_maker": False, "voice_maker_why": "The voice maker isn't installed on your computer."}
+check([v["name"] for v in ask()["voices"]] == ["Bella", "Heart"] and ask()["speech"] == {"v": 1, "on": False, "voice": "af_heart", **CAN}, "the stock voices, English ones")
 check(ask(action="choose", id="af_bella")["speech"]["voice"] == "af_bella" and ask(action="on", on=True)["speech"]["on"] is True, "two saved settings")
-check(fd._phone_config_for_send()["speech"] == {"v": 1, "on": True, "voice": "af_bella"}, "the phone gets them when it opens")
+check(fd._phone_config_for_send()["speech"] == {"v": 1, "on": True, "voice": "af_bella", **CAN}, "the phone gets them when it opens")
 check("chat_slots" not in fd._owner_file() or isinstance(fd._owner_file()["chat_slots"], dict), "beside the other settings")
 fd._save_owner({**fd._owner_file(), "skills_off": ["x"]})
 ask(action="choose", id="af_heart")
@@ -324,6 +369,167 @@ desk.take([{"name": "short.wav", "v": base64.b64encode(buf.getvalue()[:44 + 3200
 check("seconds long" in refused(lambda: tool(action="record", source="short.wav", name="S")), "too short is said")
 for bad in ("https://evil.example/x", "https://my.li", "https://my.link/"):
     check("only a link I gave" in tool(action="record", source=bad, name="S", words="x", whose="me"), f"a link he did not give is not opened: {bad}")
+
+# ---------------------------------------------------------------- a voice from a link, or a stock one
+import hashlib  # noqa: E402
+import zipfile  # noqa: E402
+
+
+def packed(text: bytes, how=zipfile.ZIP_STORED) -> bytes:
+    f = io.BytesIO()
+    with zipfile.ZipFile(f, "w", how) as z:
+        z.writestr("x/data", text)
+    return f.getvalue()
+
+
+HF, GH, RAW = "https://huggingface.co/", "https://github.com/", "https://raw.githubusercontent.com/"
+site: dict = {}                                          # address -> its bytes
+trees: dict = {}
+asked_for: list = []
+
+
+def there(at: dict):
+    def get(link, **_):
+        asked_for.append(link)
+        if link not in at:
+            raise fd.UserFacing("That link returned an error (404).")
+        return at[link]
+    return get
+
+
+fd._voice_fetch, fd._voice_look, fd._api_json = there(site), lambda link: len(there(site)(link)), there(trees)
+VOICE = packed(b"a voice")
+site[HF + "o/r/resolve/main/voices/af_sky.pt"] = site[RAW + "o/r/main/v/bm_old-man.pt"] = VOICE
+
+
+def files() -> set:
+    return {str(f) for f in fd.VOICE_DIR.rglob("*") if f.is_file()}
+
+
+got = ask(action="find", link=HF + "o/r/blob/main/voices/af_sky.pt?download=true#x")
+check(got["found"] == {"name": "af_sky.pt", "from": "huggingface.co/o/r", "size": len(VOICE), "kind": "voice file",
+                       "link": HF + "o/r/resolve/main/voices/af_sky.pt", "as": "Sky"} and got["voices"] and got["speech"]["voice_links"], f"found: {got.get('found')}")
+got = ask(action="find", link=GH + "o/r/blob/main/v/bm_old-man.pt")["found"]
+check(got["link"] == RAW + "o/r/main/v/bm_old-man.pt" and got["from"] == "github.com/o/r" and got["as"] == "Old Man", "a GitHub page is read as its file")
+trees["https://huggingface.co/api/models/o/r"] = {"siblings": [{"rfilename": x} for x in ("voices/af_sky.pt", "a.pth", "other/bf_Heart.pt")]}
+trees["https://api.github.com/repos/o/r/git/trees/HEAD?recursive=1"] = {"tree": [
+    {"type": "blob", "path": "v/bm_old-man.pt", "size": 5}, {"type": "blob", "path": "big.pt", "size": 9_000_000}, {"type": "tree", "path": "x.pt"}]}
+trees["https://huggingface.co/api/models/o/r/revision/main"] = trees["https://huggingface.co/api/models/o/r"]
+trees["https://huggingface.co/api/models/o/none"] = {"siblings": []}
+got = ask(action="find", link=HF + "o/r")
+check("found" not in got and [(c["name"], c["as"]) for c in got["choices"]] == [("af_sky.pt", "Sky"), ("bf_Heart.pt", "Heart 2")], "a repository: its voices to pick from, names that are free")
+check(ask(action="find", link=HF + "o/r/tree/main/voices")["found"]["name"] == "af_sky.pt", "a folder of one")
+site[RAW + "o/r/HEAD/v/bm_old-man.pt"] = VOICE
+check(ask(action="find", link=GH + "o/r")["found"]["size"] == len(VOICE), "a GitHub repository; what is too large is not offered")
+asked_for.clear()
+ONLY = "Only links to huggingface.co or github.com can be used."
+for bad in ("http://huggingface.co/o/r/resolve/main/a.pt", "https://evil.example/a.pt", "https://huggingface.co.evil.example/o/r/a.pt", "https://huggingface.co@evil.example/o/a.pt",
+            "https://me@github.com/o/r/a.pt", "https://github.com:8443/o/r/a.pt", "file:///C:/a.pt", "https://127.0.0.1/o/r/a.pt", "", None, "https://[x/a.pt"):
+    for action in ("find", "add"):
+        why = refused(lambda: ask(action=action, link=bad))
+        check(why == (ONLY if bad or action == "find" else "Say which voice to add."), f"not opened: {bad} {why}")
+for bad in (HF + "o/r/blob/main/a.safetensors", HF + "o", RAW + "o/r", GH + "o/r/raw/main/%2e%2e/a.pt", GH + "o/r/issues"):
+    check(refused(lambda: ask(action="find", link=bad)) == "That link isn't a voice file (.pt).", f"no voice file: {bad}")
+check(asked_for == [], "and none of them was asked for")
+check(refused(lambda: ask(action="find", link=HF + "o/r/blob/main/no.pt")) == "Nothing was found at that link." == refused(lambda: ask(action="find", link=HF + "o/gone")), "not there")
+check(refused(lambda: ask(action="find", link=HF + "o/none")) == "There is no voice file (.pt) there.", "none in it")
+
+before = files()
+SKY = HF + "o/r/resolve/main/voices/af_sky.pt"
+site[HF + "o/r/resolve/main/big.pt"] = b"x" * (fd.VOICE_FILE_MAX + 1)
+site[HF + "o/r/resolve/main/bomb.pt"] = packed(b"a voice" + b"0" * 5_000_000, zipfile.ZIP_DEFLATED)
+site[HF + "o/r/resolve/main/squeezed.pt"] = packed(b"a voice" * 9, zipfile.ZIP_DEFLATED)
+site[HF + "o/r/resolve/main/page.pt"] = b"<html>a voice</html>"
+site[HF + "o/r/resolve/main/other.pt"] = packed(b"something else")
+for name, want in (("big", "That file is too large for a voice."), ("bomb", fd.VOICE_BAD), ("squeezed", fd.VOICE_BAD), ("page", fd.VOICE_BAD), ("other", fd.VOICE_BAD)):
+    check(refused(lambda: ask(action="add", link=HF + f"o/r/resolve/main/{name}.pt")) == want, f"not added: {name}")
+check(refused(lambda: ask(action="find", link=HF + "o/r/resolve/main/big.pt")) == "That file is too large for a voice.", "nor offered")
+check(refused(lambda: ask(action="add", link=HF + "o/r")) == "There are several voices there. Pick one.", "one at a time")
+asked_for.clear()
+check("already a voice" in refused(lambda: ask(action="add", link=SKY, name="heart")) and asked_for == [], "a name that is taken, before anything is fetched")
+check(refused(lambda: ask(action="add")) == refused(lambda: ask(action="add", id="af_sky", link=SKY)) == "Say which voice to add.", "one or the other")
+check(files() == before, "nothing left behind")
+got = ask(action="add", link=SKY)
+new = next(v for v in got["voices"] if v["id"] == got["added"])
+check(new["name"] == "Sky" and new["from"] == "link" and got["speech"]["voice"] == new["id"], "added, and in use")
+check(files() - before == {str(fd.VOICES / f"{new['id']}.voice")} and fd.sec.is_sealed(fd.VOICES / f"{new['id']}.voice"), "one sealed file, the .pt nowhere")
+check(fd._voice_sound(new) == {"pack": base64.b64encode(b"numbers").decode()}, "its numbers")
+got = ask(action="add", link=SKY)
+check(next(v["name"] for v in got["voices"] if v["id"] == got["added"]) == "Sky 2", "again: the next free name")
+ask(action="rename", id=new["id"], name="Mine")
+ask(action="remove", id=new["id"]), ask(action="remove", id=got["added"])
+check(files() == before, "renamed and removed like one he made")
+
+# stock
+check(len(fd.STOCK_VOICES) == 28 and all(re.fullmatch("[ab][fm]_[a-z]+", i) and n < 600_000 and re.fullmatch("[0-9a-f]{64}", h) for i, (n, h) in fd.STOCK_VOICES.items()), "the built-in list")
+stock = fd.VOICE_DIR / "kokoro/model/voices/af_sky.pt"
+site[fd.STOCK_FROM + "af_sky.pt"] = VOICE
+check(refused(lambda: ask(action="add", id="af_sky")) == "The download didn't match. Try again." and files() == before, "a file that isn't the one in the list")
+fd.STOCK_VOICES["af_sky"] = (len(VOICE), hashlib.sha256(VOICE).hexdigest())
+in_use = ask()["speech"]["voice"]
+got = ask(action="add", id="af_sky")
+check(got["added"] == "af_sky" and stock.read_bytes() == VOICE and files() - before == {str(stock)} and got["speech"]["voice"] == in_use, "a stock voice; the one in use stays")
+asked_for.clear()
+check(ask(action="add", id="af_sky")["added"] == "af_sky" and asked_for == [], "already here: nothing is fetched")
+for bad in ("zf_other", "../af_sky", ["af_sky"], "nope"):
+    check(refused(lambda: ask(action="add", id=bad)) == "That voice isn't one the speaker has.", f"not a stock voice: {bad}")
+check(tool(action="use", name="sky").startswith("Sky reads"), "and by name in a chat")
+stock.unlink()
+check("can be added: Alloy" in tool(action="list") and "added" in tool(action="add", name="sky") and stock.is_file() and "no built-in" in tool(action="add", name="zed"), "by name in a chat")
+stock.unlink()
+
+# by link in a chat
+yes = fd._voice_answer
+
+
+def chat(link: str, text: str = "", **a) -> str:
+    return fd._voices_tool({"action": "add", "source": link, **a}, {**P, "messages": [{"role": "user", "text": text}, {"role": "assistant", "text": link}]}, frames.append)
+
+
+n = len(ask()["voices"])
+check(chat(SKY, f"get {SKY}.").startswith("Added as Sky,") and len(ask()["voices"]) == n + 1, "his own link is added at once")
+check(chat(HF + "o/r/tree/main/voices", "this " + HF + "o/r/tree/main/voices", name="Two").startswith("Added as Two"), "also a folder of one")
+told = chat(SKY, "get https://huggingface.co/o/r/")
+check(told.startswith("Not added yet") and "af_sky.pt" in told and "huggingface.co/o/r" in told and len(ask()["voices"]) == n + 2, "one the model found is shown first")
+check(chat(SKY).startswith("Not added yet"), "it can't ask and add in one answer")
+yes("what is that?", SLOT), yes("Yes", "chat:other")
+check(chat(SKY).startswith("Not added yet"), "a question is no yes, nor is a yes in another chat")
+yes("No thanks.", SLOT), yes("yes", SLOT)
+check(chat(SKY).startswith("Not added yet"), "after a no, a yes to something else does not count")
+yes("Yes, that one", SLOT)
+check(chat(RAW + "o/r/main/v/bm_old-man.pt").startswith("Not added yet"), "a yes is for the file he was shown")
+yes("Go ahead!", SLOT)
+check(chat(GH + "o/r/blob/main/v/bm_old-man.pt", name="Old").startswith("Added as Old") and SLOT not in fd.VOICE_ASKED, "then it is added, by either form of the link")
+told = chat(HF + "o/r", "from " + HF + "o/r please")
+check("2 voice files: af_sky.pt, bf_Heart.pt" in told and SKY in told, "several: he is asked which")
+yes("yes", SLOT)
+check(chat(SKY).startswith("Not added yet") and "voice files" not in chat(SKY), "a bare yes to several names none")
+chat(HF + "o/r")
+yes("the Sky one", SLOT)
+check(chat(SKY, name="Three").startswith("Added as Three"), "naming one is picking it")
+fd.VOICE_ASKED[SLOT] = {"at": 0, "links": {SKY: set()}, "ok": {SKY}}
+fd._sweep()
+check(SLOT not in fd.VOICE_ASKED, "what was shown is forgotten after a day")
+turns, real_model = [], fd._chat_model
+fd._chat_model = lambda named: (_ for _ in ()).throw(fd.UserFacing("stop here"))
+chat(SKY)
+refused(lambda: fd._chat_turn({**P, "messages": [{"role": "user", "text": "yes"}]}, frames.append, threading.Event()))
+check(fd.VOICE_ASKED[SLOT]["ok"] == {SKY}, "his yes is read when his message comes in, before any model")
+fd._chat_model = real_model
+fd.VOICE_ASKED.clear()
+for v in ask()["voices"]:
+    if v["from"] == "link":
+        ask(action="remove", id=v["id"])
+
+# a take saved from Settings
+MINE = "voices:phone-1"
+fd.job_voice({"slot": MINE, "description": "a calm guide"}, frames.append, threading.Event())
+check(refused(lambda: ask(action="save", of="voices:else", take=1, name="G")) == "Those takes are gone. Make the voice again.", "another's takes are not there")
+check(all(refused(lambda t=t: ask(action="save", of=MINE, take=t, name="G")) == "That take isn't there." for t in (9, "1", True, None, [1])), "which take")
+check("1 to 24" in refused(lambda: ask(action="save", of=MINE, take=1)), "it needs a name")
+got = ask(action="save", of=MINE, take=2, name="Guide")
+check(got["speech"]["voice"] == got["added"] and next(v for v in got["voices"] if v["id"] == got["added"]) == {"id": got["added"], "name": "Guide", "from": "description"}, "saved, and in use")
+ask(action="remove", id=got["added"])
 
 # ---------------------------------------------------------------- in the line, and in a chat turn
 

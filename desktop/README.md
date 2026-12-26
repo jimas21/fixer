@@ -124,6 +124,9 @@ manage the computer's work and only opens links it was given.
 | `video_scan.py` | finds what the owner asks for inside videos from a link |
 | `fixer_work.py` | code projects: from attached files or a public repository, changed with undo, run, handed back as a zip |
 
+A voice can be added from a link (`voices`, in Settings or by asking): a `.pt` file on huggingface.co or github.com, 2 MB at most,
+read in the speaker's own Python as numbers only and kept sealed. A link the model found itself needs a yes first.
+
 A project's code runs shut in (`fixer_box.py`): a Windows container and a job, nothing registered in Windows. It reaches
 only its own project, no network, no other program, no screen or clipboard, and ends at its limits. At the first run after
 every start this is tried from inside; if any of it is possible, nothing is run. Windows' own folders stay readable, and

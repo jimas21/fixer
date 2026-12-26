@@ -4507,6 +4507,8 @@ def _chat_turn(p: dict, emit, cancel):
         said = fixer_self.owner_said(mine, emit, STORE, as_sent.get("slot"))
     if said is True:
         return
+    if not said:                                         # (a yes to something else is not one to a voice)
+        _voice_answer(mine, as_sent.get("slot"))
     if isinstance(said, str):                            # his yes, and the answer carries on as one he approved
         msgs = [dict(m) if isinstance(m, dict) else m for m in as_sent.get("messages") or []]
         for m in reversed(msgs):
@@ -6069,6 +6071,41 @@ NO_SPEAKER = "The speaker isn't installed on your computer."
 VOICE_LOCK = threading.RLock()                         # the voice files
 VOICE_SEEN: dict[str, tuple] = {}                      # file name -> (its state on disk, name, where it came from)
 TAKES: dict[str, dict] = {}                            # chat -> takes waiting for his pick; memory only, a day at most
+VOICE_ASKED: dict[str, dict] = {}                      # chat -> voice files from links he was shown: {"at", "links", "ok"}; as TAKES
+VOICE_FILE_MAX = 2_000_000                             # a voice file is half a megabyte
+VOICE_SITES = ("huggingface.co", "github.com", "raw.githubusercontent.com")
+VOICE_BAD = "That file isn't a voice this speaker can use."
+STOCK_FROM = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/"
+STOCK_VOICES = {                                       # id: (size, SHA-256); the English ones: the speaker here reads no other language
+    "af_alloy": (523425, "6d877149dd8b348fbad12e5845b7e43d975390e9f3b68a811d1d86168bef5aa3"),
+    "af_aoede": (523425, "c03bd1a4c3716c2d8eaa3d50022f62d5c31cfbd6e15933a00b17fefe13841cc4"),
+    "af_bella": (523425, "8cb64e02fcc8de0327a8e13817e49c76c945ecf0052ceac97d3081480e8e48d6"),
+    "af_heart": (523425, "0ab5709b8ffab19bfd849cd11d98f75b60af7733253ad0d67b12382a102cb4ff"),
+    "af_jessica": (523435, "cdfdccb8cc975aa34ee6b89642963b0064237675de0e41a30ae64cc958dd4e87"),
+    "af_kore": (523420, "8bfbc512321c3db49dff984ac675fa5ac7eaed5a96cc31104d3a9080e179d69d"),
+    "af_nicole": (523430, "c5561808bcf5250fe8c5f5de32caf2d94f27e57e95befdb098c5c85991d4c5da"),
+    "af_nova": (523420, "e0233676ddc21908c37a1f102f6b88a59e4e5c1bd764983616eb9eda629dbcd2"),
+    "af_river": (523425, "e149459bd9c084416b74756b9bd3418256a8b839088abb07d463730c369dab8f"),
+    "af_sarah": (523425, "49bd364ea3be9eb3e9685e8f9a15448c4883112a7c0ff7ab139fa4088b08cef9"),
+    "af_sky": (523351, "c799548aed06e0cb0d655a85a01b48e7f10484d71663f9a3045a5b9362e8512c"),
+    "am_adam": (523420, "ced7e284aba12472891be1da3ab34db84cc05cc02b5889535796dbf2d8b0cb34"),
+    "am_echo": (523420, "8bcfdc852bc985fb45c396c561e571ffb9183930071f962f1b50df5c97b161e8"),
+    "am_eric": (523420, "ada66f0eefff34ec921b1d7474d7ac8bec00cd863c170f1c534916e9b8212aae"),
+    "am_fenrir": (523430, "98e507eca1db08230ae3b6232d59c10aec9630022d19accac4f5d12fcec3c37a"),
+    "am_liam": (523420, "c82550757ddb31308b97f30040dda8c2d609a9e2de6135848d0a948368138518"),
+    "am_michael": (523435, "9a443b79a4b22489a5b0ab7c651a0bcd1a30bef675c28333f06971abbd47bd37"),
+    "am_onyx": (523420, "e8452be16cd0f6da7b4579eaf7b1e4506e92524882053d86d72b96b9a7fed584"),
+    "am_puck": (523420, "dd1d8973f4ce4b7d8ae407c77a435f485dabc052081b80ea75c4f30b84f36223"),
+    "am_santa": (523425, "7f2f7582fa2b1f160e90aafe6d0b442a685e773608b6667e545d743b073e97a7"),
+    "bf_alice": (523425, "d292651b6af6c0d81705c2580dcb4463fccc0ff7b8d618a471dbb4e45655b3f3"),
+    "bf_emma": (523420, "d0a423deabf4a52b4f49318c51742c54e21bb89bbbe9a12141e7758ddb5da701"),
+    "bf_isabella": (523440, "cdd4c37003805104d1d08fb1e05855c8fb2c68de24ca6e71f264a30aaa59eefd"),
+    "bf_lily": (523420, "6e09c2e481e2d53004d7e5ae7d3a325369e130a6f45c35a6002de75084be9285"),
+    "bm_daniel": (523430, "fc3fce4e9c12ed4dbc8fa9680cfe51ee190a96444ce7c3ad647549a30823fc5d"),
+    "bm_fable": (523425, "d44935f3135257a9064df99f007fc1342ff1aa767552b4a4fa4c3b2e6e59079c"),
+    "bm_george": (523430, "f1bc812213dc59774769e5c80004b13eeb79bd78130b11b2d7f934542dab811b"),
+    "bm_lewis": (523425, "b5204750dcba01029d2ac9cec17aec3b20a6d64073c579d694a23cb40effbd0e"),
+}
 SPEAKING: dict[str, object] = {}                       # phone -> the `speak` request that has its ear
 
 VOICE_HEAD = r'''
@@ -6135,6 +6172,16 @@ for line in sys.stdin.buffer:
         elif a["do"] == "mix":
             one, two = (pack(v) for v in a["voices"])
             say(pack=b64((one * a["share"] + two * (1 - a["share"])).numpy().astype("<f4").tobytes()))
+        elif a["do"] == "check":         # a file from a link: one plain voice and nothing else, or refused
+            try:
+                t = torch.load(io.BytesIO(base64.b64decode(a["file"])), map_location="cpu", weights_only=True)
+                good = isinstance(t, torch.Tensor) and t.is_floating_point() and tuple(t.shape) == (510, 1, 256)
+                t = t.detach().float() if good else None
+                good = good and bool(torch.isfinite(t).all())
+                made = b64(t.numpy().astype("<f4").tobytes()) if good else ""
+            except Exception:
+                good = False
+            say(**({"pack": made} if good else {"bad": True}))
         say(end=True)
     except Exception as e:
         say(error=type(e).__name__)      # its kind only: the message could hold what was to be said
@@ -6178,6 +6225,8 @@ def _voice_env(tool: str) -> dict:
     on = ("PYTHONNOUSERSITE", "HF_HUB_DISABLE_TELEMETRY", "HF_HUB_DISABLE_UPDATE_CHECK", "HF_HUB_DISABLE_IMPLICIT_TOKEN",
           "DO_NOT_TRACK", "ORT_DISABLE_TELEMETRY", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
     kept = {k: v for k, v in os.environ.items() if k.upper() not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "PYTHONPATH", "PYTHONHOME")}
+    if tool == "kokoro":                                 # numpy's own threads, beside the speaker's: they only get in its way
+        kept["BLIS_NUM_THREADS"] = "1"
     return {**kept, **{k: str(v) for k, v in paths.items()}, **{k: "1" for k in on},
             "FIXER_VOICE_THREADS": str(int(_tune("voice_threads", 8)))}
 
@@ -6301,6 +6350,10 @@ class Speaker:
     def mix(self, one: dict, two: dict, share: float) -> str:
         return self._ask({"do": "mix", "voices": [one, two], "share": share})[0]["pack"]
 
+    def check(self, data: bytes) -> str:
+        """A voice file's numbers, read in the speaker's own Python without running anything in it. "" = not a voice."""
+        return self._ask({"do": "check", "file": base64.b64encode(data).decode()})[0].get("pack") or ""
+
     def stop(self) -> None:
         """Never waits for a sentence: whoever is waiting for it hears that it was stopped."""
         prog, self.prog = self.prog, None
@@ -6317,8 +6370,12 @@ def _stock_voices() -> list[str]:
     return sorted(f.stem for f in (VOICE_DIR / "kokoro/model/voices").glob("[ab][fm]_*.pt"))
 
 
+def _stock_name(id_: str) -> str:
+    return id_.split("_", 1)[1].replace("_", " ").title()
+
+
 def _voice_rows() -> list[dict]:
-    rows = [{"id": s, "name": s.split("_", 1)[1].replace("_", " ").title(), "from": "stock"} for s in _stock_voices()]
+    rows = [{"id": s, "name": _stock_name(s), "from": "stock"} for s in _stock_voices()]
     made = []
     with VOICE_LOCK:
         for f in VOICES.glob("*.voice"):
@@ -6363,19 +6420,20 @@ def _write_voice(id_: str, d: dict) -> None:
     sec.write_text(VOICES / f"{id_}.voice", json.dumps(d))       # always sealed; raises when it can't be
 
 
-def _new_voice(name, made_from: str, pack: str, takes: list[dict]) -> str:
-    """`takes`: the masters, [{"sound" (base64), "kind", "words", ...}]; empty for a mix. The new voice is the one in use."""
+def _new_voice(name, made_from: str, pack: str, takes: list[dict]) -> tuple[str, str]:
+    """(its name, its id). `takes`: the masters, [{"sound" (base64), "kind", "words", ...}]; empty for a mix. The new voice is the one in use."""
     with VOICE_LOCK:
         name, id_ = _voice_name(name, _voice_rows()), secrets.token_hex(8)
         _write_voice(id_, {"name": name, "from": made_from, "pack": pack, "takes": takes, "at": int(time.time())})
     _save_speech(voice=id_)
-    return name
+    return name, id_
 
 
 def _forget_voices() -> bool:
     """Every made voice, master and recording. False = some are still there."""
     SPEAKER.stop()
     TAKES.clear()
+    VOICE_ASKED.clear()
     with VOICE_LOCK:
         VOICE_SEEN.clear()
         shutil.rmtree(VOICES, ignore_errors=True)
@@ -6398,12 +6456,208 @@ def _save_speech(**new) -> None:
         _save_owner({**everything, "speech": {**(old if isinstance(old, dict) else {}), **new}})
 
 
+def _speech_said() -> dict:
+    """What the phone is told about speaking: the settings, and what this computer can do with voices."""
+    why = _maker_missing()
+    return {"v": 1, **_speech(), "voice_links": True, "voice_maker": not why, "voice_maker_why": why}
+
+
+# -- a voice from a link, or a stock one that isn't here
+def _voice_page(link) -> dict:
+    """What a link of his names, without asking anyone: {"site", "repo", "file" (the address to fetch)} or, for a repository or a
+    folder in one, {"site", "repo", "ref", "folder", "kind"}."""
+    import urllib.parse
+    q = urllib.parse.quote
+    try:
+        u = urllib.parse.urlsplit(str(link or "").strip())
+        site, plain = (u.hostname or "").removeprefix("www."), u.port in (None, 443) and "@" not in u.netloc
+    except ValueError:
+        site, plain = "", False
+    if not plain or u.scheme.lower() != "https" or site not in VOICE_SITES:
+        raise UserFacing("Only links to huggingface.co or github.com can be used.")
+    parts = [x for x in (urllib.parse.unquote(x) for x in u.path.split("/")) if x]
+    if any(x in (".", "..") or "/" in x or "\\" in x or not x.isprintable() for x in parts):
+        raise UserFacing("That link isn't a voice file (.pt).")
+    kind = parts.pop(0) if site == "huggingface.co" and parts and parts[0] in ("datasets", "spaces") else "models"
+    if len(parts) < 2:
+        raise UserFacing("That link isn't a voice file (.pt).")
+    owner, repo, rest = parts[0], parts[1].removesuffix(".git") if site == "github.com" else parts[1], parts[2:]
+    out = {"site": site, "repo": f"{owner}/{repo}", "kind": kind}
+    if site != "raw.githubusercontent.com" and (not rest or rest[0] == "tree"):
+        return {**out, "ref": rest[1] if len(rest) > 1 else "", "folder": "/".join(rest[2:])}
+    if not rest[-1:] or not rest[-1].lower().endswith(".pt"):
+        raise UserFacing("That link isn't a voice file (.pt).")
+    if site == "github.com" and rest[0] in ("blob", "raw"):
+        return {**out, "file": f"https://raw.githubusercontent.com/{q(owner)}/{q(repo)}/" + q("/".join(rest[1:]))}
+    if site == "huggingface.co" and rest[0] == "blob":
+        rest[0] = "resolve"
+    front = "" if kind == "models" else kind + "/"
+    return {**out, "file": f"https://{site}/{front}" + q("/".join([owner, repo, *rest]))}
+
+
+def _voice_files(page: dict) -> list[tuple[str, int]]:
+    """The voice files of a repository or folder: [(address, size or 0)], by name."""
+    import urllib.parse
+    q = urllib.parse.quote
+    repo, ref = q(page["repo"]), page["ref"]
+    if page["site"] == "github.com":
+        said = _voice_asked_site(lambda: _api_json(f"https://api.github.com/repos/{repo}/git/trees/{q(ref or 'HEAD', safe='')}?recursive=1", timeout=15))
+        rows = [(x.get("path"), x.get("size")) for x in (said or {}).get("tree") or [] if x.get("type") == "blob"]
+        base = f"https://raw.githubusercontent.com/{repo}/{q(ref or 'HEAD')}/"
+    else:
+        said = _voice_asked_site(lambda: _api_json(f"https://huggingface.co/api/{page['kind']}/{repo}" + (f"/revision/{q(ref, safe='')}" if ref else ""), timeout=15))
+        rows = [(x.get("rfilename"), 0) for x in (said or {}).get("siblings") or []]
+        front = "" if page["kind"] == "models" else page["kind"] + "/"
+        base = f"https://huggingface.co/{front}{repo}/resolve/{q(ref or 'main', safe='')}/"
+    inside = page["folder"] + "/" if page["folder"] else ""
+    found = [(str(f), n if isinstance(n, int) else 0) for f, n in rows if str(f).lower().endswith(".pt") and str(f).startswith(inside)]
+    found = sorted((x for x in found if x[1] <= VOICE_FILE_MAX), key=lambda x: x[0].split("/")[-1].casefold())[:100]
+    if not found:
+        raise UserFacing("There is no voice file (.pt) there.")
+    return [(base + q(f), n) for f, n in found]
+
+
+def _voice_asked_site(ask):
+    """One request to a site, with its "not there" in his words."""
+    import http.client
+    try:
+        return ask()
+    except UserFacing as e:
+        if "(404)" in str(e):
+            raise UserFacing("Nothing was found at that link.") from None
+        raise
+    except (OSError, ValueError, http.client.HTTPException):
+        raise UserFacing("Couldn't reach that link.") from None
+
+
+def _voice_look(link: str) -> int:
+    """The size of the file at an address, from the headers alone; 0 = the site doesn't say. (The tests replace this.)"""
+    r = _open_checked(link, timeout=15)
+    try:
+        return int(r.headers.get("Content-Length") or 0)
+    except ValueError:
+        return 0
+    finally:
+        r.close()
+
+
+def _voice_fetch(link: str) -> bytes:
+    """The file at an address, in memory; never more than one byte over the limit. (The tests replace this.)"""
+    out, end = b"", time.monotonic() + 90
+    r = _open_checked(link, timeout=15)
+    try:
+        while len(out) <= VOICE_FILE_MAX and (more := r.read1(min(65_536, VOICE_FILE_MAX + 1 - len(out)))):
+            out += more
+            if time.monotonic() > end:
+                raise UserFacing("Couldn't reach that link.")
+    finally:
+        r.close()
+    return out
+
+
+def _voice_from_file(link: str, rows: list[dict]) -> str:
+    """A name for the voice in a file: "af_sky.pt" -> "Sky", or "Sky 2" when that is taken."""
+    import urllib.parse
+    stem = urllib.parse.unquote(link.split("/")[-1])[:-3]
+    name = " ".join(re.sub(r"[_\-]+", " ", re.sub(r"^[a-z][fm]_", "", stem)).split()).title()[:24].strip() or "Voice"
+    taken, out, n = {v["name"].casefold() for v in rows}, name, 1
+    while out.casefold() in taken:
+        n += 1
+        out = f"{name[:24 - len(str(n)) - 1].strip()} {n}"
+    return out
+
+
+def _find_voice(link) -> list[dict]:
+    """The voice files at a link, for showing: one, or several to pick from. Nothing is downloaded."""
+    import urllib.parse
+    page = _voice_page(link)
+    files = [(page["file"], 0)] if "file" in page else _voice_files(page)
+    if len(files) == 1:
+        size = _voice_asked_site(lambda: _voice_look(files[0][0]))
+        if size > VOICE_FILE_MAX:
+            raise UserFacing("That file is too large for a voice.")
+        files = [(files[0][0], size or files[0][1])]
+    rows, site = _voice_rows(), "github.com" if page["site"].startswith("raw.") else page["site"]
+    return [{"name": urllib.parse.unquote(f.split("/")[-1])[:80], "from": f"{site}/{page['repo']}", "size": n, "kind": "voice file",
+             "link": f, "as": _voice_from_file(f, rows)} for f, n in files]
+
+
+def _plain_zip(data: bytes) -> bool:
+    """Packed as torch writes a voice: nothing in it is compressed, so it can't unpack into something huge."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            inside = z.infolist()
+    except Exception:                                    # noqa: BLE001 - any broken file
+        return False
+    return (all(x.compress_type == zipfile.ZIP_STORED and x.compress_size == x.file_size for x in inside)
+            and sum(x.file_size for x in inside) <= VOICE_FILE_MAX)
+
+
+def _add_linked_voice(link, name="") -> tuple[str, str]:
+    """(name, id) of a new voice from the file at a link. The file itself never reaches the disk: what is kept is its numbers,
+    sealed like every made voice."""
+    page = _voice_page(link)
+    if "file" not in page:
+        files = _voice_files(page)
+        if len(files) > 1:
+            raise UserFacing("There are several voices there. Pick one.")
+        page["file"] = files[0][0]
+    if name := " ".join(str(name or "").split()):
+        _voice_name(name, _voice_rows())                 # before anything is fetched
+    data = _voice_asked_site(lambda: _voice_fetch(page["file"]))
+    if len(data) > VOICE_FILE_MAX:
+        raise UserFacing("That file is too large for a voice.")
+    pack = SPEAKER.check(data) if _plain_zip(data) else ""
+    if not pack:
+        raise UserFacing(VOICE_BAD)
+    with VOICE_LOCK:
+        return _new_voice(name or _voice_from_file(page["file"], _voice_rows()), "link", pack, [])
+
+
+def _add_stock_voice(id_) -> str:
+    """Fetches one of the speaker's own voices, checked against the list above. Already here: nothing to do."""
+    if not isinstance(id_, str) or id_ not in STOCK_VOICES:
+        raise UserFacing("That voice isn't one the speaker has.")
+    size, digest = STOCK_VOICES[id_]
+    file = VOICE_DIR / f"kokoro/model/voices/{id_}.pt"
+    if file.is_file():
+        return id_
+    _voice_name(_stock_name(id_), _voice_rows())         # one he made may have the name
+    data = _voice_asked_site(lambda: _voice_fetch(STOCK_FROM + id_ + ".pt"))
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        raise UserFacing("The download didn't match. Try again.")
+    part = file.with_suffix(".part")
+    with VOICE_LOCK:
+        try:
+            part.write_bytes(data)
+            os.replace(part, file)
+        except OSError:
+            raise UserFacing("The voice couldn't be saved on your computer.") from None
+        finally:
+            part.unlink(missing_ok=True)
+    return id_
+
+
+def _save_take(of, take, name) -> tuple[str, str]:
+    """(name, id) of the voice made from one of the takes that wait under a slot."""
+    got = TAKES.get(_chat_of(of).casefold())
+    if not got:
+        raise UserFacing("Those takes are gone. Make the voice again.")
+    one = got["takes"].get(take) if type(take) is int else None
+    if one is None:
+        raise UserFacing("That take isn't there.")
+    said = _new_voice(name, "description", one["pack"], [{k: one[k] for k in ("sound", "kind", "words")}])
+    got["saved"] = True
+    return said
+
+
 def job_voices(p: dict, emit, cancel):
     """The voices and the speaking settings, for the phone. Every action answers with the whole list."""
     action = p.get("action") or "list"
     if not SPEAKER.available():
         raise UserFacing(NO_SPEAKER)
-    rows = _voice_rows()
+    rows, more = _voice_rows(), {}
     row = next((v for v in rows if v["id"] == p.get("id")), None)
     if action in ("choose", "rename", "remove") and row is None:
         raise UserFacing("That voice isn't on your computer.")
@@ -6424,9 +6678,18 @@ def job_voices(p: dict, emit, cancel):
         with VOICE_LOCK:
             (VOICES / f"{row['id']}.voice").unlink(missing_ok=True)
             VOICE_SEEN.pop(f"{row['id']}.voice", None)
+    elif action == "find":
+        found = _find_voice(p.get("link"))
+        more = {"choices": found} if len(found) > 1 else {"found": found[0]}
+    elif action == "add":
+        if bool(p.get("id")) == bool(p.get("link")):
+            raise UserFacing("Say which voice to add.")
+        more = {"added": _add_stock_voice(p["id"]) if p.get("id") else _add_linked_voice(p["link"], p.get("name"))[1]}
+    elif action == "save":
+        more = {"added": _save_take(p.get("of"), p.get("take"), p.get("name"))[1]}
     elif action != "list":
         raise UserFacing("Your computer doesn't know that request.")
-    emit({"t": "info", "voices": _voice_rows(), "speech": {"v": 1, **_speech()}})
+    emit({"t": "info", "voices": _voice_rows(), "speech": _speech_said(), **more})
 
 
 # -- a reply, as it is said
@@ -6573,12 +6836,13 @@ async def _op_speak(payload: dict, send, phone: str) -> bool:
 VOICE_TOOL = brain_agent._fn(
     "voices", "The voice that reads your replies aloud to me. design: invent one from a description; three takes are made and "
     "played to me, I pick, then save with that take. record: from a recording of me, or of someone who agreed: unless I "
-    "recorded it just now, first ask me whose voice it is. mix: blend two voices. use: switch voice.", {
-        "action": {"type": "string", "enum": ["list", "design", "save", "record", "mix", "use"]},
+    "recorded it just now, first ask me whose voice it is. mix: blend two voices. use: switch voice. add: install a voice file (.pt) "
+    "from source, or a built-in voice by name; you can do this yourself.", {
+        "action": {"type": "string", "enum": ["list", "design", "save", "record", "mix", "use", "add"]},
         "description": brain_agent._s("design: the voice: age, gender, pitch, pace, mood, accent"),
-        "name": brain_agent._s("save, record, mix: the name I gave it; use: the voice"),
+        "name": brain_agent._s("save, record, mix, add: the name I gave it; use: the voice"),
         "take": {"type": "integer"},
-        "source": brain_agent._s("record: the attached file, or a link from me"),
+        "source": brain_agent._s("record: the attached file, or a link from me; add: a huggingface.co or github.com link"),
         "words": brain_agent._s("record: the exact words in it, from me, never guessed"),
         "whose": brain_agent._s("record: whose voice, and that they agreed, as I told you"),
         "voices": brain_agent._list("mix: two voices"),
@@ -6687,14 +6951,73 @@ def _sound_wav(data: bytes) -> tuple[bytes, float]:
     return out.getvalue(), total / rate
 
 
+def _his_link(link: str, p: dict) -> bool:
+    """Does this link stand in one of his own messages? The whole link: a piece of one can name another place."""
+    mine = [str(m.get("text") or "") for m in p.get("messages") or [] if isinstance(m, dict) and m.get("role") != "assistant"]
+    return link in {u.rstrip(".,;:!?)]}>\"'") for m in mine for u in re.findall(r"https?://\S+", m, re.I)}
+
+
+def _voice_answer(text: str, slot) -> None:
+    """His message, read before the model sees it: a yes to the voice file he was shown, or the name of one of several. Only
+    this lets a link the model found be added, so it can't ask and add within one answer."""
+    chat = _chat_of(slot).casefold()
+    asked = VOICE_ASKED.get(chat)
+    if not asked:
+        return
+    said = fixer_self._plain(text)
+    first = re.match(r"[\w']*", said.replace("\u2019", "'"))[0]
+    if said in fixer_self.NO_WORDS or first in ("no", "nope", "don't", "dont", "not"):
+        VOICE_ASKED.pop(chat, None)
+    elif len(asked["links"]) == 1:
+        if first == "yes" or said in fixer_self.YES_WORDS | fixer_self.SKILL_YES:
+            asked["ok"] = set(asked["links"])
+    elif len(said) <= 80:                                # a short answer, not a message that happens to hold the word
+        asked["ok"] |= {k for k, names in asked["links"].items()
+                        if any(re.search(rf"(?<!\w){re.escape(n.casefold())}(?!\w)", said) for n in names)}
+
+
+def _add_voice(args: dict, p: dict) -> str:
+    """The voices tool's "add": a stock voice by name, or a file from a link. His own link is added at once; one the model
+    found is shown to him first."""
+    name, source = " ".join(str(args.get("name") or "").split()), str(args.get("source") or "").strip()
+    if not source:
+        want = name.casefold()
+        id_ = next((i for i in STOCK_VOICES if want and want in (i, _stock_name(i).casefold())), None)
+        if id_ is None:
+            return "There is no built-in voice by that name. For any other voice, give the link to its file in source."
+        here = id_ in _stock_voices()
+        _add_stock_voice(id_)
+        return f"{_stock_name(id_)} is {'already here' if here else 'added'}. To have it read your replies: use."
+    chat = _chat_of(p.get("slot")).casefold()
+    asked = VOICE_ASKED.get(chat) or {"links": {}, "ok": set()}
+    link, his = source, _his_link(source, p)
+    if source not in asked["ok"] and not (his and "file" in _voice_page(source)):
+        found = _find_voice(source)
+        x = found[0]
+        if len(found) > 1:                               # "as" without its " 2": he says "Sky"
+            VOICE_ASKED[chat] = {"at": time.time(), "ok": set(), "links": {
+                y["link"]: {y["name"], y["name"][:-3], re.sub(r" \d+$", "", y["as"])} - {"Voice"} for y in found}}
+            return (f"Not added yet. {x['from']} has {len(found)} voice files: " + ", ".join(y["name"] for y in found[:40])
+                    + ". Ask me which one, then add it with source: " + "; ".join(y["link"] for y in found[:40]))
+        link = x["link"]
+        if not his and link not in asked["ok"]:
+            VOICE_ASKED[chat] = {"at": time.time(), "ok": set(), "links": {link: set()}}
+            size = f"its size ({x['size'] / 1e6:.1f} MB)" if x["size"] else "that the site doesn't say its size"
+            return (f"Not added yet. Tell me its name ({x['name']}), where it is from ({x['from']}) and {size}, and ask if it is the "
+                    f"one. After my yes, add it with source {link}")
+    said = _add_linked_voice(link, name)[0]
+    asked["ok"].discard(link)
+    if len(asked["links"]) < 2:
+        VOICE_ASKED.pop(chat, None)
+    return f"Added as {said}, and it reads your replies now."
+
+
 def _record_voice(args: dict, p: dict) -> str:
     """A voice from a recording. The recording is kept with its exact words: a closer copy than this one needs both."""
     source, words = str(args.get("source") or "").strip(), " ".join(str(args.get("words") or "").split())
     held, fresh = SHELF.chat(str(p.get("slot") or "chat")), False
     if link := re.match(r"https?://", source, re.I):
-        mine = [str(m.get("text") or "") for m in p.get("messages") or [] if isinstance(m, dict) and m.get("role") != "assistant"]
-        given = {u.rstrip(".,;:!?)]}>\"'") for m in mine for u in re.findall(r"https?://\S+", m, re.I)}
-        if source not in given:                          # the whole link: a piece of one can name another place
+        if not _his_link(source, p):
             return "Not opened: only a link I gave you myself."
     else:
         sounds = [f for f in held["files"] if Path(f).suffix.lower() in brain_files.SOUND_KINDS]
@@ -6731,7 +7054,7 @@ def _record_voice(args: dict, p: dict) -> str:
         _save_speech(voice=old["id"])
         said = old["name"]
     else:
-        said = _new_voice(args["name"], "recording", pack, [take])
+        said = _new_voice(args["name"], "recording", pack, [take])[0]
     return (f"Saved as {said}, and it reads your replies now. It carries only part of the likeness: say so. The recording and its "
             "words are kept here, sealed, for a closer copy later.")
 
@@ -6761,16 +7084,16 @@ def _voices_tool(args: dict, p: dict, emit) -> str:
         got = TAKES.get(_chat_of(p.get("slot")).casefold())
         if not got:
             return "No takes are waiting in this chat. Make some with design."
-        take = got["takes"].get(args.get("take"))
-        if take is None:
+        if type(args.get("take")) is not int or args["take"] not in got["takes"]:
             return "Which take? There are: " + ", ".join(map(str, got["takes"])) + "."
         if not name:
             return "Ask me what to call it."
-        said = _new_voice(name, "description", take["pack"], [{k: take[k] for k in ("sound", "kind", "words")}])
-        got["saved"] = True
+        said = _save_take(p.get("slot"), args["take"], name)[0]
         return f"Saved as {said}, and it reads your replies now."
     if action == "record":
         return _record_voice(args, p)
+    if action == "add":
+        return _add_voice(args, p)
     rows = _voice_rows()
     if action == "mix":
         two = [_voice_named(v, rows) for v in args["voices"]] if isinstance(args.get("voices"), list) else []
@@ -6783,7 +7106,7 @@ def _voices_tool(args: dict, p: dict, emit) -> str:
             share = min(100.0, max(0.0, float(args.get("share", 50)))) / 100
         except (TypeError, ValueError):
             share = 0.5
-        said = _new_voice(name, "mix", SPEAKER.mix(*map(_voice_sound, two), share), [])
+        said = _new_voice(name, "mix", SPEAKER.mix(*map(_voice_sound, two), share), [])[0]
         return f"Saved as {said}: {share:.0%} {two[0]['name']}, {1 - share:.0%} {two[1]['name']}. It reads your replies now."
     if action == "use":
         row = _voice_named(name, rows)
@@ -6791,9 +7114,11 @@ def _voices_tool(args: dict, p: dict, emit) -> str:
             return "There is no voice by that name. There are: " + ", ".join(v["name"] for v in rows) + "."
         _save_speech(voice=row["id"])
         return f"{row['name']} reads your replies now."
-    now = _speech()
+    now, here = _speech(), {v["id"] for v in rows}
+    more = ", ".join(_stock_name(i) for i in STOCK_VOICES if i not in here)
     return ("Voices: " + ", ".join(v["name"] + (" (in use)" if v["id"] == now["voice"] else "") for v in rows)
-            + f". Replies are {'spoken' if now['on'] else 'not spoken by themselves'}. Renaming and removing are in Settings.")
+            + f". Replies are {'spoken' if now['on'] else 'not spoken by themselves'}. Renaming and removing are in Settings."
+            + (f" Built-in voices that can be added: {more}." if more else ""))
 
 
 QUEUE_TOOLS_DEFAULT = "\n".join([
@@ -11863,7 +12188,7 @@ def _phone_config_for_send() -> dict:
         cfg["search_url"] = SEARCH_URL                 # the phone's own search when the computer is off
     cfg["default_personality"] = _default_personality()      # what Custom Instructions and Reset show is what is used
     if SPEAKER.available():
-        cfg["speech"] = {"v": 1, **_speech()}            # 12-25: absent = this computer doesn't speak
+        cfg["speech"] = _speech_said()            # 12-25: absent = this computer doesn't speak
     cfg["modes"] = 1                                     # 12-25: this computer keeps the modes apart (and knows forget_chat)
     if not cfg.get("history_chars"):                     # his own value in the file wins
         cfg["history_chars"] = _history_chars()
@@ -15991,6 +16316,7 @@ def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | 
                 r.pop("chat")
     for k in chats:
         TAKES.pop(k, None)                               # takes of a voice nobody picked
+        VOICE_ASKED.pop(k, None)
     SPEAKER.stop()                                       # the speaker keeps no text, but its program has seen it
     if LEFT_AT is None:
         SPEAKER.warm()
@@ -16051,8 +16377,9 @@ def _sweep() -> None:
         with ROOM_LOCK:
             for k in [k for k, r in ROOMS.items() if r.get("at", 0) < old]:
                 del ROOMS[k]
-        for k in [k for k, v in list(TAKES.items()) if v["at"] < old]:
-            TAKES.pop(k, None)
+        for held in (TAKES, VOICE_ASKED):
+            for k in [k for k, v in list(held.items()) if v["at"] < old]:
+                held.pop(k, None)
         SHELF.prune()
         brain_memory.RECORDS.prune(KEEP_S)
         with ANSWERS_LOCK:                               # 12-25: sealed chats and their keys leave with the chat engine

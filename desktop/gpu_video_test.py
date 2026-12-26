@@ -6,11 +6,14 @@ PyAV on small clips made here).
 """
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import io
 import logging
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import threading
@@ -27,6 +30,8 @@ import av  # noqa: E402
 import av.codec.hwaccel  # noqa: E402,F401
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
+from aiohttp import web  # noqa: E402
+from PIL import Image  # noqa: E402
 
 import fixer_desktop as fd  # noqa: E402
 import brain_files as bf  # noqa: E402
@@ -495,6 +500,189 @@ def case_clip():
     finally:
         av.open = REAL_OPEN
         sys.modules["av.codec.hwaccel"] = real_hw
+
+
+# ------------------------------------------------------------------ a made video's frames without the PNG step
+
+class FakeComfy:
+    """The three pages of ComfyUI that _comfy_run uses, on a free port of this process, running the REAL source of
+    Fixer's node (with stand-ins for ComfyUI's own modules) on `images` when the workflow asks for it."""
+
+    def __init__(self, images, spoil=None):
+        self.images, self.spoil, self.asked, self.sockets = images, spoil, [], {}
+        self.keys, self.stops = set(), 0
+        mm = types.ModuleType("comfy.model_management")
+        mm.throw_exception_if_processing_interrupted = lambda: setattr(self, "stops", self.stops + 1)
+        comfy = types.ModuleType("comfy")
+        comfy.model_management = mm
+        server = types.ModuleType("server")
+        server.PromptServer = types.SimpleNamespace(instance=self)
+        old = {k: sys.modules.get(k) for k in ("comfy", "comfy.model_management", "server")}
+        sys.modules.update({"comfy": comfy, "comfy.model_management": mm, "server": server})
+        try:
+            space: dict = {}
+            exec(compile(fd.FRAMES_SOURCE, "fixer_frames.py", "exec"), space)
+        finally:
+            for k, v in old.items():
+                sys.modules.pop(k) if v is None else sys.modules.__setitem__(k, v)
+        self.node = space["NODE_CLASS_MAPPINGS"]
+        self.client_id, self.sent = None, []
+
+    def send_sync(self, event, data, sid=None):
+        self.sent.append((struct.pack(">I", event) + data, sid))          # as ComfyUI's encode_bytes does
+
+    async def ws(self, request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        self.keys.add(request.headers.get("X-Fixer-Key"))
+        self.sockets[request.query["clientId"]] = ws
+        async for _ in ws:
+            pass
+        return ws
+
+    async def prompt(self, request):
+        body = await request.json()
+        kind, cid = body["prompt"]["16"]["class_type"], body["client_id"]
+        self.asked.append(kind)
+        if kind == fd.FRAMES_NODE and self.spoil == "refuse":
+            return web.json_response({"error": "unknown node"}, status=400)
+        asyncio.ensure_future(self.play(kind, self.sockets[cid], cid))
+        return web.json_response({"prompt_id": "p1"})
+
+    async def play(self, kind, ws, cid):
+        say = lambda t, **d: ws.send_json({"type": t, "data": {"prompt_id": "p1", **d}})  # noqa: E731
+        await say("progress", value=1, max=2, node="13")
+        if kind == fd.FRAMES_NODE:
+            if self.spoil == "raise":
+                await say("execution_error", node_id="16", exception_type="RuntimeError", exception_message=MARK)
+                return
+            self.client_id, self.sent = cid, []
+            self.node[kind]().send([types.SimpleNamespace(cpu=lambda x=x: types.SimpleNamespace(numpy=lambda: x))
+                                    for x in self.images])
+            sent = [m for m, sid in self.sent if sid == cid]
+            if self.spoil == "short":
+                sent = sent[:-1]
+            if self.spoil == "cut":
+                sent[1] = sent[1][:-5]
+            for m in sent:
+                await ws.send_bytes(m)
+        else:
+            for x in self.images:                      # ComfyUI's SaveImageWebsocket
+                b = io.BytesIO()
+                Image.fromarray(np.clip(255. * x, 0, 255).astype(np.uint8)).save(b, format="PNG", compress_level=1)
+                await ws.send_bytes(struct.pack(">II", 1, 2) + b.getvalue())
+        await say("executing", node=None)
+
+    @contextlib.contextmanager
+    def up(self):
+        loop, ready = asyncio.new_event_loop(), threading.Event()
+
+        async def start():
+            app = web.Application()
+            app.router.add_get("/ws", self.ws)
+            app.router.add_post("/prompt", self.prompt)
+            app.router.add_post("/history", lambda r: asyncio.sleep(0, web.Response()))
+            self.runner = web.AppRunner(app, shutdown_timeout=0.1)
+            await self.runner.setup()
+            site = web.TCPSite(self.runner, "127.0.0.1", 0)
+            await site.start()
+            self.port = site._server.sockets[0].getsockname()[1]
+            ready.set()
+
+        t = threading.Thread(target=lambda: (loop.run_until_complete(start()), loop.run_forever()), daemon=True)
+        t.start()
+        check(ready.wait(10), "the stand-in ComfyUI is up")
+        old, fd.COMFY_PORT = fd.COMFY_PORT, self.port
+        try:
+            yield self
+        finally:
+            fd.COMFY_PORT = old
+            asyncio.run_coroutine_threadsafe(self.runner.cleanup(), loop).result(10)
+            loop.call_soon_threadsafe(loop.stop)
+            t.join(10)
+            loop.close()
+
+
+def case_plain_frames():
+    rng = np.random.default_rng(3)
+    images = [rng.uniform(-0.1, 1.1, (32, 48, 3)).astype(np.float32) for _ in range(5)]
+    want = [np.clip(255. * x, 0, 255).astype(np.uint8) for x in images]
+    wf = {"13": {"class_type": "KSamplerAdvanced", "inputs": {}},
+          "16": {"class_type": "SaveImageWebsocket", "inputs": {"images": ["15", 0]}}}
+    fd.COMFY.key = "k" * 64
+    asks = []
+    real_get, real_running = fd.COMFY._get, fd.COMFY.running
+    fd.COMFY.running = lambda: True
+    has = [{fd.FRAMES_NODE: {}}]
+
+    def get(path, timeout=3):
+        asks.append(path)
+        return has[0]
+    fd.COMFY._get = get
+
+    def part(spoil=None):
+        LINES.clear()
+        with FakeComfy(images, spoil).up() as c:
+            got = fd._part_frames(wf, lambda o: None, threading.Event(), "Creating video…")
+        check(len(got) == 5 and all(np.array_equal(
+            np.asarray(Image.open(io.BytesIO(g)).convert("RGB")) if isinstance(g, bytes) else g, w)
+            for g, w in zip(got, want)), f"{spoil}: every pixel as ComfyUI's own PNG gives it")
+        return c, got, [x for x in LINES if "come as PNG" in x]
+    try:
+        fd.COMFY.frames_ok = None
+        c, got, said = part()
+        check(all(isinstance(g, np.ndarray) for g in got) and c.asked == [fd.FRAMES_NODE] and said == [],
+              f"plain frames, one run, nothing to report {c.asked} {said}")
+        check(c.stops == 5 and c.keys == {"k" * 64}, "the node looks for a stop at every frame; the socket carries the key")
+        check(wf["16"]["class_type"] == "SaveImageWebsocket", "the caller's workflow is not changed")
+        part()
+        check(asks == [f"/object_info/{fd.FRAMES_NODE}"], f"ComfyUI is asked once per start {asks}")
+        for spoil in ("refuse", "raise", "short", "cut"):
+            fd.COMFY.frames_ok = None
+            c, got, said = part(spoil)
+            check(c.asked == [fd.FRAMES_NODE, "SaveImageWebsocket"] and all(isinstance(g, bytes) for g in got),
+                  f"{spoil}: asked again as PNG {c.asked}")
+            check(len(said) == 1 and MARK not in said[0], f"{spoil}: one log line, no text of ComfyUI's {said}")
+            c, got, said = part(spoil)
+            check(c.asked == ["SaveImageWebsocket"] and said == [], f"{spoil}: PNG until ComfyUI's next start")
+        fd.COMFY.frames_ok, has[0] = None, {}
+        c, _, said = part()
+        check(c.asked == ["SaveImageWebsocket"] and len(said) == 1, "no such node there: PNG, one log line")
+        fd.COMFY.frames_ok, has[0] = None, {fd.FRAMES_NODE: {}}
+        os.environ["FIXER_VIDEO_RAW_FRAMES"] = "0"
+        c, _, said = part()
+        check(c.asked == ["SaveImageWebsocket"] and said == [], "video_raw_frames 0: PNG")
+        c = FakeComfy(images)
+        try:
+            c.node[fd.FRAMES_NODE]().send([])
+            check(False, "the node must refuse to send without a client")
+        except RuntimeError:
+            check(c.sent == [], "without a client nothing is sent to anybody")
+    finally:
+        os.environ.pop("FIXER_VIDEO_RAW_FRAMES", None)
+        fd.COMFY._get, fd.COMFY.running, fd.COMFY.frames_ok, fd.COMFY.key = real_get, real_running, None, ""
+
+
+def case_frames_node_file():
+    folder = fd.COMFY_DIR / "custom_nodes"
+    check(str(folder).startswith(TMP), "inside the throwaway folder")
+    LINES.clear()
+    fd._put_frames_node()
+    check(any("couldn't be written" in x for x in LINES) and not folder.exists(), "no ComfyUI folder: said, nothing made")
+    folder.mkdir(parents=True)
+    try:
+        fd._put_frames_node()
+        f = folder / "fixer_frames.py"
+        check([p.name for p in folder.iterdir()] == ["fixer_frames.py"] and f.read_bytes() == fd.FRAMES_SOURCE.encode(),
+              "the node's file, nothing beside it")
+        os.utime(f, (1, 1))
+        fd._put_frames_node()
+        check(f.stat().st_mtime == 1, "the same file is left alone")
+        f.write_text("something else")
+        fd._put_frames_node()
+        check(f.read_bytes() == fd.FRAMES_SOURCE.encode(), "a changed file is put right")
+    finally:
+        shutil.rmtree(fd.COMFY_DIR, ignore_errors=True)
 
 
 def main():

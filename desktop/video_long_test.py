@@ -77,6 +77,11 @@ def png(rgb, size=(16, 16)) -> bytes:
     return buf.getvalue()
 
 
+def plain(rgb, size=(16, 16)):
+    """The same frame as it comes from Fixer's own node: an array."""
+    return np.full((size[1], size[0], 3), rgb, np.uint8)
+
+
 def ident(arr) -> tuple:
     a = np.asarray(arr)
     return tuple(int(x) for x in a[0, 0, :3])
@@ -140,11 +145,12 @@ class Fake:
         if self.cancel_in_part == i:
             cancel.set()
             return []
-        out = [png(start)]
+        made = png if wf["16"]["class_type"] == "SaveImageWebsocket" else plain
+        out = [made(start)]
         for _ in range(wf["12"]["inputs"]["length"] - 1):
             k = self.next_id
             self.next_id += 1
-            out.append(png((k % 256, k // 256, 7)))
+            out.append(made((k % 256, k // 256, 7)))
         return out
 
 
@@ -214,6 +220,25 @@ def case_chain_30s():
     fake2 = Fake()
     run_video({"prompt": "waves roll in", "image": photo_b64(), "seconds": 30, "seed": 1234}, fake2)
     check([r["seed"] for r in fake2.runs] == seeds, "a fixed seed reproduces every part's seed")
+
+
+def case_chain_plain_frames():
+    """12-25: frames that come as arrays (Fixer's own node) are joined exactly like PNGs."""
+    setup()
+    job = {"prompt": "waves", "image": photo_b64(), "seconds": 10, "seed": 7}
+    a, b = Fake(), Fake()
+    run_video(job, a)
+    ids = FakeWriter.last.ids
+    raw = fd.COMFY.raw_frames
+    fd.COMFY.raw_frames = lambda: True
+    try:
+        frames, _ = run_video(job, b)
+    finally:
+        fd.COMFY.raw_frames = raw
+    w = FakeWriter.last
+    check(w.ids == ids and len(ids) == 161 and w.pngs == 0, "the same clip, frame for frame, and no PNG")
+    check([r["start"] for r in a.runs] == [r["start"] for r in b.runs], "the next part starts from the same picture")
+    check([f for f in frames if f.get("t") == "video"] and leftovers() == [], "one video, nothing left behind")
 
 
 def case_chain_5s_unchanged():

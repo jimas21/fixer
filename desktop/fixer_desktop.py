@@ -6763,6 +6763,50 @@ COMFY_ON = os.environ.get("FIXER_COMFY", "1") == "1"       # 0 = old diffusers p
 # without this start's key, so no other program on this PC can either. There is no way to start ComfyUI without it.
 COMFY_GUARD = Path(__file__).resolve().parent / "comfy_guard.py"
 COMFY_GUARD_PROBE_HOST = "fixer-guard-check.invalid"
+# 12-25: a made video's frames used to come back as one PNG each, packed and unpacked on the processor. This node of
+# Fixer's own sends the same pixels as they are, over the same keyed websocket. Written into ComfyUI at every start.
+# One message per frame: FRAMES_EVENT, then number, count, width, height (each 4 bytes, big-endian), then RGB rows.
+FRAMES_NODE, FRAMES_EVENT = "FixerFrames", 0x46580001
+FRAMES_SOURCE = '''"""Written by Fixer at every start of ComfyUI (FRAMES_SOURCE in fixer_desktop.py); changes here are lost."""
+import struct
+import time
+
+import comfy.model_management
+import numpy as np
+from server import PromptServer
+
+
+class FixerFrames:
+    @classmethod
+    def INPUT_TYPES(s):
+        return {"required": {"images": ("IMAGE",)}}
+
+    RETURN_TYPES = ()
+    FUNCTION = "send"
+    OUTPUT_NODE = True
+    CATEGORY = "image"
+
+    def send(self, images):
+        server = PromptServer.instance
+        to = server.client_id
+        if to is None:                                 # None would mean every open socket
+            raise RuntimeError("nobody to send to")
+        n = len(images)
+        for i, image in enumerate(images):
+            comfy.model_management.throw_exception_if_processing_interrupted()
+            # the same sum as ComfyUI's SaveImageWebsocket, so the pixels are the same
+            rgb = np.clip(255.0 * image.cpu().numpy(), 0, 255).astype(np.uint8)[..., :3]
+            h, w = rgb.shape[:2]
+            server.send_sync(FRAMES_EVENT, struct.pack(">4I", i, n, w, h) + rgb.tobytes(), to)
+        return {}
+
+    @classmethod
+    def IS_CHANGED(s, images):
+        return time.time()                             # never "cached": a cached node sends nothing
+
+
+NODE_CLASS_MAPPINGS = {"FixerFrames": FixerFrames}
+'''.replace("FRAMES_EVENT,", f"{FRAMES_EVENT},")
 
 
 def _comfy_status(port: int, host: str | None, path: str = "/system_stats", timeout: float = 5, key: str = "") -> int:
@@ -8406,6 +8450,17 @@ def _apply_enhance(job, payload, emit):
     return payload
 
 
+def _put_frames_node() -> None:
+    """12-25: FRAMES_NODE's file in ComfyUI's custom_nodes, for the start that follows. Without it: PNG, as before."""
+    f, source = COMFY_DIR / "custom_nodes" / "fixer_frames.py", FRAMES_SOURCE.encode()
+    try:
+        if not f.is_file() or f.read_bytes() != source:
+            f.with_suffix(".new").write_bytes(source)
+            os.replace(f.with_suffix(".new"), f)
+    except OSError as e:
+        log.info("video: the frames node couldn't be written (%s)", type(e).__name__)
+
+
 class Comfy:
     def __init__(self):
         self.proc: subprocess.Popen | None = None
@@ -8418,6 +8473,7 @@ class Comfy:
         self.guarded: bool | None = None     # 11-18: this start went through the proven host guard
         self.key = ""                        # 12-24: this start's key; every request carries it
         self.ram_gb = 0.0                    # 12-25: RAM the picture models held at the last order to the guard
+        self.frames_ok: bool | None = None   # 12-25: this start has FRAMES_NODE (None = not asked yet)
 
     def available(self) -> bool:
         return COMFY_ON and (COMFY_DIR / "main.py").is_file() and (COMFY_DIR / ".venv").is_dir()
@@ -8463,6 +8519,8 @@ class Comfy:
                 (COMFY_PRIVATE / d).mkdir(parents=True, exist_ok=True)
             self.paths = _comfy_paths_yaml()
             (COMFY_PRIVATE / "paths.yaml").write_text(self.paths, encoding="utf-8")
+            _put_frames_node()
+            self.frames_ok = None
             status("Starting the picture engine…")
             if not COMFY_GUARD.is_file():
                 log.warning("ComfyUI host guard missing; not starting ComfyUI")
@@ -8593,6 +8651,25 @@ class Comfy:
             return False
         r = self._order(False, gb)
         return bool(r and r["done"])
+
+    def raw_frames(self) -> bool:
+        """12-25: does a video's frames come back as plain pixels? Asked once per start. video_raw_frames 0 = as PNG."""
+        if not self.running() or _tune("video_raw_frames", 1) < 1:
+            return False
+        if self.frames_ok is None:
+            try:
+                self.frames_ok = FRAMES_NODE in (self._get(f"/object_info/{FRAMES_NODE}", timeout=15) or {})
+                why = "the node isn't there"
+            except Exception as e:                     # noqa: BLE001
+                self.frames_ok, why = False, type(e).__name__
+            if not self.frames_ok:
+                self.no_raw_frames(why)
+        return self.frames_ok
+
+    def no_raw_frames(self, why: str) -> None:
+        """Until ComfyUI's next start. `why` is a fixed phrase or an error's class name, never its text."""
+        self.frames_ok = False
+        log.info("video: the picture engine can't send plain frames (%s); they come as PNG", why)
 
     def guard_state(self) -> bool | None:
         """11-18: for /local/state: True = started through the proven guard, None = not running."""
@@ -9637,6 +9714,20 @@ def _room_for_video(status) -> None:
     LLAMA.pause("video", status)
 
 
+def _part_frames(wf: dict, emit, cancel, label: str) -> list:
+    """One part's frames in order: arrays from FRAMES_NODE, or PNGs (bytes) when that can't be had. If it fails after
+    the drawing, the part is asked for again as PNG: ComfyUI still holds what it drew unless RAM ran short."""
+    if COMFY.raw_frames():
+        try:
+            return asyncio.run(_comfy_run({**wf, "16": {**wf["16"], "class_type": FRAMES_NODE}}, emit, cancel,
+                                          frames=True, label=label))
+        except _NoRawFrames as e:
+            COMFY.no_raw_frames(str(e))
+            if cancel.is_set():
+                return []
+    return asyncio.run(_comfy_run(wf, emit, cancel, frames=True, label=label))
+
+
 def job_comfy_video(p: dict, emit, cancel):
     VIDEO_BUSY.set()                                   # a chat meanwhile answers from RAM, not the full card
     try:
@@ -9652,7 +9743,8 @@ def _comfy_video(p: dict, emit, cancel):
     words alone it first draws the opening frame with a picture model, then animates it (the 14B model only works from
     a picture). 11-18: longer than 5 s = 5-second parts, each continuing from the previous part's last frame (see
     _video_parts); same words, add-ons, strength and size for every part, a seed per part derived from the job's.
-    Frames are encoded part by part, so peak RAM is one part's PNGs (~40-80 MB) plus the MP4 so far."""
+    Frames are encoded part by part, so peak RAM is one part's frames (~100 MB) plus the MP4 so far (and,
+    while the card encodes, every frame so far: see _Mp4Writer; ~0.6 GB at 30 s)."""
     import uuid
     import numpy as np
     from PIL import Image
@@ -9728,7 +9820,7 @@ def _comfy_video(p: dict, emit, cancel):
                 elif o.get("node") in ("13", "14"):    # the two experts: first and second half of this part's share
                     bar((_done + _w * ((0.0 if o["node"] == "13" else 0.5) + o["v"] * 0.5)) * 0.96)
             wf = _wan14_workflow(words, cur, w, h, length, _part_seed(seed, i), explicit=strength, loras=vloras)
-            frames = asyncio.run(_comfy_run(wf, part, cancel, frames=True, label=label))
+            frames = _part_frames(wf, part, cancel, label)
             (folder / cur).unlink(missing_ok=True)     # this part's start picture is not needed any more
             if cancel.is_set() or not frames:
                 writer.discard()
@@ -9736,12 +9828,16 @@ def _comfy_video(p: dict, emit, cancel):
             if i + 1 < n:                              # the next part starts from this part's last frame
                 nxt = f"vid_{uuid.uuid4().hex}.png"
                 names.append(nxt)
-                last = Image.open(io.BytesIO(frames[-1])).convert("RGB")
+                last = (Image.open(io.BytesIO(frames[-1])).convert("RGB") if isinstance(frames[-1], bytes)
+                        else Image.fromarray(frames[-1]))
                 (last if last.size == (w, h) else last.resize((w, h), Image.LANCZOS)).save(folder / nxt, format="PNG")
                 del last
                 cur = nxt
             for b in frames[1 if i else 0:]:           # a later part's first frame repeats the previous last one
-                writer.add(np.asarray(Image.open(io.BytesIO(b)).convert("RGB")), png=b)
+                if isinstance(b, bytes):
+                    writer.add(np.asarray(Image.open(io.BytesIO(b)).convert("RGB")), png=b)
+                else:
+                    writer.add(b)
             del frames
             bar((done_w + weights[i]) * 0.96)
         if cancel.is_set():
@@ -11703,15 +11799,31 @@ async def _comfy_forgets(s):
         await asyncio.shield(tidy())
 
 
+class _NoRawFrames(RuntimeError):
+    """FRAMES_NODE didn't deliver. Its text is for the log: a fixed phrase or an error's class name."""
+
+
+def _raw_frame(data: bytes, at: int):
+    """(frames in all, frame number `at` as H x W x 3 uint8) from one FRAMES_EVENT message."""
+    import numpy as np
+    if len(data) > 20:
+        i, n, w, h = struct.unpack_from(">4I", data, 4)
+        if i == at < n and len(data) == 20 + w * h * 3:
+            return n, np.frombuffer(data, np.uint8, offset=20).reshape(h, w, 3)
+    raise _NoRawFrames("a frame arrived broken")
+
+
 async def _comfy_run(workflow: dict, emit, cancel, previews: bool = False, frames: bool = False,
                      label: str = "Creating image…", audio: bool = False):
     """Queues one workflow, relays progress (and live previews when asked), returns the PNG bytes sent over the
-    websocket. audio=True (songs): the saved audio file's bytes instead, read back and deleted from the output folder."""
+    websocket. audio=True (songs): the saved audio file's bytes instead, read back and deleted from the output folder.
+    A workflow that ends in FRAMES_NODE gives its frames as arrays instead of PNGs, or raises _NoRawFrames."""
     import uuid
     import aiohttp
     cid = uuid.uuid4().hex
     png = None
-    pngs: list[bytes] = []
+    pngs: list = []
+    raw, count = next((k for k, x in workflow.items() if (x or {}).get("class_type") == FRAMES_NODE), None), 0
     last_preview = 0.0
     watch = _TimingWatch(workflow)                     # 11-17: seconds loading vs drawing, from ComfyUI's own events
     is21 = (workflow.get("4") or {}).get("class_type") == "QwenImage21Cache"
@@ -11721,6 +11833,8 @@ async def _comfy_run(workflow: dict, emit, cancel, previews: bool = False, frame
                               json={"prompt": _addons_as_files(workflow), "client_id": cid}) as r:
                 body = await r.json(content_type=None)
                 if r.status != 200 or "prompt_id" not in body:
+                    if raw is not None:
+                        raise _NoRawFrames("the job was refused")
                     raise UserFacing("The picture engine refused the job: " + str(body.get("error", body))[:200])
                 pid = body["prompt_id"]
             started = False
@@ -11739,7 +11853,10 @@ async def _comfy_run(workflow: dict, emit, cancel, previews: bool = False, frame
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     data = msg.data
                     kind = struct.unpack(">I", data[4:8])[0] if len(data) > 8 else 0
-                    if kind == 2:                                                  # PNG: the final picture
+                    if raw is not None and data[:4] == struct.pack(">I", FRAMES_EVENT):
+                        count, frame = _raw_frame(data, len(pngs))
+                        pngs.append(frame)
+                    elif kind == 2:                                                # PNG: the final picture
                         png = bytes(data[8:])
                         pngs.append(png)
                     elif kind == 1 and previews and time.monotonic() - last_preview > 0.4:   # JPEG: a live preview
@@ -11757,6 +11874,8 @@ async def _comfy_run(workflow: dict, emit, cancel, previews: bool = False, frame
                             emit({"t": "status", "v": label})
                         emit({"t": "progress", "v": round(d["value"] / max(1, d["max"]), 3), "node": d.get("node")})
                     elif m["type"] == "execution_error":
+                        if raw is not None and str(d.get("node_id")) == raw:
+                            raise _NoRawFrames(str(d.get("exception_type") or "its node failed")[:60])
                         if is21 and str(d.get("node_id")) == "2":
                             raise UserFacing("The Qwen-Image 2.1 text reader didn't load on your computer. "
                                              "Nothing was made.")
@@ -11775,6 +11894,10 @@ async def _comfy_run(workflow: dict, emit, cancel, previews: bool = False, frame
         if not sound:
             raise UserFacing("The song engine returned no song.")
         return sound
+    if raw is not None:
+        if not pngs or len(pngs) != count:
+            raise _NoRawFrames("frames were missing")
+        return pngs
     if not png:
         raise UserFacing("The picture engine returned no picture.")
     return pngs if frames else png

@@ -345,6 +345,125 @@ def case_stopped():
     check("ended=empty" in a.turn, a.turn)
 
 
+def case_only_asked():
+    """A step that only asked him is none of those done."""
+    for caps in (("agent", "steps"), ("agent",)):
+        cancel = threading.Event()
+
+        def script(k, *_):
+            if k == 2:
+                cancel.set()
+                return ""
+            return LOOK if k == 0 else ("change_code", {"path": "a.py", "find": "a", "replace": "b"})
+        with swapped((fd.fixer_self.Turn, "tool", lambda self, args: "Waits for my yes. Say so.")):
+            a = answer(script, slot=f"chat:asks{len(caps)}", cancel=cancel, caps=caps)
+        check(a.text == "Stopped after 1 step: Searched the Web.", f"{caps}: {a.text!r}")
+
+
+def chat_job(slot, script, cancel=None, messages=None, caps=("agent", "steps"), ensure=None, more=(), **payload):
+    """One message through the whole job, as the phone sends it. `ensure`: what loading the model does."""
+    frames, saw, cancel = [], [], cancel or threading.Event()
+
+    def model(p, emit, cancel_, port):
+        saw.append(json.loads(json.dumps(p.get("_raw") or [])))
+        got = script(len(saw) - 1, p, emit, p["_end"])
+        if isinstance(got, str):
+            emit({"t": "text", "v": got})
+            return got, []
+        return "", [{"id": f"c{len(saw)}", "name": got[0], "arguments": json.dumps(got[1])}]
+    with logged() as lines, swapped(
+            (fd, "_chat_llama_once", model), (fd.LLAMA, "vision", True), (fd, "_pause", lambda *a: None), (fd, "_prompt_tokens", lambda *a, **k: (100, True)),
+            (fd, "_web_results", lambda q, n: [{"title": "T", "url": "https://a.example/", "content": "c"}]),
+            (fd, "_chat_model", lambda named=None: "a/b"), (fd, "gguf_choice", lambda repo: ("x", "y")), (fd, "_wait_for_the_card", lambda *a: None),
+            (fd, "_engine_news", lambda: ""), (fd, "_unseen", lambda *a: "The model was switched.\n\n"),
+            (fd.LLAMA, "ensure", ensure or (lambda *a: 1)), *more):
+        err = None
+        try:
+            fd.job_chat({"slot": slot, "caps": list(caps), "agent_text": "hi", "personality": "me", "instructions": "me",
+                         "messages": messages or [{"role": "user", "text": "hi"}], **payload}, frames.append, cancel)
+        except Exception as e:                           # noqa: BLE001
+            err = e
+    return types.SimpleNamespace(frames=frames, saw=saw, err=err, text=words(frames), turns=[x for x in lines if x.startswith("chat turn:")],
+                                 closing=[f["v"] for f in frames if f.get("closing")])
+
+
+def case_the_thinking_is_found_again():
+    """The next answer has the thinking of the one before, whatever stood in that one beside the model's words."""
+    def thinks(k, p, emit, end):
+        p["_thought"].append(f"idea {k}")
+        return LOOK if k < 2 else "Five."
+
+    def nothing(k, p, emit, end):
+        p["_thought"].append(f"idea {k}")
+        return LOOK if k < 2 else ""
+
+    def cut(k, p, emit, end):
+        p["_thought"].append(f"idea {k}")
+        end["finish"] = "length"
+        return "More"
+
+    def stops(k, p, emit, end):
+        p["_thought"].append(f"idea {k}")
+        if k == 2:
+            cancel.set()
+            return ""
+        return LOOK
+    for name, script in (("progress", thinks), ("wordless", nothing), ("cut", cut), ("stopped", stops)):
+        cancel = threading.Event()
+        a = chat_job(f"chat:mind-{name}", script, cancel, more=((fd.brain_agent, "SPOKE_S", -1),))
+        check(not a.err and a.text.startswith("The model was switched."), f"{name}: {a.err!r} {a.text!r}")
+        if name == "progress":
+            check("Searched the Web" in a.text and a.text.endswith("Five."), f"it says how far it is: {a.text!r}")
+        if name == "wordless":
+            check("ended=empty" in a.turns[0], f"no words of the model is still that: {a.turns}")
+        for text in {a.text, "".join(f["v"] for f in a.frames if f["t"] == "text" and not f.get("closing"))}:      # (a Stop in the open chat: the line never arrives)
+            history = [{"role": "user", "text": "hi"}, {"role": "assistant", "text": text}, {"role": "user", "text": "and?"}]
+            b = chat_job(f"chat:mind-{name}", lambda *_: "ok", messages=history)
+            check(b.saw and any("idea" in (m.get("reasoning_content") or "") for m in b.saw[0]), f"{name}: found by {text!r}")
+    plan = fd._Shown(lambda f: None, threading.Event())
+    for f in ({"t": "text", "v": "On it"}, {"t": "plan", "v": {"say": "All of it", "actions": []}}, {"t": "text", "v": "late"}):
+        plan.frame(f)
+    check(plan.words == "All of it", "a plan's words stand for all")
+
+
+def case_stopped_before_the_model():
+    """Wherever a stop comes before the model is asked: a closing line, and one line in the log."""
+    for why, says in (("cancelled", "Stopped."), ("replaced", "Stopped for a newer message.")):
+        for where in ("hand-over", "card", "load", "load fails", "fitting", "no tools"):
+            cancel = threading.Event()
+            fd.ENDINGS[cancel] = {"why": None, "after": []}
+
+            def stop(*a, **k):
+                fd.ENDINGS[cancel]["why"] = why
+                cancel.set()
+                return 1
+            loaded = []
+
+            def load(*a):
+                loaded.append(1)
+                if where in ("load", "load fails", "no tools"):
+                    stop()
+                if where == "load fails":
+                    raise fd.UserFacing("It could not be loaded.")
+                return 1
+            real = fd._fit_chat
+            more = {"hand-over": [(fd, "_older_ends", stop)], "card": [(fd, "_wait_for_the_card", stop)],
+                    "fitting": [(fd, "_fit_chat", lambda *a: (stop(), real(*a))[1])]}.get(where, [])
+            a = chat_job(f"chat:early-{why}-{where.replace(' ', '')}", lambda *_: "", cancel, ensure=load, more=more,
+                         caps=() if where == "no tools" else ("agent", "steps"))
+            check([x.strip() for x in a.closing] == [says], f"{where}, {why}: {a.closing} {a.err!r}")
+            check(len(a.turns) == 1 and f"ended={fd._ended(cancel)}" in a.turns[0], f"{where}, {why}: one line in the log: {a.turns}")
+            check(where not in ("hand-over", "card") or not loaded, f"{where}: no model is loaded for it")
+    a = chat_job("chat:early-none", lambda *_: "ok")
+    check(not a.closing and len(a.turns) == 1 and "ended=done" in a.turns[0], f"an ordinary one has no such line: {a.closing} {a.turns}")
+    cancel = threading.Event()
+    a = chat_job("chat:early-short", lambda *_: "ok", cancel, more=((fd, "_from_record", lambda *x: cancel.set()),))
+    check(not a.closing and not a.turns, "one the whole chat was asked for is no answer")
+    cancel = threading.Event()
+    a = chat_job("chat:early-carry", lambda *_: "ok", cancel, more=((fd, "_older_ends", lambda *x: cancel.set()),), carry={"turn": "x"})
+    check(not a.closing and not a.turns, "a turn that goes on by itself ends without a word")
+
+
 async def case_one_after_the_other():
     order, frames = [], []
 
@@ -462,6 +581,7 @@ def case_his_yes():
 
 async def main():
     for case in (case_refusals, case_pictures_wait_for_the_card, case_how_a_reply_ends, case_a_failed_round, case_cut_for_size, case_stopped,
+                 case_only_asked, case_the_thinking_is_found_again, case_stopped_before_the_model,
                  case_his_yes, case_one_after_the_other):
         try:
             if asyncio.iscoroutinefunction(case):

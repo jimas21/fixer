@@ -3102,7 +3102,7 @@ def _chat_llama_counted(p: dict, emit, cancel, port: int):
                 return "", []
             pictured = chats and _pictures_in(p)
             if not e.final:
-                if pictured and getattr(LLAMA, "lent", 0):
+                if pictured and getattr(LLAMA, "lent", 0) and "RAM low" not in e.why:      # (that one is about the RAM)
                     e.kind = "card"
                     e.args = (_refused_words(e),)
                 if p.get("_refused") is not None:        # for the log line, also when a later try works
@@ -4446,6 +4446,8 @@ def _log_turn(p: dict, reply: str, tools: list[str], rounds: int, skills=(), end
     stopped, replaced (by a newer message), failed, empty (no words came), length (cut off by the room for the reply) or limit
     (told to finish: no more rounds or room). `refused`: the kinds of what the engine refused, also where a later try worked.
     `failed`: the names of the tools that failed."""
+    if shown := p.get("_shown"):
+        shown.over = True
     try:
         before = next((m.get("text") or "" for m in reversed(p.get("messages") or []) if m.get("role") == "assistant"), "")
         log.info("chat turn: model=%s effort=%s thought=%d reply=%d tools=%s rounds=%d ended=%s finish=%s alike=%.2f voice=%s refused=%s failed=%s skills=%s",
@@ -4459,7 +4461,10 @@ def _log_turn(p: dict, reply: str, tools: list[str], rounds: int, skills=(), end
 
 
 def _chat_llama(p: dict, emit, cancel, port: int):
-    """One answer, with up to LOOKUP_ROUNDS look-ups on the way (each: the brain asks, the PC gathers, it answers again)."""
+    """One answer, with up to LOOKUP_ROUNDS look-ups on the way (each: the brain asks, the PC gathers, it answers again). Only in
+    his chat does anything of this computer's own go with it: whatever else asks (the prompt writer's slot) gets the model's words
+    alone, and an error whenever there is one."""
+    in_chat = p.get("_slot") == CHAT_SLOT
     msgs = list(p.get("messages") or [])
     said: list[str] = []
     asked, p = p, {**p, "_thought": [], "_sent": {}, "_end": {}, "_refused": [], "_blind": []}
@@ -4473,18 +4478,21 @@ def _chat_llama(p: dict, emit, cancel, port: int):
         _log_turn({**asked, "_thought": p["_thought"], "_end": p["_end"]}, "".join(said), [], 1, ended=ended, refused=p["_refused"])
 
     def under(line, **more):
-        emit({"t": "text", "v": ("\n\n" if "".join(said).strip() else "") + line, **more})
+        if in_chat:
+            emit({"t": "text", "v": ("\n\n" if "".join(said).strip() else "") + line, **more})
 
     for rnd in range(LOOKUP_ROUNDS + 1):
-        gate = _LookupGate(heard, allow=rnd < LOOKUP_ROUNDS)
+        gate = _LookupGate(heard, allow=rnd < LOOKUP_ROUNDS) if in_chat else None
         try:
-            _chat_llama_once({**p, "messages": msgs}, gate.frame, cancel, port)
+            _chat_llama_once({**p, "messages": msgs}, gate.frame if gate else heard, cancel, port)
         except Exception as e:                           # noqa: BLE001
             if not cancel.is_set():
-                p["_refused"].append(getattr(e, "kind", "other"))
+                if kind := getattr(e, "kind", ""):       # (a fault of the program is no refusal)
+                    p["_refused"].append(kind)
                 over("failed")
+            if not cancel.is_set() or not in_chat:
                 raise
-        req = gate.finish()
+        req = gate.finish() if gate else None
         if req is None or cancel.is_set():
             ended = _ended(cancel) if cancel.is_set() else "length" if p["_end"].get("finish") == "length" else "done"
             if cancel.is_set():
@@ -5091,7 +5099,41 @@ def _keep_record(chat: str) -> None:
         log.warning("a chat's record was not written: %s", e.__class__.__name__)
 
 
+class _Shown:
+    """What the phone has of one answer: its `words` (those of a plan stand for all before it), its `closing` line, and whether it
+    is `over`: in the log, or nothing that needs an end."""
+
+    def __init__(self, emit, cancel):
+        self.emit, self.cancel, self.words, self.closing, self.planned, self.over = emit, cancel, "", "", False, False
+
+    def frame(self, f: dict) -> None:
+        if f.get("t") == "text" and f.get("closing"):
+            self.closing = str(f.get("v") or "")
+        elif self.cancel.is_set():                       # (Job.publish: nothing else goes out any more)
+            pass
+        elif f.get("t") == "plan":
+            self.words, self.planned = str(f["v"].get("say") or ""), True
+        elif f.get("t") == "text" and not self.planned:
+            self.words += str(f.get("v") or "")
+        self.emit(f)
+
+
 def job_chat(p: dict, emit, cancel):
+    """One message of his. An answer that was stopped before the model was asked says so and is in the log, as any other is (a turn
+    that goes on by itself ends without a word)."""
+    shown = p["_shown"] = _Shown(emit, cancel)
+    try:
+        return _chat_job(p, shown.frame, cancel)
+    finally:
+        if cancel.is_set() and not shown.over and not isinstance(p.get("carry"), dict):
+            ended = _ended(cancel)
+            if not shown.closing and not brain_memory.RECORDS.deleted(_chat_of(p.get("slot")).casefold()):
+                gap = "\n\n" if shown.words.strip() and not shown.words.endswith("\n\n") else ""
+                shown.frame({"t": "text", "v": gap + _how_far(ended, []), "closing": True})
+            _log_turn(p, shown.words, [], 0, ended=ended)
+
+
+def _chat_job(p: dict, emit, cancel):
     _filing_stop()
     keys = _take_keys(p)                                 # 12-25: first of all
     _older_ends(_chat_of(p.get("slot")).casefold(), emit, cancel)
@@ -5105,7 +5147,9 @@ def job_chat(p: dict, emit, cancel):
         return _chat_turn(p, emit, cancel)
     entry = _answer_begins(chat, cancel, _phone_of(p))
     try:
-        return _chat_turn(p, emit, cancel) if _from_record(p, chat, keys, emit) else None
+        if _from_record(p, chat, keys, emit):
+            return _chat_turn(p, emit, cancel)
+        p["_shown"].over = True                          # the phone sends the whole chat now, which stops this one: no end of an answer
     finally:
         _keep_record(chat)                               # before it counts as ended: deleting the chat waits for that
         _answer_ends(chat, entry)
@@ -5186,6 +5230,8 @@ def _chat_turn(p: dict, emit, cancel):
     waits = time.monotonic()
     _wait_for_the_card(repo, status, cancel)
     as_sent["_waited"] = time.monotonic() - waits
+    if cancel.is_set():
+        return None                                      # stopped while it waited: no model is loaded for it
     if repo and choice is not None:                      # the phone shows which model wrote each answer
         emit({"t": "info", "model": repo, "model_name": repo.split("/", 1)[-1].replace("-", " ")})
     agent = choice is not None and "agent" in (p.get("caps") or []) and bool(p.get("agent_text")) and _tune("chat_agent", 1) >= 1
@@ -5288,7 +5334,7 @@ def _chat_carry(p: dict, emit, cancel) -> None:
     for key in ("model", "think", "effort", "safe", "device"):         # as they are now; an absent one stays as it was
         if key in p:
             new[key] = p[key]
-    for key in ("caps", "_loop", "_phone", "_queue", "_eta_s"):
+    for key in ("caps", "_loop", "_phone", "_queue", "_eta_s", "_shown"):
         new.pop(key, None)
         if key in p:
             new[key] = p[key]
@@ -6302,15 +6348,21 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             first[0] = first[0] or time.monotonic()
         if frame.get("t") == "text":
             last[0] = str(frame.get("v") or "") or last[0]
-        elif frame.get("t") == "step" and "seconds" in frame["v"] and frame["v"].get("kind") not in ("think", "wait") and not frame["v"].get("failed"):
+        elif (frame.get("t") == "step" and "seconds" in frame["v"] and frame["v"].get("kind") not in ("think", "wait")
+              and not frame["v"].get("failed") and frame["v"].get("title") != "Waits for Your Yes"):      # (that one only asked him)
             did.append(frame["v"]["title"])
         to_phone(frame)
 
     refused, ends_said = [], [False]                             # the kinds of what the engine refused
+    asking: dict[int, str] = {}                                  # the calls that only asked him, by their result's message
 
-    def close(why: str, because: str = "") -> str:
-        """The answer's own last line, when it was ended early. Returns it as shown."""
-        line = _how_far(why, did if steps.on else [brain_agent.step_of(name, {})["_done"] for name in used_tools[:ran[0]]], because)
+    def close(why: str, because: str = "", more: str = "") -> str:
+        """The answer's own last line, when it was ended early. `more`: what follows in it. Returns it as shown."""
+        names = used_tools[:ran[0]]
+        for name in asking.values():
+            if name in names:
+                names.remove(name)
+        line = _how_far(why, did if steps.on else [brain_agent.step_of(name, {})["_done"] for name in names], because) + (more and " " + more)
         shown = ("\n\n" if last[0].strip() and not last[0].endswith("\n\n") else "") + line
         emit({"t": "text", "v": shown, **({"closing": True} if why in ("stopped", "replaced") else {})})
         return shown
@@ -6443,6 +6495,11 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         if broke[0]:
             return "" if quiet else broke[0], [], ""
         ran[0] = len(used_tools)
+        for m in reversed(messages):                     # what came of the last round's calls
+            if m.get("role") == "assistant":
+                break
+            if m.get("role") == "tool" and str(m.get("content")).startswith("Waits for my yes"):
+                asking[id(m)] = m.get("name")
         while owed:
             messages.append({"role": "user", "content": owed.pop()})
         ask, said, calls, minds, failures, longer, cuts = messages, "", [], [], 0, 0, 0
@@ -6470,7 +6527,8 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                     if cancel.is_set():
                         break
                     continue
-                refused.append(getattr(e, "kind", "other"))
+                if kind := getattr(e, "kind", ""):       # (a fault of the program is no refusal)
+                    refused.append(kind)
                 if not rounds[0]:                        # nothing was done yet: an error, with Retry
                     raise
                 log.warning("the answer ends after %d rounds: %s", rounds[0], e.__class__.__name__)
@@ -6572,13 +6630,13 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                  "length" if end.get("finish") == "length" else "empty" if not "".join(replies).strip() else
                  "limit" if steps.limit else "done")
         _log_turn({**p, "_thought": thought, "_end": end}, "".join(replies), used_tools, rounds[0], skills.opened, ended, refused, steps.failed)
-        _keep_thought(slot, "".join(replies), "".join(thought))
         finished = not broke[0]
     except Exception as e:
         ended = stopped() if cancel.is_set() else "failed"
         if ended == "failed" and steps.now:                  # a tool broke, not the model: which one, under what is shown
-            steps.broke(f"That didn't work: {e}" if isinstance(e, UserFacing) else f"That didn't work ({e.__class__.__name__})")
-            close("failed", steps.failure)
+            his = isinstance(e, UserFacing)                  # (words meant for him: in full, not as the row cuts them)
+            steps.broke(f"That didn't work: {e}" if his else f"That didn't work ({e.__class__.__name__})")
+            close("failed", brain_agent.step_of(*steps.now)["title"] + " failed" if his else steps.failure, str(e) if his else "")
         _log_turn({**p, "_thought": thought, "_end": end}, "".join(replies), used_tools, rounds[0], skills.opened, ended, refused, steps.failed)
         if not cancel.is_set() and not steps.now:            # (one that was stopped has ended, whatever it was doing)
             raise
@@ -6590,6 +6648,11 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             brain_memory.RECORDS.steps_end(kept_with.record, kept_with.n)
         _speed_add(p, in_model[0], first[0], rounds[0], used_tools, cancel.is_set(), not finished and not cancel.is_set())
     me.finish(cancel.is_set())                           # hands over what was only prepared; starts an install or an undo
+    # kept by the words the phone will send back: all it was shown, whoever said it, and with the closing line where that arrived
+    shown = p.get("_shown")
+    said = shown.words if shown else "".join(replies)
+    for text in dict.fromkeys((said, said + (shown.closing if shown else ""))):
+        _keep_thought(slot, text, "".join(thought))
 
 
 # ---- code projects (fixer_work.py)

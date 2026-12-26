@@ -95,7 +95,7 @@ def case_rounds():
 
     fd._chat_llama_once, fd.lookup_facts = fake_once, fake_facts
     try:
-        base = {"messages": [{"role": "user", "text": "which models do you use?"}]}
+        base = {"messages": [{"role": "user", "text": "which models do you use?"}], "_slot": fd.CHAT_SLOT}
         out: list[dict] = []
         script[:] = [['{"tool": "lookup", ', '"what": ["models"]}'], ["You run ", "Qwen."]]
         calls.clear()

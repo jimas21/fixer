@@ -5,7 +5,9 @@ Fakes only: no engine, no model, no graphics card, no network.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
+import io
 import json
 import logging
 import os
@@ -129,6 +131,10 @@ def case_each_refusal_has_its_own_words():
             p = {"_raw": PICTURED, "_slot": fd.CHAT_SLOT, "_refused": (refused := []), "_blind": blind}
             engine([(400, "x"), (400, "x"), FINE], lambda emit: fd._chat_llama_once(p, emit, threading.Event(), 1), lent=9, sticks=True)
             check(refused == ["card", "card"] and blind == ["card"], f"the card was lent: {refused} {blind}")
+    with swapped((fd, "ENGINE_PAUSES", ())):             # out of RAM meanwhile: that is why, not the card
+        p = {"_raw": PICTURED, "_slot": fd.CHAT_SLOT, "_refused": (refused := [])}
+        engine([(500, "RAM low (2 MiB)"), FINE], lambda emit: fd._chat_llama_once(p, emit, threading.Event(), 1), lent=9)
+        check(refused == ["memory"], f"the RAM, while the card is lent: {refused}")
     e = fd._EngineGaveUp()
     e.kind, e.status = "card", 400
     check(fd._refused_words(e) == "The graphics card is busy with a picture. Try again.", "its words")
@@ -241,7 +247,23 @@ def case_a_failed_tool():
         a = answer(lambda k, *_: LOOK if not k else ("change_code", {"path": "a.py", "find": "a", "replace": "b"}), slot="chat:falls")
     check(not a.err and a.text == "Stopped because Changing Its Code failed (KeyError) after 1 step: Searched the Web.", f"which tool: {a.text!r} {a.err!r}")
     check(a.steps[-1].get("failed") and a.steps[-1]["what"] == "KeyError · a.py" and a.turns == 1, f"its row: {a.steps[-1:]}")
-    check("ended=failed" in a.turn and "failed=change_code" in a.turn and SECRET not in str(a.lines) + a.text, a.turn)
+    check("ended=failed" in a.turn and "refused=none failed=change_code" in a.turn and SECRET not in str(a.lines) + a.text, a.turn)
+
+    # words that were written for him stay whole, and as they are
+    told = "There is no room left on this computer for the change you asked for, by 12 GB. Remove a model of my choice, or yours."
+
+    def says(self, args):
+        raise fd.UserFacing(told)
+    with swapped((fd.fixer_self.Turn, "tool", says)):
+        a = answer(lambda k, *_: LOOK if not k else ("change_code", {"path": "a.py", "find": "a", "replace": "b"}), slot="chat:says")
+    check(not a.err and a.text == f"Stopped because Changing Its Code failed after 1 step: Searched the Web. {told}", f"in full: {a.text!r} {a.err!r}")
+
+    def fault(k, *_):
+        if k:
+            raise KeyError(SECRET)
+        return LOOK
+    a = answer(fault, slot="chat:fault")
+    check("ended=failed" in a.turn and "refused=none" in a.turn, f"a fault of the program is not the engine's: {a.turn}")
 
 
 def case_reasons_in_a_few_words():
@@ -287,9 +309,73 @@ def case_a_chat_without_tools():
     check(said.endswith("Stopped.") and frames[-1].get("closing") is True and "ended=stopped" in turn, f"stopped: {said!r}")
 
 
+def case_what_writes_for_the_program_gets_the_models_words_alone():
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), "white").save(buf, format="PNG")
+    png, stop = buf.getvalue(), threading.Event()
+    pic = base64.b64encode(png).decode()
+    callers = {
+        "a writer": lambda c: fd._ask_writer(1, "s", "a cat", c),
+        "enhance": lambda c: fd.enhance_prompt("a cat on a chair", False, None, c),
+        "enhance an edit": lambda c: fd.enhance_prompt("make it blue", True, pic, c),
+        "rewrite": lambda c: fd._rewrite_checked(1, "s", "a cat on a chair", c),
+        "a change": lambda c: fd.refine_plan({"base_prompt": "a cat", "prompt": "a blue cat", "change": "blue"}, "", c),
+        "a painted spot": lambda c: fd.paint_plan({"prompt": "a cat", "change": "blue", "image": pic, "mask": pic}, c),
+        "a look": lambda c: fd.look_at_picture(png, "a cat", c),
+        "a photo described": lambda c: fd.describe_photo(pic, True, c),
+        "macros": lambda c: fd._brain_chat("s", "x", c),
+        "songs": lambda c: fd._llm_json("s", "x", c)}
+    real = fd._chat_llama
+    replies = {"cut": "soft window light, a woven", "cut json": '{"prompt": "soft window light over a woven chair", "description": "a wov',
+               "whole": '{"prompt": "a cat", "missing": ""}', "like a look-up": '{"tool": "lookup", "wha'}
+    for name, call in callers.items():
+        for kind, reply in replies.items():
+            for ends in ("length", "stopped"):
+                stop.clear()
+                heard, slots, asked = [], [], []
+
+                def spy(p, emit, cancel, port):
+                    got: list = []
+                    heard.append(got)
+                    slots.append(p.get("_slot"))
+                    return real(p, lambda f: (got.append(f), emit(f)), cancel, port)
+
+                def model(p, emit, cancel, port):
+                    asked.append(1)
+                    emit({"t": "text", "v": reply})
+                    p["_end"]["finish"] = "length" if ends == "length" else "stop"
+                    if ends == "stopped":
+                        stop.set()
+                    return reply, []
+                out = []
+                with swapped((fd, "_chat_llama", spy), (fd, "_chat_llama_once", model), (fd, "_enhance_port", lambda: 1), (fd, "_effort", lambda *a: "off"),
+                             (fd, "_answering", lambda: "none"), (fd, "_model_settings", lambda *a: {}),
+                             (fd, "LLAMA", types.SimpleNamespace(vision=True, running=lambda: True, port=1, paused_for="", repo="", lent=0))):
+                    out.append(call(stop))
+                check(asked and len(asked) == len(heard) and all(words(g) == reply and len(g) == 1 for g in heard) and set(slots) == {fd.PROMPT_SLOT},
+                      f"{name}, {kind}, {ends}: {[words(g) for g in heard]} {slots}")
+                check(not any(x in str(out) for x in (fd.CUT_LINE, "Stopped", fd.LOOKUP_FAIL_TEXT)), f"{name}, {kind}, {ends}: {out}")
+    # an error stays one, also after Stop: it is no answer with nothing in it
+    for stopped in (False, True):
+        stop.clear()
+
+        def fails(*a):
+            if stopped:
+                stop.set()
+            raise fd._EngineGaveUp("x")
+        with swapped((fd, "_chat_llama_once", fails)):
+            try:
+                fd._ask_writer(1, "s", "x", stop)
+                check(False, "a writer that failed says so")
+            except fd._EngineGaveUp:
+                check(True, "")
+            check(fd._brain_chat("s", "x", stop) is None, "none")
+
+
 def main():
     for case in (case_each_refusal_has_its_own_words, case_the_line_under_a_failed_answer, case_limits, case_a_failed_tool,
-                 case_reasons_in_a_few_words, case_a_chat_without_tools):
+                 case_reasons_in_a_few_words, case_a_chat_without_tools, case_what_writes_for_the_program_gets_the_models_words_alone):
         try:
             case()
         except Exception as e:                           # noqa: BLE001

@@ -4939,18 +4939,28 @@ def _lines_room(window: int) -> tuple[int, int]:
 
 
 def _write_piece(rec, port: int, cancel, before: int = 0) -> bool | None:
-    """Lines for the next piece of a chat, at the model's lowest effort and in a conversation of their own. True: written. False:
-    nothing usable, twice. None: nothing to do, or stopped."""
+    """Lines for the next piece of a chat. True: written. False: nothing usable, twice. None: nothing to do, or stopped."""
     piece = brain_memory.RECORDS.piece(rec, int(_tune("file_piece_tokens", 6000)) * 4, _lines_room(_chat_ctx())[0], before)
+    return _ask_quietly(brain_memory.LINES_SYSTEM, piece, lambda said: brain_memory.RECORDS.file(rec, piece, said, cancel), port, cancel)
+
+
+def _weigh_piece(rec, port: int, cancel) -> bool | None:
+    """Which of a quiet chat's lines belong in the casebook, a piece at a time. Returns as _write_piece does."""
+    piece = brain_memory.RECORDS.weigh(rec, int(_tune("file_piece_tokens", 6000)) * 4, int(_tune("casebook_index_chars", 12_000)))
+    return _ask_quietly(brain_memory.FILING_SYSTEM, piece, lambda said: brain_memory.RECORDS.weighed(rec, piece, said, cancel), port, cancel)
+
+
+def _ask_quietly(system: str, piece: dict | None, take, port: int, cancel) -> bool | None:
+    """The chat model at its lowest effort, in a conversation of its own. `take`: None = it can't use what was said."""
     if piece is None or cancel.is_set():
         return None
     for _ in range(2):
-        said, _calls = _chat_llama_once({"instructions": brain_memory.LINES_SYSTEM, "messages": [{"role": "user", "text": piece["text"]}],
+        said, _calls = _chat_llama_once({"instructions": system, "messages": [{"role": "user", "text": piece["text"]}],
                                          "think": False, "temperature": 0.3, "presence_penalty": 0.0, "max_tokens": 3000,
                                          "_slot": PROMPT_SLOT, "_filing": True}, lambda f: None, cancel, port)
         if cancel.is_set():
             return None
-        if brain_memory.RECORDS.file(rec, piece, said, cancel) is not None:
+        if take(said) is not None:
             return True
     return False
 
@@ -4967,7 +4977,8 @@ class _Until:
 
 def _filing_tick(now: float | None = None) -> bool:
     """Every half minute, on the event loop (where a new message counts itself too, so neither misses the other): writes the lines
-    of a chat that is quiet, when the engine is up with the chat in it and nothing needs it. It never loads a model. True = begun."""
+    of a chat that is quiet, and chooses from them for the casebook, when the engine is up with the chat in it and nothing
+    needs it. It never loads a model. True = begun."""
     global FILING
     key, port = getattr(LLAMA, "key", None), LLAMA.port
     if (FILING is not None or _tune("chat_lines", 1) < 1 or _tune("chat_record", 1) < 1 or not key or not port or not LLAMA.running()
@@ -4984,14 +4995,17 @@ def _filing_tick(now: float | None = None) -> bool:
     if rec is None:
         return False
     mine = {"cancel": threading.Event(), "done": threading.Event()}
+    still = time.time() - rec.at >= quiet                # (else only a piece was full)
 
     def write():
         global FILING
-        entry, pieces, more = None, 0, None
+        entry, pieces, more, weighed = None, 0, None, 0
         try:
             entry = _answer_begins(rec.chat, mine["cancel"], rec.phone)      # deleting the chat stops it and waits for it
             while getattr(LLAMA, "key", None) == key and (more := _write_piece(rec, port, mine["cancel"])):
                 pieces += 1
+            while still and more is None and getattr(LLAMA, "key", None) == key and (got := _weigh_piece(rec, port, mine["cancel"])) is not None:
+                weighed, more = weighed + got, None if got else False
         except Exception as e:                           # noqa: BLE001
             more = False
             if not mine["cancel"].is_set():
@@ -4999,12 +5013,12 @@ def _filing_tick(now: float | None = None) -> bool:
         finally:
             if more is False and not mine["cancel"].is_set():
                 rec.tired = rec.next_n                   # not again before his next message
-            if pieces:
+            if pieces or weighed:
                 _keep_record(rec.chat)
             if entry:
                 _answer_ends(rec.chat, entry)
-            log.info("lines: %d pieces written, %d lines in the chat%s", pieces, len(rec.lines),
-                     ", stopped" if mine["cancel"].is_set() else "")
+            log.info("lines: %d pieces written, %d lines in the chat, %d for the casebook%s", pieces, len(rec.lines),
+                     sum(isinstance(x.get("book"), dict) for x in rec.lines), ", stopped" if mine["cancel"].is_set() else "")
             FILING = None
             mine["done"].set()
     FILING = mine
@@ -5160,6 +5174,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     notes.ask = _tune("memory_search_ask", 1) >= 1
     if book:
         notes.book, book.notes = book, notes
+    if chatrec:                                          # what is filed by itself waits for my switch, and for my memories to compare with
+        chatrec.files = bool(book and notes.on and notes.auto and not notes.locked) and _tune("casebook_file_most", 8) >= 1
     if chatrec:
         unreadable = bool(front.get("shown")) and (not notes.on or notes.locked)     # memory just switched off or locked
         if notes.gone or unreadable:
@@ -5551,6 +5567,9 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             out.append(brain_memory.BOOK_LOCKED)
             record.say_book = False
         if book:
+            if not cancel.is_set() and (filed := book.file(int(_tune("casebook_file_most", 8)))):
+                out += filed
+                log.info("casebook: %d lines filed by itself", len(filed))
             out += book.under("".join(replies) + more)
         return "\n\n".join(out)
 
@@ -15143,6 +15162,7 @@ def instruction_sections() -> list[dict]:
         S("Chat", "Casebook", "Sent with its index when the phone's key is there.",
           brain_memory.HOW_CASEBOOK + brain_memory.AUTO_CASEBOOK + "\n\nWith \"Save by itself\" off, instead:" + brain_memory.ASKED_CASEBOOK
           + "\n\n" + "\n\n".join((brain_memory.BOOK_ADDED.format(rows="(the entries)"), brain_memory.BOOK_ASKS, brain_memory.BOOK_LEFT))),
+        S("Chat", "Filing in the casebook", "Used while a chat is quiet, when \"Save Automatically\" is on.", brain_memory.FILING_SYSTEM),
         S("Chat", "Your skills", "Sent when a skill is switched on, followed by their names.", brain_skills.HOW),
         S("Chat", "What Fixer is made of", "Given when it looks itself up.", _about(_slots()["active"])),
         S("Chat", "Added by itself", "Not instructions, but the model sees them.",

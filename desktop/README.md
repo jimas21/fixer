@@ -192,7 +192,8 @@ Environment variables: `FIXER_HOME` (`C:\FixerDesktop`), `FIXER_PORT` (8765), `F
 `local.json` (see `local.example.json`) holds knobs, including `search_url`, `brain_slots`, `basalt_lend_mib`,
 `glimmer_share_gb`, `chat_agent`, `leave_free_minutes`, `comfy_cache_active_gb`, `comfy_cache_inactive_gb`,
 `qwen_edit`, `aio_version`, `video_max_seconds`, `record_days` (30: chat records unused that long are erased),
-`casebook` (1), `casebook_index_chars` (12000), `casebook_undo_days` (30: how long a change can be undone), `memory_search_ask`
+`casebook` (1), `casebook_index_chars` (12000), `casebook_undo_days` (30: how long a change can be undone), `casebook_file_most`
+(8: the most lines filed by itself under one answer, the rest under the next; 0: nothing is filed by itself), `memory_search_ask`
 (1: a web search with a detail of a phone memory needs a yes), `code_projects`, `run_code` (both 1; 0 = off), `run_minutes` (5),
 `run_memory_gb` (2), `run_disk_mb` (1024), `code_sessions` (1; 0 = off), `work_hours` (4 for a piece of work), `work_step_minutes`
 (25), `work_stretches` (4) and `work_tries` (5) for a step, `work_wait_minutes` (30, for a yes), `work_restart_s` (60).
@@ -231,5 +232,7 @@ the copy. A plain file put in its place also works.
   copies with the chat it came from, also when that chat's record ages out. If the key did not come with the deletion, a print of the
   chat waits in the list and the lines go before the book is next read. In a chat that has read nothing from outside a detail may go
   into a web search; in one that has, the lines read in that answer are held back, the index is not. The phone's screen (op `casebook`)
-  sees and changes the book of the mode it is in, with that mode's key; what is removed there can be undone as in a chat.
+  sees and changes the book of the mode it is in, with that mode's key; what is removed there can be undone as in a chat. With "Save
+  Automatically" on, the chat model also picks from a quiet chat's lines what belongs in the book. Until it goes in, such a pick is a mark in
+  that chat's sealed record and nowhere else. It goes in under the chat's next answer, which shows it with its number.
 - **Never deploy a checkout without this sealing over a sealed install** without `open-up` first.

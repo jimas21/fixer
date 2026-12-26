@@ -1573,6 +1573,281 @@ os.utime(FILE("private"), (time.time() - 90 * 86400,) * 2)
 DISK.age(30)
 check(not q.file().exists() and FILE("private").exists() and current("private", "Aged") is None, "a sealed chat that ages out takes its lines; the book itself does not age")
 
+# ---------------------------------------------------------------- 11. filing by itself (12-25)
+was_ = fd.LLAMA.running, fd.LLAMA.port, fd._model_settings, fd.GPU, getattr(fd.LLAMA, "key", None)
+fd.GPU, fd.LEFT_AT = Card(), None
+fd.LLAMA.running, fd.LLAMA.port = (lambda: True), 1
+fd.LLAMA.key = "start-20"
+restart()
+bm.RECORDS.gone_at.clear()
+
+
+class Filer(Writer):
+    """The quiet model: every message becomes a line; `rows(new, text)` chooses from the new lines, {number: words}."""
+
+    def __init__(self, choose=lambda new, text: "none", kind="fact"):
+        super().__init__(lambda text: re.sub(r"\| fact \|", f"| {kind} |", every(text)))
+        self.choose, self.weighings, self.hold = choose, [], None
+
+    def __call__(self, p, emit, cancel, port):
+        if p["instructions"] != bm.FILING_SYSTEM:
+            return super().__call__(p, emit, cancel, port)
+        check(p["_filing"] and p["_slot"] == fd.PROMPT_SLOT and p["think"] is False, "asked as the lines are: lowest effort, a conversation of its own")
+        text = p["messages"][0]["text"]
+        self.weighings.append(text)
+        if self.hold:
+            self.hold(cancel)
+        rows = text.split("NEW LINES OF THE CHAT\n")[1]
+        return self.choose({int(n): w for n, w in re.findall(r"^(\d+)\. \w+(?:, outside)?, \w+: (.*)$", rows, re.M)}, text), []
+
+
+def ticking(filer, then=lambda: None):
+    """One half-minute check, with `then` while it runs, to its end."""
+    fd._model_settings = lambda repo=None, pack=None: {"start": START}
+    try:
+        return writing(filer, lambda: (fd._filing_tick(), then(), ended())[0])
+    finally:
+        fd._model_settings = was_[2]
+
+
+def quiet(phone, filer, begun=True):
+    """The chat is left alone, and the half-minute check comes by."""
+    if phone.record():
+        phone.record().at -= 1000
+    got = ticking(filer)
+    check(got is begun, f"begun: {got}")
+    return filer
+
+
+def pick(words, entry, about="-", replaces="-"):
+    return lambda new, text: "\n".join(f"{n} | {entry} | {about} | {replaces}" for n, w in new.items() if words in w) or "none"
+
+
+def marks(phone):
+    return [x["book"] if not isinstance(x.get("book"), dict) else "waits" for x in phone.record().lines if "book" in x]
+
+
+ON = {"memory": MEMORY}
+fa = Phone()
+fa.say("The deck will be steel with composite boards", **ON)
+fa.say("Nice weather today", **ON)
+w = quiet(fa, Filer(pick("steel", "Terrace", "the terrace at the back")))
+check(len(w.weighings) == 1 and "steel with composite" in w.weighings[0] and "INDEX OF THE CASEBOOK" in w.weighings[0], "a quiet chat's lines are weighed")
+check(marks(fa) == ["waits", False], f"one chosen, one not: {marks(fa)}")
+quiet(fa, Filer(), begun=False)
+other = Phone()
+said = do(other, "x", cb("find", text="steel terrace"), **ON)
+check("will be steel" not in said and "Terrace" not in other.saw[0][0]["content"] and "There is no entry called Terrace" in do(other, "x", cb("open", name="Terrace"), **ON)
+      and not any(e_["name"] == "Terrace" for e_ in ask()[0]["entries"]), "a proposal is in no index, find, open or screen")
+check(fa.file().exists() and b"Terrace" not in fa.file().read_bytes(), "in the chat's record, sealed")
+restart()
+fa.say("stopped", ([cb("find", text="x")], "ok"), keep=False, **{**ON, "memory": {**MEMORY, "auto": False}})
+check(current("default", "Terrace") is None and marks(fa) == ["waits", False], "it waits while Save Automatically is off")
+fa.say("locked", keep=False, memory={**MEMORY, "locked": True})
+fa.say("no memory", keep=False)
+TUNE["casebook_file_most"] = 0
+fa.say("setting", keep=False, **ON)
+TUNE.clear()
+check(current("default", "Terrace") is None and marks(fa) == ["waits", False], "locked, without memories, or by the setting: it waits")
+real_run = ba.run
+
+
+def stopping(msgs, tools, turn, search, read, lookup, emit, cancel, *a_, **k_):
+    got = real_run(msgs, tools, turn, search, read, lookup, emit, cancel, *a_, **k_)
+    cancel.set()
+    return got
+
+
+ba.run = stopping
+fa.say("stopped", keep=False, **ON)
+ba.run = real_run
+check(current("default", "Terrace") is None and marks(fa) == ["waits", False] and "Casebook" not in fa.answer, "a stopped answer leaves it waiting")
+n = book_of("default")["change"]
+fa.say("And so on", **ON)
+check(f"**Casebook {n}:** Terrace: The deck will be steel with composite boards" in fa.answer and fa.answer.startswith("ok"), f"it goes in under an answer that shows it: {fa.answer!r}")
+x = bm._find(book_of("default"), "Terrace")[1]["lines"][0]
+check(x["chat"] == fa.chat and x["m"] == fa.history[0]["id"] and x["me"] and not x["out"], "with the message it came from; word for word his is his")
+check(marks(fa) == ["default", False] and bm.bare(fa.answer) == "ok", "once, and never as the model's own words")
+fa.say("more", **ON)
+check("**Casebook " not in fa.answer and "[[Terrace]] the terrace at the back" in fa.saw[0][-1]["content"], "from then on it is in the index")
+check(do(fa, f"undo {n}", cb("undo", change=n), **ON).startswith("Undone") and current("default", "Terrace") is None, "undone by its number")
+
+# ---- a thing taken out is not filed again, also from a record that was lost
+bm.RECORDS.drop(fa.chat)
+fa.file().unlink()
+fa.say("hello again", **ON)
+quiet(fa, Filer(pick("steel", "Terrace", "the terrace at the back")))
+check("waits" in marks(fa), "weighed again, the record being new")
+fa.say("so", **ON)
+check(current("default", "Terrace") is None and "**Casebook " not in fa.answer, "but what was taken out stays out")
+
+# ---- what it may take the place of
+fb = Phone()
+do(fb, "gate paint is dark green", cb("save", name="Gate", about="the garden gate", text="gate paint is dark green"), **ON)
+do(fb, "x", cb("save", name="Gate", text="Gate hinges come from the old barn"), **ON)
+mine_, its = (y["l"] for y in bm._find(book_of("default"), "Gate")[1]["lines"])
+do(fb, "Gate paint will be black after all, says my wife", ("look_back", {"message": 1}), **ON)
+do(fb, "Gate hinges are new brass ones", ("look_back", {"message": 1}), **ON)
+fb.say("ok then", **ON)
+w = quiet(fb, Filer(lambda new, text: "\n".join(f"{n_} | wrong name | - | {mine_ if 'paint' in w_ else its}" for n_, w_ in new.items() if "black" in w_ or "brass" in w_)))
+check(f"{mine_}. [[Gate]] me, fact: gate paint is dark green" in w.weighings[0] and f"{its}. [[Gate]] you" in w.weighings[0], "it is shown the lines of the casebook that share words")
+fb.say("go on", **ON)
+now = current("default", "Gate")
+check("gate paint is dark green" in now and any("black" in y for y in now) and "(beside: gate paint is dark green)" in fb.answer, f"his words are never displaced: {now}")
+check("Gate hinges come from the old barn" not in now and "(was: Gate hinges come from the old barn)" in fb.answer, "its own older line is, and a line it replaces names the entry")
+
+# ---- refused, and never tried again
+fc = Phone()
+FACTS = {"auto": True, "notes": [note("A", "Married to Carla since 2011")]}
+for t_ in ("Married to Carla", "the safe pin is 4821", "gate paint is dark green", "The shed gets a flat roof"):
+    fc.say(t_, memory=FACTS)
+fc.say("and", memory=FACTS)
+quiet(fc, Filer(lambda new, text: "\n".join(f"{n_} | Shed | the new shed | -" for n_, w_ in new.items() if w_ != "ok")))
+fc.say("next", memory=FACTS)
+check(current("default", "Shed") == ["The shed gets a flat roof"] and "waits" not in marks(fc) and fc.answer.count("**Casebook ") == 1, f"a memory, a password and what is there already stay out: {current('default', 'Shed')}")
+
+# ---- the most under one answer; the rest wait
+fe = Phone()
+for k_ in range(5):
+    fe.say(f"Shelf number {k_} is made of oak", **ON)
+fe.say("and", **ON)
+quiet(fe, Filer(pick("Shelf", "Shelves", "the shelves in the hall")))
+TUNE["casebook_file_most"] = 3
+fe.say("one", **ON)
+check(len(current("default", "Shelves")) == 3 and marks(fe).count("waits") == 2, "three, by the setting")
+fe.say("two", **ON)
+check(len(current("default", "Shelves")) == 5 and marks(fe).count("waits") == 0, "then the rest")
+TUNE.clear()
+
+# ---- odd answers, and stopping
+fg = Phone()
+fg.say("The pump sits in the cellar", **ON)
+fg.say("and", **ON)
+w = quiet(fg, Filer(lambda new, text: "Sure, I will."))
+check(len(w.weighings) == 2 and marks(fg) == [], "words that can't be used: asked twice, nothing taken")
+quiet(fg, Filer(), begun=False)
+fg.say("again", **ON)
+w = Filer(lambda new, text: f"99 | Pump | x | -\n{min(new)} | Pump | - | -\n{min(new)} | {'n' * 41} | x | -")
+quiet(fg, w)
+check(len(w.weighings) == 2 and marks(fg) == [], "a line that isn't there, a new entry without what it is for, a name too long")
+fg.say("again", **ON)
+w = Filer(pick("pump", "Pump", "the pump"))
+w.hold = block
+fg.record().at -= 1000
+
+
+def cut_short():
+    end_ = time.monotonic() + 5
+    while not w.weighings and time.monotonic() < end_:
+        time.sleep(0.01)
+    fd._filing_stop()
+    check(w.weighings and ended() and marks(fg) == [] and fg.record().tired != fg.record().next_n, "a message of his ends it; nothing half done")
+
+
+check(ticking(w, cut_short), "begun")
+quiet(fg, Filer(pick("pump", "Pump", "the pump")))
+check(marks(fg).count("waits") == 1, "and it is taken up again")
+fg.record().tired = 0
+fg.say("x " * 13_000, **ON)
+fg.say("and", **ON)
+w = Filer()
+check(ticking(w) and not w.weighings, "a full piece of a chat he is writing in: lines only")
+quiet(fg, w)
+check(w.weighings, "weighed when it is quiet")
+
+# ---- off, and what it costs
+fh = Phone()
+fh.say("The fence is 40 metres long", memory={"auto": False, "notes": []})
+fh.say("and", memory={"auto": False, "notes": []})
+w = quiet(fh, Filer())
+check(w.asked and not w.weighings, "Save Automatically off: lines, but nothing is weighed")
+quiet(fh, Filer(), begun=False)
+
+# ---- text from outside
+fo = Phone()
+fo.say("look it up", ([WEB], "The site says boards are 12 a foot"), **ON)
+fo.say("I will order teak", **ON)
+fo.say("and", **ON)
+quiet(fo, Filer(lambda new, text: "\n".join(f"{n_} | Boards | what to buy | -" for n_, w_ in new.items() if "teak" in w_ or "12 a" in w_)))
+fo.say("so", **ON)
+e_ = bm._find(book_of("default"), "Boards")[1]
+check(e_["out"] and [(y["me"], y["out"]) for y in e_["lines"]] == [(False, True), (True, False)] and "(from outside)" in fo.answer, "in a chat that has read the web all but his own words is marked")
+w = Phone()
+w.say("teak boards", **ON)
+w.say("and", **ON)
+f_ = quiet(w, Filer())
+check("[[Boards]]" not in f_.weighings[0].split("NEW LINES")[0], "and is not shown to the model that chooses")
+
+# ---- the modes: going up, deleting, the same message again
+fu = Phone("open", 1)
+fu.say("The boat gets a new mast", **ON)
+fu.say("The boat gets a red sail", **ON)
+fu.say("and", **ON)
+quiet(fu, Filer(pick("mast", "Boat", "the boat")))
+fu.say("then", **ON)
+check(current("open", "Boat") == ["The boat gets a new mast"], "filed in its own mode")
+fu.room, fu.level = "private", 2
+fu.been.append("private")
+fu.say("up", **ON)
+check(current("open", "Boat") is None and marks(fu) == [], "gone from the mode it left; its lines are weighed again")
+quiet(fu, Filer(pick("mast", "Boat", "the boat")))
+fu.say("then", **ON)
+check(current("private", "Boat") == ["The boat gets a new mast"], "and filed above")
+fw = Phone()
+fw.say("The tent is for four people", **ON)
+fw.say("The tent is orange", **ON)
+fw.say("and", **ON)
+quiet(fw, Filer(pick("four", "Tent", "the tent")))
+fw.say("then", **ON)
+quiet(fw, Filer(pick("then", "Tent", "the tent")))
+fw.room, fw.level = "private", 2
+fw.been.append("private")
+restart()
+fw.say("up", **ON)
+check(current("default", "Tent") == ["The tent is for four people"] and set(marks(fw)) == {"default"} and "**Casebook " not in fw.answer, "Default keeps its line, nothing chosen below comes along")
+fx = Phone("private", 2)
+fx.say("The well is nine metres deep", **ON)
+fx.say("and", **ON)
+quiet(fx, Filer(pick("well", "Well", "the well")))
+forget_with(fx)
+check(fx.record() is None and not fx.file().exists() and current("private", "Well") is None, "deleted: the proposal goes with the chat")
+bm.RECORDS.gone_at.clear()
+fd.LLAMA.running, fd.LLAMA.port, fd.LLAMA.key = (lambda: True), 1, "start-20"      # (deleting it stopped the engine)
+
+fr = Phone("private", 2)
+fr.say("The canoe is green", **ON)
+fr.say("and", **ON)
+quiet(fr, Filer(pick("canoe", "Canoe", "the canoe")))
+fr.say("then", **ON)
+check(current("private", "Canoe") == ["The canoe is green"], "filed")
+fr.history, fr.k = [], 0
+fr.say("The canoe is green", **ON)
+check(current("private", "Canoe") is None and marks(fr) == [], "the first message sent again: what came from it goes, and is weighed again")
+fr.say("and", **ON)
+quiet(fr, Filer(pick("canoe", "Canoe", "the canoe")))
+fr.say("then", **ON)
+check(current("private", "Canoe") == ["The canoe is green"], "and comes back")
+
+# ---- a plan: in its words, and once
+fp = Phone()
+for k_ in range(10):
+    fp.say(f"Lamp {k_} hangs in the hall", **ON)
+fp.say("and", **ON)
+quiet(fp, Filer(pick("Lamp", "Lamps", "the lamps")))
+fp.say("a lake", ([("make_image", {"prompt": "a lake", "explicit": False})],), keep=False, **ON)
+plan = next(f_["v"] for f_ in fp.frames if f_["t"] == "plan")
+check(plan["say"].count("**Casebook ") == 8 == len(current("default", "Lamps")) and "**Casebook " not in fp.answer, "in an answer that ends in a picture: in the plan's words, and only there")
+
+# ---- a disk that takes nothing
+DISK._write = lambda *a_: (_ for _ in ()).throw(OSError("full"))
+fp.say("full", **ON)
+del DISK._write
+check("**Casebook " not in fp.answer and marks(fp).count("waits") == 2, "a full disk: nothing is claimed, it waits")
+check(bm.FILING_SYSTEM in "\n".join(x["text"] for x in fd.instruction_sections()), "the request is on the page")
+check(any("casebook: 1 lines filed by itself" in x for x in logged) and not any("Terrace" in x or "steel" in x for x in logged), "the log has counts only")
+fd.LLAMA.running, fd.LLAMA.port, fd._model_settings, fd.GPU, fd.LLAMA.key = was_
+restart()
+
 # ---- off by the phone's switch, Clear Everything, nothing in the clear
 v = Phone()
 v.say("x", memory={"auto": False, "notes": []})

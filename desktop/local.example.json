@@ -28,6 +28,7 @@
   "casebook": 1,
   "casebook_index_chars": 12000,
   "casebook_undo_days": 30,
+  "casebook_file_most": 8,
   "memory_search_ask": 1,
   "queue_max": 30
 }

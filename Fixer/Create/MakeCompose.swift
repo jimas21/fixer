@@ -1,8 +1,8 @@
 import PhotosUI
 import SwiftUI
 
-/// Make as one compose sheet (owner's pick, 11-18: "one compose sheet, show the pic at the top, click it to get
-/// bigger, the roll below it"). Down the page: the picture (MakeCanvas.swift), the tiles, the roll, the style chips,
+/// Make as one compose sheet (11-18): the picture at the top, tapped to get bigger, and the roll below it.
+/// Down the page: the picture (MakeCanvas.swift), the tiles, the roll, the style chips,
 /// the words, and one group of rows that open the rest as pages (MakePages.swift). Create is pinned at the bottom
 /// (it rides above the keyboard when the words have it).
 extension CreateScreen {

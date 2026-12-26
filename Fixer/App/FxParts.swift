@@ -1009,7 +1009,7 @@ private struct FxToastLine: ViewModifier {
 
 // MARK: - Swipe to delete
 
-/// 11-20 (the owner: "need to swipe to delete songs quickly"). The song list is not a List, so this is the iOS
+/// 11-20: songs are deleted quickly by swiping. The song list is not a List, so this is the iOS
 /// gesture by hand: swipe left to show Delete (tap it), or swipe all the way to delete at once. Vertical scrolling
 /// is untouched: only a mostly sideways drag moves the row.
 private struct FxSwipeToDelete: ViewModifier {

@@ -13,7 +13,7 @@ enum TidyText {
     static let eraseCaption = "Chats, pictures, videos and memories are deleted on this iPhone and the computer. "
         + "Protected items stay."
     static func eraseMessage(keepSongs: Bool) -> String { keepSongs ? eraseCaption + " Songs stay." : eraseCaption }
-    /// 11-20 (the owner: "it should just be a toggle, do not ask every time"): one saved setting, on by default.
+    /// 11-20: a repeat choice is one saved toggle, never asked on every action; on by default.
     static let keepSongsKey = "erase.keepSongs"
     static let eraseConfirmTitle = "Erase Everything?"
     static let eraseConfirmButton = "Erase Everything"

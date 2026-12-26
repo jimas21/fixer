@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Copying out of Fixer (12-23, the owner: "copy paste of text and images… just don't work right"). What is copied stays
+/// Copying out of Fixer (12-23: copying text and images has to work reliably). What is copied stays
 /// on this iPhone (not on his other Apple devices) and is gone after ten minutes.
 @MainActor
 enum Clip {

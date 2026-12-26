@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 12-19 (the owner: "build a much more easy way for me to rapidly remove Lora"): every add-on on the computer in one
+/// 12-19: removing add-ons has to be easy and fast: every add-on on the computer in one
 /// list, grouped by the model it fits, with sizes. Tap rows (or "Select all" on a group) and remove the lot with one
 /// button and one confirmation; the computer removes them in a single request. 18+ add-ons stay hidden while 18+ is
 /// off, like everywhere else.

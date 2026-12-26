@@ -129,7 +129,7 @@ extension CreateScreen {
 
     /// The recipe row. The everyday recipes are always there; the explicit ones are added after them, as their own
     /// chips, only while "Explicit options in Make" is on in Settings (11-18: additive, not a mode swap).
-    /// 11-20 (the owner: picking a style swapped the model and add-ons "from beneath me" and sat through a load): a
+    /// 11-20 (picking a style swapped the model and add-ons unasked and sat through a load): a
     /// style never changes the model (applyStyle). Every everyday style is offered on every model; the 18+ ones only
     /// on an 18+ model, while 18+ is on. (Showing only the model's own styles hid every everyday style on Chroma.)
     var visibleStyles: [StyleRecipe] {
@@ -143,8 +143,8 @@ extension CreateScreen {
         return clean + adult.filter { $0.model == recipeID } + adult.filter { $0.model != recipeID }
     }
 
-    /// Quick-pick rows for the recipe in use. 11-22 (the owner: "we've still lost the heritage quick select and all
-    /// of those… I don't even understand why they drop"): the everyday groups are ALWAYS on, so nothing disappears
+    /// Quick-pick rows for the recipe in use. 11-22 (the heritage and other quick-pick rows kept dropping out
+    /// for no visible reason): the everyday groups are ALWAYS on, so nothing disappears
     /// when a style is picked or dropped, a macro switches the model, or the form is cleared. The old `defaults` list
     /// only held 8 of the ~19 everyday groups, and a style's `chips` REPLACED it — so heritage, age, body, fitness,
     /// features, props, accessories, act, hair_color, height, body_size only ever showed while a style that named
@@ -274,8 +274,8 @@ extension CreateScreen {
     /// 11-19: the models Make offers: the 18+ ones (Chroma, Juggernaut) only while 18+ is on.
     var shownRecipes: [CreateRecipe] { makeExplicit ? recipes : recipes.filter { !$0.adult } }
 
-    /// 11-19 (the owner: "toggling 18+ should swap to explicit models and going to sfw should remove all explicit
-    /// models and addons silently"). Turning 18+ on moves to an 18+ model; with 18+ off an 18+ model in use moves to
+    /// 11-19: the 18+ switch swaps to an explicit model when turned on, and turning it off silently removes every
+    /// explicit model and add-on. Turning 18+ on moves to an 18+ model; with 18+ off an 18+ model in use moves to
     /// the everyday one and every 18+ add-on is dropped from the picks. No notes: it just happens.
     func alignModelToExplicit(turnedOn: Bool) {
         guard !recipes.isEmpty else { return }
@@ -386,7 +386,7 @@ extension CreateScreen {
         quickTick += 1
     }
 
-    /// 11-22 (the owner: a macro should "function like a full starting recipe… replacing"): using a macro loads it as
+    /// 11-22: a macro works as a full starting recipe that replaces the form: using a macro loads it as
     /// a COMPLETE recipe — its model, words, add-ons and settings REPLACE the current form (they don't layer on top).
     /// Then you tweak and can push the changes back with "Update this macro". The keep-your-words tool is the separate
     /// "New prompt (keep add-ons)" item. Add-ons that don't fit the macro's model (or need 18+) are left out, named.

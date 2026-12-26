@@ -16,7 +16,7 @@ struct AppMode: Identifiable, Equatable {
 
 /// The app's one mode. Chat, Make and Settings show the same one; no screen keeps its own.
 ///
-/// The owner, 12-24 ("we can't just jump back to default and ping pong or we'll constantly load unload model"):
+/// 12-24: the mode never ping-pongs back to Default, which would load and unload models constantly:
 ///   * Fixer switches by itself in ONE direction only: into the 18+ mode, when something that needs it is tapped or
 ///     asked for. It never switches back: not after the picture, not on the next message, not when a screen closes, not
 ///     at app start. The mode stays until he picks another one, or taps Undo on the line that announced the switch.

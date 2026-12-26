@@ -347,7 +347,7 @@ struct ChatScreen: View {
     /// Where the newest turn starts: my last message (everything after it belongs to it).
     private var turnStart: Int { chat.messages.lastIndex { $0.role == .me } ?? 0 }
 
-    /// 12-23 (the owner: the chat "auto scrolls and moves constantly"): the list never follows a reply. Sending puts
+    /// 12-23: the chat must not scroll or move on its own: the list never follows a reply. Sending puts
     /// my message at the top once, and the answer, job cards and scan finds are written into the space below it. That
     /// space is there from the start (the newest turn is at least one screen tall), so nothing moves as it fills. A
     /// longer answer runs on below, and the round arrow goes to its end. Do not add scrolling on text, message

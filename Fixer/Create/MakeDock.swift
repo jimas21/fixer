@@ -328,7 +328,7 @@ extension CreateScreen {
         }
     }
 
-    /// 11-22 (the owner: "then I should be able to update the macro with the new settings"): push the current form
+    /// 11-22: a loaded macro can be updated with the new settings: push the current form
     /// back onto the macro it was loaded from, keeping its id and name. Only meaningful while a macro is loaded.
     func updateCurrentMacro() {
         guard let id = appliedMacroID, var macro = savedMacros.first(where: { $0.id == id }) else { return }

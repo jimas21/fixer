@@ -12,7 +12,7 @@ struct Memo: Identifiable, Codable, Equatable {
     var mode: String? = nil       // the key of the mode it belongs to; nil = older than that: Default's
 }
 
-/// The long-term memory (12-23, the owner: "stored only on my phone… fully reviewable and editable by me, conveniently").
+/// The long-term memory (12-23: stored only on the phone, and fully and conveniently reviewable and editable there).
 ///
 /// Every memory is a sealed file of its own (`SealedFiles`: AES-256-GCM, its key sealed to this iPhone's Secure Enclave), left
 /// out of backups. So a new one can be saved while everything is locked, and nothing can overwrite the rest. They are read

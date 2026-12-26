@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Everything the computer is doing or holding for the phone (11-17, "it keeps getting backed up and I can't do
-/// anything"): what's being made now with its progress, what waits in line (stop, move up, run next), finished work
+/// Everything the computer is doing or holding for the phone (11-17: a backed-up line must be visible and
+/// controllable): what's being made now with its progress, what waits in line (stop, move up, run next), finished work
 /// waiting to be collected, how full the graphics card and memory are, Stop Everything and Free Up Computer.
 struct QueueScreen: View {
     var inSheet = false

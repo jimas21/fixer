@@ -102,7 +102,7 @@ extension CreateScreen {
                     removePhotoButton
                 }
             } else {
-                // 11-17: "use this from this one, that from that one": up to three photos, called photo 1, 2, 3.
+                // 11-17: parts can be taken from different photos: up to three photos, called photo 1, 2, 3.
                 HStack(spacing: Space.tight) {
                     photoStrip(photo)
                     removePhotoButton
@@ -173,7 +173,7 @@ extension CreateScreen {
             }
     }
 
-    /// With a photo, any model can work on it (11-17: "if I upload a pic, let me choose the model"): an editor keeps
+    /// With a photo, any model can work on it (11-17: an uploaded photo leaves the choice of model to the user): an editor keeps
     /// the rest of the photo; a picture model redraws it from the photo.
     private var photoModelRow: some View {
         Menu {

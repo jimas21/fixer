@@ -2,8 +2,8 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// Nothing Fixer keeps goes into iCloud or computer backups (the owner 11-17: "we shouldn't be iCloud backing up any of this
-/// tool on the phone"). Excluding a folder excludes everything in it, now and later, so the app's whole Application
+/// Nothing Fixer keeps goes into iCloud or computer backups (11-17: none of the app's data on the phone is backed
+/// up). Excluding a folder excludes everything in it, now and later, so the app's whole Application
 /// Support and Documents folders (conversations, photos, videos, Create pictures, on-phone models) and its settings
 /// file are marked at every launch. Caches and tmp are never backed up by iOS. The PC link lives in the keychain as
 /// "this device only", which no backup carries either.

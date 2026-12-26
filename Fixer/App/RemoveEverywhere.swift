@@ -1,7 +1,7 @@
 import Security
 import SwiftUI
 
-/// 11-20 (the owner: "a convenient way to delete both ends when we don't want it anymore"). "Remove Fixer everywhere":
+/// 11-20: one convenient action deletes both ends when Fixer is no longer wanted. "Remove Fixer everywhere":
 /// the computer uninstalls Fixer Desktop completely (nothing kept), then this iPhone wipes everything Fixer holds:
 /// chats, pictures, videos, songs, the Library, downloaded models, settings, the pairing and its keys. iOS lets no
 /// app delete itself, so it ends by saying how to remove the icon (TestFlight puts it back).

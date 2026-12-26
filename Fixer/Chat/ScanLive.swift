@@ -128,8 +128,8 @@ struct ScanLive {
 /// how it went), every step of the current one (a checkmark, its own time, a counter, why it does what it does),
 /// the double-check's counts, what was changed from the chat, and the suspects found so far. "Show Results"
 /// keeps what was found; Stop throws the scan away. Both act on the scan only, never on a chat reply.
-/// 12-21 (the owner: "I'd sure like to see the suspected results as it identifies them ... I can even be of
-/// assistance"): each sighting is a tile with its close-up and two buttons, "that's it" and "not it"; the answer
+/// 12-21: suspected results are shown as they are identified, so the user can help judge them: each sighting
+/// is a tile with its close-up and two buttons, "that's it" and "not it"; the answer
 /// goes to the running scan, which then doesn't have its brain check that sighting. Skip leaves the video being
 /// watched and goes on to the next.
 struct ScanCard: View {

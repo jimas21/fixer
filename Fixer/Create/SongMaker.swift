@@ -5,8 +5,8 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 11-20 (the owner: "add a music maker to the maker. Give prompts and it develops a song", then "more options:
-/// genre selections, dynamic song length, full albums"). Make's third kind. An idea, a sound (picked genres, moods,
+/// 11-20: a music maker inside Make that develops a song from prompts, with genre selections, a dynamic song
+/// length and full albums. Make's third kind. An idea, a sound (picked genres, moods,
 /// voices, instruments, eras, tempo; artists it should sound like; a style line), lyrics (written for you, your
 /// own, or none) and a length (Auto or chosen) go to the computer; its chat model writes the song and ACE-Step sings
 /// it. An album is a theme and a number of tracks: a tracklist with one shared sound and a cover, each track sent as
@@ -67,7 +67,7 @@ struct SongDraft: Codable, Equatable {
     var explicitLyrics = false             // 11-20: swearing allowed (and adult themes while 18+ is on); saved
     var keep = "balanced"                  // 11-20: how close a song stays to its recording: loose, balanced, close
 
-    /// 11-20 (the owner: "if the app fully closes it should clear all fields but still keep the produced material"):
+    /// 11-20: a full close of the app clears every field but keeps the produced material:
     /// the form lives in memory only. It survives switching apps; a full close starts it empty. The one saved choice
     /// is "Make artwork" (a preference, not a prompt). Anything an older build saved is dropped.
     static func fresh() -> SongDraft {

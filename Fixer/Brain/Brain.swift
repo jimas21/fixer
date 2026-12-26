@@ -169,7 +169,7 @@ final class Brain: ObservableObject {
     private func instructions(onPC: Bool = false) -> String {
         let own = Rules.shared.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
         // The facts block goes only to the computer, which keeps it just for messages that ask about Fixer itself;
-        // on the phone the model volunteered it in ordinary replies (the owner 11-16: "I hate this pre-baked meta").
+        // on the phone the model volunteered it in ordinary replies (11-16: ordinary replies carry no canned talk about Fixer itself).
         return [own.isEmpty ? nil : own, onPC ? Self.about(onPC: true) : nil, Self.baseInstructions]
             .compactMap { $0 }.joined(separator: "\n\n")
     }

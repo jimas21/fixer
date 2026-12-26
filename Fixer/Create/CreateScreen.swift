@@ -950,7 +950,7 @@ struct CreateScreen: View {
         changeText = ""
     }
 
-    /// With a photo, any model can work on it (11-17: "if I upload a pic, let me choose the model"): an editor keeps
+    /// With a photo, any model can work on it (11-17: an uploaded photo leaves the choice of model to the user): an editor keeps
     /// the rest of the photo; a picture model redraws it from the photo ("Start from it", with the strength slider).
     var photoModelChoice: Binding<String> {
         Binding(get: { photoMode == "start" ? "recipe:" + recipeID : editor },
@@ -1041,7 +1041,7 @@ struct CreateScreen: View {
         }
     }
 
-    /// 11-22 (the owner: "a quick way to clear all settings less lora straight from the top for a new prompt"): wipe
+    /// 11-22: a quick action at the top clears every setting except the add-ons, for a new prompt: wipe
     /// the words, quick-picks, style and settings for a fresh prompt, but KEEP the add-ons (LoRAs) and the pictures
     /// made this session. The trash item ("Clear everything") still resets the whole session.
     func clearForNewPrompt() {

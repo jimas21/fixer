@@ -405,7 +405,7 @@ struct MacroRecommend: View {
                 }
                 .padding(.top, Space.gap)
             }
-            // 11-22: "the art of the possible" — add-ons worth acquiring, each VERIFIED to exist in the real catalog
+            // 11-22: what else is possible — add-ons worth acquiring, each VERIFIED to exist in the real catalog
             // (the computer searched for it), with the model it's for and whether you already have that model. Tapping
             // opens the browser to the real results so you can see and add them.
             if !wishlist.isEmpty {

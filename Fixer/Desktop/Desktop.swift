@@ -1659,7 +1659,7 @@ final class Desktop: ObservableObject {
         Task.detached(priority: .userInitiated) { do { for try await _ in frames {} } catch {} }
     }
 
-    /// 11-18: the owner's "free my computer after I leave" choice (Settings): minutes, 0 = never; 5 until chosen.
+    /// 11-18: the owner's free-the-computer-after-leaving choice (Settings): minutes, 0 = never; 5 until chosen.
     private var freeAfterMinutes: Int {
         let d = UserDefaults.standard
         return d.object(forKey: "pc.freeAfterMinutes") == nil ? 5 : d.integer(forKey: "pc.freeAfterMinutes")

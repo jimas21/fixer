@@ -83,8 +83,13 @@ The computer frees its memory once nothing is running or waiting and the owner's
 
 ## Chat
 
-Basalt is the only chat engine. The server runs `basalt.exe serve` on the first chat and keeps it running. Every
+Basalt is the chat engine. The server runs `basalt.exe serve` on the first chat and keeps it running. Every
 `basalt\model\*.basalt` file is a chat model: drop one in or take one out by hand.
+
+**Second engine.** A `.gguf` file there is a chat model too, once llama.cpp's server is among the engines (ask the chat for llama.cpp).
+It runs only when such a model is picked, and the first engine ends before it starts. Such a model sees no photos, leaves the card for
+pictures, and uses tools only if its own chat template has them. How each engine is started is in its `engine.json`
+(`fixer_engines.py`): the command, its flags by setting, its health path, the files it runs.
 
 **Slots.** Named choices that each point at a model: **Default, Open, Private** to start, at most 8, renameable. The
 phone asks for a slot (`slot:<name>`) or a model. Anything else gets the active slot.
@@ -132,7 +137,8 @@ manage the computer's work and only opens links it was given.
 | `fixer_fetch.py` | downloads any file by its link, with resume and checksums; large ones as a side job |
 | `fixer_place.py` | puts a fetched file where it belongs: chat models, picture models, add-ons, the project, a folder of the owner's |
 | `fixer_tools.py` | tools and chat engines from the web: unpacked safely, tried behind the wall, kept version by version |
-| `tool_starters.py` | the known tools (Git, Node, uv, Python, ffmpeg, a C compiler, Rust) and where their makers publish them |
+| `fixer_engines.py` | the kinds of chat engine and their `engine.json`; reads GGUF files |
+| `tool_starters.py` | the known tools (Git, Node, uv, Python, ffmpeg, a C compiler, Rust) and llama.cpp, and where their makers publish them |
 | `fixer_wall.py` | the wall that programs run behind: which folders they may write |
 | `fixer_courier.py` | a small program of its own that copies one granted file out of the install, and takes it back |
 | `fixer_yes.py` | the questions that wait for the owner, what his own words grant, and Ask After Web |

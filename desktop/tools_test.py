@@ -289,7 +289,7 @@ def case_addresses():
                 "https://github.com/astral-sh/uv/releases/download/../../../../evil/x/releases/download/1/x.zip", "https://nodejs.org/dist/x.zip?to=evil", "https://nodejs.org/dist/%2e%2e/x",
                 "https://github.com/evil/uv/releases/download/1/uv.zip", "https://nodejs.org/download/x.zip", "", None):
         check(not ft.official(bad), f"not official: {bad}")
-    check(set(ts.STARTERS) == set(ft.OFFICIAL) == {"git", "node", "uv", "python", "ffmpeg", "gcc", "rust"}, "the table and the addresses name the same tools")
+    check(set(ts.STARTERS) == set(ft.OFFICIAL) == {"git", "node", "uv", "python", "ffmpeg", "gcc", "rust", "llama.cpp"}, "the table and the addresses name the same tools")
     check(all(ft.official(f"https://github.com/{s['repo']}/releases/download/1/x.zip") == n for n, s in ts.STARTERS.items() if s["from"] == "github"), "each from its own place")
     check([ft.starter_name(x) for x in ("Node.js", "git bash", "cargo", "MinGW", "C compiler", "photoshop", "")] == ["node", "git", "rust", "gcc", "gcc", "", ""], "other words for them")
     site, env = fresh()

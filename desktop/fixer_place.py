@@ -1,7 +1,7 @@
 """Putting a file where it belongs (12-25: one place for every kind, not a tool per kind).
 
 `TABLE` has one row per kind: what is checked before, where it goes, how it is taken back. A new kind is a new row. Tools and chat
-engines are unpacked and tried by fixer_tools.py. The file goes by one rename on the same disk, so a half-copied model is never listed.
+engines are unpacked and tried by fixer_tools.py. A chat model is a .basalt file or a GGUF file (all its parts; the second engine runs it). The file goes by one rename on the same disk, so a half-copied model is never listed.
 
 What asks him first (fixer_hands puts the question together, fixer_yes keeps his answer):
   - anything but the chat's own project, when this chat read outside things and the file is not from his own link: once a job
@@ -16,14 +16,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 import fixer_courier
+import fixer_engines as fe
 import fixer_fetch as ff
 import fixer_secure as sec
 import fixer_tools as ft
@@ -47,7 +51,7 @@ def pack_fits(p: Path) -> None:
     with open(p, "rb") as f:
         head = f.read(64)
         if len(head) < 64 or head[:8] != b"BASALTMF":
-            raise Trouble("that is not a .basalt model: raw weights and GGUF files need converting first, and that is not possible here yet")
+            raise Trouble("that is not a chat model that can be used here: it takes a .basalt or a GGUF file")
         count = struct.unpack("<8sIIQBB6s32s", head)[2]
         if not 0 < count <= 1_000_000:
             raise Trouble("the model file's list of contents can't be read")
@@ -117,6 +121,9 @@ def _in(src: Path, to: Path) -> None:
 
 
 def _chat_model(src: Path, part: dict, env) -> tuple[str, dict]:
+    kind = _weights(part["from"])
+    if kind == "gguf":
+        return _gguf(part, env)
     pack_fits(src)
     name = part["name"]
     if not name.lower().endswith(".basalt"):
@@ -126,11 +133,115 @@ def _chat_model(src: Path, part: dict, env) -> tuple[str, dict]:
     undo, said = {"moved": str(to)}, f"`{name}` is in the chat models."
     if not env.knows(to):
         said += " Its family is not known, so it runs on the default settings."
-    if part.get("use"):
-        slot, before = env.use_model(part.get("slot") or "", to)
-        undo["slot_set"] = [slot, before]
-        said += f" **{slot}** uses it from the next message."
-    return said, undo
+    return said + _used(part, to, env, undo), undo
+
+
+def _used(part: dict, pack: Path, env, undo: dict) -> str:
+    if not part.get("use"):
+        return ""
+    slot, before = env.use_model(part.get("slot") or "", pack)
+    undo["slot_set"] = [slot, before]
+    return f" **{slot}** uses it from the next message."
+
+
+# ---- GGUF files (12-26)
+
+_PLACING = threading.RLock()                             # the parts of one model can finish at the same moment
+TOKENS = ("tokenizer.json", "tokenizer.model", "tekken.json")
+NO_ENGINE = ("a GGUF model runs on a second chat engine, llama.cpp, which is not here: fetch get with item llama.cpp (no link) and place it as engine, "
+             "then place this again")
+
+
+def _real_name(card: dict) -> str:
+    """Its name at the site: ours is cut at 80 characters, and a part of a split model says which it is at the end."""
+    name = urllib.parse.unquote(urllib.parse.urlsplit(card["url"] or card["link"]).path).rsplit("/", 1)[-1]
+    return name if fe.split(name) else card["name"]
+
+
+def _weights(card: dict) -> str:
+    """gguf, raw (a Hugging Face folder's weights) or "" = something else: by what is in it, or by its name while it is not here."""
+    src = ff.held_file(card)
+    if src.is_file():
+        with open(src, "rb") as f:
+            head = f.read(4)
+        if head == b"GGUF":
+            return "gguf"
+        if head == b"BASA":
+            return ""
+    end = os.path.splitext(card["name"])[1].lower()
+    return {".gguf": "gguf", ".safetensors": "raw"}.get(end, "") if not src.is_file() or end == ".safetensors" else ""
+
+
+def _parts(card: dict, whole: bool = True) -> list[dict]:
+    """The items that make up this GGUF model, in order: it alone, or all parts of a split one fetched in this chat."""
+    me = fe.split(_real_name(card))
+    if not me:
+        return [card]
+    top, have = card["url"].rpartition("/")[0], {}
+    for c in ff.cards(card["slot"]):
+        s = fe.split(_real_name(c))
+        if s and (s[0], s[2]) == (me[0], me[2]) and c["url"].rpartition("/")[0] == top and (s[1] not in have or c["state"] == "ready"):
+            have[s[1]] = c
+    have[me[1]] = card
+    if whole:
+        gone = [i for i in range(1, me[2] + 1) if i not in have]
+        if gone:
+            raise Trouble(f"that model is in {me[2]} files and " + ", ".join(f"`{me[0]}-{i:05d}-of-{me[2]:05d}.gguf`" for i in gone[:4]) +
+                          (f" and {len(gone) - 4} more" if len(gone) > 4 else "") + f" {'is' if len(gone) == 1 else 'are'} missing: get {'it' if len(gone) == 1 else 'them'} from the same place, then place it again")
+        if any(c["state"] == "going" and c["id"] != card["id"] for c in have.values()):
+            raise Trouble("its other parts are still coming in, and it goes in place with the last of them")
+        if bad := [c for c in have.values() if not ff.held_file(c).is_file() and c["state"] != "placed"]:
+            raise Trouble(f"`{_real_name(bad[0])}` is not all here: fetch get with its id goes on")
+    return [have[i] for i in sorted(have)]
+
+
+def _gguf(part: dict, env) -> tuple[str, dict]:
+    with _PLACING:
+        cards = _parts(part["from"])
+        if len(cards) > 1 and all((ff.load(c["id"]) or c)["state"] == "placed" and not ff.held_file(c).is_file() for c in cards):
+            return "It is in the chat models with its other parts.", {}
+        files, names = [ff.held_file(c) for c in cards], [_real_name(c) for c in cards]
+        try:
+            facts = fe.gguf_fits(files, names)
+        except fe.Bad as e:
+            raise Trouble(str(e)) from None
+        except OSError:
+            raise Trouble("a part of it is not here any more; get it again") from None
+        if not env.engine_for(".gguf"):
+            raise Trouble(NO_ENGINE)
+        need, most = sum(f.stat().st_size for f in files), env.model_room()
+        if most and need > most:
+            raise Trouble(f"it is {ff.size_words(need)}, and this PC can hold a chat model of about {ff.size_words(most)}; a smaller version of it (Q4 or less) may fit")
+        s = fe.split(names[0])
+        stem = ff.clean_name((s[0][:50] if s else re.sub(r"(?i)\.gguf$", "", part["name"])) + ".gguf")[:-5]
+        to = [env.chat_folder() / (f"{stem}-{i + 1:05d}-of-{len(files):05d}.gguf" if s else f"{stem}.gguf") for i in range(len(files))]
+        if there := next((p for p in to if p.exists()), None):
+            raise Trouble(f"there is a {there.name} already; give another name")
+        done: list[int] = []
+        try:
+            for i in reversed(range(len(files))):        # the first part last: it is what is listed
+                _in(files[i], to[i])
+                done.append(i)
+        except BaseException:
+            for i in done:
+                os.replace(to[i], files[i])
+            raise
+        for c in cards:
+            ff.change(c["id"], state="placed")
+        undo = {"moved": str(to[0]), **({"also": [[c["id"], str(p)] for c, p in zip(cards[1:], to[1:])], "item": cards[0]["id"]} if s else {})}
+        said = f"`{stem}` is in the chat models. It runs on the second chat engine, llama.cpp. {fe.lacks(facts)}"
+        return said + _used(part, to[0], env, undo), undo
+
+
+def _early(card: dict, ctx) -> None:
+    """Said before anything large is fetched or asked: nothing here could run it."""
+    kind, env = _weights(card), ctx.env
+    if kind == "raw":
+        raise Trouble("raw weights have to be converted for Basalt first, and that is not possible here yet. A GGUF version of the same model can run "
+                      "on the second chat engine, llama.cpp")
+    coming = [n["part"].get("as") for n in ctx.needs] + [(c.get("then") or {}).get("as") for c in ff.cards(ctx.slot) if c["state"] in ("going", "asked")]
+    if kind == "gguf" and not env.engine_for(".gguf") and "engine" not in coming:
+        raise Trouble(NO_ENGINE)
 
 
 def _picture_model(src: Path, part: dict, env) -> tuple[str, dict]:
@@ -269,6 +380,8 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
         if kind != "pc_folder" or not ctx.work:
             raise
         card, taken = None, ctx.work.take_out(want)
+    if card and kind == "tool" and ft.is_engine(ft.official(card.get("url"))):
+        kind = "engine"
     if card and card["state"] in ("failed", "stopped"):
         raise Trouble("it is not here yet: get it with its id first")
     if card and card["state"] == "placed" and kind != "pc_folder":
@@ -282,6 +395,7 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
             **({"item": card["id"]} if card else {"path": want})}
     if kind == "chat_model":
         part["slot"] = ctx.env.slot_name()
+        _early(card, ctx)
     known = ft.goes_ahead(card) if kind == "tool" else ""
     if kind in RUN:
         part["tool"] = str(args.get("name") or "")
@@ -326,7 +440,7 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
         return ("Waits for my yes: the computer shows me the question under your answer. Don't ask it yourself. Tell me in a sentence what it "
                 "is for, and stop."), False
     if card and card["state"] == "going":
-        ff.change(card["id"], then=part)
+        _then(card, part)
         return "It goes there by itself when it is all here; the report says so.", False
     return _do(part, card, taken, ctx), False
 
@@ -356,7 +470,8 @@ def describe(part: dict, ctx) -> list[str]:
 
 def _what_runs(part: dict, card: dict) -> list[str]:
     if part["as"] == "engine":
-        return ["To: the chat engines. It runs with all your rights on this PC. The engine before it stays."]
+        second = ft.is_engine(ft.official(card.get("url")))
+        return ["To: the chat engines. It runs with all your rights on this PC. " + ("Only for models that need it; the others stay with Basalt." if second else "The engine before it stays.")]
     if part.get("installer"):
         return ["An installer: it may need administrator rights, so it takes a click at the PC, and it can change this PC. " + ft.portable_words(card)]
     out = [f"To: the tools, as `{ft.tool_name(part.get('tool') or '', card.get('name') or '')}`. A program: it can read your files and use the network, "
@@ -370,16 +485,26 @@ def approved(part: dict, ctx) -> str:
     if part.get("item") and not card:
         raise Trouble("it was thrown away meanwhile")
     if card and card["state"] == "going":
-        ff.change(card["id"], then=part)
+        _then(card, part)
         return f"{card['name']} goes there by itself when it is all here."
     return _do(part, card, None if card else ctx.work.take_out(part["path"]) if ctx.work else None, ctx)
+
+
+def _then(card: dict, part: dict) -> None:
+    """Where a download goes when it is here; for one part of a model in several files, whichever comes last takes them all."""
+    for c in _parts(card, whole=False) if part["as"] == "chat_model" else [card]:
+        if c["id"] == card["id"] or c["state"] == "going":
+            ff.change(c["id"], then={**part, "item": c["id"]})
 
 
 def _do(part: dict, card, taken, ctx) -> str:
     if not card and not taken:
         raise Trouble("that project is not open in this chat")
     if card:
-        return put(card, part, ctx.env, ctx.work)
+        said = put(card, part, ctx.env, ctx.work)
+        if part["as"] == "chat_model" and (at := said.find(" It can't ")) > 0 and hasattr(ctx, "lines"):
+            ctx.lines.append(f"{part['name']}:" + said[at:].split(" It leaves the graphics card")[0])     # said by the computer itself, whatever the model says
+        return said
     if len(taken) == 1 and "/" not in taken[0][0]:
         taken = [(part["name"], taken[0][1])]
     said, back = _pc_folder(taken, part, ctx.env)
@@ -399,7 +524,7 @@ def put(card: dict, part: dict, env, work=None) -> str:
     except fixer_courier.No as e:
         raise Trouble(str(e)) from None
     ff.change(card["id"], state="placed")
-    _note(card["slot"], card["id"], part["name"], back)
+    _note(card["slot"], back.pop("item", card["id"]), part["name"], back)
     return said
 
 
@@ -442,6 +567,11 @@ def undo(ctx, want: str = "") -> str:
             to = ff.held_file(card) if card else fu.SELF / "undo" / os.urandom(8).hex()
             if x.get("pictures"):
                 ctx.env.pictures_changed()               # it may hold the file
+            for item, part in x.get("also") or []:
+                c = ff.load(item)
+                _in(Path(part), ff.held_file(c) if c else to.with_name(to.name + "-" + Path(part).name))
+                if c:
+                    ff.change(item, state="ready", then=None)
             _in(p, to)
     if x["item"] and (card := ff.load(x["item"])):
         if ff.held_file(card).is_file():

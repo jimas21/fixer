@@ -49,7 +49,7 @@ PORT = int(os.environ.get("FIXER_PORT", "8765"))
 TRAY_MUTEX = os.environ.get("FIXER_TRAY_MUTEX", r"Global\FixerDesktopTray")
 NO_WINDOW = 0x08000000
 DEPLOY_FILES = ["fixer_desktop.py", "brain_agent.py", "brain_files.py", "brain_memory.py", "brain_skills.py", "skill_store.py", "capabilities.py", "browser_service.py", "video_scan.py", "fixer_secure.py", "comfy_guard.py", "tray.py", "taehv.py", "pair.py", "fixerctl.py", "client_test.py", "uninstall.ps1",
-                "trace_test.py", "browser_test.py", "fixer_update.py", "fixer_self.py", "fixer_box.py", "fixer_work.py", "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_knobs.py", "fixer_learn.py", "fixer_links.py", "fixer_courier.py", "fixer_wall.py", "fixer_term.py", "fixer_code.py", "fixer_tools.py", "tool_starters.py", "fixer_probe.py"]
+                "trace_test.py", "browser_test.py", "fixer_update.py", "fixer_self.py", "fixer_box.py", "fixer_work.py", "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_knobs.py", "fixer_learn.py", "fixer_links.py", "fixer_courier.py", "fixer_wall.py", "fixer_term.py", "fixer_code.py", "fixer_tools.py", "fixer_engines.py", "tool_starters.py", "fixer_probe.py"]
 SHELLS = {"powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "bash.exe", "sh.exe"}
 OWN_SCRIPTS = re.compile(r"""(^|[\\/"\s])(tray|pair|fixerctl)\.py\b""")
 

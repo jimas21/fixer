@@ -113,8 +113,15 @@ def _dir(ident: str) -> Path:
     return _top() / ident
 
 
-def held_file(card: dict) -> Path:
-    return _dir(card["id"]) / "file"
+def held_file(card: dict, more: int = 0) -> Path:
+    """The whole file; `more`: that one of the files that came with it (card["more"])."""
+    more = more or card.get("nth", 0)
+    return _dir(card["id"]) / (f"file-{more}" if more else "file")
+
+
+def whole_size(card: dict) -> int:
+    """With what comes with it."""
+    return card["size"] + sum(r["size"] for r in card.get("more") or []) if card["size"] else 0
 
 
 def load(ident: str) -> dict | None:
@@ -399,12 +406,12 @@ def probe(card: dict, env) -> None:
 def room_for(card: dict, env) -> None:
     have = _part(card).stat().st_size if _part(card).exists() else 0
     free = env.free()
-    if card["size"] and free < card["size"] - have + SPARE:
-        raise Trouble(f"there is not enough room: it is {size_words(card['size'])} and {size_words(free)} is free")
+    if card["size"] and free < whole_size(card) - have + SPARE:
+        raise Trouble(f"there is not enough room: it is {size_words(whole_size(card))} and {size_words(free)} is free")
 
 
 def _part(card: dict) -> Path:
-    return _dir(card["id"]) / "part"
+    return _dir(card["id"]) / (f"part-{card['nth']}" if card.get("nth") else "part")
 
 
 def download(card: dict, env, cancel, tell=lambda have, size: None) -> None:
@@ -509,6 +516,17 @@ def _wait(cancel, secs: float) -> None:
         raise Stopped
 
 
+def _together(card: dict, env, cancel, on) -> None:
+    """A file and those it needs. The others have no card of their own ("gone": nothing is kept for them but what is on the disk)."""
+    total, before = whole_size(card), 0
+    for i, one in enumerate([card, *({**card, **r, "nth": i + 1, "etag": "", "changed": "", "got": "", "gone": True} for i, r in enumerate(card["more"]))]):
+        if not held_file(one).is_file():
+            download(one, env, cancel, lambda have, size, b=before: on(b + have, total))
+        elif not i:
+            card["got"] = card["got"] or card["sha"]
+        before += one["size"]
+
+
 def bring(card: dict, env, cancel, tell=lambda have, size: None) -> None:
     """download, with what became of it on the card."""
     with _LOCK:
@@ -522,7 +540,10 @@ def bring(card: dict, env, cancel, tell=lambda have, size: None) -> None:
         live.have = have
         tell(have, size)
     try:
-        download(card, env, cancel, on)
+        if card.get("more"):
+            _together(card, env, cancel, on)
+        else:
+            download(card, env, cancel, on)
         card["state"] = "ready"
     except Stopped:
         card["state"] = "stopped"
@@ -687,7 +708,8 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
             row = _tools().find(tool, ctx.env)
             link = want = ""
             c = new_card(ctx.slot, ctx.mode, ctx.phone, grant=ctx.grant_kept(), link=row["url"], url=row["url"], site=site_of(row["url"]),
-                         name=clean_name(row["name"]), size=row["size"], sha=row["sha"], source="starter", listed=True)
+                         name=clean_name(row["name"]), size=row["size"], sha=row["sha"], source="starter", listed=True,
+                         **({"more": row["more"]} if row.get("more") else {}))
             return _once(c, ctx) or _begin(c, ctx)
         c = _mine(ctx, want)
         if c["state"] in ("ready", "placed", "asked") or c["id"] in LIVE:
@@ -776,11 +798,11 @@ def start(c: dict, ctx) -> tuple[str, bool]:
     """Fetches it: inside the answer, or as a side job. (what the model is told, did a site name it)."""
     room_for(c, ctx.env)
     outside = c["source"] != "starter" and (c["source"] != "him" or bool(c.get("named") or c.get("listed")))
-    if not 0 < c["size"] <= ctx.env.tune("fetch_inline_bytes", INLINE):
+    if not 0 < whole_size(c) <= ctx.env.tune("fetch_inline_bytes", INLINE):
         c.update(state="going", job=os.urandom(3).hex(), why="", out=[])
         save(c)
         if ctx.env.start(c):
-            return (f"{c['name']}, {size_words(c['size'])}, comes in by itself as item {c['id']}, with a card in the chat; its report comes there too. "
+            return (f"{c['name']}, {size_words(whole_size(c))}, comes in by itself as item {c['id']}, with a card in the chat; its report comes there too. "
                     "If I said where it goes or that it is to be used, call place with this item now. Then tell me in a sentence, and stop."), outside
     said = [0.0]
 
@@ -808,7 +830,7 @@ def describe(part: dict, ctx) -> list[str]:
         return []
     if not c["url"]:
         return []                                        # nothing is known before it is opened: the link itself is shown
-    return [f"`{c['name']}`, {size_words(c['size'])}, from {c['site']}. {checksum_words(c)} {size_words(ctx.env.free())} free on the disk."]
+    return [f"`{c['name']}`, {size_words(whole_size(c))}, from {c['site']}. {checksum_words(c)} {size_words(ctx.env.free())} free on the disk."]
 
 
 def approved(part: dict, ctx, then: dict | None = None) -> str:

@@ -4,7 +4,8 @@ Chat runs on the Basalt engine (basalt.exe serve, under ROOT/basalt/engine, boun
 pack (*.basalt in ROOT/basalt/model, chosen by the active mode); it starts on the first chat and stays loaded.
 Pictures, video and songs are made by ComfyUI, a process of its own started on demand.
 Names here with "llama" or "gguf" in them (LlamaBrain, _llama_request, gguf_choice, MOE_BRAIN...) are from the engine
-before Basalt, llama.cpp, which nothing starts since 12-23: read them as "the chat engine" and "the model that answers".
+before Basalt, llama.cpp: read them as "the chat engine" and "the model that answers". Since 12-26 it is a second engine, run
+only for a GGUF model that was picked (fixer_engines.py says how each kind is started); its code from before 12-23 still isn't used.
 
 Rules for this file (the owner's, 2026-11-16):
   * Nothing about a request is ever written to disk: no uploads folder, no outputs folder, no content logs,
@@ -209,6 +210,7 @@ import capabilities  # noqa: E402
 import fixer_self  # noqa: E402
 import fixer_work  # noqa: E402
 import fixer_yes  # noqa: E402
+import fixer_engines as fe  # noqa: E402
 import fixer_fetch  # noqa: E402
 import fixer_hands  # noqa: E402
 import fixer_knobs  # noqa: E402
@@ -704,7 +706,10 @@ def _local_build(exe: Path) -> dict | None:
 def _engine(pack: Path | None = None) -> Path | None:
     """12-24 (the engine is independent of the model): the newest engine there runs every chat model. Compared as
     version numbers: 0.10 is after 0.9. 12-25: of one version, a local build goes before the release, for the models it was
-    built for ("local_engine" 0: never)."""
+    built for ("local_engine" 0: never). 12-26: of the engines for this kind of model file (fixer_engines.py): a GGUF is never run by
+    Basalt, nor a .basalt by another."""
+    kind = _kind(pack)
+
     def runs(exe: Path) -> bool:
         if time.monotonic() < ENGINE_OFF.get(exe, 0.0):
             return False
@@ -714,8 +719,30 @@ def _engine(pack: Path | None = None) -> Path | None:
     def version(exe: Path):
         folder = exe.parents[1].name
         m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", folder)
+        if not m and (b := re.search(r"-b(\d+)", folder)):      # llama.cpp numbers its builds
+            return (int(b[1]), 0, 0), False, folder
         return (tuple(int(x or 0) for x in m.groups()) if m else (0, 0, 0)), _local_build(exe) is not None, folder
-    return max(filter(runs, BASALT_DIR.glob("engine/*/bin/basalt.exe")), key=version, default=None)
+    return max(filter(runs, (exe for exe, s in fe.programs(BASALT_DIR / "engine") if kind in s["packs"])), key=version, default=None)
+
+
+def _kind(pack: Path | None) -> str:
+    """The kind of a model's file, which decides the engine: ".basalt" or ".gguf"."""
+    return getattr(pack, "suffix", "").lower() or ".basalt"
+
+
+def _gguf(pack: Path | None) -> bool:
+    return _kind(pack) == ".gguf"
+
+
+def _pack_size(pack: Path) -> int:
+    """All its files (a GGUF can be split)."""
+    return fe.size(pack) if _gguf(pack) else pack.stat().st_size
+
+
+def _engine_kind(pack: Path | None = None) -> str:
+    """What the engine of the model that answers is called."""
+    pack = pack or _pack()
+    return fe.of(_engine(pack), pack)["name"]
 
 
 def _local_build_failed(exe: Path | None, pack: Path) -> bool:
@@ -738,6 +765,15 @@ def _engine_failed(exe: Path | None, pack: Path | None, secs: float = 24 * 3600)
     return other
 
 
+def _unseen(p: dict, repo) -> str:
+    """Told, not dropped in silence: a photo sent with this message to a model of the second engine."""
+    last = (p.get("messages") or [{}])[-1]
+    return "This model can't see photos, so the answer is without it.\n\n" if last.get("image") and _gguf(_pack(repo)) else ""
+
+
+NO_TOOLS_SAID: set[tuple] = set()                 # (chat, model): told once in each chat
+
+
 def _engine_news() -> str:
     """What the next answer begins with after an engine or changed settings did not start; told once."""
     said, ENGINE_NEWS[:] = " ".join(ENGINE_NEWS), []
@@ -757,6 +793,8 @@ def on_start_failed(settings: dict) -> bool:
 
 def _pack_name(pack: Path) -> str:
     """"Qwen4-35B-A3B-Unbound-v1.2-GPTQ-..." -> "Qwen4-35B-A3B-Unbound-v1.2"."""
+    if _gguf(pack):                                      # (its packing stays: Q4 and Q8 of one model are two to choose from)
+        return fe.name_of(pack)
     return re.split(r"-(?:GPTQ|NVFP\d+|MXFP\d+|STQ|DFlash2|MTP)\b", pack.stem)[0]
 
 
@@ -812,12 +850,15 @@ SAMPLING = tuple(k for k in RANGES if k != "context")
 def _ranges(cfg: dict) -> dict:
     """What each setting can be for this model: the same for all but how much it can hold."""
     lo, hi, kind = RANGES["context"]
+    if most := cfg.get("context_most"):                  # a GGUF: what the file says
+        return {**RANGES, "context": (min(lo, most), min(hi, most), kind)}
     return {**RANGES, "context": (lo, FAMILIES[cfg["family"]].get("context_most", hi), kind)}
 
 
 _START_TYPES = {"kv": str, "context": int, "spec": int, "spare_mib": int, "elastic": bool, "whole_card": bool, "stall_s": int,
                 "vision": bool, "ram_reserve_mib": int, "conversation_cache_mib": int,
-                "from_memory": bool}
+                "from_memory": bool, "layers": int}
+GGUF_START = ("context", "layers", "conversation_cache_mib")     # what a file beside a GGUF can say of its start: the rest is Basalt's
 _FAMILY: dict[tuple, str] = {}
 
 
@@ -852,6 +893,8 @@ def _family_inside(pack: Path) -> str | None:
 
 def _family(pack: Path) -> str:
     """Which family's settings fit this pack: what is written in it, else what its name says."""
+    if _gguf(pack):                                      # those are Basalt's settings; a GGUF brings its own (_developer)
+        return ""
     name = pack.name.lower()
     named = "qwen4" if "qwen4" in name else "museglimmer" if "glimmer" in name else "mistral5" if "mistral-5" in name else ""
     try:
@@ -877,12 +920,15 @@ def _developer(pack: Path | None) -> dict:
     """This model as its developer set it: the family's values, the file beside the pack on top, then the live knobs."""
     side = _sidecar(pack) if pack else {}
     said = side.get("family")
-    family = said if isinstance(said, str) and said in FAMILIES else _family(pack) if pack else ""
-    base = FAMILIES[family]
+    family = said if isinstance(said, str) and said in FAMILIES and not _gguf(pack) else _family(pack) if pack else ""
+    base = _gguf_base(pack) if _gguf(pack) else FAMILIES[family]
     cfg = {"family": family, "maker": base["maker"], "efforts": list(base["efforts"]), "effort": base["effort"],
            "thinking": dict(base.get("thinking", {})), "not_thinking": dict(base.get("not_thinking", {})),
            "start": dict(base["start"]), "recommended": dict(base.get("recommended", {})),
            "stock": side["stock"] if type(side.get("stock")) is bool else None}   # only ever said by a file beside it
+    if _gguf(pack):
+        cfg.update(tools=base["tools"], context_most=base["context_most"])
+        side = {**side, "start": {k: v for k, v in side["start"].items() if k in GGUF_START}} if isinstance(side.get("start"), dict) else side
     if isinstance(side.get("maker"), str):
         cfg["maker"] = side["maker"]
     efforts = side.get("efforts")
@@ -903,6 +949,17 @@ def _developer(pack: Path | None) -> dict:
     if pack is None:
         cfg["start"]["whole_card"] = False               # nothing to hold the card with
     return cfg
+
+
+def _gguf_base(pack: Path) -> dict:
+    """A GGUF model's own values, from its header, in the shape of FAMILIES: sampling and context its maker put there, and what its chat
+    template can do. It never shares the card, sleeps or sees photos: the engine for it can't, here."""
+    facts = fe.facts(pack)
+    can, most = fe.abilities(facts), fe.context_most(facts)
+    sent = {k: good for k, v in fe.sampling(facts).items() if (good := _in_range(k, v)) is not None}
+    return {"maker": fe.maker(facts), "efforts": can["efforts"], "effort": next((e for e in ("on", "medium") if e in can["efforts"]), can["efforts"][0]),
+            "thinking": sent, "not_thinking": sent, "tools": can["tools"], "context_most": most,
+            "start": {"context": min(32768, most or 32768), "whole_card": True, "vision": False, "conversation_cache_mib": 2048, "ram_reserve_mib": 1024}}
 
 
 def _read_owner() -> dict:
@@ -1149,11 +1206,16 @@ def _turn_asks(p: dict) -> dict:
 def _chat_packs() -> dict[str, Path]:
     """Every chat model by the id the phone knows it by. 12-23 (models are plug-and-play modules, swapped at any
     time): every .basalt file in the basalt folder's model is one. Drop a file in and it is in the app's list, take
-    it out and it is gone; no code names it. Its id comes from the file name without the packing details."""
+    it out and it is gone; no code names it. Its id comes from the file name without the packing details. 12-26: a .gguf
+    file too, all its parts there, as long as an engine for it is."""
     out: dict[str, Path] = {}
     for f in sorted(BASALT_DIR.glob("model/*.basalt")):
         short = "basalt/" + _pack_name(f)
         out[short if short not in out else "basalt/" + f.stem] = f       # two packings of one model: both stay choosable
+    if (more := fe.listed(BASALT_DIR / "model")) and _engine(more[0]):
+        for f in more:                                   # last: none of them answers for a model that is gone while a .basalt is there
+            short = "basalt/" + _pack_name(f)
+            out[short if short not in out else short + "-GGUF"] = f
     return out
 
 
@@ -1178,6 +1240,12 @@ def _start_said(key: str, v) -> str:
 def _start_rows(pack: Path, recommended: dict) -> list[dict]:
     """What the engine is started with, read off its real command line, beside what the maker recommends (left out where
     nothing is stated). A flag that isn't given is the engine's own choice."""
+    if _gguf(pack):                                      # what it lacks is said, not left out
+        cfg = _model_settings(pack=pack)
+        layers = cfg["start"].get("layers")
+        return [{"key": "layers", "label": "Layers on the Card", "set": "Automatic" if layers is None else str(layers)},
+                {"key": "tools", "label": "Tools", "set": "On" if cfg["tools"] else "Off"}, {"key": "vision", "label": "Photos", "set": "Off"},
+                {"key": "sleep", "label": "Sleep", "set": "Off"}]
     args = _basalt_args(_engine(pack) or Path("basalt.exe"), pack, 0, Path("key"))
     given = {a: args[i + 1] for i, a in enumerate(args[:-1]) if a.startswith("--")}
     rows = []
@@ -1521,7 +1589,7 @@ def _shares_card(repo: str | None = None) -> bool:
     the card to itself, 11 s the first time), and the chat goes on at ~50 tokens a second meanwhile. So it stays loaded
     for pictures. The bigger packs leave too little and still step aside, and a video takes the card from all of them."""
     try:
-        return _dense(repo) and _pack(repo).stat().st_size <= _tune("glimmer_share_gb", 13.6) * 1e9
+        return _dense(repo) and not _gguf(_pack(repo)) and _pack(repo).stat().st_size <= _tune("glimmer_share_gb", 13.6) * 1e9
     except OSError:
         return False
 
@@ -1535,7 +1603,7 @@ def _from_memory(repo: str | None = None, pack: Path | None = None) -> bool:
     """12-25: a model that fills the card and is run "from memory": its engine runs in Ubuntu with the file held in RAM,
     so it leaves the card at once and is back in seconds. Only when the pack's settings ask ("from_memory": true)."""
     pack = pack or _pack(repo)
-    if not pack:
+    if not pack or _gguf(pack):
         return False
     start = _model_settings(pack=pack)["start"]
     return bool(start.get("from_memory") and start.get("whole_card"))
@@ -1563,7 +1631,7 @@ def _loading_line(pack: Path, linux: bool = False) -> str:
     Mistral's 59 GB take 133 s from this disk and the chat looked dead for the second minute. A load is the file read
     from the disk, measured here at about 0.45 GB a second (Qwen4's 36 GB: 64 s)."""
     try:
-        secs = pack.stat().st_size / 1e9 / max(0.05, float(_tune("model_load_gb_s", 0.45)))
+        secs = _pack_size(pack) / 1e9 / max(0.05, float(_tune("model_load_gb_s", 0.45)))
     except OSError:
         return "Loading model…"
     name = _pack_name(pack).replace("-", " ")
@@ -1583,40 +1651,34 @@ def _chat_ctx(repo: str | None = None) -> int:
 
 
 def _basalt_args(exe: Path, pack: Path, port: int, key_file: Path, reserve_mib: int | None = None, tight: bool = False) -> list[str]:
-    """Never the key itself: it is read once from a file only this start uses. The flags that differ between models come
-    from the pack's settings ("start"). `tight`: the second try leaves the drafter out even if the settings ask for it."""
-    start = _model_settings(pack=pack)["start"]
+    """The command line of the engine for this model (its engine.json, fixer_engines.py). Never the key itself: it is read once from a file
+    only this start uses. The flags that differ between models come from the pack's settings ("start"). `tight`: the second try
+    leaves the drafter out even if the settings ask for it."""
+    v = re.search(r"v(\d+)\.(\d+)", exe.as_posix())
+    return fe.command(fe.of(exe, pack), exe, pack, port, key_file, _start_values(_model_settings(pack=pack)["start"], reserve_mib, tight),
+                      (int(v[1]), int(v[2])) if v else None)
+
+
+def _start_values(start: dict, reserve_mib: int | None, tight: bool) -> dict:
+    """What the engine's flags are given, from a model's settings; None or False: not given, so the engine's own default."""
     elastic, spare = bool(start.get("elastic")), start.get("spare_mib")
-    args = [str(exe), "serve", "--model", str(pack), "--alias", "fixer", "--host", "127.0.0.1", "--port", str(port),
-            "--api-key-file", str(key_file), "--health-loading", "503", "--max-context", str(int(start["context"])),
-            "--max-running", str(_brain_slots() if elastic else 1), "--totals-file", "none"]
-    if start.get("vision", True):
-        args += ["--vision", "dynamic"]
-        if (v := re.search(r"v(\d+)\.(\d+)", exe.as_posix())) and (int(v[1]), int(v[2])) >= (0, 11):
-            args += ["--vision-cache-mib", "0"]          # a photo's encoded copy goes with the answer, not when the engine stops
-    if start.get("kv"):
-        args += ["--kv", start["kv"]]
-    if "spec" in start:
-        args += ["--spec", "0" if tight else str(int(start["spec"]))]
-    if start.get("stall_s"):
-        args += ["--stall-seconds", str(int(start["stall_s"]))]
-    if start.get("conversation_cache_mib"):            # parks more than one displaced conversation in RAM, so going back to a
-        args += ["--conversation-cache-mib", str(int(start["conversation_cache_mib"]))]   # long chat is not a full read again
-    if elastic:
-        args += ["--vram-elastic"]
-    args += ["--conversation-cache-disk-mib", "0"]       # no conversation on disk, whatever the pack says
-    if elastic or spare is None:                        # a pack with its own spare is left to the engine's defaults
-        args += ["--ram-reserve-mib", str(int(start.get("ram_reserve_mib", 4096)))]
     mib = (reserve_mib if elastic else None) or spare
-    return args + (["--vram-reserve-mib", str(int(mib))] if mib is not None else [])
+    whole = lambda key: int(start[key]) if start.get(key) else None  # noqa: E731
+    return {"context": int(start["context"]), "running": _brain_slots() if elastic else 1, "vision": bool(start.get("vision", True)),
+            "kv": start.get("kv") or None, "spec": (0 if tight else int(start["spec"])) if "spec" in start else None,
+            "stall_s": whole("stall_s"), "conversation_cache_mib": whole("conversation_cache_mib"), "elastic": elastic,
+            # (a pack with its own spare is left to the engine's defaults)
+            "ram_reserve_mib": int(start.get("ram_reserve_mib", 4096)) if elastic or spare is None else None,
+            "vram_reserve_mib": int(mib) if mib is not None else None, "layers": start.get("layers")}
 
 
 def _basalt_loaded(port: int) -> bool:
-    """The model itself is in, not just the server: /health also says 200 in the moment before the load begins."""
+    """The model itself is in, not just the server: Basalt's /health also says 200 in the moment before the load begins."""
+    s = getattr(LLAMA, "spec", None) or fe.KINDS["basalt"]
     try:
-        conn, r = _llama_request(port, "GET", "/health", timeout=2)
+        conn, r = _llama_request(port, "GET", s["health"]["path"], timeout=2)
         try:
-            return r.status == 200 and json.loads(r.read() or b"{}").get("loaded") is True
+            return fe.is_ready(s, r.status, r.read())
         finally:
             conn.close()
     except Exception:                                    # noqa: BLE001
@@ -1649,10 +1711,12 @@ def _owner_gone(owner: str) -> bool:
         return False                                         # can't tell: leave it alone
 
 
-def _basalt_env() -> dict:
+def _basalt_env(spec: dict | None = None) -> dict:
     """Its log has no off switch, and a chat photo stands there while it is read: both go to a private folder we wipe."""
     home = str(BASALT_PRIVATE)
-    return {**os.environ, "USERPROFILE": home, "HOME": home, "TEMP": home, "TMP": home, ENGINE_OWNER: _engine_owner()}
+    left_out = tuple((spec or {}).get("env_without", ()))        # (a stray variable of its own would change its flags)
+    ours = {k: v for k, v in os.environ.items() if not (left_out and k.upper().startswith(left_out))}
+    return {**ours, "USERPROFILE": home, "HOME": home, "TEMP": home, "TMP": home, ENGINE_OWNER: _engine_owner()}
 
 
 def _reap_stray_basalt() -> None:
@@ -1662,9 +1726,9 @@ def _reap_stray_basalt() -> None:
     basalt.exe on the computer, so the tests Fixer runs on its own changes kept ending the owner's live chat model."""
     try:
         import psutil
-        me, doomed = _engine_owner(), []
+        me, doomed, names = _engine_owner(), [], fe.program_names()
         for p in psutil.process_iter(["name"]):
-            if (p.info["name"] or "").lower() != "basalt.exe":
+            if (p.info["name"] or "").lower() not in names:
                 continue
             try:
                 owner = p.environ().get(ENGINE_OWNER)
@@ -1964,6 +2028,7 @@ class LlamaBrain:
         self.good: dict[str, dict] = {}      # 12-25: model -> the settings of its last good start (on_start_failed)
         self._asleep = False                 # 12-25: off the card with all it holds kept in RAM (_sleep, _wake)
         self.can_sleep: bool | None = None   # what this start's engine answered to that; None = not asked yet
+        self.spec: dict | None = None        # 12-26: how the engine of this start is run and asked (fixer_engines.py)
 
     def key_state(self) -> bool | None:
         """11-18: for /local/state: True = the running server refuses keyless requests (proven at start), False =
@@ -2141,7 +2206,7 @@ class LlamaBrain:
                     linux = False
                     status(_loading_line(pack))
             elif not memory and MEMORY.empty("another model"):   # a big model needs that RAM back first
-                need, end = pack.stat().st_size / 1024 ** 3 - 12, time.monotonic() + 60
+                need, end = _pack_size(pack) / 1024 ** 3 - 12, time.monotonic() + 60
                 while 0 < _ram()[0] < need and time.monotonic() < end and self.gen == gen:
                     time.sleep(0.25)
             with self.lock:
@@ -2170,7 +2235,7 @@ class LlamaBrain:
                     if linux:
                         self._room_for_drafter(pack)
                     elif _dense(repo):                       # it needs the room at once, and ComfyUI (or the model
-                        need = min(pack.stat().st_size / 1024 ** 3, 0.85 * _gpu_info()[2])   # before this one) lets go late
+                        need = min(_pack_size(pack) / 1024 ** 3, 0.85 * _gpu_info()[2])   # before this one) lets go late
                         for _ in range(16):
                             if _gpu_info()[1] >= need:
                                 break
@@ -2194,7 +2259,7 @@ class LlamaBrain:
                     before = _gpu_info()[1] if gpu else 0.0
                 except Exception:                            # noqa: BLE001
                     before = 0.0
-                self.key = key
+                self.key, self.spec = key, fe.of(exe, pack)
                 drafted = linux and not self.tight and int(_model_settings(pack=pack)["start"].get("spec") or 0) > 0
                 if linux:
                     try:
@@ -2207,7 +2272,7 @@ class LlamaBrain:
                 else:
                     try:
                         proc = self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                                            stderr=subprocess.STDOUT, env=_basalt_env(), cwd=str(exe.parents[1]),
+                                                            stderr=subprocess.STDOUT, env=_basalt_env(self.spec), cwd=str(exe.parents[1]),
                                                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                     except OSError as e:                     # Windows can't run that file at all
                         log.warning("the chat engine %s can't be run (%s)", exe.parents[1].name, type(e).__name__)
@@ -2274,6 +2339,8 @@ class LlamaBrain:
                 self.lent, self.short = 0, drawing
                 self.rest = int((reserve if start.get("elastic") else None) or start.get("spare_mib") or 0)
                 self.linux, self.drafter = linux, drafted
+                if "sleep" not in self.spec["can"]:
+                    self.can_sleep = False                   # never asked: it is ended for a picture, and loaded again after it
                 self.stepped_aside = None                    # a model since switched away from must not come back over this
                 try:
                     self.card_gb = max(0.0, before - _gpu_info()[1]) if gpu else 0.0
@@ -2787,7 +2854,7 @@ def _gave_up(said: str) -> _EngineGaveUp:
 
 def _pack_gb(pack: Path) -> float:
     """RAM a chat model can take while it loads: its whole file. No file to measure: the figure measured for one."""
-    return pack.stat().st_size / 1024 ** 3 if pack.is_file() else BASALT_RAM_GB
+    return _pack_size(pack) / 1024 ** 3 if pack.is_file() else BASALT_RAM_GB
 
 
 def _ram_guard_mib() -> int:
@@ -3081,6 +3148,12 @@ def _chat_body(p: dict, port: int, cancel=None) -> tuple[dict, dict, bool, bool]
         body["tools"] = p["_tools"]
         if p.get("_closed"):
             body["tool_choice"] = "none"
+    s = getattr(LLAMA, "spec", None) or fe.KINDS["basalt"]
+    if s["kind"] != "basalt" and "reasoning_effort" in body:       # its template gets the level the way it gets every other word
+        body["chat_template_kwargs"] = {**body.get("chat_template_kwargs", {}), "reasoning_effort": body["reasoning_effort"]}
+    for ours, theirs in s["says"].items():
+        if ours in body:
+            body[theirs] = body.pop(ours)
     body["model"] = "fixer"
     if p.get("_day") and cfg.get("family") in DATED:
         _date_the_template(port, body, cancel, cfg["family"], p["_day"])
@@ -3814,7 +3887,7 @@ def job_status(p: dict, emit, cancel):
             sizes[phone_id] = sum(sizes.get(n, 0) for n in r["needs"]) or 1
     if WAN14_REPO in sizes and WAN_TE_REPO in sizes:
         sizes[WAN14_REPO] += sizes[WAN_TE_REPO]
-    sizes.update({brain: pack.stat().st_size for brain, pack in _chat_packs().items()})  # 12-23: the chat models
+    sizes.update({brain: _pack_size(pack) for brain, pack in _chat_packs().items()})  # 12-23: the chat models
     name, free_gb, total_gb = _gpu_info()
     ram_free, ram_total = _ram()
     emit({"t": "info", "gpu": name, "vram_free_gb": round(free_gb, 1),
@@ -3871,7 +3944,7 @@ def _installed_models() -> list[dict]:
     for brain, pack in _chat_packs().items():             # 12-23: every file in the basalt model folder
         cfg = _model_settings(pack=pack)
         out.append({"id": brain, "name": brain.split("/", 1)[1].replace("-", " "), "kind": "chat", "repos": [],
-                    "size": pack.stat().st_size, "in_use": LLAMA.alive() and LLAMA.repo == brain,
+                    "size": _pack_size(pack), "in_use": LLAMA.alive() and LLAMA.repo == brain,
                     "stock": cfg["stock"], "efforts": cfg["efforts"], "effort": cfg["effort"],
                     "slots": [s["name"] for s in slots if s["model"] == brain]})
     return out
@@ -3896,7 +3969,7 @@ def _remove_chat_pack(entry: dict, emit) -> None:
     if MEMORY.key and MEMORY.key[0] == str(pack):
         MEMORY.empty("stopped")
     freed = 0
-    for f in (pack,):
+    for f in fe.parts(pack) if _gguf(pack) else (pack,):
         size = f.stat().st_size
         for attempt in range(10):                        # Windows lets go of the file a moment after the engine ends
             try:
@@ -4309,8 +4382,10 @@ def _models_facts(slot: str = "") -> str:
         L.append(f'- answers for: the owner\'s "{slot}" slot')
     found = _basalt_files()                              # 12-23: read from what is really loaded, never a saved name
     if found:
-        L.append(f"- model file: {found[1].name} ({_gb(found[1].stat().st_size)})")
-        L.append(f"- engine: Basalt ({found[0].parents[1].name})")
+        L.append(f"- model file: {found[1].name} ({_gb(_pack_size(found[1]))})")
+        L.append(f"- engine: {_engine_kind(found[1])} ({found[0].parents[1].name})")
+        if _gguf(found[1]):
+            L.append(f"- {fe.lacks(fe.facts(found[1]))}")
     L.append(f"- context window: {_chat_ctx()} tokens")
     if repo:
         L.append(f"- state: {LLAMA.state()}; sees photos: {'yes' if LLAMA.vision else 'no'}; "
@@ -4557,7 +4632,7 @@ def _settings_facts(p: dict) -> str:
 
     def model():
         found = _basalt_files()
-        return (f"- Model: {_brain_name()}, made by {_brain_maker()}; engine: Basalt "
+        return (f"- Model: {_brain_name()}, made by {_brain_maker()}; engine: {_engine_kind()} "
                 f"({found[0].parents[1].name if found else 'version not known'}); sees photos: {'yes' if LLAMA.vision else 'no'}")
 
     def card():
@@ -4835,6 +4910,8 @@ def _chat_turn(p: dict, emit, cancel):
     if repo and choice is not None:                      # the phone shows which model wrote each answer
         emit({"t": "info", "model": repo, "model_name": repo.split("/", 1)[-1].replace("-", " ")})
     agent = choice is not None and "agent" in (p.get("caps") or []) and bool(p.get("agent_text")) and _tune("chat_agent", 1) >= 1
+    no_tools = agent and not _model_settings(repo).get("tools", True)     # a GGUF whose own template has no place for them
+    agent = agent and not no_tools
     if "queue" in (p.get("caps") or []) and not agent:
         p = _with_queue(p)
     if choice is not None:
@@ -4853,7 +4930,7 @@ def _chat_turn(p: dict, emit, cancel):
                 own["_loaded"] = time.monotonic() - loads
                 if cancel.is_set():
                     return None                          # stopped or deleted while the model loaded: nothing is read
-                if told := _engine_news():
+                if told := _engine_news() + _unseen(own, repo):
                     emit({"t": "text", "v": told})
                 _served(own.get("slot"))
                 return _chat_agent(own, emit, cancel, port)
@@ -4868,6 +4945,12 @@ def _chat_turn(p: dict, emit, cancel):
         if cancel.is_set():
             return None
         _served(p.get("slot"))
+        told = _engine_news() + _unseen(p, repo)
+        if no_tools and (p.get("slot"), repo) not in NO_TOOLS_SAID:
+            NO_TOOLS_SAID.add((p.get("slot"), repo))
+            told += "This model can't use tools: no web, files or projects in this chat.\n\n"
+        if told:
+            emit({"t": "text", "v": told})
         line = brain_agent.Line(emit)
         return _chat_llama({**p, "_slot": CHAT_SLOT, "_doing": line.working}, line.frame, cancel, port)
     p["messages"] = brain_memory.newest(p.get("messages"))
@@ -6256,10 +6339,25 @@ class _HandsEnv:
     engine_home = staticmethod(lambda: BASALT_DIR / "engine")
 
     @staticmethod
-    def engine_now() -> Path | None:
-        """The folder of the engine the chat model starts with next."""
-        exe = _engine(_pack())
+    def engine_now(kind: str = ".basalt") -> Path | None:
+        """The folder of the engine that models of this kind start with next."""
+        pack = _pack()
+        exe = _engine(pack if pack and _kind(pack) == kind else Path("any" + kind))
         return exe.parents[1] if exe else None
+
+    engine_for = staticmethod(lambda kind: _engine(Path("any" + kind)) is not None)
+
+    @staticmethod
+    def engine_needed(kinds: list[str]) -> str:
+        """The models of these kinds that a mode of the chat is set to."""
+        packs, used = _chat_packs(), {s["model"] for s in _slots()["slots"]}
+        return ", ".join(f"`{_pack_name(f)}`" for i, f in packs.items() if i in used and _kind(f) in kinds)
+
+    @staticmethod
+    def model_room() -> int:
+        """The largest chat model this PC can hold, card and RAM together, in bytes; 0 = not known."""
+        card, ram = _gpu_info()[2], _ram()[1]
+        return int(max(0.0, card + ram - 10) * 1024 ** 3) if ram else 0
 
     @staticmethod
     def engine_runs(folder: Path) -> bool:
@@ -16759,7 +16857,7 @@ def _brain_name(repo: str | None = None) -> str:
 
 def _about(slot: str = "") -> str:
     """What the chat is told it is made of: the model answering, its maker and the slot it answers for."""
-    return brain_agent.ABOUT.format(model=_brain_name(), maker=_brain_maker(),
+    return brain_agent.ABOUT.format(model=_brain_name(), maker=_brain_maker(), engine=_engine_kind(),
                                     slot=f', answering for my "{slot}" slot' if slot else "")
 
 
@@ -17814,6 +17912,7 @@ def main():
     import shutil
     for old in ("comfy-private", "hand-tmp", "scan-tmp", "basalt-private"):   # where versions before 12-24 kept a job's files
         shutil.rmtree(ROOT / old, ignore_errors=True)
+    fe.write_all(BASALT_DIR / "engine")                # 12-26: how each engine is started, in its own folder
     _seal_configs_at_rest()                            # 11-22: seal keys.json / macros.json / library.json at rest
     if _addons_covered():                              # 12-24: before ComfyUI starts and opens them
         try:

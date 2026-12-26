@@ -2,7 +2,7 @@
 
   tools/<name>/<version>/       a tool, with a tool.json that says what it is, where it is from and what goes on PATH
   self/tools.json               which version of each is in use, and those before it (sealed; no program can write there)
-  basalt/engine/<version>/      a chat engine; fixer_desktop._engine takes the newest that starts
+  basalt/engine/<version>/      a chat engine (its kinds: fixer_engines.py); fixer_desktop._engine takes the newest that starts
 
 tools/ is an open folder of the wall (fixer_wall.py): every tool runs behind it, however it is started, and may write in its own
 folder. So nothing in tool.json is trusted: `path_dirs` gives only folders inside the tool. An archive is unpacked in a closed
@@ -31,6 +31,7 @@ import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
+import fixer_engines as fe
 import fixer_fetch as ff
 import fixer_secure as sec
 import fixer_update as fu
@@ -50,8 +51,9 @@ OFFICIAL = {
     "ffmpeg": ("https://github.com/GyanD/codexffmpeg/releases/download/",),      # ffmpeg.org gives only the source, and names this maker
     "gcc": ("https://github.com/brechtsanders/winlibs_mingw/releases/download/",),
     "rust": ("https://static.rust-lang.org/dist/",),
+    "llama.cpp": ("https://github.com/ggml-org/llama.cpp/releases/download/",),       # a chat engine: putting it in place always asks
 }
-ENGINES = ({"name": "basalt", "program": "bin/basalt.exe", "ask": "--version", "beside": ("bin/cublas64_13.dll", "bin/cublasLt64_13.dll")},)
+ENGINES = fe.ENGINES
 _LOCK = threading.RLock()
 
 
@@ -96,8 +98,10 @@ def find(name: str, env) -> dict:
     try:
         if s["from"] == "github":
             title, rows, _ = ff.look_up(f"https://github.com/{s['repo']}/releases/" + (f"tag/{want}" if want else "latest"), env)
-            rows = [r for r in rows if re.fullmatch(s["file"], r["name"])]
-            row = max(rows, key=lambda r: [int(x) for x in re.findall(r"\d+", r["name"])], default=None)
+            newest = lambda like: max((r for r in rows if re.fullmatch(like, r["name"])), key=lambda r: [int(x) for x in re.findall(r"\d+", r["name"])], default=None)  # noqa: E731
+            row, more = newest(s["file"]), [newest(x) for x in s.get("with") or ()]
+            if row and more:                             # it is of no use without them
+                row = {**row, "more": more} if all(more) else None
         elif s["from"] == "node":
             got = [x for x in ff._json(env, "https://nodejs.org/dist/index.json") if x.get("version") == want or not want and x.get("lts")]
             at = re.fullmatch(r"v[\d.]+", got[0]["version"])[0] if got else ""
@@ -110,7 +114,7 @@ def find(name: str, env) -> dict:
         row = None
     if not row:
         raise Trouble(f"the list of {name} versions doesn't look as expected; a link to its portable archive works too")
-    if official(row["url"]) != name:
+    if any(official(r["url"]) != name for r in (row, *row.get("more", ()))):
         raise Trouble(f"{name} is listed at an address that is not its maker's")
     return row if row["sha"] else {**row, "sha": published_sum(row["url"], env)}
 
@@ -195,7 +199,13 @@ def listing() -> str:
     """For the model: what is there, and what can be had by its name."""
     here = in_use()
     return ((f"Tools here: {', '.join(t['name'] + ' ' + t['version'] for t in here)}.\n" if here else "") +
-            "Known tools (fetch get with the name in item, no link): " + ", ".join(n for n in tool_starters.STARTERS if n in OFFICIAL) + ".")
+            "Known tools (fetch get with the name in item, no link): " + ", ".join(n for n in tool_starters.STARTERS if n in OFFICIAL and not is_engine(n)) +
+            ". A second chat engine, for GGUF models, the same way: " + ", ".join(n for n in tool_starters.STARTERS if n in OFFICIAL and is_engine(n)) + " (place it as engine).")
+
+
+def is_engine(name: str) -> bool:
+    """Is this known one a chat engine, not a tool?"""
+    return (tool_starters.STARTERS.get(name) or {}).get("is") == "engine"
 
 
 # ---------------------------------------------------------------- unpacking
@@ -625,39 +635,64 @@ def _start_it(path: str) -> None:
 
 def engine_in(src: Path, card: dict, env) -> tuple[str, dict]:
     """A fetched chat engine: unpacked, completed, tried, put beside the others. Which one runs is decided at the next load."""
-    home, was = env.engine_home(), env.engine_now()
+    home = env.engine_home()
     with _room() as room:
         (room / "in").mkdir()
         root = unpack(src, room / "in", env.free())
-        kind = next((k for k in ENGINES if root.joinpath(*k["program"].split("/")).is_file()), None)
+        kind = next((k for k in ENGINES if root.joinpath(*k["program"].split("/")).is_file() or k["lies"] and (root / Path(k["program"]).name).is_file()), None)
         if not kind:
-            raise Trouble("there is no chat engine for Windows in it (bin\\basalt.exe)")
+            raise Trouble("there is no chat engine for Windows in it (bin\\basalt.exe or llama-server.exe)")
+        if not root.joinpath(*kind["program"].split("/")).is_file():
+            (room / "laid").mkdir()
+            _move(root, room / "laid" / "bin")
+            root = room / "laid"
+        _more(root, kind, card, room, env.free())
+        packs = fe.KINDS[kind["name"]]["packs"]
+        was = env.engine_now(packs[0])
         others = [d for d in ([was] if was else []) + sorted((p for p in home.glob("*") if p.is_dir()), reverse=True)]
         for rel in kind["beside"]:                       # NVIDIA's libraries are not in the maker's download
             if not (root / rel).is_file():
                 have = next((d / rel for d in others if (d / rel).is_file()), None)
                 if not have:
-                    raise Trouble(f"{Path(rel).name} from NVIDIA is not in it, and no engine here has it")
+                    raise Trouble(f"{Path(rel).name} from NVIDIA is not in it, and no engine here has it" +
+                                  ("" if kind["name"] == "basalt" else "; fetched by its name, llama.cpp, it comes with it"))
                 shutil.copyfile(have, root / rel)
         code, words = behind([str(root.joinpath(*kind["program"].split("/"))), kind["ask"]], root)
-        version = _version(words)
+        version = (m[1] if (m := re.search(kind["version"], words)) else "") if kind["version"] else _version(words)
         if code != 0 or not version:
             raise Trouble("the engine does not answer when it is asked for its version, so it is not put in place")
         _libraries(root, others, room)
+        fe.write(root)
         if wall.left_open(root):
             raise Trouble("a part of it could still be changed by other programs, so it is not put in place")
-        name, n = f"{kind['name']}-v{version}-windows-x64", 1
+        name, n = kind["folder"].format(version), 1
         while (home / (name if n == 1 else f"{name}-{n}")).exists():
             n += 1
         to = home / (name if n == 1 else f"{name}-{n}")
         _move(root, to)
-    now = env.engine_now()
-    said = f"**{kind['name'].capitalize()} {version}** is with the chat engines."
-    if now == to:
+    now = env.engine_now(packs[0])
+    said = f"**{kind['said'].format(version)}** is with the chat engines."
+    if kind["name"] != "basalt" and now == to and not was:
+        said += f" It runs only models that need it ({', '.join(packs)}), when you pick one; the others stay with Basalt."
+    elif now == to:
         said += " The chat uses it from the next time its model loads." + (f" `{was.name}` stays, and is used again if the new one does not start." if was else "")
     elif now:
         said += f" `{now.name}` stays in use: it is not older."
     return said, {"engine": str(to)}
+
+
+def _more(root: Path, kind: dict, card: dict, room: Path, free: int) -> None:
+    """What the maker keeps in an archive of its own beside it, fetched with it: the libraries the engine needs, no other file."""
+    for i, _ in enumerate(card.get("more") or []):
+        src = ff.held_file(card, i + 1)
+        if not src.is_file():
+            continue
+        (room / f"more-{i}").mkdir()
+        top = unpack(src, room / f"more-{i}", free)
+        for rel in kind["beside"]:
+            got = next((p for p in top.rglob(Path(rel).name) if p.is_file()), None)
+            if got and not (root / rel).exists():
+                shutil.move(got, root / rel)
 
 
 def _libraries(root: Path, others: list[Path], room: Path) -> None:
@@ -702,10 +737,14 @@ def engine_back(folder: Path, env) -> str:
         raise Trouble("that engine is gone already")
     if env.engine_runs(folder):
         raise Trouble("that engine is running now; stop the chat model first, then take it back")
-    if not any(p != folder and any((p / k["program"]).is_file() for k in ENGINES) for p in home.glob("*")):
-        raise Trouble("it is the only chat engine here")
+    packs = (fe.spec(folder) or fe.KINDS["basalt"])["packs"]
+    if not any(p.parents[1] != folder and set(packs) <= set(s["packs"]) for p, s in fe.programs(home)):
+        if ".basalt" in packs:
+            raise Trouble("it is the only chat engine here")
+        if used := env.engine_needed(packs):
+            raise Trouble(f"it is the only engine for {used}, which a mode of the chat uses; pick another model there first")
     _away(folder)
-    now = env.engine_now()
+    now = env.engine_now(packs[0])
     return f"`{folder.name}` is taken back." + (f" `{now.name}` is in use." if now else "")
 
 

@@ -679,7 +679,7 @@ def case_a_chat_model():
     h = chat("use it from now on", env=env)
     said = use(h, "place", item=i, use=True, **{"as": "chat_model"})
     check("uses it" in said and h.question() == "" and slots()[name] == "basalt/New-2", "his words are enough")
-    for bad, word in ((b"GGUF" + b"0" * 200, "need converting"), (pack()[:-40], "cut off"), (pack(claim=10 ** 9), "cut off")):
+    for bad, word in ((b"PK" + b"0" * 200, "takes a .basalt or a GGUF"), (b"GGUF" + b"0" * 200, "llama.cpp, which is not here"), (pack()[:-40], "cut off"), (pack(claim=10 ** 9), "cut off")):
         ff.forget(None)
         i = got_in(chat("get https://m.example/bad.basalt", env=env), site, "https://m.example/bad.basalt", bad)
         said = use(h, "place", item=i, **{"as": "chat_model"})

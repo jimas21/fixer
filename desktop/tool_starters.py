@@ -9,7 +9,9 @@ the owner changes. All of them are portable: unpacked into tools, nothing set up
   program    what is asked for its version, and how (`ask`)
   path       its folders that go on PATH
   skip       what of the archive is left out
-  sum        where its checksum comes from"""
+  sum        where its checksum comes from
+  is         "engine": a chat engine, not a tool. place puts it with those (fixer_engines.py knows how it is started)
+  with       other files of the same release that it needs, fetched with it (llama.cpp keeps NVIDIA's libraries apart)"""
 
 STARTERS = {
     "git": {"names": ["bash", "git bash", "git-bash", "git for windows"], "from": "github", "repo": "git-for-windows/git", "version": "",
@@ -30,4 +32,9 @@ STARTERS = {
             "ask": "--version", "path": ["bin"], "sum": "GitHub's list of the release"},
     "rust": {"names": ["rustc", "cargo", "rustup"], "from": "rust", "version": "", "target": "x86_64-pc-windows-gnu", "program": "bin/rustc.exe",
              "ask": "--version", "path": ["bin"], "skip": r"[^/]+/rust-docs[^/]*/", "sum": "Rust's own list of the release (channel-rust-stable.toml)"},
+    # UNVERIFIED (12-26): address, file names and what its --version says are from its documentation, not from a live look. The CUDA 13
+    # build, as Basalt runs on CUDA 13 here
+    "llama.cpp": {"names": ["llamacpp", "llama cpp", "llama-server", "llama server", "llama"], "is": "engine", "from": "github", "repo": "ggml-org/llama.cpp",
+                  "version": "", "file": r"llama-b\d+-bin-win-cuda-13(?:\.\d+)?-x64\.zip", "with": [r"cudart-llama-bin-win-cuda-13(?:\.\d+)?-x64\.zip"],
+                  "program": "llama-server.exe", "ask": "--version", "path": ["."], "sum": "GitHub's list of the release"},
 }

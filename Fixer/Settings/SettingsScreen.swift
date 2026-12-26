@@ -7,6 +7,7 @@ struct SettingsScreen: View {
     @ObservedObject private var modes = Modes.shared
     @ObservedObject private var memory = MemoryStore.shared
     @ObservedObject private var skills = Skills.shared
+    @ObservedObject private var voices = Voices.shared
     @EnvironmentObject private var router: AppRouter
     @State private var stored: String?          // what Fixer keeps on this iPhone
 
@@ -40,6 +41,9 @@ struct SettingsScreen: View {
             if desktop.isOn {
                 open(.skills, "Skills", value: skills.loaded ? "\(skills.rows.filter { $0.on }.count)" : nil)
             }
+            if desktop.isOn, voices.here {
+                open(.voices, "Voices", value: voices.name)
+            }
             open(.responses, "Responses")
         }
     }
@@ -71,6 +75,7 @@ struct SettingsScreen: View {
         case .instructions: InstructionsEditor()
         case .memory: MemoryScreen()
         case .skills: SkillsScreen()
+        case .voices: VoicesPage()
         case .responses: ResponseSettings()
         case .pictures: PicturesPage()
         case .video: VideoSettings()
@@ -84,6 +89,7 @@ struct SettingsScreen: View {
         let bytes = await Task.detached(priority: .utility) { SettingsScreen.bytesOnPhone() }.value
         stored = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
         if desktop.isOn { await skills.refresh() }
+        if desktop.isOn, voices.here { await voices.refresh() }
     }
 
     private nonisolated static func bytesOnPhone() -> Int64 {

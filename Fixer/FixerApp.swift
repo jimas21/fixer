@@ -49,6 +49,7 @@ struct FixerApp: App {
             Privacy.coverScreen(now != .active || AppLock.shared.asking)
             // Settings are rewritten as a new file (which drops the mark), so it's set again on leaving the app.
             if now == .background {
+                Speaker.shared.stop()                    // nothing is spoken with Fixer off the screen
                 Modes.shared.noteLeft()
                 Privacy.excludeFromBackup()
                 Desktop.shared.leave()                   // 11-18: the computer may give its memory back early

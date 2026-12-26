@@ -1,0 +1,349 @@
+import AVFoundation
+import SwiftUI
+import UIKit
+
+/// Plays what the computer speaks. The sound comes in pieces, is played in order as it arrives and is kept nowhere.
+/// One thing at a time: a tap replaces what is being spoken, a new reply waits until the one before has been sent.
+@MainActor
+final class Speaker: ObservableObject {
+    static let shared = Speaker()
+
+    enum Item: Hashable { case reply(UUID), sample(String), take(UUID) }
+
+    /// What is being spoken, from the request to its last sound.
+    @Published private(set) var now: Item? {
+        didSet { if (now == nil) != (oldValue == nil) { ScreenOn.hold("speaker", now != nil) } }
+    }
+
+    /// The first sound has come.
+    @Published private(set) var sounding = false
+    /// The message bar has its Stop for it: from the tap, or for a reply that reads itself from its first sound. So a
+    /// computer out of reach shows nothing.
+    var showsStop: Bool { now != nil && (tapped || sounding) }
+
+    /// Set by the chat screen. Off it no reply is read, and one being read ends.
+    var chatOnScreen = true { didSet { if !chatOnScreen { stop() } } }
+
+    private struct Ask {
+        let item: Item
+        let payload: [String: Any]
+        let tapped: Bool                                // he asked for this one; otherwise a reply reads itself
+        let words: @MainActor () -> String              // the reply's text, for when the computer no longer holds it
+        let failed: @MainActor (String) -> Void
+    }
+
+    private var line: [Ask] = []
+    private var request: Task<Void, Never>?
+    private var round = 0                               // one per stop: whatever belongs to an earlier one is dropped
+    private var tapped = false
+    private var format: AVAudioFormat?
+    private var pieces: [AVAudioPCMBuffer] = []         // arrived and not yet heard to the end
+    private var laying = 0                              // one per player: a late "heard" of an earlier one is dropped
+    private var engine: AVAudioEngine?
+    private var node: AVAudioPlayerNode?
+    private var observers: [NSObjectProtocol] = []
+    private var onHold = false                          // a phone call
+    private var outside = false                         // heard in headphones, a car or another speaker
+    private var holdsAudio = false
+    private var pausedSong = false
+
+    private init() {}
+
+    // MARK: what to speak
+
+    /// A new reply reads itself, after what is already being spoken. Never over the microphone, the lock or another screen.
+    func follow(_ message: UUID, _ payload: [String: Any], words: @escaping @MainActor () -> String = { "" },
+                failed: @escaping @MainActor (String) -> Void) {
+        guard chatOnScreen, !Dictation.isOpen, !AppLock.shared.sessionHidden,
+              UIApplication.shared.applicationState != .background else { return }
+        line.append(Ask(item: .reply(message), payload: payload, tapped: false, words: words, failed: failed))
+        next()
+    }
+
+    /// Speak, on a message.
+    func say(_ text: String, message: UUID, failed: @escaping @MainActor (String) -> Void) {
+        tap(.reply(message), ["text": text], failed)
+    }
+
+    /// The computer's own line in one voice.
+    func sample(_ voice: String, failed: @escaping @MainActor (String) -> Void) {
+        tap(.sample(voice), ["sample": true, "voice": voice], failed)
+    }
+
+    /// A take of a new voice, from the chat's own sealed file.
+    func play(_ message: UUID, file: String, in conversation: UUID, rate: Double) {
+        stop()
+        guard !Dictation.isOpen else { return }         // a tap must not take the audio from the open microphone
+        now = .take(message)
+        tapped = true
+        let mine = round
+        request = Task {
+            let sound = await Task.detached(priority: .userInitiated) {
+                SealedFiles.read(History.folder(conversation).appendingPathComponent(file))
+            }.value
+            guard mine == round else { return }
+            request = nil
+            guard let sound, rate >= 8000, let mono = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1) else {
+                stop()
+                return
+            }
+            format = mono
+            let second = Int(rate) * 2
+            for start in stride(from: 0, to: sound.count, by: second) {
+                guard mine == round else { return }
+                add(Data(sound.dropFirst(start).prefix(second)))
+            }
+            next()
+        }
+    }
+
+    /// Silent at once. The request is closed too, so the computer stops speaking.
+    func stop() {
+        line = []
+        guard now != nil else { return }
+        round += 1
+        request?.cancel()
+        request = nil
+        pieces = []
+        onHold = false
+        close()
+        now = nil
+    }
+
+    private func tap(_ item: Item, _ payload: [String: Any], _ failed: @escaping @MainActor (String) -> Void) {
+        stop()
+        guard !Dictation.isOpen else { return }
+        line = [Ask(item: item, payload: payload, tapped: true, words: { "" }, failed: failed)]
+        next()
+    }
+
+    // MARK: the computer's sound
+
+    /// The next request, once the one before has been sent whole: the computer ends an earlier one for a later one.
+    /// A tapped sound and a reply that reads itself never share the player: only the tapped one is heard on silent, so
+    /// the other kind waits until the sound before it has been heard.
+    private func next() {
+        guard request == nil else { return }
+        guard !line.isEmpty else { finishIfHeard(); return }
+        guard pieces.isEmpty || line[0].tapped == tapped else { return }
+        guard Desktop.shared.isOn, let link = Desktop.shared.link else { stop(); return }
+        let ask = line.removeFirst()
+        let mine = round
+        now = ask.item
+        tapped = ask.tapped
+        request = Task {
+            var gone = false
+            var failure: Error?
+            do {
+                for try await f in Desktop.shared.call("speak", ask.payload, link: link) {
+                    guard mine == round else { return }
+                    switch f["t"] as? String {
+                    case "speech":
+                        guard begin(f) else { throw PCError.bad }
+                    case "sound":
+                        if let v = f["v"] as? String, let sound = Data(base64Encoded: v) { add(sound) }
+                    case "info":
+                        if f["gone"] != nil { gone = true }
+                    default: break
+                    }
+                }
+            } catch {
+                failure = error
+            }
+            guard mine == round else { return }
+            request = nil
+            if gone {
+                let words = ask.words()
+                if !words.isEmpty {
+                    line.insert(Ask(item: ask.item, payload: ["text": words], tapped: ask.tapped, words: { "" },
+                                    failed: ask.failed), at: 0)
+                }
+            }
+            // A reply that reads itself says nothing about a computer out of reach: the chat already does.
+            if let failure, ask.tapped || Self.isAnswer(failure) { ask.failed(failure.localizedDescription) }
+            next()
+        }
+    }
+
+    private static func isAnswer(_ error: Error) -> Bool {
+        guard let said = error as? PCError else { return false }
+        if case .server = said { return true }
+        return false
+    }
+
+    /// What the sound that follows is made of. False: nothing this version can play.
+    private func begin(_ f: [String: Any]) -> Bool {
+        guard f["format"] as? String == "pcm16", (f["channels"] as? NSNumber)?.intValue == 1,
+              let rate = (f["rate"] as? NSNumber)?.doubleValue, rate >= 8000,
+              let mono = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1) else { return false }
+        if pieces.isEmpty { closeEngine() } else if let format, format.sampleRate != rate { return false }
+        format = mono
+        return true
+    }
+
+    private func add(_ sound: Data) {
+        guard let format, let piece = Self.buffer(sound, format) else { return }
+        pieces.append(piece)
+        if onHold { return }
+        if let node {
+            Self.lay(piece, on: node, laying, self)
+        } else if !openEngine() {
+            stop()
+        }
+    }
+
+    private func heard(_ mine: Int) {
+        guard mine == laying, !pieces.isEmpty else { return }
+        pieces.removeFirst()
+        if pieces.isEmpty { next() }                    // also starts what waited for this sound
+    }
+
+    private func finishIfHeard() {
+        guard now != nil, request == nil, line.isEmpty, pieces.isEmpty else { return }
+        close()
+        now = nil
+    }
+
+    // MARK: the player
+
+    /// Opened with the first piece, so a reply with nothing to say never stops his music. Lays every piece not yet heard.
+    private func openEngine() -> Bool {
+        guard let format else { return false }
+        let song = SongPlayer.shared
+        if !holdsAudio, song.playing != nil, !song.paused {
+            song.pause()
+            pausedSong = true
+        }
+        holdsAudio = true
+        let engine = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+        do {
+            try AudioFocus.speak(tapped: tapped)
+            // Without an output AVFoundation raises an error Swift cannot catch: silent then, not a crash.
+            guard engine.outputNode.outputFormat(forBus: 0).sampleRate > 0 else { return false }
+            engine.attach(node)
+            engine.connect(node, to: engine.mainMixerNode, format: format)
+            engine.prepare()
+            try engine.start()
+        } catch {
+            return false
+        }
+        self.engine = engine
+        self.node = node
+        laying += 1
+        for piece in pieces { Self.lay(piece, on: node, laying, self) }
+        node.play()
+        sounding = true
+        outside = Self.isOutside()
+        observe()
+        return true
+    }
+
+    private func closeEngine() {
+        laying += 1
+        node?.stop()
+        engine?.stop()
+        node = nil
+        engine = nil
+    }
+
+    /// Gives the audio back, so songs and other apps go on.
+    private func close() {
+        closeEngine()
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers = []
+        sounding = false
+        guard holdsAudio else { return }
+        holdsAudio = false
+        let song = SongPlayer.shared
+        let resumes = pausedSong
+        pausedSong = false
+        if song.playing != nil, !song.paused { return }         // he started a song meanwhile: the audio is the song's
+        AudioFocus.release()
+        if resumes { song.resume() }
+    }
+
+    private func observe() {
+        guard observers.isEmpty else { return }
+        let center = NotificationCenter.default
+        observers = [
+            center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+                let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                let began = type == AVAudioSession.InterruptionType.began.rawValue
+                let resumes = AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
+                Task { @MainActor in self?.interrupted(began: began, resumes: resumes) }
+            },
+            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.routeChanged() }
+            },
+            center.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.routeChanged() }
+            },
+        ]
+    }
+
+    /// A phone call: it waits, and goes on when the phone says it may. Answered full screen, Fixer leaves the screen and
+    /// that ends it.
+    private func interrupted(began: Bool, resumes: Bool) {
+        guard now != nil else { return }
+        if began {
+            onHold = true
+            closeEngine()
+        } else if resumes {
+            onHold = false
+            if !pieces.isEmpty, !openEngine() { stop() }
+        } else {
+            stop()
+        }
+    }
+
+    /// Headphones taken out: silent, never on to the loudspeaker. Any other change stops the engine: it is opened again.
+    private func routeChanged() {
+        guard let engine else { return }
+        let was = outside
+        outside = Self.isOutside()
+        if was, !outside { stop(); return }
+        guard !engine.isRunning else { return }
+        closeEngine()
+        if !pieces.isEmpty, !openEngine() { stop() }
+    }
+
+    private static func isOutside() -> Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains {
+            $0.portType != .builtInSpeaker && $0.portType != .builtInReceiver
+        }
+    }
+
+    // Made outside the main actor on purpose: the player calls back from its own thread.
+    nonisolated private static func lay(_ piece: AVAudioPCMBuffer, on node: AVAudioPlayerNode, _ mine: Int, _ owner: Speaker) {
+        node.scheduleBuffer(piece, completionCallbackType: .dataPlayedBack) { [weak owner] _ in
+            Task { @MainActor in owner?.heard(mine) }
+        }
+    }
+
+    /// 16-bit samples as the floating point ones the mixer takes.
+    nonisolated private static func buffer(_ sound: Data, _ format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        let count = sound.count / 2
+        guard count > 0, let piece = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+              let out = piece.floatChannelData?[0] else { return nil }
+        piece.frameLength = AVAudioFrameCount(count)
+        sound.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            for i in 0..<count {
+                out[i] = Float(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))) / 32768
+            }
+        }
+        return piece
+    }
+}
+
+/// The screen stays on while a reply is written or read: when it goes dark, both are cut off.
+@MainActor
+enum ScreenOn {
+    private static var reasons: Set<String> = []
+
+    static func hold(_ reason: String, _ on: Bool) {
+        if on { reasons.insert(reason) } else { reasons.remove(reason) }
+        UIApplication.shared.isIdleTimerDisabled = !reasons.isEmpty
+    }
+}

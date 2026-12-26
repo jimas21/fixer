@@ -682,6 +682,18 @@ enum AudioFocus {
         try? s.setActive(true)
     }
 
+    /// Fixer speaks; the music or podcast waits and goes on after `release`. A reply that reads itself follows the
+    /// silent switch. One he asked for with a tap is heard anyway.
+    static func speak(tapped: Bool) throws {
+        let s = AVAudioSession.sharedInstance()
+        if tapped {
+            try s.setCategory(.playback, mode: .spokenAudio, options: [])
+        } else {
+            try s.setCategory(.soloAmbient, mode: .default, options: [])
+        }
+        try s.setActive(true)
+    }
+
     /// Done: hand the audio back, so the music or podcast that was playing resumes.
     static func release() {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -715,6 +727,7 @@ final class SongPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     /// Plays the songs one after another (an album's Play all).
     func play(_ list: [SongItem]) {
+        Speaker.shared.stop()
         stop(release: false)
         queue = list
         played = []

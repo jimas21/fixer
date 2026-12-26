@@ -22,6 +22,7 @@ struct QuietComposer: View {
 
     @ObservedObject private var desktop = Desktop.shared
     @ObservedObject private var clip = ClipboardWatch.shared
+    @ObservedObject private var speaker = Speaker.shared
     @State private var stopTick = 0
     @StateObject private var dictation = Dictation()
     /// The pencil took a waiting message back into the bar: the place it had in the line.
@@ -33,7 +34,7 @@ struct QuietComposer: View {
         chat.jobs.filter { $0.conversation != chat.conversation.id && Modes.belongs($0.mode, to: Modes.shared.room) }.count
     }
     /// Something of this chat runs: Stop stands beside Send.
-    private var running: Bool { chat.busy != nil || minePending || chat.phoneWork }
+    private var running: Bool { chat.busy != nil || minePending || chat.phoneWork || speaker.showsStop }
     /// 12-23: only what goes with THIS message: a photo just added, or the open one with an area painted on it. A picture
     /// the chat made is not carried over; saying "make it night" still finds it.
     private var painted: UIImage? { attachments.isEmpty && chat.mask != nil ? chat.photo : nil }
@@ -252,7 +253,9 @@ struct QuietComposer: View {
             if running {
                 FxStopButton {
                     stopTick += 1
-                    chat.stopHere()
+                    let onlySpeaking = speaker.showsStop && chat.busy == nil
+                    speaker.stop()
+                    if !onlySpeaking { chat.stopHere() }        // a picture being made has a second press
                 }
             }
             FxRoundButton("arrow.up", .send, label: "Send", enabled: typed, action: send)

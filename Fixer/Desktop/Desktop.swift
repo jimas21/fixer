@@ -174,6 +174,7 @@ final class Desktop: ObservableObject {
         l.save(); link = l; Rules.shared.usePC = true
         Self.knowsModes = false                                     // until this computer says so
         Self.takesModeUp = false
+        Voices.shared.heard(nil)
         brainReadyAt = nil
         Task {
             await Self.routeMemory.clear()             // the new addresses race fresh
@@ -184,6 +185,7 @@ final class Desktop: ObservableObject {
         PCLink.forget(); link = nil; Rules.shared.usePC = false
         Self.knowsModes = false
         Self.takesModeUp = false
+        Voices.shared.heard(nil)
         try? FileManager.default.removeItem(at: Self.recipeFile)      // 11-19: that computer's recipe list
     }
 
@@ -371,7 +373,7 @@ final class Desktop: ObservableObject {
               agent: @escaping () -> Void = {},
               wrote: @escaping (String) -> Void = { _ in },
               job: @escaping @Sendable (String) -> Void = { _ in },
-              started: @escaping (String, String) -> Void = { _, _ in },
+              started: @escaping (_ id: String, _ kind: String, _ label: String) -> Void = { _, _, _ in },
               memory: @escaping ([String: Any]) -> Void = { _ in },
               file: @escaping (Handed) -> Void = { _ in },
               skill: @escaping ([String: Any]) -> Void = { _ in }) async throws -> AsyncThrowingStream<String, Error> {
@@ -416,7 +418,9 @@ final class Desktop: ObservableObject {
         // 11-17: this phone can run the line actions the brain may ask for; 12-23: and show pictures, clips and files it hands over
         // 12-23: "pick": the model named above is the one selected in my list, and the computer runs exactly that one.
         // 12-24: "carry": this phone can bring a finished picture back to the model.
+        // 12-25: "voices": this phone can play the takes of a voice being made.
         payload["caps"] = ["queue", "agent", "files", "pick"] + (rules.lookAtResults ? ["carry"] : [])
+            + (Voices.shared.here ? ["voices"] : [])
         if let carry { payload["carry"] = carry }
         payload["mode"] = mode.room
         payload["mode_level"] = mode.level
@@ -438,7 +442,9 @@ final class Desktop: ObservableObject {
                         if f["t"] as? String == "agent" { agent() }
                         if f["t"] as? String == "info", let v = f["model_name"] as? String { wrote(v) }
                         if f["t"] as? String == "memory" { memory(f) }
-                        if f["t"] as? String == "started", let id = f["id"] as? String { started(id, f["label"] as? String ?? "") }
+                        if f["t"] as? String == "started", let id = f["id"] as? String {
+                            started(id, f["kind"] as? String ?? "hunt", f["label"] as? String ?? "")
+                        }
                         // 12-23: files it made for me (changes to its own code), as one zip
                         if f["t"] as? String == "file", let v = f["v"] as? String, let d = Data(base64Encoded: v) {
                             file(Handed(name: f["name"] as? String ?? "files.zip", data: d, kind: f["kind"] as? String ?? "file",
@@ -1460,6 +1466,7 @@ final class Desktop: ObservableObject {
                         gotConfig = true
                         await MainActor.run {
                             Desktop.noteModes(c)
+                            Voices.shared.heard(c["speech"])
                             RemoteConfig.save(c)
                             Rules.shared.refreshDefaultPersonality()
                         }
@@ -1599,7 +1606,7 @@ final class Desktop: ObservableObject {
         let first = resume.map { call("queue", ["action": "watch", "id": $0.id, "after": $0.after], link: link) }
             ?? call(op, p, link: link)
         let mark = payload["mode"] as? String
-        let single = op != "chat" && op != "hunt" && op != "comfy_run" && op != "album" && op != "song" && op != "video_scan"   // an album sends one song per track; a song may send its artwork after it
+        let single = op != "chat" && op != "hunt" && op != "voice" && op != "comfy_run" && op != "album" && op != "song" && op != "video_scan"   // an album sends one song per track; a song may send its artwork after it
         return AsyncThrowingStream { continuation in
             let task = Task {
                 var jobID: String? = resume?.id
@@ -1789,6 +1796,7 @@ final class Desktop: ObservableObject {
             for try await f in call("config", [:], link: link) where f["t"] as? String == "info" {
                 if let c = f["config"] as? [String: Any] {
                     Desktop.noteModes(c)
+                    Voices.shared.heard(c["speech"])
                     RemoteConfig.save(c)
                     Rules.shared.refreshDefaultPersonality()
                 }

@@ -28,6 +28,13 @@ struct Handed {
     var n = 0                     // its number among the job's results
 }
 
+/// A take of a new voice: its sound is the message's sealed `file`, plain 16-bit samples.
+struct VoiceTake: Codable, Equatable {
+    var number: Int
+    var rate: Double
+    var seconds: Double
+}
+
 struct Message: Identifiable, Codable, Equatable {
     enum Role: String, Codable { case me, fixer }
     var id = UUID()
@@ -63,6 +70,7 @@ struct Message: Identifiable, Codable, Equatable {
     var stopped: Bool? = nil            // Stop was pressed
     var onPhone: Bool? = nil            // this iPhone's own model wrote the answer
     var aspect: Double? = nil           // width over height of `image`, so its place is right before it is read
+    var take: VoiceTake? = nil          // `file` is a voice to listen to
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -621,7 +629,7 @@ final class Chat: ObservableObject {
         didSet {
             // 12-25: while an answer is on its way the screen stays on. A chat model that has to load takes a minute or
             // two; the screen locked meanwhile, iOS cut the line, and the chat sat on "Thinking" with nothing coming.
-            if (busy == nil) != (oldValue == nil) { UIApplication.shared.isIdleTimerDisabled = busy != nil }
+            if (busy == nil) != (oldValue == nil) { ScreenOn.hold("chat", busy != nil) }
             if busy == nil, oldValue != nil { scheduleNext() }
         }
     }
@@ -680,6 +688,7 @@ final class Chat: ObservableObject {
         var preview: UIImage? = nil         // the half-drawn picture, when the computer sends one
         let started = Date()
         var answer: UUID? = nil             // the answer that started it: its time and step go there
+        var sound = false                   // it makes a voice: its card has no place for a picture
     }
     @Published private(set) var jobs: [Job] = []
     @Published private(set) var phoneWork = false {     // the phone itself is drawing (computer unreachable)
@@ -699,7 +708,7 @@ final class Chat: ObservableObject {
             Task { await self?.adopt(conv, kind: kind, words: words, said: said, frames: frames) }
         }
         JobInbox.shared.follow = { [weak self] conv, kind, id, label, said in
-            if kind == "hunt" { self?.followHunt(id, label: label, in: conv, said: said) }
+            if kind != "chat" { self?.followHunt(id, kind: kind, label: label, in: conv, said: said) }
             else { self?.finishReply(id, in: conv, said: said) }
         }
         // 12-25: iOS closes Fixer when it has been away for a while, and it then opened on an empty new chat: the
@@ -744,6 +753,7 @@ final class Chat: ObservableObject {
     /// takes its place.
     private func enter(_ next: String) {
         guard next != room else { return }
+        Speaker.shared.stop()          // also when the chat stays on screen
         wentUp = staysOpen(for: next)
         if wentUp { keepShowing(in: next) } else { park(in: next) }
     }
@@ -1136,7 +1146,7 @@ final class Chat: ObservableObject {
               !jobs.contains(where: { $0.slot == "chat:\(conversation.id.uuidString)" }),
               let i = waiting.firstIndex(where: { inLine($0) }), maySend() else { return }
         let next = waiting.remove(at: i)
-        send(next.text, attachments: next.photos, files: next.files)
+        send(next.text, attachments: next.photos, files: next.files, fromLine: true)
         if busy == nil { scheduleNext() }          // it needed no answer ("undo"): the one after it goes
     }
 
@@ -1298,7 +1308,7 @@ final class Chat: ObservableObject {
         var out: [(role: String, text: String)] = []
         var budget = Int(RemoteConfig.string("history_chars") ?? "") ?? 36_000
         let before = skip.map { id in conversation.messages.filter { $0.id != id } } ?? Array(conversation.messages.dropLast())
-        for m in before.reversed() where m.error != true {
+        for m in before.reversed() where m.error != true && m.take == nil {      // the computer tells of takes itself
             var t = m.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if t == "…" { t = "" }
             let media = m.video != nil ? "a video" : m.image != nil ? (m.role == .me ? "a photo" : "a picture") : nil
@@ -1719,19 +1729,26 @@ final class Chat: ObservableObject {
 
     /// A picture hunt runs on the computer by itself. This only collects: each find goes into the chat it belongs to, and
     /// after a lost connection or a restart it goes on after the last one this phone has.
-    private func followHunt(_ id: String, label: String, in conv: UUID, said: String? = nil) {
+    /// 12-25: a voice being made is followed the same way; its takes are the results.
+    private func followHunt(_ id: String, kind: String = "hunt", label: String, in conv: UUID, said: String? = nil) {
+        guard kind == "hunt" || kind == "voice" else { return }
         guard !jobs.contains(where: { $0.pcID == id }), let link = Desktop.shared.link else { return }
-        var made = Job(conversation: conv, slot: "chat:\(conv.uuidString):hunt", mode: roomOf(conv, said: said, job: id),
-                       title: label.isEmpty ? "Finding pictures" : "Finding: \(label)")
+        let voice = kind == "voice"
+        let title = voice ? "Making Voice" : label.isEmpty ? "Finding pictures" : "Finding: \(label)"
+        var made = Job(conversation: conv, slot: "chat:\(conv.uuidString):\(kind)", mode: roomOf(conv, said: said, job: id),
+                       title: title)
         made.pcID = id
-        made.status = "Looking…"
+        made.sound = voice
+        made.status = voice ? "Starting…" : "Looking…"
         let job = made
         jobs.append(job)
         jobTasks[job.id] = Task {
             do {
-                for try await f in Desktop.shared.jobStream("hunt", [:], slot: nil, link: link, resume: (id: id, after: Got.number(id))) {
+                for try await f in Desktop.shared.jobStream(kind, [:], slot: nil, link: link, resume: (id: id, after: Got.number(id))) {
                     switch f["t"] as? String {
                     case "status": updateJob(job.id, status: f["v"] as? String)
+                    case "progress": updateJob(job.id, progress: (f["v"] as? NSNumber)?.doubleValue)
+                    case "voice_take": receiveTake(f, in: conv)
                     case "file":
                         if let v = f["v"] as? String, let d = Data(base64Encoded: v) {
                             receive(Handed(name: f["name"] as? String ?? "picture.jpg", data: d, kind: f["kind"] as? String ?? "file",
@@ -1797,7 +1814,8 @@ final class Chat: ObservableObject {
                            let s = String(data: d, encoding: .utf8) { full += Plan.mark + s }
                     case "started":
                         if let hunt = f["id"] as? String {
-                            followHunt(hunt, label: f["label"] as? String ?? "", in: conv, said: said)
+                            followHunt(hunt, kind: f["kind"] as? String ?? "hunt", label: f["label"] as? String ?? "",
+                                       in: conv, said: said)
                         }
                     case "memory":
                         if n > Got.number(id) {
@@ -1903,6 +1921,7 @@ final class Chat: ObservableObject {
     /// Stops the chat's own reply (the composer's Stop, a new chat, opening another one). 12-20: a running video
     /// scan is NOT stopped here: it carries on beside the chat, and its card has its own Stop (`stopScan`).
     func stop() {
+        Speaker.shared.stop()
         finishWork()
         scanChoice = nil
         task?.cancel()
@@ -1914,13 +1933,15 @@ final class Chat: ObservableObject {
     /// `attachments`: up to ten photos. The first is the one an edit changes; it can take things from the others.
     /// `files`: anything else, for the computer to read.
     /// `toComputer`: only the computer can act on this one (my yes or no to something it asked).
+    /// `fromLine`: it waited its turn, so the answer before it is still read to its end.
     func send(_ raw: String, attachments: [UIImage], files: [FileToSend] = [], isRetry: Bool = false,
-              retryOf: UUID? = nil, toComputer: Bool = false) {
+              retryOf: UUID? = nil, toComputer: Bool = false, fromLine: Bool = false) {
         let attachment = attachments.first
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty, !files.isEmpty { text = files.count == 1 ? "Have a look at this file." : "Have a look at these files." }
         guard (!text.isEmpty || attachment != nil), canSend else { return }
         guard moveUp() else { return }  // before anything of this message is filed or sent
+        if !fromLine { Speaker.shared.stop() }
         sendCount += 1
         var msg = Message(role: .me, text: text)
         if let attachment {
@@ -2116,6 +2137,9 @@ final class Chat: ObservableObject {
                 }
                 update(replyID, text: plan.say.isEmpty ? (plan.actions.isEmpty ? "…" : "On it.") : plan.say)
                 answered = true
+                if conversation.messages.first(where: { $0.id == replyID })?.onPhone == true {
+                    readReply(replyID, ["text": plan.say], in: conversation.id)     // no reply on the computer to read
+                }
                 // 11-17: managing the computer's line (stop, move, free memory) runs at once, before any picture work.
                 let control = plan.actions.filter { $0.isQueueControl }
                 var work = plan
@@ -2539,6 +2563,14 @@ final class Chat: ObservableObject {
         return try await streamTurn(prompt, image: image, history: history, recap: recap, pc: false, into: replyID)
     }
 
+    /// Speak Replies: the computer reads this answer, from the moment it starts writing it.
+    private func readReply(_ message: UUID, _ what: [String: Any], in conv: UUID) {
+        guard Voices.shared.speaks, conversation.id == conv else { return }
+        Speaker.shared.follow(message, what, words: { [weak self] in
+            self?.conversation.messages.first { $0.id == message }?.text ?? ""
+        }, failed: { [weak self] line in self?.notice = line })
+    }
+
     private func streamTurn(_ prompt: String, image: CGImage?, history: [(role: String, text: String)], recap: String,
                             pc: Bool, into replyID: UUID, carry: [String: Any]? = nil) async throws -> String {
         let stream: AsyncThrowingStream<String, Error>
@@ -2587,9 +2619,12 @@ final class Chat: ObservableObject {
                                                      hold?.queued = true
                                                      self?.setReplyPlace(id, replyID)
                                                      if carrying { self?.markCarry(id) }
+                                                     self?.readReply(replyID, ["job": id, "slot": "chat:\(conv.uuidString)"], in: conv)
                                                  }
                                              },
-                                             started: { [weak self] id, label in self?.followHunt(id, label: label, in: conv) },
+                                             started: { [weak self] id, kind, label in
+                                                 self?.followHunt(id, kind: kind, label: label, in: conv)
+                                             },
                                              memory: { [weak self] f in
                                                  self?.remember(f, in: conv)
                                                  if let id = running.id { Got.set(id, (f["n"] as? NSNumber)?.intValue ?? 0) }
@@ -2719,6 +2754,20 @@ final class Chat: ObservableObject {
         guard let file = History.storeFile(h.data, ext: Self.ext(h.name), in: conv) else { return }
         m.file = file
         m.fileName = h.name
+        post(m, to: conv)
+    }
+
+    /// One take of a voice being made, sealed in the chat it came from.
+    private func receiveTake(_ f: [String: Any], in conv: UUID) {
+        guard exists(conv), f["format"] as? String == "pcm16", (f["channels"] as? NSNumber)?.intValue == 1,
+              let rate = (f["rate"] as? NSNumber)?.doubleValue, rate > 0,
+              let v = f["v"] as? String, let sound = Data(base64Encoded: v),
+              let file = History.storeFile(sound, ext: "pcm", in: conv) else { return }
+        let number = (f["take"] as? NSNumber)?.intValue ?? 1
+        var m = Message(role: .fixer, text: "")
+        m.file = file
+        m.fileName = "Take \(number)"
+        m.take = VoiceTake(number: number, rate: rate, seconds: Double(sound.count) / 2 / rate)
         post(m, to: conv)
     }
 

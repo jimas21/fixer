@@ -286,6 +286,7 @@ struct QueueScreen: View {
         case "song": return "Song"
         case "video_scan": return "Video Scan"
         case "hunt": return "Picture Hunt"
+        case "voice": return "Voice"
         case "chat": return "Reply"
         case "album": return "Album"
         case "artwork": return "Artwork"

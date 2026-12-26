@@ -212,6 +212,7 @@ struct ChatScreen: View {
                 showOptions = false
             }
             .onChange(of: chat.sentBack) { _, _ in giveBack() }        // the shown chat was left without a mode change
+            .onChange(of: router.tab) { _, tab in Speaker.shared.chatOnScreen = tab == .chat }
             .onChange(of: lock.sessionHidden) { _, shut in
                 if shut {
                     shutDraft = (room: draftRoom, draft: bar)
@@ -513,7 +514,10 @@ struct ChatScreen: View {
                         onRetry: { chat.retry(f.message.id) },
                         onOpenQueue: { showQueue = true },
                         skillOpen: f.skillOpen, canAnswer: f.canAnswer,
-                        onSkill: { chat.answerSkill(f.message.id, yes: $0) })
+                        onSkill: { chat.answerSkill(f.message.id, yes: $0) },
+                        onSpeak: { words in
+                            Speaker.shared.say(words, message: f.message.id) { line in chat.notice = line }
+                        })
         }
         .equatable()
         .id(m.id)

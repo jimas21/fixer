@@ -5,7 +5,7 @@ enum RootTab: Hashable { case chat, make, library, settings }
 
 /// A page of Settings another screen can open.
 enum SettingsPage: String, Identifiable {
-    case computer, modes, instructions, memory, skills, responses, pictures, video, privacy, storage, about
+    case computer, modes, instructions, memory, skills, voices, responses, pictures, video, privacy, storage, about
     var id: String { rawValue }
 }
 

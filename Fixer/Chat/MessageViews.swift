@@ -88,6 +88,40 @@ private struct ChatFile: View {
     }
 }
 
+/// A take of a voice being made: heard here, picked in words.
+private struct ChatTake: View {
+    let message: UUID
+    let file: String
+    let take: VoiceTake
+    let conversation: UUID
+    @ObservedObject private var speaker = Speaker.shared
+
+    private var playing: Bool { speaker.now == .take(message) }
+
+    var body: some View {
+        HStack(spacing: Space.compact) {
+            FxRoundButton(playing ? "stop.fill" : "play.fill", playing ? .stop : .play,
+                          label: playing ? "Stop" : "Play Take \(take.number)") {
+                if playing {
+                    speaker.stop()
+                } else {
+                    speaker.play(message, file: file, in: conversation, rate: take.rate)
+                }
+            }
+            Text("Take \(take.number)").font(FxFont.sub).foregroundStyle(Fx.text)
+            Spacer(minLength: 0)
+            Text(Duration.seconds(take.seconds).formatted(.time(pattern: .minuteSecond)))
+                .font(FxFont.sub)
+                .monospacedDigit()
+                .foregroundStyle(Fx.text3)
+        }
+        .padding(.leading, 4)
+        .padding(.trailing, 16)
+        .frame(minHeight: Size.row)
+        .background(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous).fill(Fx.card))
+    }
+}
+
 /// Under a picture or clip that was found: what it is, and the page it came from.
 private struct FoundNote: View {
     let title: String
@@ -246,10 +280,32 @@ struct QuietInfo: Equatable {
     var writer: String?         // the model's name
 }
 
+/// Speak or Stop, in a message's menu. Nothing when the computer can't speak.
+private struct SpeakItem: View {
+    let message: UUID
+    let words: String
+    let speak: (String) -> Void
+    @ObservedObject private var speaker = Speaker.shared
+    @ObservedObject private var voices = Voices.shared
+    @ObservedObject private var desktop = Desktop.shared
+
+    var body: some View {
+        if voices.here, desktop.isOn {
+            if speaker.now == .reply(message) {
+                Button { speaker.stop() } label: { Label("Stop", systemImage: "stop") }
+            } else {
+                Button { speak(words) } label: { Label("Speak", systemImage: "speaker.wave.2") }
+            }
+        }
+    }
+}
+
 /// Copy, more, and the model's name, under an answer.
 private struct QuietLine: View {
     let info: QuietInfo
+    let message: UUID
     let conversation: UUID
+    let onSpeak: (String) -> Void
     @State private var selecting = false        // the words on a page of their own, to select any part
 
     private var words: String { ReplyText.plain(info.words) }
@@ -265,6 +321,7 @@ private struct QuietLine: View {
                 if !info.words.isEmpty {
                     Button { Clip.copy(words) } label: { Label("Copy", systemImage: "doc.on.doc") }
                     Button { selecting = true } label: { Label("Select Text", systemImage: "selection.pin.in.out") }
+                    SpeakItem(message: message, words: info.words, speak: onSpeak)
                     ShareLink(item: words) { Label("Share", systemImage: "square.and.arrow.up") }
                 }
                 if let name = info.picture {
@@ -312,6 +369,7 @@ struct MessageView: View {
     var skillOpen = false               // 12-24: the newest skill question in the chat: its buttons show
     var canAnswer = false
     var onSkill: (Bool) -> Void = { _ in }
+    var onSpeak: (String) -> Void = { _ in }
     @State private var selecting = false        // the words on a page of their own, to select any part
 
     /// The words as they read, without the ** and # of the formatting.
@@ -322,6 +380,9 @@ struct MessageView: View {
     @ViewBuilder private var wordsMenu: some View {
         Button { Clip.copy(words) } label: { Label("Copy", systemImage: "doc.on.doc") }
         Button { selecting = true } label: { Label("Select Text", systemImage: "selection.pin.in.out") }
+        if message.role == .fixer, message.error != true {
+            SpeakItem(message: message.id, words: shownText, speak: onSpeak)
+        }
         ShareLink(item: words) { Label("Share", systemImage: "square.and.arrow.up") }
     }
 
@@ -370,7 +431,7 @@ struct MessageView: View {
                 SkillAskCard(ask: ask, open: skillOpen && Date().timeIntervalSince(message.date) < SkillAsk.lasts,
                              canAnswer: canAnswer, onAnswer: onSkill)
             }
-            if let quiet { QuietLine(info: quiet, conversation: conversation) }
+            if let quiet { QuietLine(info: quiet, message: message.id, conversation: conversation, onSpeak: onSpeak) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -445,7 +506,11 @@ struct MessageView: View {
             ChatFile(name: f.file, title: f.name, conversation: conversation)
         }
         if let name = message.file {
-            ChatFile(name: name, title: message.fileName ?? "report.zip", conversation: conversation)
+            if let take = message.take {
+                ChatTake(message: message.id, file: name, take: take, conversation: conversation)
+            } else {
+                ChatFile(name: name, title: message.fileName ?? "report.zip", conversation: conversation)
+            }
         }
     }
 

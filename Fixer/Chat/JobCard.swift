@@ -19,10 +19,12 @@ struct JobCard: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Color.clear
-                .aspectRatio(ratio, contentMode: .fit)
-                .overlay { picture }
-                .clipped()
+            if !job.sound {
+                Color.clear
+                    .aspectRatio(ratio, contentMode: .fit)
+                    .overlay { picture }
+                    .clipped()
+            }
             if let p = job.progress { FxProgressBar(p) }
             line
         }

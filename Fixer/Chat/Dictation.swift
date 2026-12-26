@@ -27,7 +27,9 @@ final class Dictation: ObservableObject {
     private var silence: Task<Void, Never>?
     private var failures = 0
     private var observers: [NSObjectProtocol] = []
-    private var holdsAudio = false
+    private var holdsAudio = false { didSet { Self.isOpen = holdsAudio } }
+    /// The microphone is open: nothing is spoken over it.
+    private(set) static var isOpen = false
     private var pausedSong = false
 
     func start(into text: Binding<String>, notice: @escaping (String) -> Void) {
@@ -91,6 +93,7 @@ final class Dictation: ObservableObject {
         closed = false
         failures = 0
 
+        Speaker.shared.stop()                   // before the song: a song it paused is playing again now
         if SongPlayer.shared.playing != nil && !SongPlayer.shared.paused {
             SongPlayer.shared.pause()
             pausedSong = true

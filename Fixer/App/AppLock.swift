@@ -108,6 +108,7 @@ final class AppLock: ObservableObject {
 
     private func lock() {
         guard !isUnavailable else { return }
+        Speaker.shared.stop()
         hiddenChat = openChat()
         sessionHidden = true                        // all of Make, whatever is in it: pictures, a photo just added, the words
         SealedFiles.forgetKept(under: History.root)

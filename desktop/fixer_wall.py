@@ -43,6 +43,7 @@ HOME = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
 OPEN = ("Projects", "tools", "tmp")                      # in HOME: programs may always write here
 GRANTED = ("work", "run")                                # in HOME: folders of one job in it can be granted. Nothing else of HOME
 RANK = 0x1F00                                            # just under the ordinary one (0x2000), above a browser's shut-in parts (0x1000)
+ABOVE = 0x1F80                                           # for a program that holds a key (fixer_links.py): the others can't look into it
 _LOW = f"S:(ML;OICI;NW;;;S-1-16-{RANK})"
 _SHUT = "S:(ML;OICI;NWNRNX;;;ME)"                        # ordinary rank, and nothing lower may read it either
 _PROVED: list = []                                       # what ready() found: once for each start
@@ -133,6 +134,12 @@ def close_reading(folder: str | Path) -> None:
 
 def open_reading(folder: str | Path) -> None:
     if not _mark(folder, "S:"):
+        raise Off(f"Windows did not open {folder}")
+
+
+def open_above(folder: str | Path) -> None:
+    """This folder is for programs started with rank ABOVE: they write it, the ordinary ones behind the wall can't even read it."""
+    if not _mark(folder, f"S:(ML;OICI;NWNRNX;;;S-1-16-{ABOVE})"):
         raise Off(f"Windows did not open {folder}")
 
 
@@ -310,14 +317,14 @@ def sweep() -> list[str]:
 
 # ---- the start
 
-def _token() -> P:
+def _token(rank_: int = RANK) -> P:
     """This user with the lower rank, without his administrator's half and without rights such as switching the PC off."""
     mine, low, rank = P(), P(), P()
     if not _a.OpenProcessToken(P(_k.GetCurrentProcess()), 0xF01FF, ctypes.byref(mine)):
         raise Off("Windows did not give this program's own identity")
     try:
         if not _a.CreateRestrictedToken(mine, 0x1 | 0x4, 0, None, 0, None, 0, None, ctypes.byref(low)) \
-                or not _a.ConvertStringSidToSidW(f"S-1-16-{RANK}", ctypes.byref(rank)):
+                or not _a.ConvertStringSidToSidW(f"S-1-16-{rank_}", ctypes.byref(rank)):
             raise Off("Windows did not make the wall")
         label = _Sid(rank.value, 0x20)
         ok = _a.SetTokenInformation(low, 25, ctypes.byref(label), ctypes.sizeof(label) + _a.GetLengthSid(rank))
@@ -382,7 +389,7 @@ class Running:
         self.stop()
 
 
-def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: tuple | None, flags: int) -> Running:
+def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: tuple | None, flags: int, rank: int = RANK) -> Running:
     if isinstance(argv, str):
         line = argv
     else:
@@ -391,7 +398,7 @@ def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: 
         if not exe:
             raise Off(f"{argv[0]} is not on this PC")
         line = subprocess.list2cmdline([exe, *argv[1:]])
-    token, room, need, pi, made = _token(), None, ctypes.c_size_t(), _Proc(), []
+    token, room, need, pi, made = _token(rank), None, ctypes.c_size_t(), _Proc(), []
     job = _k.CreateJobObjectW(None, None)
     try:
         limits = bytearray(144)                          # JOBOBJECT_EXTENDED_LIMIT_INFORMATION: ends with its handle
@@ -430,15 +437,15 @@ def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: 
 
 
 def start(argv: list[str] | str, cwd: str | Path, env: dict[str, str] | None = None, *, stdin: int | None = None, stdout: int | None = None,
-          stderr: int | None = None, flags: int = 0x08000000 | 0x4000) -> Running:
+          stderr: int | None = None, flags: int = 0x08000000 | 0x4000, rank: int = RANK) -> Running:
     """Starts it behind the wall, or raises Off; there is no way round. stdin, stdout, stderr are open files (their numbers); None
-    is nothing. Without other flags it has no console window and runs below normal. Folders are opened with Grant."""
+    is nothing. `rank`: RANK, or ABOVE for one that holds a key. Without other flags it has no console window and runs below normal. Folders are opened with Grant."""
     if why := ready():
         raise Off(why)
     nul = os.open(os.devnull, os.O_RDWR)
     try:
         return _launch(argv, cwd, environment() if env is None else env,
-                       (nul if stdin is None else stdin, nul if stdout is None else stdout, (nul if stdout is None else stdout) if stderr is None else stderr), flags)
+                       (nul if stdin is None else stdin, nul if stdout is None else stdout, (nul if stdout is None else stdout) if stderr is None else stderr), flags, rank)
     finally:
         os.close(nul)
 

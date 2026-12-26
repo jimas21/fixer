@@ -6275,7 +6275,7 @@ class _HandsEnv:
 
     tune = staticmethod(lambda name, default: _tune(name, default))
     open = staticmethod(lambda link, headers: _open_checked(link, headers=headers))
-    post = staticmethod(lambda link, data, headers, timeout: _open_checked(link, timeout=timeout, headers=headers, data=data))       # fixer_links.py
+    post = staticmethod(lambda link, data, headers, timeout, method="POST": _open_checked(link, timeout, headers=headers, data=data, method=method))      # fixer_links.py
     free = staticmethod(lambda: shutil.disk_usage(ROOT).free)
 
     # ---- keeping a skill (fixer_learn.py)
@@ -14409,12 +14409,12 @@ def _public_host(host: str) -> None:
             raise UserFacing("That link points inside a private network and was refused.")
 
 
-def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers: dict | None = None, data: bytes | None = None):
+def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers: dict | None = None, data: bytes | None = None, method: str = ""):
     """An https GET with every redirect re-checked: scheme https only, host must be public (looked up here for the words, and
     again at the connection itself, so the address that was checked is the one connected to), a key only on its own
-    site. `headers`: more of them (Range). `data`: a POST instead, for a connection he added (fixer_links.py): never redirected,
-    and with no key but the one in `headers`. Returns the response for the caller to read. Raises UserFacing on any refusal, with
-    the site's number for it in `code`."""
+    site. `headers`: more of them (Range). `method`: a request of a connection he added (fixer_links.py), with `data`: never
+    redirected, with no key but the one in `headers`, and a refusal has what the site said in `body`. Returns the response for the
+    caller to read. Raises UserFacing on any refusal, with the site's number for it in `code`."""
     import urllib.error
     import urllib.parse
     import urllib.request
@@ -14429,8 +14429,8 @@ def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers
         if p.scheme != "https":
             raise UserFacing("Only secure (https) links are allowed.")
         _public_host(p.hostname or "")
-        own = _lora_headers(url) if data is None else {"User-Agent": LORA_UA}
-        req = urllib.request.Request(url, data=data, headers={**(headers or {}), **own}, method="GET" if data is None else "POST")
+        own = {"User-Agent": LORA_UA} if method else _lora_headers(url)
+        req = urllib.request.Request(url, data=data, headers={**(headers or {}), **own}, method=method or "GET")
         try:
             with _SongNetGuard():
                 return opener.open(req, timeout=timeout)     # 2xx
@@ -14438,19 +14438,25 @@ def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers
             if e.code in (301, 302, 303, 307, 308):
                 loc = e.headers.get("Location")
                 e.close()
-                if data is not None:
+                if method:
                     raise UserFacing("That address sends on to another one, which a connection never follows.") from None
                 if not loc or seen >= max_redirects:
                     raise UserFacing("That link redirected too many times.") from None
                 url = urllib.parse.urljoin(url, loc)
                 seen += 1
                 continue
+            body = b""
+            if method:
+                try:
+                    body = e.read(65536)
+                except (OSError, ValueError):            # (ValueError: closed already)
+                    pass
             e.close()
             if e.code in (401, 403) and _is_civitai_host(p.hostname or ""):
                 raise UserFacing("A free Civitai key is needed for this one. Add one in Settings; it stays on your "
                                  "computer.") from None
             refused = UserFacing(f"That link returned an error ({e.code}).")
-            refused.code = e.code
+            refused.code, refused.body = e.code, body
             raise refused from None
         except (urllib.error.URLError, OSError) as e:
             if isinstance(e, _PrivatePeer) or isinstance(getattr(e, "reason", None), _PrivatePeer):

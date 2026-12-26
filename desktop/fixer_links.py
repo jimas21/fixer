@@ -1,27 +1,34 @@
 """Connections: servers of the Model Context Protocol (MCP) that he adds, for the chat to use (12-26). A hand (fixer_hands.py) with
 two tools: `connections` (list, add, on, off, remove, tools) and `use_connection` (one tool of one connection).
 
-A local one is a program in the install's tools folder. It runs there behind the write wall (fixer_wall.py), and its environment
-holds no key but those he gave to it. A remote one is an https address on the public internet, through the server's own checked
-opener, and is never redirected.
+A local one is a program in the install's tools folder. It runs behind the write wall (fixer_wall.py), one rank above the
+terminal's programs, so that they can't look into its memory, where its key is. Another connection's program that runs at the same
+time has the same rank and could; the question says so. Its environment holds no key but those he gave to it, and its working,
+data, temporary and package folders are its own, for each mode. A remote one is an https address on the public internet, through
+the server's own checked opener, and is never redirected.
 
-What needs his yes: adding one, a list of tools or a program that is not what he said yes to, and every tool that changes things,
-until he says "always" to that connection. A tool changes things unless the server says it only reads. The computer writes the
-questions. What a server says, its tools' names and errors too, is outside text and marks the chat.
+What needs his yes: adding one, a list of tools or a program that is not what he said yes to, and every tool that changes things:
+once for each job and tool until he says "always" to that connection, and every single time for one that says it destroys. That a
+tool only reads is the server's own word. It counts because the question for adding shows him which tools say so, and his yes is to
+that list; another word there is another list. Once the chat has read outside things every tool asks (Ask After Web, once for the
+job), those that only read too: their arguments can carry words out. The computer writes the questions. What a server says, its
+tools' names and errors too, is outside text and marks the chat.
 
 Keys never go through the chat. He types them into "Add Key" in the tray, which opens this file's own window. They are sealed, in
-a folder that programs behind the wall can't read, and are taken out of everything a server sends back.
+a folder that programs behind the wall can't read, belong to one connection by its id, and are taken out of what a server sends.
 
 A connection belongs to the mode it was added in. A mode sees its own and the ordinary one's, and changes only its own. "Always"
-counts in the mode it was said in. A program runs for one mode at a time: what it remembers never gets from one into another.
+counts in the mode it was said in. A program runs for one mode at a time, and a sealed mode's folders are shut when it ends.
 
-The protocol, standard library only: JSON-RPC 2.0, revision 2025-06-18. The later parts of it that are not here: signing in on a
-page (OAuth), taking up a broken answer again, the transport of 2024 (HTTP with SSE), prompts, resources, and all that a server
-may ask of a client but "ping"."""
+The protocol, standard library only: JSON-RPC 2.0, revision 2026-07-28 (every request stands alone), else those with a greeting,
+2025-11-25 and before. Not here: signing in on a page (OAuth), the transport of 2024 (HTTP with SSE), prompts, resources, change
+notices, and whatever a server may ask of a client but "ping"."""
 from __future__ import annotations
 
+import base64
 import difflib
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -29,6 +36,7 @@ import queue
 import re
 import shlex
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -48,19 +56,36 @@ import fixer_yes
 
 NAMES, DOES = ("connections", "use_connection"), ("link", "link_use")
 DEFAULT = "default"                                      # the ordinary mode (brain_memory.DEFAULT)
-REVISION = "2025-06-18"                                  # what is offered; a server may answer with another one it speaks
-KNOWN = (REVISION, "2025-11-25", "2025-03-26", "2024-11-05")
+MODERN = "2026-07-28"                                    # tried first: no greeting, no session, each request says it all
+REVISION = "2025-11-25"                                  # offered in a greeting to a server that does not know that one
+KNOWN = (REVISION, "2025-06-18", "2025-03-26", "2024-11-05")
+PROBE_S, END_S, PAGES = 15, 3, 50                        # for an answer to the first try, for a program to end by itself, of a list of tools
 START_S, CALL_S, IDLE_S = 120, 180, 600                  # to start (npx downloads first), for one call, until an unused one is let go
 MESSAGE_MOST = 8 * 2 ** 20                               # one message of a server
 TEXT_MOST, PAGE = 1_000_000, 12_000                      # characters of a result: kept, and shown at once
 TOOLS_MOST, SHOWN = 500, 60                              # tools of one server; those with a line of their own in a question
+COMMAND_MOST = 1000                                      # a longer one could not be shown whole
 PENDING_S = 7 * 86400                                    # one that was never said yes to is dropped
 Trouble, Stopped = ff.Trouble, ff.Stopped
 _LOCK = threading.RLock()
 _LIVE: dict[tuple, "_Session"] = {}                      # (connection, mode) -> what runs
+_TURN = threading.RLock()                                # one program is started at a time
+_OLD: set[str] = set()                                   # connections that speak a revision with a greeting
 _WATCHER: list[threading.Thread] = []
 _RESULTS: dict[tuple, dict] = {}                         # (chat, connection) -> its last result; memory only
 _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,80}")
+_TOOL = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+_LOADS = re.compile(r"NODE_(?!ENV$)\w+|PYTHON(?!UTF8$|UNBUFFERED$|IOENCODING$)\w*|(?:NPM_CONFIG|UV|PIP|DENO|BUN|GIT|LD|DYLD|DOTNET|COMPLUS|COR|CORECLR)_\w+|"
+                    r"RUBY(?:OPT|LIB)|PERL5\w+|_?JAVA\w*OPTIONS|CLASSPATH|PATH(?:EXT)?|COMSPEC|SYSTEM(?:ROOT|DRIVE)|WINDIR|TE?MP|(?:LOCAL)?APPDATA|USERPROFILE|HOME", re.I)
+_SHELLS = {"cmd", "powershell", "pwsh", "bash", "sh", "zsh", "wscript", "cscript", "mshta", "wsl"}
+_STARTERS = {                                            # programs that run other code: the options they may have before it ("+" = with a value)
+    "node": (r"--(?:no-warnings|no-deprecation|enable-source-maps|experimental-strip-types|max-old-space-size=\d+)", ""),
+    "python": (r"-(?:u|I|s|S|E|B|P|q|O{1,2})", ""), "ruby": ("", ""), "perl": ("", ""), "java": ("-jar", ""),
+    "deno": (r"run|-A|--no-prompt|--allow-[a-z]+(?:=.*)?", ""), "bun": ("run", ""),
+    "npx": (r"-y|--yes|--|--package=.+", "-p|--package"), "bunx": ("--bun", ""), "pnpx": ("", ""),
+    "npm": (r"exec|x|-y|--yes|--|--package=.+", "-p|--package"), "pnpm": ("exec|dlx", ""), "yarn": ("exec|dlx", ""),
+    "uvx": ("", "--from|--with|--python"), "uv": ("tool|run|x|--no-project", "--from|--with|--python"), "pipx": ("run", "--spec")}
+_NET = re.compile(r"(?:npm|jsr|https):", re.I)
 _WAITS = ("Waits for my yes: the computer shows me the question under your answer. Don't ask it yourself. Tell me in a sentence what it is for, "
           "and stop.")
 
@@ -69,8 +94,36 @@ class Foreign(Trouble):
     """A trouble told in the server's own words: they mark the chat."""
 
 
-class _Refused(Trouble):
+class _Said(Foreign):
+    """The server's own error to a request."""
+
+    def __init__(self, words: str, code=None, data=None):
+        super().__init__(f"the server answered with an error: {words}")
+        self.words, self.code, self.data = words, code, data
+
+
+class _Odd(Foreign):
+    """No answer to the request, or none that can be used."""
+
+
+class _Ended(Foreign):
+    """Its program ended."""
+
+
+class _No(Trouble):
+    """The address refused the request (HTTP 4xx): it was not done."""
+
+
+class _Refused(_No):
     """The address wants a key, or another one."""
+
+
+class _Late(Trouble):
+    """No answer in time."""
+
+
+class _Gone(_No):
+    """HTTP 404 to a request that named a session: that one is over."""
 
 
 # ---------------------------------------------------------------- what is kept
@@ -144,25 +197,36 @@ def _remove(c: dict) -> None:
     _stop(c["id"])
     _set_keys(lambda d: d.pop(c["id"], None) and None)
     _change(lambda rows: [x for x in rows if x["id"] != c["id"]])
+    for d in (c.get("rooms") or {}).values():
+        shutil.rmtree(_rooms() / d, ignore_errors=True)
     fixer_yes.drop("link", f"{c['name']}@{c['id']}:")
 
 
 # ---------------------------------------------------------------- his keys: only from the window on this PC
 
-def give_key(name: str, value: str, key: str = "") -> str:
-    """Saves a key for one connection, or takes it away ("" as value). `key`: what the server calls it; without it the one it still
-    needs. Says what was done, never the key."""
+def pick(name: str) -> dict:
+    """The connection a name typed in the window means. Several of that name, in one mode or in more: the one that waits for a key."""
     said = _name(name)
     rows = [c for c in _all() if c["name"] == said]
-    rows = [c for c in rows if c["mode"] == DEFAULT] or rows
-    c = max(rows, key=lambda c: (c["state"] == "new", c["at"]), default=None)
-    if not c:
+    if len(rows) > 1:
+        waits = [c for c in rows if [k for k in c["needs"] if k not in _keys(c["id"])]]
+        if len(waits) != 1:
+            raise Trouble(f"{len(rows)} connections have that name, and it is not clear which is meant. Remove one, or add it under another name")
+        rows = waits
+    if not rows:
         raise Trouble("no connection has that name")
-    if len({x["mode"] for x in rows}) > 1:
-        raise Trouble("two modes have a connection of that name; remove one, or add it under another name")
+    return rows[0]
+
+
+def give_key(ident: str, value: str, key: str = "") -> str:
+    """Saves a key for one connection, by its id, or takes it away ("" as value). `key`: what the server calls it; without it the one
+    it still needs. Says what was done, never the key."""
+    c = next((c for c in _all() if c["id"] == ident), None)
+    if not c:
+        raise Trouble("that connection is gone")
     have, value = _keys(c["id"]), value.strip()
     key = key.strip() or next((k for k in c["needs"] if k not in have), "") or next(iter(c["needs"]), "") or ("Authorization" if c.get("url") else "")
-    if not _VARIABLE.fullmatch(key):
+    if not _VARIABLE.fullmatch(key) or (not c.get("url") and _LOADS.fullmatch(key)):
         raise Trouble("say what the key is for, as the server's own page names it")
     if value and not re.fullmatch(r"[\x20-\x7e]{8,4000}", value):
         raise Trouble("that does not look like a key")
@@ -173,13 +237,12 @@ def give_key(name: str, value: str, key: str = "") -> str:
     _set_keys(put)
     if key not in c["needs"]:
         _update(c["id"], needs=[*c["needs"], key])
-    return "Saved" if value else "Removed"
+    return f"{'Saved' if value else 'Removed'}: {key} for {c['name']}, {_where(c)[:60]}"
 
 
-def rows_for_window() -> list[dict]:
-    """The ordinary mode's connections, for the window: another mode's is not named on the screen, he types its name."""
-    return [{"name": c["name"], "where": _where(c), "needs": c["needs"], "has": list(_keys(c["id"]))}
-            for c in sorted(_all(), key=lambda c: (c["state"] != "new", c["name"])) if c["mode"] == DEFAULT]
+def rows_for_window() -> list[str]:
+    """The names of the ordinary mode's connections: another mode's is not on the screen, he types it."""
+    return list(dict.fromkeys(c["name"] for c in sorted(_all(), key=lambda c: (c["state"] != "new", c["name"])) if c["mode"] == DEFAULT))
 
 
 def window() -> None:
@@ -199,31 +262,44 @@ def window() -> None:
         trouble = ""
     name, key, value, said = tk.StringVar(), tk.StringVar(), tk.StringVar(), tk.StringVar(value=trouble)
     where = tk.StringVar()
-    names = ttk.Combobox(box, textvariable=name, values=list(dict.fromkeys(r["name"] for r in rows)), width=44)
+    names = ttk.Combobox(box, textvariable=name, values=rows, width=44)
     keys = ttk.Combobox(box, textvariable=key, width=44)
     secret = ttk.Entry(box, textvariable=value, show="\u2022", width=47)
-    for i, (label, field) in enumerate((("Connection", names), ("", ttk.Label(box, textvariable=where, foreground="#666")), ("Name", keys), ("Key", secret))):
+    for i, (label, field) in enumerate((("Connection", names), ("", ttk.Label(box, textvariable=where, foreground="#666", wraplength=320)), ("Name", keys), ("Key", secret))):
         ttk.Label(box, text=label).grid(row=i, column=0, sticky="w", padx=(0, 12), pady=4)
         field.grid(row=i, column=1, sticky="w", pady=4)
 
+    chosen: list[str] = []                               # the one whose address is on the screen, by its id
+
     def picked(*_):
-        r = next((r for r in rows if r["name"] == name.get()), None)
-        where.set(r["where"][:70] if r else "")
-        keys.config(values=r["needs"] if r else [])
-        key.set(next((k for k in r["needs"] if k not in r["has"]), next(iter(r["needs"]), "")) if r else "")
+        chosen.clear()
+        try:
+            c = pick(name.get()) if name.get().strip() else None
+            have = _keys(c["id"]) if c else {}
+        except Trouble as e:
+            where.set(str(e)[:1].upper() + str(e)[1:])
+            keys.config(values=[])
+            return key.set("")
+        if c:
+            chosen.append(c["id"])
+        where.set((_where(c)[:300] + ("" if c["mode"] == DEFAULT else " (another mode)")) if c else "")
+        keys.config(values=c["needs"] if c else [])
+        return key.set(next((k for k in c["needs"] if k not in have), next(iter(c["needs"]), "")) if c else "")
 
     def done(take_away=False):
         try:
+            if not chosen:
+                raise Trouble("say which connection it is for")
             if not take_away and not value.get().strip():
                 raise Trouble("the key is empty")
-            said.set(give_key(name.get(), "" if take_away else value.get(), key.get()))
+            said.set(give_key(chosen[0], "" if take_away else value.get(), key.get()))
             value.set("")
         except Exception as e:                           # noqa: BLE001 - shown to him
             text = str(e) if isinstance(e, Trouble) else f"not saved ({type(e).__name__})"
             said.set(text[:1].upper() + text[1:])
     name.trace_add("write", picked)
     if rows:
-        name.set(rows[0]["name"])
+        name.set(rows[0])
     bar = ttk.Frame(box)
     bar.grid(row=4, column=1, sticky="w", pady=(10, 4))
     for text, does in (("Save", done), ("Remove Key", lambda: done(True)), ("Close", root.destroy)):
@@ -242,6 +318,10 @@ def window() -> None:
 def _spec(said: str) -> dict:
     """What stands in command_or_link: an address, or a program and its arguments; in front of it settings (NAME=value) and the keys
     it needs (NAME=, with nothing after it)."""
+    if len(said) > COMMAND_MOST:
+        raise Trouble(f"that is longer than can be shown before a yes ({COMMAND_MOST:,} characters). Put it into a script or a settings file")
+    if "`" in said or any(unicodedata.category(x)[0] == "C" for x in said):
+        raise Trouble("there is a character in it that can't be shown")
     try:
         parts = shlex.split(said.replace("\\", "\\\\"))
     except ValueError:
@@ -260,6 +340,12 @@ def _spec(said: str) -> dict:
     if not parts:
         raise Trouble("say the program and its arguments, or the https address")
     if not re.match(r"[a-z]+://", parts[0], re.I):
+        if bad := next((k for k in (*env, *needs) if _LOADS.fullmatch(k)), ""):
+            raise Trouble(f"{bad} changes what code runs or where it looks, so a connection can't set it")
+        top = fu.ROOT / "tools"                          # (it runs in a folder of its own: a file of the tools folder gets its whole path)
+        parts[1:] = [str(top / x) if not os.path.isabs(x) and _is_file(top / x) else x for x in parts[1:]]
+        _program({"argv": parts})                        # is it here?
+        _plain_start(parts)
         return {"argv": parts, "env": env, "needs": needs}
     if len(parts) > 1 or env:
         raise Trouble("an address stands alone; only the name of its key may go in front")
@@ -278,8 +364,54 @@ def _spec(said: str) -> dict:
     return {"url": urllib.parse.urlunsplit(("https", u.netloc, u.path or "/", u.query, "")), "env": {}, "needs": needs}
 
 
-def _where(c: dict) -> str:
-    return c.get("url") or " ".join([*(f"{k}={v}" for k, v in c["env"].items()), *(x if re.fullmatch(r"[^\s\"]+", x) else f'"{x}"' for x in c["argv"])])
+def _is_file(p) -> bool:
+    try:
+        return os.path.isfile(p)
+    except ValueError:
+        return False
+
+
+def _stem(program: str) -> str:
+    name = Path(program).stem.casefold()
+    return "python" if re.fullmatch(r"py|pythonw?[\d.]*", name) else name
+
+
+def _plain_start(argv: list[str]) -> None:
+    """Refuses a command that brings its code in the command itself, or has more loaded before it: such code is in no file that could
+    be looked at, or noticed when it changes."""
+    name = _stem(argv[0])
+    if name in _SHELLS:
+        raise Trouble(f"{name} would run whatever stands behind it. Name the server's own program")
+    if name not in _STARTERS:
+        return
+    plain, valued = _STARTERS[name]
+    rest = argv[1:]
+    while rest and (rest[0][:1] == "-" or re.fullmatch(plain, rest[0])):
+        x = rest.pop(0)
+        if name == "python" and x == "-m":
+            if not rest or not re.fullmatch(r"\w+(?:\.\w+)*", rest[0]):
+                raise Trouble("-m takes the plain name of a module")
+            return
+        if re.fullmatch(plain, x) or (valued and re.fullmatch(f"(?:{valued})=.+", x)):
+            continue
+        if not (valued and re.fullmatch(valued, x) and rest):
+            raise Trouble(f"{name} {x[:40]} could run code that nobody sees, so a connection can't have it. Put the code in a script file and name that")
+        rest.pop(0)
+    if name in ("node", "python", "ruby", "perl", "java", "deno", "bun"):
+        if not rest or not (os.path.isabs(rest[0]) and _is_file(rest[0]) or name in ("deno", "bun") and _NET.match(rest[0])):
+            raise Trouble(f"{name} needs the whole name of a script file that is here")       # (a folder or half a name: what runs would not be looked at)
+    elif rest:
+        _plain_start(rest)                               # (npx node -e ...)
+
+
+def _where(c: dict, settings: bool = True) -> str:
+    """The address, or the program and its arguments, then its settings."""
+    word = lambda x: x if re.fullmatch(r"[^\s\"]+", x) else f'"{x}"'  # noqa: E731
+    return c.get("url") or " ".join(map(word, c["argv"])) + (f" (settings: {_settings(c)})" if c["env"] and settings else "")
+
+
+def _settings(c: dict) -> str:
+    return ", ".join(f"{k}={v}" for k, v in c["env"].items())
 
 
 def _program(c: dict) -> str:
@@ -290,19 +422,22 @@ def _program(c: dict) -> str:
     got = shutil.which(os.path.join(top, first) if os.path.dirname(first) else first, path=dirs)
     if not got or not os.path.normcase(os.path.realpath(got)).startswith(top + os.sep):
         raise Trouble(f"{first} is not among the tools here, and a local connection runs from there. Fetch it as a tool and place it first")
+    if got.lower().endswith((".cmd", ".bat")) and (bad := next((x for x in c["argv"][1:] if re.search(r'[&|<>^%!"\r\n]', x)), None)) is not None:
+        raise Trouble(f"{first} is started by Windows' command line, which reads {bad[:60]!r} as more than an argument. Leave out & | < > ^ % ! and quotes")
     return os.path.realpath(got)
 
 
 def _sum(c: dict) -> str:
-    """What the program is now: its own file, and those of its arguments that are files in the tools folder."""
+    """What the program is now: its own file, and every file named in its arguments, wherever it lies (but a database: that changes
+    with its use)."""
     if c.get("url"):
         return ""
-    top, h = os.path.normcase(os.path.realpath(fu.ROOT / "tools")), hashlib.sha256()
-    for i, x in enumerate([_program(c), *c["argv"][1:]]):
-        p = os.path.realpath(os.path.join(top, x))
-        if i and not (os.path.normcase(p).startswith(top + os.sep) and os.path.isfile(p)):
+    h = hashlib.sha256()
+    for x in [_program(c), *(y for x in c["argv"][1:] for y in (x, x.partition("=")[2]) if os.path.isabs(y) and _is_file(y))]:
+        if Path(x).suffix.casefold() in (".db", ".db3", ".sqlite", ".sqlite3"):
             continue
-        with open(p, "rb") as f:
+        h.update(os.path.normcase(x).encode("utf-8", "replace") + b"\0")
+        with open(x, "rb") as f:
             h.update(hashlib.file_digest(f, "sha256").digest())
     return h.hexdigest()
 
@@ -312,7 +447,7 @@ def _from(c: dict) -> str:
     if c.get("url"):
         return ""
     if _by_net(c):
-        return "Its code comes from the web at every start, and can be another then."
+        return "Its code comes from the web and can be another at a later start, without a question."
     exe = os.path.normcase(_program(c))
     for t in fixer_tools.in_use():
         if exe.startswith(os.path.normcase(os.path.realpath(t["dir"])) + os.sep):
@@ -322,70 +457,179 @@ def _from(c: dict) -> str:
 
 
 def _by_net(c: dict) -> bool:
-    name = Path(c["argv"][0]).stem.casefold()
-    return name in ("npx", "uvx", "pnpx", "bunx") or (name in ("npm", "uv", "pnpm", "pipx", "yarn") and bool({"exec", "x", "run", "dlx"} & set(c["argv"][1:4])))
+    name = _stem(c["argv"][0])
+    return name in ("npx", "uvx", "pnpx", "bunx") or (name in ("npm", "uv", "pnpm", "pipx", "yarn") and bool({"exec", "x", "run", "dlx"} & set(c["argv"][1:4]))) or (
+        name in ("deno", "bun") and any(_NET.match(x) for x in c["argv"][1:]))
 
 
 # ---------------------------------------------------------------- the protocol
 
+class _Listed(list):
+    """The tools of a server. `left`: how many were left out, `more`: it has more than are read."""
+    left, more = 0, False
+
+
 class _Session:
     """One server that was started or reached. ask() sends a request and waits for its answer."""
+    revision = ""
 
     def __init__(self, c: dict, keys: dict[str, str]):
         self.c, self.keys, self.lock, self.n, self.used, self.dead = c, keys, threading.RLock(), 0, time.monotonic(), False
         self.sign = _sign(c, keys)
 
     def clean(self, text) -> str:
-        """Without his keys, however they came back, and without characters nobody sees."""
-        text = str(text)
+        """Without characters nobody sees, and then without his keys, however they came back."""
+        text = "".join(ch for ch in str(text).replace("\r\n", "\n") if ch in "\n\t" or unicodedata.category(ch)[0] != "C")
         for v in self.keys.values():
             for x in {v, v.split(" ")[-1], json.dumps(v)[1:-1], urllib.parse.quote(v, safe=""), urllib.parse.quote_plus(v)}:
                 if len(x) >= 6:
                     text = text.replace(x, "(key)")
-        return "".join(ch for ch in text.replace("\r\n", "\n") if ch in "\n\t" or unicodedata.category(ch)[0] != "C")
+        return text
 
-    def hello(self, cancel) -> None:
-        got = self.ask("initialize", {"protocolVersion": REVISION, "capabilities": {}, "clientInfo": {"name": "Fixer", "version": "1"}}, START_S, cancel)
+    def hello(self, cancel, probe: bool = True) -> None:
+        """Which revision it speaks: the newest is tried first, as its pages say, then the greeting of those before it."""
+        offer, late = REVISION, None
+        if probe:
+            self.revision = MODERN
+            try:
+                got = self._result(self._send_ask("server/discover", {}, PROBE_S, cancel))
+                offer = self._common(got.get("supportedVersions"))
+            except _Said as e:
+                if e.code in (-32020, -32021, -32022):   # it is a new one
+                    offer = self._common(e.data.get("supported") if isinstance(e.data, dict) else None)
+            except _Late:                                # an old one may be silent; and one that is still being fetched may yet answer
+                late = self.n
+            except _Odd:
+                pass
+            if offer == MODERN:
+                return
+            self.revision = ""
+        m = self._send_ask("initialize", {"protocolVersion": offer, "capabilities": {}, "clientInfo": {"name": "Fixer", "version": "1"}}, START_S, cancel, late)
+        if late and m.get("id") == late and (self._common(self._result(m).get("supportedVersions")) == MODERN):
+            self.revision = MODERN
+            return
+        try:
+            got = self._result(m)
+        except _Said as e:
+            has = e.data.get("supported") if isinstance(e.data, dict) else None
+            raise Foreign(f"it did not take the greeting: {e.words}" + (f". It speaks {self._line(has)}" if has else "")) from None
         if got.get("protocolVersion") not in KNOWN:
-            raise Foreign(f"it speaks another revision of the protocol ({_line(self.clean(got.get('protocolVersion')), 40)})")
+            raise Foreign(f"it speaks another revision of the protocol ({self._line(got.get('protocolVersion'))})")
         self.revision = got["protocolVersion"]
         self.tell("notifications/initialized")
 
-    def ask(self, method: str, params: dict, seconds: float, cancel) -> dict:
+    def _line(self, said) -> str:
+        return _line(self.clean(", ".join(map(str, said)) if isinstance(said, list) else said), 80)
+
+    def _common(self, theirs) -> str:
+        """The newest revision both speak."""
+        for x in (MODERN, *KNOWN):
+            if isinstance(theirs, list) and x in theirs:
+                return x
+        raise Foreign(f"it needs another version of the protocol ({self._line(theirs or 'it does not say which')}); this one speaks {MODERN}, {', '.join(KNOWN)}")
+
+    def _send_ask(self, method: str, params: dict, seconds: float, cancel, other: int | None = None, heads: dict | None = None) -> dict:
         self.n += 1
-        n = self.n
-        m = self._answer({"jsonrpc": "2.0", "id": n, "method": method, "params": params}, time.monotonic() + seconds, cancel)
+        if self.revision == MODERN:
+            own = "io.modelcontextprotocol/"
+            params = {**params, "_meta": {own + "protocolVersion": MODERN, own + "clientInfo": {"name": "Fixer", "version": "1"}, own + "clientCapabilities": {}}}
+        return self._answer({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}, time.monotonic() + seconds, cancel, other, heads or {})
+
+    def _result(self, m: dict) -> dict:
         if "error" in m:
             e = m["error"] if isinstance(m["error"], dict) else {}
-            raise Foreign(f"the server answered with an error: {self.clean(e.get('message') or 'no reason given')[:1500]}")
-        if not isinstance(m.get("result"), dict):
-            raise Foreign("the server's answer has no result")
-        return m["result"]
+            raise _Said(self.clean(e.get("message") or "no reason given")[:1500], e.get("code"), e.get("data"))
+        got = m.get("result")
+        if not isinstance(got, dict):
+            raise _Odd("the server's answer has no result")
+        if self.revision == MODERN and got.get("resultType", "complete") != "complete":
+            raise _Said("it wants to ask something in the middle of it, which can't be done here")
+        return got
 
-    def tools(self, cancel) -> list[dict]:
-        """All of its tools, as far as they are put right: {"name", "line", "text", "inputs", "changes", "wipes", "sum"}."""
-        out, seen, cursor = {}, set(), None
-        while True:
-            got = self.ask("tools/list", {"cursor": cursor} if cursor else {}, START_S, cancel)
+    def ask(self, method: str, params: dict, seconds: float, cancel, heads: dict | None = None) -> dict:
+        return self._result(self._send_ask(method, params, seconds, cancel, None, heads))
+
+    def tools(self, cancel) -> _Listed:
+        """All of its tools, as far as they are put right: {"name", "line", "text", "inputs", "heads", "changes", "wipes", "sum"}. `wipes`: True
+        as the server says, None when it says nothing (which counts as yes in the protocol)."""
+        out, seen, cursor, left, end = {}, set(), None, 0, time.monotonic() + START_S
+        for _ in range(PAGES):
+            if cancel.is_set():
+                raise Stopped()
+            got = self.ask("tools/list", {"cursor": cursor} if cursor else {}, max(1.0, end - time.monotonic()), cancel)
             for t in got.get("tools") if isinstance(got.get("tools"), list) else []:
-                if isinstance(t, dict) and isinstance(t.get("name"), str) and 0 < len(t["name"]) <= 128 and t["name"].isprintable():
-                    hints = t["annotations"] if isinstance(t.get("annotations"), dict) else {}
-                    about = self.clean(t.get("description") or t.get("title") or hints.get("title") or "")
-                    told = {k: t.get(k) for k in ("name", "title", "description", "inputSchema", "annotations")}
-                    out[t["name"]] = {"name": t["name"], "line": _line(about, 100), "text": about,
-                                      "inputs": t["inputSchema"] if isinstance(t.get("inputSchema"), dict) else {},
-                                      "changes": hints.get("readOnlyHint") is not True, "wipes": hints.get("destructiveHint") is True,
-                                      "sum": hashlib.sha256(json.dumps(told, sort_keys=True).encode()).hexdigest()[:16]}
+                if not isinstance(t, dict) or not isinstance(t.get("name"), str) or not _TOOL.fullmatch(t["name"]):
+                    left += 1
+                    continue
+                hints, inputs = (t[k] if isinstance(t.get(k), dict) else {} for k in ("annotations", "inputSchema"))
+                try:
+                    heads = _heads(inputs) if self.revision == MODERN and self.c.get("url") else {}
+                except (ValueError, RecursionError):     # (the protocol: such a tool is left out)
+                    left += 1
+                    continue
+                about = self.clean(t.get("description") or t.get("title") or hints.get("title") or "")
+                told = {k: t.get(k) for k in ("name", "title", "description", "inputSchema", "annotations")}
+                wipes = hints.get("destructiveHint")
+                out[t["name"]] = {"name": t["name"], "line": _line(about, 100), "text": about, "inputs": inputs, "heads": heads,
+                                  "changes": hints.get("readOnlyHint") is not True, "wipes": wipes if isinstance(wipes, bool) else None,
+                                  "sum": hashlib.sha256(json.dumps(told, sort_keys=True).encode()).hexdigest()[:16]}
             cursor = got.get("nextCursor")
             if not isinstance(cursor, str) or not cursor or cursor in seen or len(out) >= TOOLS_MOST:
-                return list(out.values())[:TOOLS_MOST]
+                break
             seen.add(cursor)
+        rows = _Listed(list(out.values())[:TOOLS_MOST])
+        rows.left, rows.more = left, len(out) > TOOLS_MOST or (isinstance(cursor, str) and bool(cursor) and cursor not in seen) or len(seen) >= PAGES
+        return rows
 
     def _reply(self, m: dict) -> dict | None:
-        """What a request of the server's gets back; None: it was none."""
-        if "method" not in m or m.get("id") is None:
+        """What a request of the server's gets back; None: it was none. (The newest revision has no such requests.)"""
+        if "method" not in m or m.get("id") is None or self.revision == MODERN:
             return None
         return {"jsonrpc": "2.0", "id": m["id"], **({"result": {}} if m["method"] == "ping" else {"error": {"code": -32601, "message": "not supported"}})}
+
+
+def _heads(schema: dict) -> dict[str, tuple]:
+    """The arguments that a tool wants in a header too (x-mcp-header): {name: the way to it}. ValueError: marked against the rules."""
+    out: dict = {}
+
+    def walk(node, way, straight):
+        if isinstance(node, list):
+            for x in node:
+                walk(x, way, False)
+        if not isinstance(node, dict):
+            return
+        if "x-mcp-header" in node:
+            name = node["x-mcp-header"]
+            if (not straight or not way or not isinstance(name, str) or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,100}", name)
+                    or node.get("type") not in ("string", "integer", "boolean") or name.casefold() in (x.casefold() for x in out)):
+                raise ValueError(name)
+            out[name] = way
+        for k, v in node.items():
+            if k == "properties" and isinstance(v, dict):
+                for n, x in v.items():
+                    walk(x, (*way, n), straight)
+            elif k not in ("x-mcp-header", "default", "examples", "const", "enum"):
+                walk(v, way, False)
+    walk(schema, (), True)
+    return out
+
+
+def _mirrored(heads: dict[str, tuple], given: dict) -> dict[str, str]:
+    """Those headers for one use."""
+    out = {}
+    for name, way in heads.items():
+        v = given
+        for k in way:
+            v = v.get(k) if isinstance(v, dict) else None
+        if isinstance(v, bool):
+            v = "true" if v else "false"
+        elif isinstance(v, int):
+            v = str(v)
+        if isinstance(v, str):
+            if not re.fullmatch(r"(?:[!-~](?:[ -~]*[!-~])?)?", v) or re.fullmatch(r"=\?base64\?.*\?=", v):
+                v = f"=?base64?{base64.b64encode(v.encode('utf-8', 'replace')).decode()}?="
+            out[f"Mcp-Param-{name}"] = v
+    return out
 
 
 def _sign(c: dict, keys: dict) -> str:
@@ -401,27 +645,69 @@ def _messages(raw) -> list[dict]:
     return [m for m in (got if isinstance(got, list) else [got]) if isinstance(m, dict)]
 
 
+def _rooms() -> Path:
+    return fu.SELF / "rooms"
+
+
+def _room(c: dict, mode: str) -> Path:
+    """The folders a connection's program has in one mode, for no other program to write or read."""
+    row = next((x for x in _all() if x["id"] == c["id"]), c)
+    if mode not in (row.get("rooms") or {}):
+        _update(c["id"], rooms={**(row.get("rooms") or {}), mode: os.urandom(8).hex()})
+        row = next((x for x in _all() if x["id"] == c["id"]), None)
+        if not row:
+            raise Trouble("that connection is gone")
+    d = _rooms() / row["rooms"][mode]
+    with _LOCK:
+        live = {s.room for s in _LIVE.values() if isinstance(s, _Local)}
+    for x in _rooms().glob("*"):                         # what an end without a goodbye left open
+        if x not in live and x != d:
+            _shut(x)
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        wall.open_above(d)
+    except wall.Off as e:
+        raise Trouble(str(e)) from None
+    for k in ("work", "data/Roaming", "data/Local", "tmp", "cache"):
+        (d / k).mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _shut(room: Path) -> None:
+    try:
+        if room.is_dir() and not wall._marked(room).endswith(";ME)"):
+            wall.close_reading(room)
+    except wall.Off:                                     # gone meanwhile
+        pass
+
+
 class _Local(_Session):
     """A program that speaks over its input and output, one message a line."""
 
-    def __init__(self, c, keys):
+    def __init__(self, c, keys, mode):
         super().__init__(c, keys)
         self.heard, self.out, self.said, self.big = queue.Queue(200), queue.Queue(), bytearray(), False
         exe, top = _program(c), fu.ROOT / "tools"
+        self.room = _room(c, mode)
         win = os.environ.get("SystemRoot", r"C:\Windows")
         path = os.pathsep.join([*term.tool_dirs(), str(top / "npm"), f"{win}\\System32", win, f"{win}\\System32\\WindowsPowerShell\\v1.0"])
         if why := wall.ready():
             raise Trouble(why)
         pipes = [os.pipe() for _ in range(3)]            # its input, its output, its errors
         ours = [pipes[0][1], pipes[1][0], pipes[2][0]]
-        env = term.environment(top)
+        env, own = term.environment(top), {k: self.room / k for k in ("work", "data", "tmp", "cache")}
+        env.update(APPDATA=str(own["data"] / "Roaming"), LOCALAPPDATA=str(own["data"] / "Local"), TEMP=str(own["tmp"]), TMP=str(own["tmp"]),
+                   npm_config_cache=str(own["cache"] / "npm"), npm_config_userconfig=str(own["data"] / "npmrc"), UV_CACHE_DIR=str(own["cache"] / "uv"),
+                   UV_TOOL_DIR=str(own["cache"] / "uvtools"), PIP_CACHE_DIR=str(own["cache"] / "pip"), DENO_DIR=str(own["cache"] / "deno"),
+                   BUN_INSTALL_CACHE_DIR=str(own["cache"] / "bun"), HF_HOME=str(own["cache"] / "hf"))
         for k, v in {"PATH": path, **c["env"], **keys}.items():      # (Windows takes Path and PATH for one name)
             env = {**{x: y for x, y in env.items() if x.casefold() != k.casefold()}, k: v}
         try:
-            self.run = wall.start([exe, *c["argv"][1:]], top, env, stdin=pipes[0][0], stdout=pipes[1][1], stderr=pipes[2][1])
+            self.run = wall.start([exe, *c["argv"][1:]], own["work"], env, stdin=pipes[0][0], stdout=pipes[1][1], stderr=pipes[2][1], rank=wall.ABOVE)
         except BaseException as e:
             for f in ours:
                 os.close(f)
+            _shut(self.room)
             if isinstance(e, wall.Off):
                 raise Trouble(str(e)) from None
             raise
@@ -459,7 +745,7 @@ class _Local(_Session):
                         for m in _messages(raw):
                             if back := self._reply(m):
                                 self.out.put(back)
-                            elif "id" in m:
+                            elif "id" in m and "method" not in m:
                                 self._hear(m)
                 if len(rest) > MESSAGE_MOST:
                     self.big = True
@@ -483,18 +769,23 @@ class _Local(_Session):
     def tell(self, method: str, params: dict | None = None) -> None:
         self.out.put({"jsonrpc": "2.0", "method": method, **({"params": params} if params else {})})
 
-    def _answer(self, msg, end, cancel):
+    def _answer(self, msg, end, cancel, other, heads):
+        method, back = msg["method"], {"requestId": msg["id"], "reason": "stopped"}
         self.out.put(msg)
         while True:
             try:
                 m = self.heard.get(timeout=0.2)
             except queue.Empty:
                 if cancel.is_set():
-                    self.tell("notifications/cancelled", {"requestId": msg["id"], "reason": "stopped"})
+                    if method != "initialize":           # (the protocol: never for this one)
+                        self.tell("notifications/cancelled", back)
                     raise Stopped() from None
                 if time.monotonic() > end:
-                    self.stop()
-                    raise Trouble("the server did not answer in time, so it was stopped") from None
+                    if method != "initialize":
+                        self.tell("notifications/cancelled", back)
+                    if method != "server/discover":
+                        self.stop()
+                    raise _Late("the server did not answer in time, so it was stopped") from None
                 continue
             if m is None:
                 time.sleep(0.2)                          # (its last words come in)
@@ -502,46 +793,54 @@ class _Local(_Session):
                 self.stop()
                 if self.big:
                     raise Trouble(f"the server sent more than {MESSAGE_MOST // 2 ** 20} MB at once, so it was stopped")
-                raise Foreign(f"the server ended (exit code {term._code(code)})" + (f". Its last words:\n{words}" if words else " without a word"))
-            if m.get("id") == msg["id"]:
+                raise _Ended(f"the server ended (exit code {term._code(code)})" + (f". Its last words:\n{words}" if words else " without a word"))
+            if m.get("id") == msg["id"] or (other and m.get("id") == other and "result" in m):
                 return m
 
     def alive(self) -> bool:
         return not self.dead and self.run.wait(0) is None
 
     def stop(self) -> None:
+        """Closes its input and lets it end by itself, else it is ended. Then its folders are shut."""
         self.dead = True
         self.out.put(None)
+        self.run.wait(END_S)
         self.run.stop()
+        shutil.rmtree(self.room / "tmp", ignore_errors=True)
+        _shut(self.room)
 
 
 class _Remote(_Session):
     """An address that takes each message as a POST, and answers with JSON or with a stream of events."""
-    revision, session = "", ""
+    session = ""
 
     def __init__(self, c, keys, post):
         super().__init__(c, keys)
         self.post = post
 
-    def _headers(self) -> dict:
+    def _headers(self, msg: dict | None = None, more: dict | None = None) -> dict:
         own = {k: f"Bearer {v}" if k.casefold() == "authorization" and " " not in v else v for k, v in self.keys.items()}
-        return {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **own,
+        new = {}
+        if self.revision == MODERN and msg:
+            new = {**(more or {}), "Mcp-Method": msg["method"], **({"Mcp-Name": msg["params"]["name"]} if msg["method"] == "tools/call" else {})}
+        return {"Accept": "application/json, text/event-stream", **({"Content-Type": "application/json"} if msg else {}), **own, **new,
                 **({"Mcp-Session-Id": self.session} if self.session else {}), **({"MCP-Protocol-Version": self.revision} if self.revision else {})}
 
-    def _send(self, msg: dict, end: float, cancel) -> dict | None:
+    def _send(self, msg: dict, end: float, cancel, heads: dict | None = None) -> dict | None:
         """In a thread of its own: a server that sends a byte now and then can't hold the answer longer than it may."""
-        box: dict = {}
+        box, over = {}, threading.Event()
 
         def go():
             try:
-                box["r"] = r = self.post(self.c["url"], json.dumps(msg).encode(), self._headers(), max(5.0, end - time.monotonic()))
+                box["r"] = r = self.post(self.c["url"], json.dumps(msg).encode(), self._headers(msg, heads), max(1.0, end - time.monotonic()))
                 try:
                     s = r.headers.get("Mcp-Session-Id") or ""
-                    self.session = s if msg.get("method") == "initialize" and re.fullmatch(r"[\x21-\x7e]{1,1000}", s) else self.session
-                    if "id" in msg and "method" in msg:
-                        box["m"] = self._read(r, msg["id"], end)
+                    if msg["method"] == "initialize" and re.fullmatch(r"[\x21-\x7e]{1,1000}", s):
+                        self.session = s
+                    if "id" in msg and not over.is_set():
+                        box["m"] = self._read(box, msg["id"], end, over)
                 finally:
-                    r.close()
+                    box["r"].close()
             except BaseException as e:                   # noqa: BLE001 - raised below, in the thread that asks
                 box["e"] = e
         t = threading.Thread(target=go, daemon=True)
@@ -549,52 +848,95 @@ class _Remote(_Session):
         while t.is_alive():
             t.join(0.2)
             if t.is_alive() and (cancel.is_set() or time.monotonic() > end):
+                over.set()
+                _cut(box.get("r"))                       # (the newest revision: a closed stream is the word to stop)
+                if "id" in msg and msg["method"] != "initialize" and self.revision != MODERN:
+                    self._aside({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": msg["id"], "reason": "stopped"}})
                 if cancel.is_set():
                     raise Stopped()
-                self.dead = True
-                raise Trouble("the server did not answer in time")
+                raise _Late("the server did not answer in time")
         if e := box.get("e"):
-            if isinstance(e, Trouble):
-                raise e
             code = getattr(e, "code", None)
+            if isinstance(e, Trouble) or not code:
+                raise e if isinstance(e, Trouble) else ff._say(e, self.c["url"]) from None
             if code in (401, 403):
                 raise _Refused("the server refused it (" + str(code) + "): " + ("the key was not accepted" if self.keys else "it wants a key")) from None
-            raise ff._say(e, self.c["url"]) from None
+            if code == 404 and self.session and msg["method"] != "initialize":
+                raise _Gone("the server no longer knows this session")
+            if m := next((m for m in _messages(getattr(e, "body", b"") or b"") if isinstance(m.get("error"), dict)), None):
+                return m
+            said = ff._say(e, self.c["url"])
+            raise (_No(str(said)) if 400 <= code < 500 else said) from None
         return box.get("m")
 
-    def _read(self, r, n: int, end: float) -> dict | None:
-        had, data = 0, []
+    def _aside(self, msg: dict | None) -> None:
+        """A last word nobody waits for: a message, or (None) that the session is over."""
+        heads = self._headers(msg)
+
+        def go():
+            try:
+                self.post(self.c["url"], *((json.dumps(msg).encode(), heads, 10) if msg else (None, heads, 10, "DELETE"))).close()
+            except Exception:                            # noqa: BLE001 - it may not take it
+                pass
+        threading.Thread(target=go, daemon=True).start()
+
+    def _read(self, box: dict, n: int, end: float, over) -> dict | None:
+        """The answer to request n. A stream that ends before it is taken up again where it stopped, if the server numbers its events."""
+        had, data, last, wait, r = 0, [], "", 1.0, box["r"]
         if "event-stream" not in str(r.headers.get("Content-Type") or "").lower():
             raw = r.read(MESSAGE_MOST + 1)
             if len(raw) > MESSAGE_MOST:
                 raise Trouble(f"the server sent more than {MESSAGE_MOST // 2 ** 20} MB at once, so it was stopped")
             return next((m for m in _messages(raw) if m.get("id") == n and "method" not in m), None)
-        while time.monotonic() < end:
-            raw = r.readline(MESSAGE_MOST + 1)
+        while time.monotonic() < end and not over.is_set():
+            try:
+                raw = r.readline(MESSAGE_MOST + 1)
+            except (OSError, ValueError, AttributeError, http.client.HTTPException):       # (the last ones: closed from the other side of it)
+                raw = b""
             had += len(raw)
             if had > 2 * MESSAGE_MOST or len(raw) > MESSAGE_MOST:
                 raise Trouble(f"the server sent more than {MESSAGE_MOST // 2 ** 20} MB at once, so it was stopped")
             line = raw.rstrip(b"\r\n")
             if line.startswith(b"data:"):
                 data.append(line[5:].removeprefix(b" "))
+            elif line.startswith(b"id:"):
+                x = line[3:].strip().decode("latin-1")
+                last = x if re.fullmatch(r"[\x21-\x7e]{1,1000}", x) else last
+            elif line.startswith(b"retry:") and line[6:].strip().isdigit():
+                wait = max(0.2, int(line[6:]) / 1000)
             elif not line and data:                      # the end of one event
                 for m in _messages(b"\n".join(data)):
                     if back := self._reply(m):
-                        self.post(self.c["url"], json.dumps(back).encode(), self._headers(), 30).close()
-                    elif m.get("id") == n:
+                        self.post(self.c["url"], json.dumps(back).encode(), self._headers(back), 30).close()
+                    elif m.get("id") == n and "method" not in m:
                         return m
                 data = []
             if not raw:
-                return None
+                if not last or self.revision == MODERN or over.wait(min(wait, max(0.0, end - time.monotonic()))):
+                    return None
+                r.close()
+                data = []
+                try:
+                    box["r"] = r = self.post(self.c["url"], None, {**self._headers(), "Last-Event-ID": last}, max(1.0, end - time.monotonic()), "GET")
+                except Exception:                        # noqa: BLE001 - it does not do that
+                    return None
         return None
 
     def tell(self, method: str, params: dict | None = None) -> None:
         self._send({"jsonrpc": "2.0", "method": method, **({"params": params} if params else {})}, time.monotonic() + 30, threading.Event())
 
-    def _answer(self, msg, end, cancel):
-        m = self._send(msg, end, cancel)
+    def _answer(self, msg, end, cancel, other, heads):
+        try:
+            m = self._send(msg, end, cancel, heads)
+        except _Late:
+            self.dead = msg["method"] != "server/discover"
+            raise
+        except _No as e:
+            if msg["method"] == "server/discover" and not isinstance(e, _Refused):       # an old one does not know it
+                raise _Odd(str(e)) from None
+            raise
         if m is None:
-            raise Trouble("the server's answer broke off or was none")
+            raise _Odd("the server's answer broke off or was none")
         return m
 
     def alive(self) -> bool:
@@ -602,6 +944,17 @@ class _Remote(_Session):
 
     def stop(self) -> None:
         self.dead = True
+        if self.session:
+            self._aside(None)
+            self.session = ""
+
+
+def _cut(r) -> None:
+    """Closes a connection that another thread still reads from."""
+    try:
+        r.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+    except (AttributeError, OSError, ValueError):        # over already, or not there yet
+        pass
 
 
 # ---------------------------------------------------------------- what runs
@@ -615,11 +968,37 @@ def _stop(ident: str = "", idle: bool = False) -> None:
         s.stop()
 
 
+def _hold(lock, ctx) -> None:
+    while not lock.acquire(timeout=0.2):
+        if ctx.cancel.is_set():
+            raise Stopped()
+
+
 def _open(c: dict, ctx) -> _Session:
     """The server of a connection, running already or started now."""
     keys, at = _keys(c["id"]), (c["id"], ctx.mode)
     if gone := [k for k in c["needs"] if k not in keys]:
         raise Trouble(f"{c['name']} has no key {', '.join(gone)} yet. {_add_key(ctx)}")
+    if c.get("url"):
+        return _begin(c, keys, at, ctx)
+    _hold(_TURN, ctx)
+    try:
+        while rows := [(k, s) for k, s in list(_LIVE.items()) if k[1] != ctx.mode and isinstance(s, _Local)]:
+            k, s = rows[0]                               # programs run for one mode at a time: what they keep is not for another's to read
+            _hold(s.lock, ctx)
+            try:
+                with _LOCK:
+                    if _LIVE.get(k) is s:
+                        del _LIVE[k]
+                s.stop()
+            finally:
+                s.lock.release()
+        return _begin(c, keys, at, ctx)
+    finally:
+        _TURN.release()
+
+
+def _begin(c: dict, keys: dict, at: tuple, ctx) -> _Session:
     with _LOCK:
         s = _LIVE.get(at)
         if s and s.alive() and s.sign == _sign(c, keys):
@@ -629,12 +1008,21 @@ def _open(c: dict, ctx) -> _Session:
     if s:
         s.stop()
     ctx.emit({"t": "status", "v": f"Starting {c['name']}"})
-    s = _Remote(c, keys, ctx.env.post) if c.get("url") else _Local(c, keys)
-    try:
-        s.hello(ctx.cancel)
-    except BaseException:
-        s.stop()
-        raise
+    for probe in (True, False) if c["id"] not in _OLD else (False,):
+        s = _Remote(c, keys, ctx.env.post) if c.get("url") else _Local(c, keys, ctx.mode)
+        try:
+            s.hello(ctx.cancel, probe)
+            break
+        except _Ended:                                   # some old ones end at a word they don't know
+            s.stop()
+            if not probe or s.revision != MODERN:
+                raise
+        except BaseException:
+            _OLD.discard(c["id"])                        # (it may have become a new one)
+            s.stop()
+            raise
+    if s.revision != MODERN:
+        _OLD.add(c["id"])                                # (as long as this program runs: the next start asks it the old way at once)
     with _LOCK:
         other, _LIVE[at] = _LIVE.get(at), s
     if other:
@@ -661,20 +1049,20 @@ def _watch() -> None:
 
 def _with(c: dict, ctx, do):
     """do(session), with the session to itself. A remote one that has forgotten its session is greeted once more."""
-    began = time.monotonic()
+    began, again = time.monotonic(), True
     try:
-        for last in (False, True):
+        while True:
             s = _open(c, ctx)
-            while not s.lock.acquire(timeout=0.2):       # another chat uses it
-                if ctx.cancel.is_set():
-                    raise Stopped()
+            _hold(s.lock, ctx)                           # (another chat may use it)
             s.used = time.monotonic() + CALL_S           # (not let go meanwhile)
             try:
-                return do(s)
-            except Trouble as e:
-                if last or not (isinstance(s, _Remote) and s.session and "(404)" in str(e)):
+                if not s.dead:                           # (stopped while it was waited for)
+                    return do(s)
+            except _Gone:                                # only the status 404 to a request with a session: nothing was done
+                s.session, s.dead = "", True
+                if not again:
                     raise
-                s.stop()
+                again = False
             finally:
                 s.used = time.monotonic()
                 s.lock.release()
@@ -723,8 +1111,8 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
         return _use(args, ctx) if name == "use_connection" else _connections(args, ctx)
     except Foreign as e:
         return f"Not done: {e}", True
-    except _Refused as e:
-        raise Trouble(str(e)) from None
+    except Trouble as e:
+        raise Trouble(str(e)) from None                  # (fixer_hands.py knows it by its name)
 
 
 def _connections(args: dict, ctx) -> tuple[str, bool]:
@@ -785,9 +1173,7 @@ def _add(name: str, said: str, ctx) -> tuple[str, bool]:
         raise Trouble("say what to connect to: the program with its arguments, or the https address")
     if said:
         want = _spec(said)
-        if not want.get("url"):
-            _program(want)                               # is it here?
-        if not c or _where(c) != _where(want):
+        if not c or any(c.get(k) != want.get(k) for k in ("url", "argv", "env")):
             c = {"id": os.urandom(6).hex(), "name": name, "mode": ctx.mode, "state": "new", "at": time.time(), "ok": None, "sum": "", **want}
         c = {**c, "needs": list(dict.fromkeys([*c["needs"], *want["needs"]]))}
         old = [x for x in _all() if x["name"] == name and x["mode"] == ctx.mode and x["state"] == "new" and x["id"] != c["id"]]
@@ -813,7 +1199,7 @@ def _add(name: str, said: str, ctx) -> tuple[str, bool]:
         finally:
             _stop(c["id"])                               # nothing of it runs while the question waits
         if not listed:
-            raise Trouble("the server has no tools")
+            raise Trouble("the server has no tools" + (_left(listed) and f". {_left(listed)}"))
     _ask(c, listed, now, ctx, "add")
     return _WAITS, listed is not None                    # (the question holds the server's words)
 
@@ -831,8 +1217,15 @@ def _ask(c: dict, listed: list[dict] | None, now: str, ctx, act: str) -> None:
         had = c["ok"] or {}
         part["ok"] = {t["name"]: t["sum"] for t in listed}
         part["gone"] = [n for n in had if n not in part["ok"]]
+        part["left"] = _left(listed)
         part["tools"] = [[t["name"], t["line"], t["changes"]] for t in listed if had.get(t["name"]) != t["sum"]]
     ctx.need(part, "web" if listed is None and ctx.web() else "program")
+
+
+def _left(listed: _Listed) -> str:
+    n = listed.left
+    return " ".join(x for x in ((f"{n} of its tools {'has a name or a form' if n == 1 else 'have names or forms'} that can't be used, so {'it is' if n == 1 else 'they are'} "
+                                 "left out.") if n else "", "It has more tools than are read here; the rest can't be used." if listed.more else "") if x)
 
 
 def describe(part: dict, ctx) -> list[str]:
@@ -845,18 +1238,22 @@ def describe(part: dict, ctx) -> list[str]:
     if act in ("on", "remove"):
         return [f"{name}: {'switches it on again' if act == 'on' else 'removes it, and its key'}."]
     here = not c.get("url")
-    out = [f"{name}: " + (f"runs `{_where(c).replace('`', '')[:600]}` on this PC." if here else f"`{_where(c).replace('`', '')[:600]}`")]
+    out = [f"{name}: " + (f"runs `{_where(c, False)}` on this PC{', with the settings `' + _settings(c) + '`' if c['env'] else ''}." if here else f"`{_where(c)}`")]
     if act == "program":
-        return [*out, "Its program is not the one you said yes to: its file changed."]
+        return [*out, "It is not what you said yes to: a file of it changed."]
     if act == "tools" and c["ok"]:
         out.append("Its tools changed since your yes." + (f" Gone: {_line(', '.join(part['gone']), 300)}." if part.get("gone") else ""))
     else:
         out += [x for x in (_from(c),) if x]
         if c["needs"]:
             out.append(f"Gets your key {', '.join(c['needs'])}, and no other.")
+            if here:
+                out.append("Another connection's program could read it while both run; the chat's other programs can't.")
         out.append("It runs as you: it can read your files and use the internet." if here else "What the chat sends it leaves this PC.")
     if part["ok"] is None:
         return [*out, "Its tools are not known yet. They are shown before the first one is used."]
+    if part.get("left"):
+        out.append(part["left"])
     for changes, head in ((True, "Change things, so they ask"), (False, "Only read, so they go ahead")):
         rows = [t for t in part["tools"] if t[2] == changes]
         if rows:
@@ -882,7 +1279,7 @@ def approved(part: dict, ctx) -> str:
     if part["do"] == "link_use":
         try:
             return _go(c, part["tool"], part["args"], ctx)[0]
-        except (Foreign, _Refused) as e:
+        except Trouble as e:
             raise Trouble(str(e)) from None
     act, name = part["act"], c["name"]
     if act in ("on", "remove"):
@@ -968,7 +1365,7 @@ def _tools(name: str, word: str, ctx) -> tuple[str, bool]:
             out.append(f"{len(got) - i} more are not shown: " + clean(", ".join(x["name"] for x in got[i:]))[:2500] + "\nA word in command_or_link searches them.")
             break
         out.append(row)
-    return "\n".join(out) + "\nA tool's name in command_or_link shows all about it.", True
+    return "\n".join(out) + (_left(listed) and "\n" + _left(listed)) + "\nA tool's name in command_or_link shows all about it.", True
 
 
 def _args(said) -> dict:
@@ -995,17 +1392,19 @@ def _use(args: dict, ctx) -> tuple[str, bool]:
     if not _same(c, listed, ctx):
         return _WAITS, True
     t = _tool(listed, tool)
-    if t["changes"]:
-        ok = f"link:{c['id']}:{t['name']}"
-        part = {"do": "link_use", "path": f"{c['id']}", "name": c["name"], "tool": t["name"], "wipes": t["wipes"], "args": given}
-        if not (fixer_yes.always("link", _always(c, ctx)) or fixer_yes.agreed(ctx.slot, ok, ctx.pid)):
-            saw = fs._SAW.get(ctx.slot) if ctx.web() else None
-            ctx.need(part, "link", "Read in this chat: " + ", ".join(saw) + "." if saw else "", saves=[["link", _always(c, ctx)]], ok=[ok])
-            return _WAITS, False
-        if ctx.web():
-            ctx.need(part, "web", saves=[["after_web", ""]])
-            return _WAITS, False
-    return _go(c, t["name"], given, ctx)
+    part = {"do": "link_use", "path": c["id"], "name": c["name"], "tool": t["name"], "wipes": t["changes"] and t["wipes"], "reads": not t["changes"], "args": given}
+    saw = fs._SAW.get(ctx.slot) if ctx.web() else None
+    text = "Read in this chat: " + ", ".join(saw) + "." if saw else ""
+    ok = f"link:{c['id']}:{t['name']}"
+    if t["changes"] and t["wipes"]:                      # every time, as where an old file goes: no yes for the job, no always
+        ctx.need(part, "replace", text)
+    elif t["changes"] and not (fixer_yes.always("link", _always(c, ctx)) or fixer_yes.agreed(ctx.slot, ok, ctx.pid)):
+        ctx.need(part, "link", text, saves=[["link", _always(c, ctx)]], ok=[ok])
+    elif ctx.web():                                      # what only reads too: its arguments can carry his words out
+        ctx.need(part, "web", saves=[["after_web", ""]])
+    else:
+        return _go(c, t["name"], given, ctx)
+    return _WAITS, False
 
 
 def _tool(listed: list[dict], name: str) -> dict:
@@ -1021,7 +1420,8 @@ def _describe_use(part: dict) -> list[str]:
         text = text.replace(v, "(key)")
     more = f" (and {len(text) - 1200:,} more characters)" if len(text) > 1200 else ""
     return [f"{part['name']}: {part['tool'][:100].replace('`', '')}" + (f" with `{text[:1200]}`{more}" if part["args"] else "") + (
-        ". The server says it can delete or overwrite." if part["wipes"] else "")]
+        ". The server says it only reads" if part["reads"] else ". The server says it can delete or overwrite" if part["wipes"]
+        else ". It may delete or overwrite: the server does not say" if part["wipes"] is None else "") + "."]
 
 
 def _go(c: dict, tool: str, given: dict, ctx) -> tuple[str, bool]:
@@ -1030,10 +1430,22 @@ def _go(c: dict, tool: str, given: dict, ctx) -> tuple[str, bool]:
         raise Trouble(f"{c['name']} is switched off or was changed since the question")
 
     def do(s):
-        if not _same(c, s.tools(ctx.cancel), ctx, ask=False):
+        listed = s.tools(ctx.cancel)
+        if not _same(c, listed, ctx, ask=False):
             raise Trouble(f"the tools of {c['name']} changed since the question; use it again")
         ctx.emit({"t": "status", "v": f"Using {c['name']}: {_line(tool, 60)}"})
-        return s.ask("tools/call", {"name": tool, "arguments": given}, CALL_S, ctx.cancel), s.clean
+        t = _tool(listed, tool)
+        maybe = " It may have been done all the same: look before it is done again." if t["changes"] else ""
+        try:
+            return s.ask("tools/call", {"name": tool, "arguments": given}, CALL_S, ctx.cancel, _mirrored(t["heads"], given)), s.clean
+        except (_Said, _No):                             # an answer
+            raise
+        except Stopped:
+            if not maybe:
+                raise
+            raise Trouble("stopped while it was at it." + maybe) from None
+        except Trouble as e:
+            raise (Foreign if isinstance(e, Foreign) else Trouble)(str(e) + (maybe and "." + maybe)) from None
     got, clean = _with(c, ctx, do)
     if c.get("url"):
         ctx.me.saw(c["url"])

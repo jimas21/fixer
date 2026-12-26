@@ -709,6 +709,8 @@ def _after(work, pid: str, job: Job, before: dict, me, name: str) -> list[str]:
         with fw._LOCK:
             work._taint()
             if made:
+                if len(made) > 200:        # (a new state of 3,000 files took 27 s, 12-25)
+                    work.emit({"t": "status", "v": "Keeping a state for undo"})
                 work.turn._seen = None
                 fw.snapshot(pid, "after " + name.strip("`"))
         work.ran.append([work.turn.name, f"{name}: " + (f"exit code {_code(job.code)}" if job.ended == "exit" else job.first()[:-1].lower()), True])

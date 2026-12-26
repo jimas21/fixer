@@ -36,6 +36,7 @@ import fixer_update as fu
 
 NAMES = ("projects", "project_files", "change_file", "run_code")
 MOST, FILES, TOTAL, ONE, SNAPS = 20, 2000, 200 * 2 ** 20, 10 * 2 ** 20, 50      # projects; in each: files, bytes, a file, states kept
+KEEP_FILES, KEEP_BYTES, KEEP_ROWS = 8000, 2 * 2 ** 30, 150_000                   # of one state: files, new bytes copied; names in all states together
 OUT_MAX = 50 * 2 ** 20                                   # of a zip to the phone
 NAME = re.compile(r"[a-z][a-z0-9-]{1,30}")
 LEFT_OUT = {".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"}
@@ -117,7 +118,15 @@ def path_in(pid: str, rel: str) -> Path:
     return p
 
 
-def files(pid: str) -> dict[str, os.stat_result]:
+def _plain_name(rel: str) -> bool:
+    """Is it a name this file can work with? (A program may make one that is too long, or that Windows only just allows.)"""
+    try:
+        return clean(rel) == rel.replace("\\", "/")
+    except Trouble:
+        return False
+
+
+def files(pid: str, git: bool = False) -> dict[str, os.stat_result]:
     """Every file of a project. Links are left out, and what is made anew from the rest: packages, caches, git's own folder."""
     top, out = str(_at(pid)), {}
     try:
@@ -137,9 +146,9 @@ def files(pid: str) -> dict[str, os.stat_result]:
             if st.st_file_attributes & 0x400:
                 continue
             if stat.S_ISDIR(st.st_mode):
-                if e.name.lower() not in LEFT_OUT:
+                if e.name.lower() not in LEFT_OUT or (git and e.path == os.path.join(top, ".git")):
                     todo.append(e.path)
-            else:
+            elif _plain_name(e.path[len(top) + 1:]):
                 out[os.path.relpath(e.path, top).replace("\\", "/")] = st
     return dict(sorted(out.items()))
 
@@ -288,31 +297,52 @@ def snaps(pid: str) -> list[dict]:
 
 
 def snapshot(pid: str, why: str, pin: bool = False) -> int:
-    """Keeps the project as it is now, if that differs from the last state kept. Returns that state's number. Files that look
-    untouched (size and time) are not read again. `pin`: not let go when there are too many (unpin does)."""
+    """Keeps the project as it is now, git's own folder with it, if that differs from the last state kept. Returns that state's
+    number. Files that look untouched (size and time) are not read again. A big one gets a second name instead of a copy: that
+    holds until a program writes into it. What could not be kept is named in the state ("left"): going back to it is partial.
+    `pin`: not let go when there are too many (unpin does)."""
     kept = snaps(pid)
     last = kept[-1]["files"] if kept else {}
-    now = {}
-    for rel, st in files(pid).items():
+    now, left, room = {}, [], KEEP_BYTES
+    for rel, st in files(pid, git=True).items():
         was = last.get(rel)
         if was and was[1:] == [st.st_size, st.st_mtime_ns]:
             now[rel] = was
-        elif st.st_size <= ONE:
-            with contextlib.suppress(OSError, Trouble):  # a program holds it, or Windows can't keep a file of that name
-                now[rel] = [_obj(pid, path_in(pid, rel).read_bytes()), st.st_size, st.st_mtime_ns]
-    if kept and {r: f[0] for r, f in now.items()} == {r: f[0] for r, f in last.items()}:
+        elif len(now) >= KEEP_FILES or (st.st_size <= ONE and st.st_size > room):
+            left.append(rel)
+        else:
+            try:
+                if st.st_size > ONE:
+                    name = os.urandom(12).hex()
+                    _big(pid).mkdir(parents=True, exist_ok=True)
+                    os.link(path_in(pid, rel), _big(pid) / name, follow_symlinks=False)
+                    now[rel] = ["=" + name, st.st_size, st.st_mtime_ns]
+                else:
+                    now[rel] = [_obj(pid, path_in(pid, rel).read_bytes()), st.st_size, st.st_mtime_ns]
+                    room -= st.st_size
+            except (OSError, Trouble):                   # a program holds it
+                left.append(rel)
+    left = [len(left), *left[:20]] if left else None
+    if kept and left == kept[-1].get("left") and {r: f[0] for r, f in now.items()} == {r: f[0] for r, f in last.items()}:
         if pin and not kept[-1].get("pin"):
             kept[-1]["pin"] = True
             sec.write_text(_kept(pid) / "snaps.json", json.dumps({"snaps": kept}))
         return kept[-1]["n"]
-    kept.append({"n": kept[-1]["n"] + 1 if kept else 1, "at": time.time(), "why": why[:120], "files": now, **({"pin": True} if pin else {})})
-    if len(kept) > SNAPS:                                # the first stays: it is how the project came
-        old = [s for s in kept[1:-1] if not s.get("pin")][:len(kept) - SNAPS]
+    kept.append({"n": kept[-1]["n"] + 1 if kept else 1, "at": time.time(), "why": why[:120], "files": now, **({"pin": True} if pin else {}),
+                 **({"left": left} if left else {})})
+    old, rows, many = [], sum(len(s["files"]) for s in kept), len(kept)
+    for s in [s for s in kept[1:-1] if not s.get("pin")]:                        # the first stays: it is how the project came
+        if many - len(old) <= SNAPS and rows <= KEEP_ROWS:
+            break
+        old.append(s)
+        rows -= len(s["files"])
+    if old:
         kept = [s for s in kept if not any(s is x for x in old)]
         used = {f[0] for s in kept for f in s["files"].values()}
-        for p in (_kept(pid) / "objects").iterdir():
-            if p.name not in used:
-                p.unlink(missing_ok=True)
+        for d, mark in ((_kept(pid) / "objects", ""), (_big(pid), "=")):
+            for p in d.iterdir() if d.is_dir() else ():
+                if mark + p.name not in used:
+                    p.unlink(missing_ok=True)
     sec.write_text(_kept(pid) / "snaps.json", json.dumps({"snaps": kept}))
     return kept[-1]["n"]
 
@@ -326,23 +356,56 @@ def unpin(pid: str, keep: list[int] = ()) -> None:
     sec.write_text(_kept(pid) / "snaps.json", json.dumps({"snaps": kept}))
 
 
-def restore(pid: str, n: int) -> list[str]:
-    """Puts state `n` back; the state left behind is kept too, so this can be undone. Returns the files that changed."""
+def _big(pid: str) -> Path:
+    return _kept(pid) / "big"
+
+
+def restore(pid: str, n: int, said: list | None = None) -> list[str]:
+    """Puts state `n` back; the state left behind is kept too, so this can be undone. Returns the files that changed. `said`: gets
+    a sentence for what could not be brought back. Where a state is partial, nothing is deleted: it may only have been left out."""
     snapshot(pid, "before going back")
-    then = next((s["files"] for s in snaps(pid) if s["n"] == n), None)
-    if then is None:
+    state = next((s for s in snaps(pid) if s["n"] == n), None)
+    if state is None:
         raise Trouble(f"there is no state {n}; history lists them")
-    now, changed = snaps(pid)[-1]["files"], []
+    then, left = state["files"], state.get("left")
+    now, changed, lost, git = snaps(pid)[-1]["files"], [], [], False
     for rel in now:
-        if rel not in then:
+        if rel not in then and not left:
             _unlink(pid, rel)
             changed.append(rel)
     for rel, f in then.items():
-        if (now.get(rel) or [None])[0] != f[0]:
+        if (now.get(rel) or [None])[0] == f[0]:
+            continue
+        if f[0][:1] != "=":
             _write(pid, rel, _get(pid, f[0]))
-            changed.append(rel)
+        else:
+            src = _big(pid) / f[0][1:]
+            try:
+                st = src.stat()
+                if [st.st_size, st.st_mtime_ns] != f[1:]:                        # a program wrote into the file itself
+                    raise OSError
+                _unlink(pid, rel)
+                p = path_in(pid, rel)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                os.link(src, p)
+            except OSError:
+                lost.append(rel)
+                continue
+        changed.append(rel)
+    if git := any(r.startswith(".git/") for r in changed):                       # git wants these, empty or not
+        for d in ("refs/heads", "refs/tags", "objects/info", "objects/pack"):
+            (path_in(pid, ".git") / d).mkdir(parents=True, exist_ok=True)
     snapshot(pid, f"back to {n}")
-    return sorted(changed)
+    if said is not None:
+        if left:
+            said.append(f"Undo is partial: {left[0]:,} files were not kept in that state ({', '.join(left[1:6])}{' …' if left[0] > 5 else ''}), and nothing was deleted.")
+        if lost:
+            said.append(f"Not brought back, too big to have been copied: {', '.join(lost[:10])}.")
+        if git:
+            said.append("Git's own folder went back too.")
+        if apart := [x for x in ("node_modules", ".venv", "venv") if (_at(pid) / x).is_dir()]:
+            said.append(f"{' and '.join(apart)} did not go back: install again if the packages changed.")
+    return sorted(r for r in changed if not r.startswith(".git/"))
 
 
 def _text(data: bytes) -> str | None:
@@ -363,9 +426,9 @@ def diff(pid: str, a: int | None = None) -> list[dict]:
     now, out = kept[-1]["files"], []
     for rel in sorted({*then, *now}):
         x, y = then.get(rel), now.get(rel)
-        if x and y and x[0] == y[0]:
+        if (x and y and x[0] == y[0]) or rel.startswith(".git/"):
             continue
-        old, new = (_text(_get(pid, f[0])) if f else "" for f in (x, y))
+        old, new = ("" if not f else None if f[0][:1] == "=" else _text(_get(pid, f[0])) for f in (x, y))
         lines = [] if old is None or new is None else list(difflib.unified_diff(old.splitlines(), new.splitlines(), "before/" + rel,
                                                                                 "after/" + rel, lineterm=""))
         out.append({"path": rel, "kind": "changed" if x and y else "new" if y else "deleted",
@@ -377,6 +440,8 @@ def diff(pid: str, a: int | None = None) -> list[dict]:
 
 def pack(pid: str, since: int | None = None, more: dict[str, str] | None = None) -> bytes:
     """The project as a zip, with every change since it came (or since state `since`) in CHANGES.diff, and `more` beside its files."""
+    if (size := sum(s.st_size for s in files(pid).values())) > TOTAL:
+        raise Trouble(f"the project has {size / 2 ** 20:,.0f} MB, too much for one zip; place puts single files where they belong")
     changes = "\n".join(d["text"] for d in diff(pid, since))
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -807,9 +872,11 @@ class Work:
                 if len(kept) < 2:
                     raise Trouble("nothing was changed yet")
                 to = kept[kept.index(now) - 1]
-            got = restore(pid, to)
+            said: list = []
+            got = restore(pid, to, said)
             self._touched(got)
-            return f"Back to state {to}. Changed: {', '.join(got) or 'nothing'}. The state before this is {now}, so this can be undone too."
+            names = ", ".join(got[:40]) + (f" and {len(got) - 40} more" if len(got) > 40 else "")
+            return " ".join([f"Back to state {to}. Changed: {names or 'nothing'}. The state before this is {now}, so this can be undone too.", *said])
         if act == "delete":
             self._busy_with()
             if read_outside:

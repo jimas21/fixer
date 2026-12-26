@@ -5,6 +5,7 @@ throwaway folders. No live Fixer, no internet, no administrator rights, nothing 
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import shutil
@@ -14,6 +15,7 @@ import tempfile
 import threading
 import time
 import types
+import zipfile
 from pathlib import Path
 
 LAB = os.path.realpath(tempfile.mkdtemp(prefix="fixer-term-test-"))
@@ -174,6 +176,24 @@ def case_real():
     check("no such" in c.do("terminal_jobs", "read", id="zzzzzz"), "a job that is not there")
 
 
+def case_app():
+    """"Make me a small countdown app and put it on my desktop": made, run, placed, and nothing asked."""
+    fresh()
+    c = project("countdown", {"countdown.py": "import sys\nfor i in range(3, 0, -1):\n    print(i)\n"}, said="make me a small countdown app and put it on my desktop")
+    check("1: 3" in c.sh(f"{PY} countdown.py"), "it runs")
+    # (the packer is stood in for: nothing is downloaded here)
+    c.sh("mkdir dist | Out-Null; Set-Content dist/countdown.exe 'a program'")
+    # (his folders here lie under AppData, which the courier refuses for real: it runs with that one name taken out)
+    fp = fh.OF["place"]
+    real, fp.COURIER = fp.COURIER, HIS / "courier.py"
+    fp.COURIER.write_text(f"import sys\nsys.path.insert(0, {str(HERE)!r})\nimport fixer_courier as c\nc.PRIVATE.discard('appdata')\nsys.exit(c.main())\n")
+    fp.fixer_courier.PRIVATE.discard("appdata")
+    got = c.do("place", item="dist/countdown.exe", **{"as": "pc_folder", "to": "desktop"})
+    fp.COURIER = real
+    fp.fixer_courier.PRIVATE.add("appdata")
+    check((HIS / "desktop" / "countdown.exe").is_file() and not c.hands.needs, f"on his desktop, no question: {got}")
+
+
 def case_run_code():
     fresh()
     c = project("adds", {"adds.py": "def add(a, b):\n    return a + b\n", "test_adds.py": "from adds import add\n\ndef test_a():\n    assert add(1, 2) == 3\n"})
@@ -320,7 +340,6 @@ def case_deploy():
 def case_packages():
     fresh()
     (HIS / "wheels").mkdir()
-    import zipfile
     with zipfile.ZipFile(HIS / "wheels" / "tinyone-1.0-py3-none-any.whl", "w") as z:
         z.writestr("tinyone.py", "said = 'tiny'\n")
         z.writestr("tinyone-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: tinyone\nVersion: 1.0\n")
@@ -369,6 +388,47 @@ def case_undo():
     check("Changed: m0.py (deleted)" in c.sh("Remove-Item *.py") and not list(c.top.glob("*.py")), "a command deleted them")
     c.do("projects", "undo")
     check(len(list(c.top.glob("*.py"))) == 5 and (c.top / "m3.py").read_text() == "v = 3\n", "undo brings them back")
+    # a big file: a second name, no copy
+    big = f"{PY} -c \"open('big.bin','wb').write(b'q'*(11*2**20))\""
+    c.sh(big)
+    c.sh("Remove-Item big.bin")
+    c.do("projects", "undo")
+    check((c.top / "big.bin").stat().st_size == 11 * 2 ** 20 and (c.top / "big.bin").stat().st_nlink >= 2, "a big file comes back")
+    c.sh(f"{PY} -c \"f=open('big.bin','r+b'); f.write(b'other')\"")
+    got = c.do("projects", "undo")
+    check("Not brought back" in got and "big.bin" in got, f"one that was written into does not, and it says so: {got}")
+    check("not text" in str(fw.diff(c.work.turn.pid)), "the changes name it")
+    c.sh("Remove-Item big.bin")
+    # git's own folder goes with it
+    if shutil.which("git"):
+        c.sh("git init -q; git add .; git -c user.name=t -c user.email=t@t.t commit -q -m first")
+        check((c.top / ".git" / "HEAD").is_file() and ".git" not in c.do("project_files", "list"), "a repository")
+        c.sh("Remove-Item -Recurse -Force .git")
+        got = c.do("projects", "undo")
+        check("Git's own folder" in got and "first" in c.sh("git log --oneline; git status --short"), f"brought back whole: {got}")
+        with zipfile.ZipFile(io.BytesIO(fw.pack(c.work.turn.pid))) as z:
+            check(not any(n.startswith(".git/") for n in z.namelist()) and b".git/" not in z.read("CHANGES.diff"), "not handed over")
+    # above the limits
+    real, fw.KEEP_FILES = fw.KEEP_FILES, 3
+    try:
+        d = project("many", {f"m{i}.py": f"v = {i}\n" for i in range(5)}, slot="chat:m")
+        d.sh("Remove-Item *.py; Set-Content new.txt x")
+        got = d.do("projects", "undo")
+        check("Undo is partial: 2 files" in got and (d.top / "new.txt").is_file() and len(list(d.top.glob("m*.py"))) == 3, f"partial, said, and nothing deleted: {got}")
+    finally:
+        fw.KEEP_FILES = real
+    # a program that holds a file while a state is kept loses nothing by it
+    d = project("held", {"a.txt": "one\n"}, slot="chat:h")
+    d.sh("Set-Content b.txt two")
+    import ctypes
+    k = ctypes.WinDLL("kernel32")
+    k.CreateFileW.restype = ctypes.c_void_p
+    h = k.CreateFileW(str(d.top / "b.txt"), 0xC0000000, 0, None, 3, 0, None)
+    os.utime(d.top / "a.txt")
+    n = fw.snapshot(d.work.turn.pid, "held")
+    k.CloseHandle(ctypes.c_void_p(h))
+    d.do("projects", "undo", number=n)
+    check((d.top / "b.txt").is_file(), "a file that was held stays")
 
 
 def case_modes():
@@ -432,7 +492,7 @@ def case_alone():
     got = term.call("terminal", {"command": f"{PY} a.py"}, alone)[0]
     check(free() and got.startswith("Exit code 0") and "solo" in got and "solo" in c.do("run_code", what="file", path="a.py"), f"for real: {got}")
     try:
-        term.call("terminal", {"command": "ls", "where": str(HIS / "desktop")}, alone)
+        term.call("terminal", {"command": "ls", "where": str(HIS / "code")}, alone)
         check(False, "a folder of his")
     except fw.Trouble as e:
         check("needs my yes" in str(e), "not outside its project")

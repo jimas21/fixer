@@ -141,7 +141,8 @@ read in the speaker's own Python as numbers only and kept sealed. A link the mod
 A project is a real folder: `Projects\<name>` in the install, or a hidden one for a sealed mode. Its programs run for real as the
 owner's user (`fixer_term.py`), with internet and installs, behind a write wall (`fixer_wall.py`): they write only in `Projects`,
 `tools`, `tmp` and folders the owner said yes to, and can't end or change Fixer. Reading is not walled off. Their environment holds no key.
-At most 6 run in the background; they end with their project, on his word, or with the server.
+A state is kept before and after every command, git's folder with it, so a command can be undone; above 8,000 files or 2 GB undo is
+partial and says so, and folders of the owner's outside the project have none. At most 6 run in the background; they end with their project, on his word, or with the server.
 
 An isolated project ("run it isolated") has its code shut in instead (`fixer_box.py`): a Windows container and a job, nothing registered in Windows. It reaches
 only its own project, no network, no other program, no screen or clipboard, and ends at its limits. At the first run after

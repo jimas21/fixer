@@ -28,7 +28,7 @@ ALWAYS = {"always", "yes always", "always yes", "always allow", "yes always allo
 AFTER_WEB = "Ask After Web"
 # what an "always" can be for, besides Ask After Web: a site, new files in a folder, programs that change a folder, a copy of a
 # folder into a project, a kind of question by its name
-KINDS = ("site", "folder", "run_folder", "copy_folder", "kind")
+KINDS = ("site", "folder", "run_folder", "copy_folder", "kind", "link")
 
 
 def _file():
@@ -65,7 +65,7 @@ def always(kind: str, what: str) -> bool:
 
 def switches() -> dict:
     """What is switched, for showing: {"after_web": bool, "site": {name: the mode it was said in, "" = not known}, ... the same
-    for each of KINDS}."""
+    for each of KINDS; "link" is for connections (fixer_links.py), whose names end in "@" and what only the computer needs}."""
     s = _book().get("switches") or {}
     return {"after_web": s.get("after_web") is not False,
             **{k: {x: (s.get("from") or {}).get(f"{k}:{x}", "") for x in s.get(k) or []} for k in KINDS}}
@@ -85,11 +85,23 @@ def switch(kind: str, what="", mode: str = "") -> None:
     _change(put)
 
 
+def drop(kind: str, start: str) -> None:
+    """Takes an "always" back for all whose name starts so: what it was said to is gone, or is another one now."""
+    if any(x.startswith(start.casefold()) for x in (_book().get("switches") or {}).get(kind) or []):
+        def put(d):
+            s = d["switches"]
+            gone = [x for x in s[kind] if x.startswith(start.casefold())]
+            s[kind] = [x for x in s[kind] if x not in gone]
+            s["from"] = {k: v for k, v in (s.get("from") or {}).items() if k not in {f"{kind}:{x}" for x in gone}}
+        _change(put)
+
+
 def _asks_again(said: str) -> str:
-    """"Ask again for <site, folder or kind>": takes an "always" back. Returns what it was for, "" = the message says something else."""
+    """"Ask again for <site, folder, connection or kind>": takes an "always" back. Returns what it was for, "" = the message says something else."""
     m = re.fullmatch(r"(?:please )?(?:ask(?: me)? again|start asking(?: me)?) (?:for|about|before) (.{1,300}?)(?: please)?", said)
     name = m[1].strip("\"'`\u201c\u201d").rstrip("\\/") if m else ""
-    kept = [(k, x) for k in KINDS for x in switches()[k] if name and x.rstrip("\\/") == name]
+    kept = [(k, x) for k in KINDS for x in switches()[k]
+            if name and (x.partition("@")[0] if k == "link" else x.rstrip("\\/")) == name]
     if kept:
         def put(d):
             for k, x in kept:

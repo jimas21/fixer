@@ -827,6 +827,15 @@ with mock.patch.object(tray, "SERVER_LOG", Path(TMP) / "sealed.log"), mock.patch
     with mock.patch.object(tray, "PORT", srv.server_address[1]):
         check(tray.Tray.reachable(mock.MagicMock()) == {"pid": 1} and keys == [sec.local_key(TMP)], "the tray shows the server its key")
     srv.shutdown()
+# 12-26: "Add Key…" opens the window for the key of a connection
+t9 = tray.Tray()
+rows = {a[0]: a[1] for a, _ in (x for x in t9.menu().items if isinstance(x, tuple)) if isinstance(a[0], str)}
+with mock.patch.object(tray.subprocess, "Popen") as pop:
+    rows["Add Key…"]()
+    rows["Pair a phone…"]()
+check([Path(c.args[0][1]).name for c in pop.call_args_list] == ["fixer_links.py", "pair.py"] and all(c.args[0][2:] == ["--window"] for c in pop.call_args_list),
+      "Add Key and Pair a phone open their own windows")
+
 check(tray.icon_image("stopping") is not None, "icon_image accepts the 'stopping' state")
 
 print(f"{CHECKS} checks, {len(FAILS)} failed")

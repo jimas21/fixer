@@ -75,7 +75,8 @@ OUTSIDE = ("Not changed: this chat has seen things from outside (the web, a file
 LEAK = ("Not sent. These come from my private notes and I haven't used them in this chat: {words}. Do it without them. If it can't be "
         "done without them, ask me in one question that names them: my yes to that question allows it.")
 # Tools whose words leave this computer. (change_code writes to its disk: never with a note in it.)
-OUTWARD = frozenset(("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video", "watch_video"))
+OUTWARD = frozenset(("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video", "watch_video",
+                     "connections", "use_connection"))
 _COMMON = frozenset("""about after again also always another around because been before being best both could does doing done down each
     even ever every find from gets give goes going good have having here into just keep kind know last like likes live lives long look made
     make many more most much need never news next only other over people place please really same should show some something still such

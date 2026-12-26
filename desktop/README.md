@@ -122,6 +122,7 @@ manage the computer's work and only opens links it was given.
 | `brain_skills.py` | skill folders (`SKILL.md` instructions); nothing in a skill is run |
 | `skill_store.py` | other people's skills: shown whole, saved only on the owner's yes |
 | `fixer_learn.py` | after work that took several tries, keeps what worked as a skill; offered only then, or when asked |
+| `fixer_links.py` | connections the owner adds (MCP servers): local ones run from `tools` behind the write wall, keys typed on the PC, changes asked first |
 | `capabilities.py` | a registry of extra tools; today the headless browser (`browser_service.py`, optional) |
 | `video_scan.py` | finds what the owner asks for inside videos from a link |
 | `fixer_work.py` | code projects: from attached files or a public repository, changed with undo, run, handed back as a zip |

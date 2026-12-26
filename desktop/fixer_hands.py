@@ -197,7 +197,7 @@ class Hands:
             lines += [x for p in mine for x in _hand(p["do"]).describe(p, self)]
         lines += [n["text"] for n in needs if n["text"]]
         whys = {n["why"] for n in needs}
-        if "web" in whys or any(p["do"] in ("get", "place", "set") and not _switch(p) for p in parts):       # (a folder for a program says nothing of the web)
+        if "web" in whys or any(p["do"] in ("get", "place", "set", "link", "link_use") and not _switch(p) for p in parts):       # (a folder for a program says nothing of the web)
             ok.insert(0, "web")
         if "web" in whys and (saw := fs._SAW.get(self.slot)):
             lines.append("Read in this chat: " + ", ".join(saw) + ".")
@@ -206,7 +206,7 @@ class Hands:
             saves += [x] if x not in saves else []
         tail = "\n\nReply **yes** or **no**."
         if saves:
-            off = ["turns Ask After Web off" if k == "after_web" else f"stops these questions for {w}" for k, w in saves]
+            off = ["turns Ask After Web off" if k == "after_web" else f"stops these questions for {w.partition('@')[0] if k == 'link' else w}" for k, w in saves]
             tail = f"\n\nReply **yes**, **always** or **no**. Always {' and '.join(off)}."
         head = self._head(parts)
         text = f"**{head}**\n" + "\n".join(dict.fromkeys(lines)) + tail

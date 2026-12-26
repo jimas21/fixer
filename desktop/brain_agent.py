@@ -289,7 +289,7 @@ CANT_FILE = "No file was attached in this chat."
 FROM_OUTSIDE = frozenset(("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video",
                           "read_file", "look_again", "scan_pictures", "work_on_picture"))
 # results that can hold the model's own words from before: no link in them becomes one that may be opened
-OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place", "settings", "terminal", "terminal_jobs", "keep_skill"))
+OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place", "settings", "terminal", "terminal_jobs", "keep_skill", "connections"))
 # tool -> the phone's name for it. (`edit_photo` also turns "change" into the phone's "prompt".)
 PLAN = {"make_image": "make", "make_video": "video", "edit_photo": "redraw", "remove_from_photo": "remove",
         "cut_out": "cutout", "upscale_photo": "upscale", "another_take": "more", "watch_video": "watch_video",
@@ -1150,6 +1150,10 @@ _TERM = {"list": ("Listing Commands", "Listed Commands"), "read": ("Reading the 
          "type": ("Typing Into a Program", "Typed Into a Program"), "stop": ("Stopping a Command", "Stopped a Command")}
 
 
+_LINK = {"add": ("Adding a Connection", "Worked on a Connection"), "tools": ("Listing Its Tools", "Listed Its Tools"),
+         "list": ("Listing Connections", "Listed Connections")}
+
+
 def step_of(name: str, args: dict) -> dict:
     """One tool call as a step: kind, title while it runs, title once done, what it was about."""
     return {**_step_of(name, args), "_name": name, "_args": args}
@@ -1226,6 +1230,10 @@ def _step_of(name: str, args: dict) -> dict:
         got = ("file", "Putting in Place", "Put in Place", get("name") or get("item"))
     elif name == "settings":
         got = ("other", *_SETTING.get(act, _SETTING["read"]), get("name"))
+    elif name == "connections":
+        got = ("other", *_LINK.get(act, ("Changing a Connection", "Worked on a Connection")), get("name"))
+    elif name == "use_connection":
+        got = ("other", "Using a Connection", "Used a Connection", ": ".join(x for x in (get("name"), get("tool")) if x))
     elif name == "keep_skill":
         act = "" if args.get("steps") is None else str(args["steps"] or "").strip().casefold() or "forget"
         got = ("skill", *{"forget": ("Forgetting a Skill", "Forgot a Skill"), "undo": ("Restoring a Skill", "Restored a Skill")}.get(

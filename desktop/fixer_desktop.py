@@ -212,6 +212,7 @@ import fixer_yes  # noqa: E402
 import fixer_fetch  # noqa: E402
 import fixer_hands  # noqa: E402
 import fixer_knobs  # noqa: E402
+import fixer_links  # noqa: E402
 import fixer_term  # noqa: E402
 import fixer_code  # noqa: E402
 import fixer_wall  # noqa: E402
@@ -6191,6 +6192,7 @@ class _HandsEnv:
 
     tune = staticmethod(lambda name, default: _tune(name, default))
     open = staticmethod(lambda link, headers: _open_checked(link, headers=headers))
+    post = staticmethod(lambda link, data, headers, timeout: _open_checked(link, timeout=timeout, headers=headers, data=data))       # fixer_links.py
     free = staticmethod(lambda: shutil.disk_usage(ROOT).free)
 
     # ---- keeping a skill (fixer_learn.py)
@@ -14175,7 +14177,7 @@ def job_forget(p: dict, emit, cancel):
     records = fixer_self.forget_records()             # 12-25: hand-over files, request text, marks, approval requests
     projects_gone, projects_stay = fixer_work.forget_all()   # the sealed modes' code projects; the ordinary mode's stay
     fixer_code.forget(None)
-    fetched_gone = fixer_term.forget(None) & fixer_fetch.forget(None) & fixer_place.forget(None) & fixer_yes.forget(None)      # files from the web that were not put anywhere, open questions
+    fetched_gone = fixer_links.forget(None) & fixer_term.forget(None) & fixer_fetch.forget(None) & fixer_place.forget(None) & fixer_yes.forget(None)      # files from the web that were not put anywhere, open questions
     TIMINGS.clear()                                    # the speed numbers hold no words, but "nothing is held" means nothing
     for f in (SCAN_MEMORY, SCAN_MEMORY.with_suffix(".tmp")):   # 12-21: what video scans learned from corrections
         try:
@@ -14298,10 +14300,11 @@ def _public_host(host: str) -> None:
             raise UserFacing("That link points inside a private network and was refused.")
 
 
-def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers: dict | None = None):
+def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers: dict | None = None, data: bytes | None = None):
     """An https GET with every redirect re-checked: scheme https only, host must be public (looked up here for the words, and
     again at the connection itself, so the address that was checked is the one connected to), a key only on its own
-    site. `headers`: more of them (Range). Returns the response for the caller to read. Raises UserFacing on any refusal, with
+    site. `headers`: more of them (Range). `data`: a POST instead, for a connection he added (fixer_links.py): never redirected,
+    and with no key but the one in `headers`. Returns the response for the caller to read. Raises UserFacing on any refusal, with
     the site's number for it in `code`."""
     import urllib.error
     import urllib.parse
@@ -14317,7 +14320,8 @@ def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers
         if p.scheme != "https":
             raise UserFacing("Only secure (https) links are allowed.")
         _public_host(p.hostname or "")
-        req = urllib.request.Request(url, headers={**(headers or {}), **_lora_headers(url)}, method="GET")
+        own = _lora_headers(url) if data is None else {"User-Agent": LORA_UA}
+        req = urllib.request.Request(url, data=data, headers={**(headers or {}), **own}, method="GET" if data is None else "POST")
         try:
             with _SongNetGuard():
                 return opener.open(req, timeout=timeout)     # 2xx
@@ -14325,6 +14329,8 @@ def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers
             if e.code in (301, 302, 303, 307, 308):
                 loc = e.headers.get("Location")
                 e.close()
+                if data is not None:
+                    raise UserFacing("That address sends on to another one, which a connection never follows.") from None
                 if not loc or seen >= max_redirects:
                     raise UserFacing("That link redirected too many times.") from None
                 url = urllib.parse.urljoin(url, loc)
@@ -17089,6 +17095,7 @@ def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | 
     if not (fixer_work.forget_chats(set(chats)) & terminal_gone):
         for i in chats.values():
             left.setdefault(i, []).append("its code project")
+    fixer_links.forget(set(chats))                       # results it still holds
     if not (fixer_fetch.forget(set(chats)) & fixer_place.forget(set(chats)) & fixer_yes.forget(set(chats))):
         for i in chats.values():
             left.setdefault(i, []).append("files it fetched")

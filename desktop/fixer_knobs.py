@@ -614,6 +614,8 @@ def _questions(mode: str) -> list[str]:
         more = len(s[kind]) - len(mine)
         if s[kind]:
             out.append(f"- {label}: " + ", ".join(mine[:20] + ([f"{more} said yes to in another place"] if more else [])))
+    if mine := [w.partition("@")[0] for w, m in s["link"].items() if m == mode]:       # it counts only where it was said
+        out.append("- Never Asks for Connections: " + ", ".join(mine[:20]))
     return out
 
 

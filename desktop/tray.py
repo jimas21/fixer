@@ -7,6 +7,7 @@ Green = on, amber = working, grey = off. Hover for the state. Right-click:
   Start with Windows          puts this tray icon in the Startup folder
   Turn on automatically       whether the server starts when the tray starts
   Pair a phone…               opens a window with the QR code
+  Add Key…                    12-26: opens a window for the key of a connection he added (fixer_links.py)
   Fixer may update itself     12-23: whether the chat may install changes to its own code (off: it only hands them over)
   Undo Fixer's last update    12-23: shown when the running version is one Fixer installed itself: puts the one before back
   Open folder
@@ -383,12 +384,18 @@ class Tray:
     def pair(self, *_):
         # 11-19: straight to a QR window (pythonw, no console). The old `cmd /c start ... cmd /k "<quoted>"` reached
         # cmd as \"...\" (Python's argument quoting), which cmd reported as "not recognized", and gave pair.py no name.
+        self._window("pair.py")
+
+    def add_key(self, *_):
+        self._window("fixer_links.py")
+
+    def _window(self, script: str):
         pyw = PY.with_name("pythonw.exe")
         try:
-            subprocess.Popen([str(pyw if pyw.exists() else PY), str(ROOT / "pair.py"), "--window"],
+            subprocess.Popen([str(pyw if pyw.exists() else PY), str(ROOT / script), "--window"],
                              cwd=str(ROOT), creationflags=NO_WINDOW)
         except Exception as e:                       # noqa: BLE001
-            log(f"pair: couldn't start pair.py: {e}")
+            log(f"couldn't start {script}: {e}")
 
     def open_folder(self, *_):
         os.startfile(str(ROOT))
@@ -423,6 +430,7 @@ class Tray:
             pystray.MenuItem("Turn on automatically", self.toggle_on_at_login,
                              checked=lambda i: self.conf.get("on_at_login", True)),
             pystray.MenuItem("Pair a phone…", self.pair),
+            pystray.MenuItem("Add Key…", self.add_key),
             pystray.MenuItem("Fixer may update itself", self.toggle_self_update, checked=lambda i: self.may_self_update()),
             pystray.MenuItem("Undo Fixer's last update", self.undo_update, visible=lambda i: self.own_update()),
             pystray.MenuItem("My skills", self.open_skills),

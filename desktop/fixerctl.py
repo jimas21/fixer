@@ -341,7 +341,8 @@ def process_rows(root=ROOT) -> list[dict]:
         "$rows=@(Get-CimInstance Win32_Process | Where-Object {"
         "($_.ExecutablePath -and $_.ExecutablePath.IndexOf($r,[StringComparison]::OrdinalIgnoreCase) -ge 0) -or "
         "($_.CommandLine -and ($_.CommandLine.IndexOf($r,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or "
-        "$_.CommandLine -match 'tray\\.py|fixerctl\\.py|pair\\.py'))} | "
+        "$_.CommandLine -match 'tray\\.py|fixerctl\\.py|pair\\.py')) -or "
+        "(-not $_.ExecutablePath -and -not $_.CommandLine -and $_.Name -match '^pythonw?\\.exe$')} | "
         "Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine);"
         "ConvertTo-Json -InputObject $rows -Compress")
     try:
@@ -354,8 +355,15 @@ def process_rows(root=ROOT) -> list[dict]:
         return None
     if isinstance(data, dict):
         data = [data]
-    return [{"pid": d.get("ProcessId"), "ppid": d.get("ParentProcessId"), "name": d.get("Name") or "",
+    rows = [{"pid": d.get("ProcessId"), "ppid": d.get("ParentProcessId"), "name": d.get("Name") or "",
              "exe": d.get("ExecutablePath") or "", "cmd": d.get("CommandLine") or ""} for d in data]
+    # 12-25: Windows names no path and no command line for a server that closed itself (process_lock). The launcher that started it
+    # lives as long as it does and has both, so it is told by that.
+    launchers = {d["pid"]: d for d in rows if "fixer_desktop.py" in _n(d["cmd"]) and is_leftover(d["pid"], d["exe"], d["cmd"], d["ppid"], root)}
+    for d in rows:
+        if not d["exe"] and not d["cmd"] and d["ppid"] in launchers:
+            d.update(exe=launchers[d["ppid"]]["exe"], cmd=launchers[d["ppid"]]["cmd"])
+    return rows
 
 
 def find_leftovers(root=ROOT, protect=(), rows=None) -> list[dict]:

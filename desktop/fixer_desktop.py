@@ -61,7 +61,7 @@ Protocol (version "fixer1"):
   video          "seconds": 1..video_max_seconds (default 30; the phone sends 5, 10, 20 or 30). Longer than 5 s is
                   made as 5-second parts, each continuing from the previous part's last frame; the "video" frame's
                   "seconds" is the real length.
-  this PC only    GET /local/state (also "pid", "comfy", "llama", "free_after_min", "comfy_guarded", "llama_keyed"),
+  this PC only    GET /local/state (also "pid", "comfy", "llama", "free_after_min", "comfy_guarded", "llama_keyed", "closed"),
                   POST /local/unload,
                   POST /local/quit (needs the header X-Fixer-Local: 1): replies {"quitting": true}, stops every job and child, wipes
                   comfy-private and ends the process (<= 20 s). GET /local/timings: the recent finished jobs' speed
@@ -3451,6 +3451,23 @@ def _worker_main(inbox, outbox):
             acks.put(True)
 
 
+def _closed_helper(*ends):
+    """12-25: multiprocessing has its child open the server to fetch the pipes, and a closed server (process_lock) refuses that.
+    Here the helper is born with the two ends. This file's path is on its command line because fixerctl knows ours by it."""
+    handles = [c.fileno() for c in ends]
+    for h in handles:
+        os.set_handle_inheritable(h, True)
+    code = ("import os, sys; sys.path.insert(0, os.path.dirname(sys.argv[1])); import fixer_desktop as fd; "
+            "from multiprocessing.connection import PipeConnection as P; "
+            "fd._worker_main(P(int(sys.argv[2]), writable=False), P(int(sys.argv[3]), readable=False))")
+    proc = subprocess.Popen([sys._base_executable, "-c", code, str(Path(__file__).resolve()), *map(str, handles)],
+                            env={**os.environ, "__PYVENV_LAUNCHER__": sys.executable}, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,   # its errors go where ours do
+                            startupinfo=subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles}))
+    proc.is_alive, proc.join = (lambda: proc.poll() is None), proc.wait      # what Worker asks of a multiprocessing one
+    return proc
+
+
 class Worker:
     """The server's side of the helper process: starts it on the first heavy job, forwards jobs and their frames,
     and ends it to unload (or after a job fails on memory, so nothing stays stuck on the graphics card)."""
@@ -3469,8 +3486,11 @@ class Worker:
         ctx = mp.get_context("spawn")
         recv_in, send_in = ctx.Pipe(duplex=False)        # server -> helper
         recv_out, send_out = ctx.Pipe(duplex=False)      # helper -> server
-        self.proc = ctx.Process(target=_worker_main, args=(recv_in, send_out), daemon=True, name="fixer-worker")
-        self.proc.start()
+        if CLOSED:
+            self.proc = _closed_helper(recv_in, send_out)
+        else:
+            self.proc = ctx.Process(target=_worker_main, args=(recv_in, send_out), daemon=True, name="fixer-worker")
+            self.proc.start()
         _JOB.add(self.proc)                              # 11-18: dies with the server even if own() failed
         recv_in.close()
         send_out.close()
@@ -16134,6 +16154,43 @@ def lower_priority():
         pass
 
 
+CLOSED = False                                         # this start closed itself (local.json "process_lock"); on /local/state
+
+
+def close_process() -> bool:
+    """12-25: other programs of the owner's Windows account can no longer open this process to read or write its memory or to copy
+    its handles. They can still end it and ask how it is: taskkill, the tray and fixerctl need that.
+    Only the process is closed, NOT its threads: another program of the account can still open each of them with every right and,
+    by taking one over, run code in here and read the memory. Nor does it stop an administrator, a driver, a program that had the
+    process open before, or one that copies the handle of the launcher that started it.
+    True = opening the process for reading was tried and refused."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+    V = ctypes.c_void_p
+    adv, k = ctypes.WinDLL("advapi32", use_last_error=True), ctypes.WinDLL("kernel32", use_last_error=True)
+    adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(V), V]
+    adv.SetKernelObjectSecurity.argtypes = [V, wintypes.DWORD, V]
+    k.GetCurrentProcess.restype = k.OpenProcess.restype = V
+    k.CloseHandle.argtypes = k.LocalFree.argtypes = [V]
+    # Windows itself: everything. The owner (OW; naming it also takes away an owner's right to change this list): TERMINATE,
+    # SYNCHRONIZE, QUERY_INFORMATION and its LIMITED form. Without QUERY_INFORMATION taskkill is refused.
+    sd = V()
+    if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW("D:P(A;;0x1FFFFF;;;SY)(A;;0x101401;;;OW)", 1, ctypes.byref(sd), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not adv.SetKernelObjectSecurity(k.GetCurrentProcess(), 0x80000004, sd):   # the list, and nothing inherited into it
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        k.LocalFree(sd)
+    h = k.OpenProcess(0x0010, False, os.getpid())          # PROCESS_VM_READ
+    if h:
+        k.CloseHandle(h)
+        return False
+    return ctypes.get_last_error() == 5
+
+
 def _deny() -> web.Response:
     return web.Response(status=401, text="no")
 
@@ -16420,7 +16477,7 @@ async def local_state(request: web.Request) -> web.Response:
                               "gen": _code_gen(), "chatting": CHATS_ACTIVE, "held": sum(j.op != "work" for j in QUEUE.held()),   # (work's reports are on disk)
                               "free_after_min": FREE_AFTER_MIN,
                               # 11-18: true = proven at start, false = started without (knob 0), null = not running
-                              "comfy_guarded": COMFY.guard_state(), "llama_keyed": LLAMA.key_state()})
+                              "comfy_guarded": COMFY.guard_state(), "llama_keyed": LLAMA.key_state(), "closed": CLOSED})
 
 
 # 11-18: the only fields /local/timings hands out. Names of models and recipes and numbers; never the prompt or photo.
@@ -16618,12 +16675,19 @@ def _seal_configs_at_rest() -> None:
 
 
 def main():
-    global FREE_AFTER_MIN, FREE_AFTER_SAVED
+    global FREE_AFTER_MIN, FREE_AFTER_SAVED, CLOSED
     if "--selfcheck" in sys.argv:                      # 12-23: a gate of the updater: everything imports, the tools are well formed
         sys.exit(fixer_self.selfcheck())
     if sys.platform == "win32":                        # 12-24: a crash leaves no copy of our memory in AppData; children inherit it
         import ctypes
         ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
+    if _tune("process_lock", 0):                       # 12-25: before a key or a chat is in memory
+        try:
+            CLOSED = close_process()
+        except Exception as e:                         # noqa: BLE001
+            log.warning("closing the process failed: %s", e)
+        if not CLOSED:
+            log.warning("process_lock is on, but other programs can still open this process")
     _JOB.own()                                         # 11-18: first, before any child: every child dies with us
     hidden = sec.open_run(ROOT)                        # 12-24: photos, videos, the browser's files: wiped, and not listable
     sec.temp_inside(ROOT, empty=True)                  # what versions before this one left in ROOT/tmp

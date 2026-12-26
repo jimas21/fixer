@@ -196,7 +196,7 @@ Environment variables: `FIXER_HOME` (`C:\FixerDesktop`), `FIXER_PORT` (8765), `F
 (8: the most lines filed by itself under one answer, the rest under the next; 0: nothing is filed by itself), `memory_search_ask`
 (1: a web search with a detail of a phone memory needs a yes), `code_projects`, `run_code` (both 1; 0 = off), `run_minutes` (5),
 `run_memory_gb` (2), `run_disk_mb` (1024), `code_sessions` (1; 0 = off), `work_hours` (4 for a piece of work), `work_step_minutes`
-(25), `work_stretches` (4) and `work_tries` (5) for a step, `work_wait_minutes` (30, for a yes), `work_restart_s` (60).
+(25), `work_stretches` (4) and `work_tries` (5) for a step, `work_wait_minutes` (30, for a yes), `work_restart_s` (60), `process_lock` (0; see Security).
 
 `wording.json` holds the owner's own texts, each in place of a neutral default in the code: `personality`, `former` (earlier
 defaults), `my_word`, `picture_rule`, `writer_rule`, `change_rule`, `lyrics_rule`, `explicit_pattern`, `adult_toggles`,
@@ -222,9 +222,15 @@ the copy. A plain file put in its place also works.
 - **Chat records** (messages, look-ups, lines, working notes) are AES-256-GCM sealed in `self\memory\`, one key and one
   folder for each mode. The keys are made on the phone and never written here; they are in memory while the chat engine
   runs. Without the key a record is not read or written. Not protected: a program running under the owner's Windows
-  account can read Fixer's memory while it runs, or open the pairing keys, pose as Fixer and be sent a key. Such a
+  account can read Fixer's memory while it runs (see `process_lock`), or open the pairing keys, pose as Fixer and be sent a key. Such a
   program can also see which chat ids share a mode, and the sizes and times of the files. Windows' page file can hold
   pieces of a chat. An erased file's old bytes can stay on the drive, still sealed.
+- **Memory** (`process_lock` in `local.json`, 0; read at the start): 1 = the server closes its process, so other programs of the same
+  Windows account cannot open the process to read its memory. `fixerctl.py status` then shows `"closed": true`. This narrows the way in,
+  it does not shut it: **the server's threads stay open**, and a program that takes one over can run code inside the server and read
+  the memory. Also not stopped: an administrator, a driver, a program written to copy the handle of the launcher that started it, or one
+  that poses as Fixer. The chat engine, ComfyUI, the picture helper, the browser and the voice program stay open. Needs
+  `deploy --kernel` first: an older recovery code stops a closed server only by force.
 - `fixerctl.py private` checks this from outside. `fixerctl.py open-up` (Fixer stopped) opens everything for repair; the
   next start closes it. Folders are closed only when the recovery code can reopen them (`deploy --kernel`, `restart`).
 - **The casebook** (`book-a.fxm`, `book-b.fxm`: two copies, written in turn) is sealed the same way in the mode's folder: entries, lines with

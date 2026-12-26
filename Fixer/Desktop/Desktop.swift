@@ -520,6 +520,8 @@ final class Desktop: ObservableObject {
         payload["background"] = true
         let vault = keeps ? RoomKeys.vault(for: past() + [mode.room], making: true) : nil
         if let vault { payload["vault"] = vault }
+        let turn = (turns[slot ?? ""] ?? 0) + 1
+        turns[slot ?? ""] = turn
         let mine = JobIDBox()
         let queued: @Sendable (String) -> Void = { mine.id = $0; job($0) }
         var frames: AsyncThrowingStream<[String: Any], Error>
@@ -575,7 +577,7 @@ final class Desktop: ObservableObject {
                 // Stop was pressed: losing the connection no longer ends the reply, so the computer is told.
                 // A mode change is not Stop: the reply goes on and is collected later.
                 guard case .cancelled = reason, hold?.left != true else { return }
-                Task { @MainActor in await Desktop.shared.stopReply(mine.id, slot: slot) }
+                Task { @MainActor in await Desktop.shared.stopReply(mine.id, slot: slot, turn: turn) }
             }
         }
     }
@@ -618,16 +620,28 @@ final class Desktop: ObservableObject {
     }
 
     /// Ends a chat reply on the computer. Its id isn't known when Stop came at once: then it is found by its place.
+    /// While the line is down it is asked for again, until a later message of that place (`turn`) takes the reply's place.
     /// `again` false: one try, for the reply that is sent again whole right after.
-    private func stopReply(_ id: String?, slot: String?, again: Bool = true) async {
+    private func stopReply(_ id: String?, slot: String?, turn: Int? = nil, again: Bool = true) async {
         var ids = id.map { [$0] } ?? []
-        if ids.isEmpty, let slot, let q = try? await queueList() {
-            for j in q.jobs where j.mine && j.kind == "chat" && j.slot == slot {
-                if !(await Self.live.contains(j.id)) { ids.append(j.id) }      // one being listened to is a later message
+        if ids.isEmpty, let slot {
+            let waits = again ? Self.stopWaits : [0]
+            for wait in waits {
+                if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+                if let turn, turns[slot] != turn { return }
+                guard let q = try? await queueList() else { continue }
+                if let turn, turns[slot] != turn { return }
+                for j in q.jobs where j.mine && j.kind == "chat" && j.slot == slot {
+                    if !(await Self.live.contains(j.id)) { ids.append(j.id) }      // one being listened to is a later message
+                }
+                break
             }
         }
         await stopReplies(ids, again: again)
     }
+
+    private static let stopWaits: [Double] = [0, 2, 5, 10, 20, 30, 60, 60]
+    private var turns: [String: Int] = [:]          // a chat's place -> how many messages went from it
 
     /// Stop, for chat replies on the computer. It is noted here first, so none of them is shown as working again, and said
     /// again while the computer can't be reached. After that the inbox says it, when it next sees one of them running.
@@ -635,7 +649,7 @@ final class Desktop: ObservableObject {
         guard !ids.isEmpty else { return }
         for id in ids { StoppedReplies.add(id) }
         for id in ids { await Self.live.markCollected(id) }
-        let waits: [Double] = again ? [0, 2, 5, 10, 20, 30, 60, 60] : [0]
+        let waits = again ? Self.stopWaits : [0]
         for wait in waits {
             if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
             if (try? await cancelJobs(ids)) != nil { return }

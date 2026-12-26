@@ -8217,13 +8217,16 @@ async def _op_speak(payload: dict, send, phone: str) -> bool:
         raise UserFacing(NO_SPEAKER)
     loop = asyncio.get_running_loop()
     job, text = None, SAMPLE if payload.get("sample") is True else str(payload.get("text") or "")
+    what = "reply" if payload.get("job") else "sample" if payload.get("sample") is True else "text" if text else "nothing"
     if payload.get("job"):
         job = QUEUE.find(str(payload["job"]))
         if (job is None or job.op != "chat" or job.phone != phone
                 or _chat_of(job.slot).casefold() != _chat_of(payload.get("slot")).casefold()):       # one chat's words, in that chat only
+            log.info("speak: what=%s ended=gone", what)
             await send({"t": "info", "gone": "That reply is no longer on your computer."})
             return False
     mine = SPEAKING[phone] = object()                    # the one before it ends
+    asked, said, sent, first, lost, ended = time.monotonic(), 0, 0.0, None, None, "left"
     try:
         SPEAKER.warm()
 
@@ -8233,12 +8236,12 @@ async def _op_speak(payload: dict, send, phone: str) -> bool:
             return row["id"], _voice_sound(row)
         voice, sound = await loop.run_in_executor(None, pick)
         await send({"t": "speech", "format": "pcm16", "rate": SPEECH_RATE, "channels": 1, "voice": voice})
-        ear, at, todo, sent, began, quiet = _Ear(), 0, [], 0.0, None, time.monotonic()
+        ear, at, todo, began, quiet = _Ear(), 0, [], None, time.monotonic()
         while SPEAKING.get(phone) is mine and not (job and job.stop_reason):
             if job is None:
                 fresh, over, text = text, True, ""
             else:
-                over = job.state != "running"
+                over = job.state not in ("waiting", "running")
                 fresh = "".join(r.get("v") or "" for r in job.results[at:] if r.get("t") == "text")
                 at = len(job.results)
             todo += ear.add(fresh, over)
@@ -8253,15 +8256,30 @@ async def _op_speak(payload: dict, send, phone: str) -> bool:
                     quiet = now
                 await asyncio.sleep(0.1)
                 continue
-            pcm = await loop.run_in_executor(None, SPEAKER.say, todo.pop(0), sound)
+            try:
+                pcm = await loop.run_in_executor(None, SPEAKER.say, todo.pop(0), sound)
+            except UserFacing as e:
+                if not SPEAKER.running():
+                    raise
+                lost = e                                 # one sentence it can't say: the rest is still read
+                continue
             began = time.monotonic() if began is None else began
+            first = began - asked if first is None else first
+            said += 1
             for i in range(0, len(pcm), 2 * SPEECH_RATE):
                 if SPEAKING.get(phone) is not mine or (job and job.stop_reason):
                     break
                 await send({"t": "sound", "v": base64.b64encode(pcm[i:i + 2 * SPEECH_RATE]).decode()})
             sent += len(pcm) / (2 * SPEECH_RATE)
             quiet = time.monotonic()
+        ended = "replaced" if SPEAKING.get(phone) is not mine else "stopped" if job and job.stop_reason else "done"
+        if lost and not said and ended == "done":
+            raise lost
+    except UserFacing:
+        ended = "failed"
+        raise
     finally:
+        log.info("speak: what=%s ended=%s sentences=%d seconds=%.1f first=%.1f", what, ended, said, sent, first or 0)
         if SPEAKING.get(phone) is mine:
             del SPEAKING[phone]
     return False

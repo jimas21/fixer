@@ -49,6 +49,10 @@ final class Speaker: ObservableObject {
     private var outside = false                         // heard in headphones, a car or another speaker
     private var holdsAudio = false
     private var pausedSong = false
+    /// Goes up with every sign that the sound comes or is heard. Voice mode waits only while it does.
+    private(set) var moves = 0
+    private var between = false                         // the headphones went away a moment ago: maybe only on the way back
+    private var watching: Task<Void, Never>?
 
     private init() {}
 
@@ -59,6 +63,9 @@ final class Speaker: ObservableObject {
                 failed: @escaping @MainActor (String) -> Void) {
         guard chatOnScreen, !Dictation.isOpen, !AppLock.shared.sessionHidden,
               UIApplication.shared.applicationState != .background else { return }
+        // Asked for again under another number (the computer wanted the whole chat): only the later one is read.
+        line.removeAll { $0.item == .reply(message) }
+        if now == .reply(message), !sounding { stop() }
         line.append(Ask(item: .reply(message), payload: payload, tapped: false, words: words, failed: failed))
         next()
     }
@@ -126,6 +133,7 @@ final class Speaker: ObservableObject {
         request = nil
         pieces = []
         onHold = false
+        between = false
         tell = nil
         close()
         now = nil
@@ -157,7 +165,7 @@ final class Speaker: ObservableObject {
         guard Desktop.shared.isOn, let link = Desktop.shared.link else {
             let first = line[0]
             stop()
-            if first.tapped { first.failed(PCError.notPaired.localizedDescription) }
+            first.failed(PCError.notPaired.localizedDescription)
             return
         }
         let ask = line.removeFirst()
@@ -165,6 +173,7 @@ final class Speaker: ObservableObject {
         now = ask.item
         tapped = ask.tapped
         tell = ask.failed
+        moves += 1
         request = Task {
             var gone = false
             var came = false
@@ -193,21 +202,15 @@ final class Speaker: ObservableObject {
             if gone {
                 let words = ask.words()
                 if !words.isEmpty {
-                    line.insert(Ask(item: ask.item, payload: ["text": words], tapped: ask.tapped, words: { "" },
+                    line.insert(Ask(item: ask.item, payload: ["text": words], tapped: ask.tapped, words: { words },
                                     failed: ask.failed), at: 0)
                 }
             }
-            // A reply that reads itself says nothing about a computer out of reach: the chat already does.
-            if let failure, ask.tapped || Self.isAnswer(failure) { ask.failed(failure.localizedDescription) }
-            if failure == nil, !came, ask.tapped { ask.failed("No sound received.") }
+            if let failure { ask.failed(failure.localizedDescription) }
+            // An answer without words (only a picture) has nothing to read.
+            if failure == nil, !came, !gone, ask.tapped || !ask.words().isEmpty { ask.failed("No sound received.") }
             next()
         }
-    }
-
-    private static func isAnswer(_ error: Error) -> Bool {
-        guard let said = error as? PCError else { return false }
-        if case .server = said { return true }
-        return false
     }
 
     /// What the sound that follows is made of. False: nothing this version can play.
@@ -223,7 +226,8 @@ final class Speaker: ObservableObject {
     private func add(_ sound: Data) {
         guard let format, let piece = Self.buffer(sound, format) else { return }
         pieces.append(piece)
-        if onHold { return }
+        moves += 1
+        if onHold || between { return }
         if let node {
             Self.lay(piece, on: node, laying, self)
         } else if !openEngine() {
@@ -235,6 +239,7 @@ final class Speaker: ObservableObject {
         // An engine the system stopped reports its pieces too: they were not heard, and are laid again when it reopens.
         guard mine == laying, !pieces.isEmpty, engine?.isRunning == true else { return }
         played = true
+        moves += 1
         pieces.removeFirst()
         if pieces.isEmpty { next() }                    // also starts what waited for this sound
     }
@@ -260,6 +265,7 @@ final class Speaker: ObservableObject {
         holdsAudio = true
         let engine = AVAudioEngine()
         let node = AVAudioPlayerNode()
+        observe()                                       // before it starts: right after the microphone, the change of output can stop it at once
         do {
             try AudioFocus.speak(tapped: tapped || VoiceMode.shared.isOn)
             // Without an output AVFoundation raises an error Swift cannot catch: silent then, not a crash.
@@ -279,8 +285,38 @@ final class Speaker: ObservableObject {
         node.play()
         sounding = true
         outside = Self.isOutside()
-        observe()
+        moves += 1
+        keepWatch()
         return true
+    }
+
+    /// The system can stop an engine without a word that reaches Fixer. Pieces that are not heard are laid again on a new one,
+    /// twice, and then it has failed: nothing waits for them for ever.
+    private func keepWatch() {
+        guard watching == nil else { return }
+        watching = Task { [weak self] in
+            var last = -1, still = 0, tries = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { return }
+                if self.moves != last || self.pieces.isEmpty || self.onHold || self.between {
+                    last = self.moves
+                    still = 0
+                    continue
+                }
+                still += 1
+                guard still >= 3 else { continue }          // a piece is a second long
+                still = 0
+                tries += 1
+                self.closeEngine()
+                if tries > 2 {
+                    self.fail("Couldn't play the sound.")
+                } else if !self.openEngine() {
+                    self.fail(self.trouble)
+                }
+                last = self.moves
+            }
+        }
     }
 
     private func closeEngine() {
@@ -294,6 +330,8 @@ final class Speaker: ObservableObject {
     /// Gives the audio back, so songs and other apps go on.
     private func close() {
         closeEngine()
+        watching?.cancel()
+        watching = nil
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers = []
         sounding = false
@@ -337,7 +375,7 @@ final class Speaker: ObservableObject {
             closeEngine()
         } else if resumes {
             onHold = false
-            if !pieces.isEmpty, !openEngine() { fail(trouble) }
+            if !between, !pieces.isEmpty, !openEngine() { fail(trouble) }
         } else if onHold {
             stop()
         }
@@ -350,7 +388,22 @@ final class Speaker: ObservableObject {
         let was = outside
         outside = Self.isOutside()
         if was, !outside {
-            if played { stop() } else { fail("Headphones disconnected.") }
+            // From the microphone back to headphones the loudspeaker can come up for a moment: silent until it is clear.
+            closeEngine()
+            between = true
+            let mine = round
+            Task {
+                try? await Task.sleep(for: .seconds(1))
+                guard mine == round, between else { return }
+                between = false
+                if Self.isOutside() {
+                    if !onHold, !pieces.isEmpty, !openEngine() { fail(trouble) }
+                } else if played {
+                    stop()
+                } else {
+                    fail("Headphones disconnected.")
+                }
+            }
             return
         }
         guard !engine.isRunning else { return }

@@ -28,6 +28,7 @@ final class Dictation: ObservableObject {
     private var engine: AVAudioEngine?
     private let feed = AudioFeed()
     private var silence: Task<Void, Never>?
+    private var watching: Task<Void, Never>?
     private var failures = 0
     private var asked = Date()          // when the present request began
     private var observers: [NSObjectProtocol] = []
@@ -119,24 +120,34 @@ final class Dictation: ObservableObject {
             pausedSong = true
         }
         holdsAudio = true
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .measurement,
-                                    options: [.duckOthers, .defaultToSpeaker, .allowBluetooth])
-            try session.setActive(true)
-            guard session.isInputAvailable, try openMicrophone() else { fail("No microphone"); return }
-        } catch {
-            fail("Dictation couldn't start")
-            return
+        observe()
+        // Right after something was played the microphone can still be on its way: a few tries before it counts as missing.
+        var tries = 0
+        while true {
+            tries += 1
+            do {
+                if try openMicrophone() { break }
+                if tries > 3 { fail("No microphone"); return }
+            } catch {
+                if tries > 3 { fail("Dictation couldn't start"); return }
+            }
+            try? await Task.sleep(for: .seconds(0.4))
+            guard mine == run else { return }
+            guard UIApplication.shared.applicationState != .background else { cancel(); return }
         }
         isListening = true
-        observe()
         newRequest()
         waitForSilence()
+        keepWatch()
     }
 
     /// False where there is no microphone to read (the simulator can be one such place).
     private func openMicrophone() throws -> Bool {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .measurement,
+                                options: [.duckOthers, .defaultToSpeaker, .allowBluetooth])
+        try session.setActive(true)
+        guard session.isInputAvailable else { return false }
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
@@ -149,6 +160,41 @@ final class Dictation: ObservableObject {
         try engine.start()
         self.engine = engine
         return true
+    }
+
+    /// The system can stop the microphone without a word that reaches Fixer: when no sound comes for two seconds it is opened
+    /// again, three times at most.
+    private func keepWatch() {
+        watching?.cancel()
+        watching = Task { [weak self] in
+            var last = -1, still = 0, tries = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, self.isListening else { return }
+                let now = self.feed.pieces
+                if now != last { last = now; still = 0; continue }
+                still += 1
+                guard still >= 2 else { continue }
+                still = 0
+                tries += 1
+                if tries > 3 { self.fail("No microphone"); return }
+                self.reopen()
+            }
+        }
+    }
+
+    private func reopen() {
+        if let old = engine {
+            old.inputNode.removeTap(onBus: 0)
+            old.stop()
+        }
+        engine = nil
+        keep()
+        generation += 1                      // late words of the old request are in `kept` already
+        task?.cancel()
+        task = nil
+        feed.use(nil)                        // nothing from the new microphone goes to the old request
+        if (try? openMicrophone()) == true { newRequest() }         // otherwise the watch tries again
     }
 
     private func newRequest() {
@@ -180,9 +226,19 @@ final class Dictation: ObservableObject {
         // A request ends by itself (about a minute, or a long pause): keep its words and carry on with a new one.
         keep()
         // One that ran for a while and heard nothing has not failed.
-        if failed, Date().timeIntervalSince(asked) < 3 { failures += 1 }
+        let quick = failed && Date().timeIntervalSince(asked) < 3
+        if quick { failures += 1 }
         if failures > 3 {
             fail("Dictation stopped. Check Dictation in Settings > General > Keyboard")
+        } else if quick {
+            // Tried again at once, all the tries were gone in the moment the recogniser needs after the one before.
+            feed.use(nil)
+            let wait = 0.3 * Double(failures)
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(wait))
+                guard let self, mine == self.generation, self.isListening else { return }
+                self.newRequest()
+            }
         } else {
             newRequest()
         }
@@ -248,6 +304,8 @@ final class Dictation: ObservableObject {
         isListening = false
         silence?.cancel()
         silence = nil
+        watching?.cancel()
+        watching = nil
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers = []
         if let engine {
@@ -287,15 +345,7 @@ final class Dictation: ObservableObject {
     /// Headphones connected or taken out: the engine stops itself, so open the microphone again.
     private func routeChanged() {
         guard isListening, let old = engine, !old.isRunning else { return }
-        old.inputNode.removeTap(onBus: 0)
-        engine = nil
-        keep()
-        feed.use(nil)                        // nothing from the new microphone goes to the old request
-        if (try? openMicrophone()) == true {
-            newRequest()
-        } else {
-            stop()
-        }
+        reopen()
     }
 
     // MARK: off the main actor
@@ -336,6 +386,14 @@ final class Dictation: ObservableObject {
 private final class AudioFeed: @unchecked Sendable {
     private let lock = NSLock()
     private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var came = 0
+
+    /// How many pieces of sound the microphone has given.
+    var pieces: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return came
+    }
 
     func use(_ next: SFSpeechAudioBufferRecognitionRequest?) {
         lock.lock()
@@ -346,6 +404,7 @@ private final class AudioFeed: @unchecked Sendable {
     func append(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
         defer { lock.unlock() }
+        came += 1
         request?.append(buffer)
     }
 

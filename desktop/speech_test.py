@@ -9,6 +9,7 @@ import base64
 import inspect
 import io
 import json
+import logging
 import os
 import re
 import sys
@@ -297,6 +298,93 @@ got = listen({"text": long_text}, script=another)
 check(len(words(got)) <= 4, f"it stays only a little ahead of the listener: {len(words(got))}")
 fd.SPEAK_AHEAD_S = keep
 fd.SPEAKING.clear()
+
+# ---------------------------------------------------------------- voice mode: one turn after another in one chat
+lines: list[str] = []
+
+
+class Lines(logging.Handler):
+    def emit(self, record):
+        lines.append(record.getMessage())
+
+
+logbook = Lines()
+fd.log.addHandler(logbook)
+level = fd.log.level
+fd.log.setLevel(logging.INFO)
+
+
+def turn(*parts: str, state: str = "running", end: str = "ready", late: float = 0.0):
+    """One answer in the same chat, its speech asked for as the phone does: the moment the job has its number."""
+    j = fd.Job("chat", {"slot": "chat:a", "ack": True}, PHONE)
+    j.state = state
+    fd.QUEUE.side.append(j)
+
+    async def write():
+        await asyncio.sleep(late)
+        j.state = "running"
+        for t in parts:
+            await asyncio.sleep(0.15)
+            j.publish({"t": "text", "v": t})
+        j.state = end
+    frames = listen({"job": j.id, "slot": "chat:a"}, script=write)
+    fd.QUEUE.side.remove(j)
+    return frames
+
+
+for n in ("One", "Two", "Three"):
+    got = turn(f"Answer {n}. ", "And more.")
+    check(got[0]["t"] == "speech" and words(got) == [f"Answer {n}.", "And more."] and fd.SPEAKING == {}, f"turn {n} has its speech: {words(got)}")
+check(words(turn("It waited.", state="waiting", late=0.5)) == ["It waited."], "asked for before the answer has begun: it waits and is read")
+check([f["t"] for f in turn()] == ["speech"], "an answer without a word: the sound's kind and the end, no error")
+check(words(turn("Cut off he", end="failed")) == ["Cut off he."], "an answer that broke off is read as far as it came")
+got = turn("One is fine. Break. Two is fine.")
+check(words(got) == ["One is fine.", "Two is fine."], f"a sentence it can't say is passed over: {words(got)}")
+check("couldn't do that" in refused(lambda: turn("Break.")) and fd.SPEAKING == {}, "nothing could be said: the phone is told")
+fd.QUEUE.side.clear()
+fd.QUEUE.side.append(job)
+fd.SPEAK_AHEAD_S = 1000                                  # (or the check would last as long as the sound)
+many = turn(" ".join(f"Sentence number {i} is here." for i in range(80)))
+check(len(words(many)) == 80 and words(many)[-1].startswith("Sentence number 79"), f"a very long answer to its end: {len(words(many))}")
+
+fd.SPEAK_AHEAD_S = keep
+fd.SPEAKER.stop()
+check([x["t"] for x in turn("The speaker was not running.")][:2] == ["speech", "sound"], "the speaker had ended: it is started for the answer")
+
+
+async def beside():
+    """The card is held and another answer is being written: speech needs neither."""
+    other = fd.Job("chat", {"slot": "chat:b", "ack": True}, PHONE)
+    other.state = "running"
+    fd.QUEUE.side.append(other)
+    out: list[dict] = []
+
+    async def send(obj):
+        out.append({**obj, "at": 0})
+    async with fd.GPU:
+        await asyncio.wait_for(fd._op_speak({"text": "While it is busy."}, send, PHONE), 20)
+    fd.QUEUE.side.remove(other)
+    return out
+check(words(asyncio.run(beside())) == ["While it is busy."], "answered while the card is taken and a chat answer is written")
+
+real_say = fd.SPEAKER.say
+
+
+def dies(text, voice):
+    fd.SPEAKER.stop()
+    raise fd.UserFacing("The speaker on your computer was stopped.")
+
+
+fd.SPEAKER.say = dies
+check("was stopped" in refused(lambda: turn("One. ", "Two.")) and fd.SPEAKING == {}, "the speaker ended: the phone is told at once")
+fd.SPEAKER.say = real_say
+check(words(turn("Again.")) == ["Again."], "and the next turn has its speech")
+spoke = [x for x in lines if x.startswith("speak: ")]
+check(all(re.fullmatch(r"speak: what=(reply|text|sample|nothing) ended=(gone|(done|failed|stopped|replaced|left) sentences=\d+ seconds=[\d.]+ first=[\d.]+)", x)
+          for x in spoke) and any("what=reply ended=done sentences=2" in x for x in spoke) and any("ended=failed" in x for x in spoke),
+      f"the log: numbers and fixed words: {spoke[:3]}")
+fd.log.removeHandler(logbook)
+fd.log.setLevel(level)
 
 # ---------------------------------------------------------------- voices
 

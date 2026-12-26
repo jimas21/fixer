@@ -31,6 +31,7 @@ final class VoiceMode: ObservableObject {
     private var run = 0                         // one per start and end: a later one overtakes the sound of an earlier one
     private var player: AVAudioPlayer?
     private var pausedSong = false
+    private var cut = false                     // a call or Siri closed the microphone, not he
 
     private init() {}
 
@@ -48,6 +49,7 @@ final class VoiceMode: ObservableObject {
         words = ""
         trouble = nil
         held = false
+        cut = false
         asked = false
         skipped = nil
         Speaker.shared.stop()                   // before the song: a song it paused is playing again now
@@ -59,6 +61,7 @@ final class VoiceMode: ObservableObject {
         ScreenOn.hold("voice", true)
         AudioFocus.hold(true)
         watch(chat)
+        keepWatch(mine)
         warm()
         let seconds = play([523.25, 783.99])
         Task {
@@ -129,9 +132,41 @@ final class VoiceMode: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] note in
                 let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-                if type == AVAudioSession.InterruptionType.began.rawValue { self?.pause() }
+                self?.interrupted(type == AVAudioSession.InterruptionType.began.rawValue)
             }
             .store(in: &watches)
+    }
+
+    private func interrupted(_ began: Bool) {
+        if began {
+            guard !held else { return }
+            pause()
+            cut = held
+        } else if cut {
+            resume()
+        }
+    }
+
+    /// Once a second: when the answer is there and its sound does not come or stands still, the text stands and it is his
+    /// turn. What went wrong is said for a moment.
+    private func keepWatch(_ mine: Int) {
+        Task {
+            var last = -1, still = 0, told = 0
+            while true {
+                try? await Task.sleep(for: .seconds(1))
+                guard mine == run, isOn else { return }
+                let speaker = Speaker.shared
+                if speaker.now != nil, chat?.busy == nil, speaker.moves == last { still += 1 } else { still = 0 }
+                last = speaker.moves
+                if still >= 8 {
+                    still = 0
+                    trouble = speaker.sounding ? "Couldn't play the sound." : "No sound received."
+                    speaker.stop()                      // its end opens the microphone
+                }
+                told = state == .listening && trouble != nil ? told + 1 : 0
+                if told > 5 { trouble = nil }
+            }
+        }
     }
 
     /// Another chat came on screen.
@@ -234,6 +269,7 @@ final class VoiceMode: ObservableObject {
     func resume() {
         guard isOn else { return }
         held = false
+        cut = false
         guard state == .paused else { return }
         trouble = nil
         listen()
@@ -245,6 +281,7 @@ final class VoiceMode: ObservableObject {
         if case .reply(let message)? = Speaker.shared.now { skipped = message }
         Speaker.shared.stop()
         held = false
+        cut = false
         listen()
     }
 

@@ -1,13 +1,22 @@
 import SwiftUI
 
-/// One thing a turn did, kept with its answer: read from the status lines the computer sends.
+/// One thing a turn did, kept with its answer: sent by the computer, or read from an older one's status lines.
 struct WorkStep: Codable, Equatable, Identifiable {
-    enum Kind: String, Codable { case web, page, picture, video, file, skill, check, other }
+    enum Kind: String, Codable { case web, page, picture, video, file, skill, check, other, think, code, note, wait }
     var id = UUID()
     var kind: Kind
     var title: String
     var detail = ""
     var seconds: Double? = nil
+    // From the computer's step frames: all Optional, so chats saved by older builds still load.
+    var key: String? = nil          // the computer's name for it: its second frame closes the same step
+    var link: String? = nil         // the page it read
+    var text: String? = nil         // what opens under it: the thinking itself, the pages a search found
+    var failed: Bool? = nil
+    var began: Date? = nil          // only while it goes on
+
+    /// Sent as begun, and not yet as over.
+    var isOpen: Bool { key != nil && seconds == nil }
 
     /// The step a status line stands for; nil for lines that are not kept ("Thinking…", "Loading model…").
     static func from(status line: String) -> WorkStep? {
@@ -28,6 +37,36 @@ struct WorkStep: Codable, Equatable, Identifiable {
         if line.hasPrefix("Opening the video") { return WorkStep(kind: .video, title: "Opened the Video") }
         if line.hasPrefix("Looking at it") { return WorkStep(kind: .check, title: "Checked the Picture") }
         return nil
+    }
+
+    /// A step frame's value: a new step, or the end of one that is there. The step as it stands now, nil when unreadable.
+    @discardableResult
+    static func take(_ value: Any?, into steps: inout [WorkStep]) -> WorkStep? {
+        guard let v = value as? [String: Any], let key = v["id"] as? String, let title = v["title"] as? String else { return nil }
+        var step = WorkStep(kind: Kind(rawValue: v["kind"] as? String ?? "") ?? .other, title: title)
+        step.key = key
+        step.detail = v["what"] as? String ?? ""
+        step.link = v["link"] as? String
+        step.text = v["text"] as? String
+        step.failed = v["failed"] as? Bool
+        step.seconds = (v["seconds"] as? NSNumber)?.doubleValue
+        guard let i = steps.lastIndex(where: { $0.key == key }) else {
+            if step.isOpen { step.began = Date() }
+            steps.append(step)
+            return step
+        }
+        step.id = steps[i].id
+        step.text = step.text ?? steps[i].text
+        steps[i] = step
+        return step
+    }
+
+    /// The answer is over: what never heard its end counts as ended now.
+    static func close(_ steps: inout [WorkStep]) {
+        for i in steps.indices where steps[i].isOpen {
+            steps[i].seconds = steps[i].began.map { Date().timeIntervalSince($0) } ?? 0
+            steps[i].began = nil
+        }
     }
 
     /// The title while the step is still going on.
@@ -52,6 +91,10 @@ struct WorkStep: Codable, Equatable, Identifiable {
         case .file: return "doc"
         case .skill: return "book"
         case .check: return "eye"
+        case .think: return "brain"
+        case .code: return "chevron.left.forwardslash.chevron.right"
+        case .note: return "note.text"
+        case .wait: return "clock"
         case .other: return "checkmark.circle"
         }
     }
@@ -70,6 +113,7 @@ struct LiveWork: Equatable {
     let started: Date
     var step: WorkStep? = nil
     var stepStarted = Date()
+    var told = false                // the computer sends the steps itself
 }
 
 /// What is going on this moment: its words and when it began.
@@ -95,6 +139,7 @@ struct WorkLine: View {
 
     @State private var userOpen: Bool? = nil
     @State private var thinkingOpen = false
+    @State private var openRows: Set<UUID> = []
 
     private var working: Bool { since != nil }
     private var hasMore: Bool { !steps.isEmpty || !(thought ?? "").isEmpty || running != nil }
@@ -156,7 +201,7 @@ struct WorkLine: View {
 
     private var tree: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(steps) { step in branch(done(step)) }
+            ForEach(steps) { step in branch(row(step)) }
             if let thought, !thought.isEmpty { branch(thinking(thought)) }
             if let running { branch(runningRow(running)) }
         }
@@ -172,11 +217,40 @@ struct WorkLine: View {
         }
     }
 
-    private func capsule(_ icon: String?, _ title: String, _ detail: String) -> some View {
+    /// A step: a tap opens its text, or the page it read.
+    @ViewBuilder private func row(_ step: WorkStep) -> some View {
+        if let text = step.text, !text.isEmpty {
+            let isOpen = openRows.contains(step.id)
+            VStack(alignment: .leading, spacing: 6) {
+                Button { openRows.formSymmetricDifference([step.id]) } label: {
+                    state(step).contentShape(FxTallShape(by: 4))
+                }
+                .buttonStyle(FxPressStyle())
+                .accessibilityValue(isOpen ? "Open" : "Closed")
+                if isOpen { textBox(text) }
+            }
+        } else if let link = step.link, let url = URL(string: link) {
+            Link(destination: url) { state(step).contentShape(FxTallShape(by: 4)) }
+                .buttonStyle(FxPressStyle())
+        } else {
+            state(step)
+        }
+    }
+
+    @ViewBuilder private func state(_ step: WorkStep) -> some View {
+        if working, step.isOpen {
+            runningRow(RunningWork(title: step.title, detail: step.detail, since: step.began ?? Date()))
+        } else {
+            done(step)
+        }
+    }
+
+    private func capsule(_ icon: String?, _ title: String, _ detail: String, time: String = "") -> some View {
         HStack(spacing: Space.tight) {
             if let icon { FxIcon(icon, .s).foregroundStyle(Fx.online) } else { FxSpinner() }
             Text(title).font(FxFont.subBold).foregroundStyle(Fx.text).lineLimit(1).layoutPriority(1)
-            if !detail.isEmpty { Text(detail).font(FxFont.sub).foregroundStyle(Fx.text3).lineLimit(1) }
+            if !detail.isEmpty { Text(verbatim: detail).font(FxFont.sub).foregroundStyle(Fx.text3).lineLimit(1) }
+            if !time.isEmpty { Text(verbatim: time).font(FxFont.small).foregroundStyle(Fx.text4).fixedSize() }
         }
         .padding(.leading, 10)
         .padding(.trailing, Space.compact)
@@ -186,22 +260,21 @@ struct WorkLine: View {
     }
 
     private func done(_ step: WorkStep) -> some View {
-        var detail = step.detail
-        if detail.isEmpty, let took = step.seconds, step.kind == .picture || step.kind == .video {
-            detail = WorkStep.duration(took)
-        }
-        return capsule(step.icon, step.title, detail).accessibilityElement(children: .combine)
+        let took = step.seconds ?? 0
+        return capsule(step.failed == true ? "xmark.circle" : step.icon, step.title, step.detail,
+                       time: step.failed == true ? "Failed" : took >= 0.5 ? WorkStep.duration(took) : "")
+            .accessibilityElement(children: .combine)
     }
 
     private func runningRow(_ now: RunningWork) -> some View {
         TimelineView(.periodic(from: now.since, by: 1)) { context in
             let count = WorkStep.duration(context.date.timeIntervalSince(now.since))
-            capsule(nil, now.title, now.detail.isEmpty ? count : "\(now.detail) · \(count)")
+            capsule(nil, now.title, now.detail, time: count)
                 .accessibilityElement(children: .combine)
         }
     }
 
-    /// The model's reasoning: the last entry, its text behind a tap.
+    /// The model's reasoning in one piece, as an older computer sends it: the last entry, its text behind a tap.
     private func thinking(_ text: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Button { thinkingOpen.toggle() } label: {
@@ -209,19 +282,21 @@ struct WorkLine: View {
             }
             .buttonStyle(FxPressStyle())
             .accessibilityValue(thinkingOpen ? "Open" : "Closed")
-            if thinkingOpen {
-                ViewThatFits(in: .vertical) {
-                    thoughtText(text)
-                    ScrollView { thoughtText(text) }
-                }
-                .frame(maxHeight: 160)
-                .background(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous).fill(Fx.tile))
-            }
+            if thinkingOpen { textBox(text) }
         }
     }
 
+    private func textBox(_ text: String) -> some View {
+        ViewThatFits(in: .vertical) {
+            thoughtText(text)
+            ScrollView { thoughtText(text) }
+        }
+        .frame(maxHeight: 240)
+        .background(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous).fill(Fx.tile))
+    }
+
     private func thoughtText(_ text: String) -> some View {
-        Text(text)
+        Text(verbatim: text)
             .font(FxFont.small)
             .foregroundStyle(Fx.text2)
             .textSelection(.enabled)

@@ -398,6 +398,7 @@ final class Desktop: ObservableObject {
               status: @escaping (String) -> Void,
               thought: @escaping (String) -> Void = { _ in },
               agent: @escaping () -> Void = {},
+              step: @escaping (Any?) -> Void = { _ in },
               wrote: @escaping (String) -> Void = { _ in },
               proof: @escaping (String) -> Void = { _ in },
               job: @escaping @Sendable (String) -> Void = { _ in },
@@ -472,7 +473,8 @@ final class Desktop: ObservableObject {
         // 12-25: "voices": this phone can play the takes of a voice being made.
         // "original": this phone can go back to my own photo.
         // "work": this phone knows work that goes on by itself as its own kind.
-        payload["caps"] = ["queue", "agent", "files", "pick", "original", "work"] + (rules.lookAtResults ? ["carry"] : [])
+        // "steps": this phone shows what an answer did from the computer's step frames.
+        payload["caps"] = ["queue", "agent", "files", "pick", "original", "work", "steps"] + (rules.lookAtResults ? ["carry"] : [])
             + (Voices.shared.here ? ["voices"] : [])
         if let carry { payload["carry"] = carry }
         payload["mode"] = mode.room
@@ -515,7 +517,11 @@ final class Desktop: ObservableObject {
                         if f["t"] as? String == "text", let v = f["v"] as? String { continuation.yield(v) }
                         if f["t"] as? String == "status", let v = f["v"] as? String { status(v) }
                         if f["t"] as? String == "thought", let v = f["v"] as? String { thought(v) }
-                        if f["t"] as? String == "agent" { agent() }
+                        if f["t"] as? String == "agent" {
+                            agent()
+                            if f["steps"] as? Bool == true { step(nil) }     // its steps come as frames of their own
+                        }
+                        if f["t"] as? String == "step" { step(f["v"]) }
                         if f["t"] as? String == "info", let v = f["model_name"] as? String { wrote(v) }
                         if f["t"] as? String == "read", let v = f["v"] as? String, !v.isEmpty { proof(v) }
                         if f["t"] as? String == "memory" { memory(f) }

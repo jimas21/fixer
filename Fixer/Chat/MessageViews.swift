@@ -451,17 +451,24 @@ struct MessageView: View {
             WorkLine(steps: message.steps ?? [], thought: message.thought, since: job.started,
                      before: message.workSeconds ?? 0, running: RunningWork(title: job.title, since: job.started),
                      showQueue: showQueue)
-        } else if worked, message.workSeconds != nil || !(message.thought ?? "").isEmpty {
+        } else if worked, message.workSeconds != nil || !(message.thought ?? "").isEmpty || message.steps != nil {
             WorkLine(steps: message.steps ?? [], thought: message.thought,
-                     seconds: message.workSeconds ?? message.thoughtSeconds, stopped: message.stopped == true)
+                     seconds: message.workSeconds ?? message.thoughtSeconds ?? stepSeconds, stopped: message.stopped == true)
         }
+    }
+
+    /// An answer collected after a restart has no time of its own: its steps' together.
+    private var stepSeconds: Double {
+        var all = 0.0
+        for step in message.steps ?? [] { all += step.seconds ?? 0 }
+        return all
     }
 
     private func running(_ now: LiveWork) -> RunningWork? {
         if let step = now.step {
             return RunningWork(title: step.runningTitle, detail: step.detail, since: now.stepStarted)
         }
-        guard let busy else { return nil }
+        guard let busy, message.steps?.contains(where: \.isOpen) != true else { return nil }     // that step's own row says it
         return RunningWork(title: busy, since: now.stepStarted)
     }
 

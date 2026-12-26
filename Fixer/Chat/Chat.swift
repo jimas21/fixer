@@ -614,6 +614,13 @@ private final class PacedText {
     }
 }
 
+/// The stretch of reasoning being heard now, and whether the computer tells its steps itself.
+@MainActor
+private final class StepEar {
+    var told = false
+    var mind: PacedText?
+}
+
 /// The one conversation on screen: messages, the photo being worked on (with paint mask and undo), and the brain.
 @MainActor
 final class Chat: ObservableObject {
@@ -686,7 +693,7 @@ final class Chat: ObservableObject {
     private var task: Task<Void, Never>?
     private var computerReply: ReplyHold?  // the reply being heard from the computer now
     private var sendGen = 0                // which send() is the latest (a stopped one must not touch busy)
-    private var thinkingLabel = "Thinking…"    // "Writing the prompt…" while a picture's prompt is being written
+    private let working = "Working…"       // until the computer says what it is doing
 
     /// Computer work this chat started (11-17): runs in the background, so the conversation stays usable meanwhile.
     struct Job: Identifiable, Equatable {
@@ -1194,10 +1201,26 @@ final class Chat: ObservableObject {
         live?.step = nil
     }
 
-    /// A status line from the computer: the ones that name a tool become steps.
+    /// A step the computer sent, into its answer.
+    private func takeStep(_ value: Any?, into reply: UUID) -> WorkStep? {
+        guard let i = conversation.messages.firstIndex(where: { $0.id == reply }) else { return nil }
+        var steps = conversation.messages[i].steps ?? []
+        guard let step = WorkStep.take(value, into: &steps) else { return nil }
+        conversation.messages[i].steps = steps
+        return step
+    }
+
+    private func setStepText(_ reply: UUID, _ step: UUID, _ text: String) {
+        if let i = conversation.messages.firstIndex(where: { $0.id == reply }),
+           let j = conversation.messages[i].steps?.firstIndex(where: { $0.id == step }) {
+            conversation.messages[i].steps?[j].text = text
+        }
+    }
+
+    /// A status line from the computer: the ones that name a tool become steps, unless it sends those itself.
     private func noteStatus(_ line: String, into reply: UUID) {
         guard let work = live, work.message == reply else { return }
-        let next = WorkStep.from(status: line)
+        let next = work.told ? nil : WorkStep.from(status: line)
         if let next, let now = work.step, now.kind == next.kind, now.detail == next.detail { return }
         closeStep()
         live?.step = next
@@ -1209,6 +1232,10 @@ final class Chat: ObservableObject {
         closeStep()
         if let i = conversation.messages.firstIndex(where: { $0.id == work.message }) {
             conversation.messages[i].workSeconds = Date().timeIntervalSince(work.started)
+            if var steps = conversation.messages[i].steps {
+                WorkStep.close(&steps)
+                conversation.messages[i].steps = steps
+            }
             if stopped { conversation.messages[i].stopped = true }
         }
         live = nil
@@ -1220,7 +1247,12 @@ final class Chat: ObservableObject {
         let took = Date().timeIntervalSince(job.started)
         change(job.conversation) { c in
             guard let i = c.messages.firstIndex(where: { $0.id == answer }) else { return }
-            let step = WorkStep(kind: video ? .video : .picture, title: video ? "Video" : "Picture", seconds: took)
+            // the picture or clip it put here says what it was and which model did it
+            let made = c.messages.last { video ? $0.video != nil : $0.image != nil && $0.role == .fixer }
+            let changed = !video && !["make", "more", ""].contains(made?.did ?? "")
+            let step = WorkStep(kind: video ? .video : .picture,
+                                title: video ? "Made a Video" : changed ? "Edited a Picture" : "Made a Picture",
+                                detail: made?.tool ?? "", seconds: took)
             c.messages[i].steps = (c.messages[i].steps ?? []) + [step]
             c.messages[i].workSeconds = (c.messages[i].workSeconds ?? 0) + took
         }
@@ -1713,9 +1745,9 @@ final class Chat: ObservableObject {
         if !images.isEmpty { carry["images"] = images }
         let id = append(Message(role: .fixer, text: ""))
         carryScene = scene
-        thinkingLabel = "Thinking…"
         busy = images.isEmpty ? "Carrying on…" : "Looking at it…"
         agentTurn = true
+        beginWork(id)
         sendGen += 1
         let gen = sendGen
         task = Task {
@@ -1726,6 +1758,7 @@ final class Chat: ObservableObject {
             } catch {
                 dropIfEmpty(id)                        // part of an answer stays; the inbox finishes a dropped one
             }
+            finishWork(id)
             if gen == sendGen {
                 busy = nil
                 progress = nil
@@ -1913,6 +1946,7 @@ final class Chat: ObservableObject {
             var writer: String?
             var read: String?
             var ask: SkillAsk?
+            var steps: [WorkStep] = []
             var needsAll = false          // the computer asked for the whole chat when nobody here was listening
             let carried = isCarry(id)
             do {
@@ -1924,6 +1958,11 @@ final class Chat: ObservableObject {
                         if let v = f["model_name"] as? String { writer = v }
                         if (f["record"] as? [String: Any])?["need"] as? String == "all" { needsAll = true }
                     case "text": full += f["v"] as? String ?? ""
+                    case "step": WorkStep.take(f["v"], into: &steps)
+                    case "thought":
+                        if let i = steps.indices.last, steps[i].kind == .think, steps[i].isOpen {
+                            steps[i].text = (steps[i].text ?? "") + (f["v"] as? String ?? "")
+                        }
                     case "read":
                         if let v = f["v"] as? String, !v.isEmpty { read = v }
                     case "skill_request": ask = SkillAsk(frame: f)
@@ -1953,6 +1992,7 @@ final class Chat: ObservableObject {
                 }
             } catch PCError.dropped { return                 // the inbox tries again later
             } catch { if full.isEmpty, !carried { return } }
+            WorkStep.close(&steps)
             let plan = isAgent ? Plan.parseAgent(full) : Plan.parse(full)
             let wants = !plan.actions.isEmpty || plan.original || plan.videoScan != nil
             let nothing = carried || !wants
@@ -1968,6 +2008,9 @@ final class Chat: ObservableObject {
                         }
                         if let writer { setWriter(place, writer) }
                         if let read { setRead(place, read) }
+                        if !steps.isEmpty, let i = conversation.messages.firstIndex(where: { $0.id == place }) {
+                            conversation.messages[i].steps = steps
+                        }
                         keepFinished(place, in: &conversation.messages)
                         save()
                     } else if var c = History.load(conv), let i = c.messages.firstIndex(where: { $0.id == place }) {
@@ -1975,6 +2018,7 @@ final class Chat: ObservableObject {
                         if let ask { c.messages[i].skill = ask }
                         if let writer { c.messages[i].writer = writer }
                         if let read { c.messages[i].read = read }
+                        if !steps.isEmpty { c.messages[i].steps = steps }
                         keepFinished(place, in: &c.messages)
                         c.unread = true
                         History.save(c)
@@ -1984,6 +2028,7 @@ final class Chat: ObservableObject {
                     m.writer = writer
                     m.read = read
                     m.skill = ask
+                    m.steps = steps.isEmpty ? nil : steps
                     post(m, to: conv)
                 }
             } else if carried, let place = replyPlace(id) {          // it had nothing to add: no empty bubble
@@ -2115,7 +2160,7 @@ final class Chat: ObservableObject {
         let image = cgImage
         let history = pcHistory(without: isRetry ? retryOf : msg.id)
         let firstReplyID = append(Message(role: .fixer, text: ""))
-        busy = "Thinking…"
+        busy = working
         beginWork(firstReplyID)
         sendGen += 1
         let gen = sendGen
@@ -2130,8 +2175,6 @@ final class Chat: ObservableObject {
                 // A normal assistant by default; the photo tools ride along only on photo messages.
                 let photoTurn = attachment != nil || painted || Plan.asksForPicture(text)
                     || Plan.asksForAnother(text, after: conversation.messages)
-                thinkingLabel = photoTurn ? "Writing the prompt…" : "Thinking…"
-                busy = thinkingLabel
                 var words = (photoTurn ? ChatTexts.photoTools + "\n\nMy message: " : "") + text
                 if painted { words += "\n(I painted an area of the photo.)" }
                 if image != nil { words += "\n(This is the current photo.)" }
@@ -2164,7 +2207,7 @@ final class Chat: ObservableObject {
                 filesNow = []
                 messageNow = nil
                 if !agent, plan.searchQuery != nil, !Plan.mayNeedWeb(text) {
-                    busy = "Thinking…"
+                    busy = working
                     full = try await think("Answer my last message directly. Do not search the web.", image: nil,
                                            history: pcHistory(), into: replyID)
                     try Task.checkCancellation()
@@ -2181,7 +2224,7 @@ final class Chat: ObservableObject {
                     noteStatus("Searching: \(query)", into: replyID)
                     let results = try await WebSearch.run(query)
                     closeStep()
-                    busy = "Thinking…"
+                    busy = working
                     let followUp = "Web results for \"\(query)\":\n\(results)\n\nUse these to answer my last message. Mention the sources you used."
                     full = try await think(followUp, image: nil, history: pcHistory(), into: replyID)
                     try Task.checkCancellation()
@@ -2190,7 +2233,7 @@ final class Chat: ObservableObject {
                 plan.actions.removeAll { if case .search = $0 { return true } else { return false } }
                 // 12-20: a video scan nobody asked for (a plain message the brain turned into one): answer instead
                 if !agent, plan.videoScan != nil, !Plan.mayWatch(text) {
-                    busy = "Thinking…"
+                    busy = working
                     full = try await think("Answer my last message directly. Do not watch any videos.", image: nil,
                                            history: pcHistory(), into: replyID)
                     try Task.checkCancellation()
@@ -2202,7 +2245,7 @@ final class Chat: ObservableObject {
                 // show me"). On a message that asks for no such thing, the brain answers instead.
                 if let control = plan.scanControl {
                     if !agent, scanLive != nil, !Plan.mayControlScan(text) {
-                        busy = "Thinking…"
+                        busy = working
                         full = try await think("Answer my last message directly. Do not change or stop the video scan.",
                                                image: nil, history: pcHistory(), into: replyID)
                         try Task.checkCancellation()
@@ -2237,7 +2280,7 @@ final class Chat: ObservableObject {
                 let worked = plan.actions.filter { !$0.isQueueControl }
                 let makesOnly = !worked.isEmpty && worked.allSatisfy { if case .make = $0 { return true } else { return false } }
                 if !agent, makesOnly, !Plan.asksForPicture(text), !Plan.asksForAnother(text, after: conversation.messages) {
-                    busy = "Thinking…"
+                    busy = working
                     let retry = "Answer my last message in plain text. Do not make an image."
                     full = try await think(retry, image: nil, history: pcHistory(), into: replyID)
                     try Task.checkCancellation()
@@ -2442,8 +2485,7 @@ final class Chat: ObservableObject {
             doneCount += 1
             return
         }
-        thinkingLabel = "Thinking…"
-        busy = "Thinking…"
+        busy = working
         sendGen += 1
         let gen = sendGen
         task = Task {
@@ -2682,8 +2724,8 @@ final class Chat: ObservableObject {
                 noteStatus("Connecting…", into: replyID)
                 try await Desktop.shared.waitForLink(until: until)
                 Desktop.shared.noteLink(true)
-                busy = thinkingLabel
-                noteStatus(thinkingLabel, into: replyID)
+                busy = working
+                noteStatus(working, into: replyID)
             }
         }
     }
@@ -2707,7 +2749,8 @@ final class Chat: ObservableObject {
             guard let self else { return }
             self.update(replyID, text: Self.visible(t, agent: self.agentTurn))
         }
-        defer { thinking.finish(); answer.finish() }
+        let ear = StepEar()
+        defer { ear.mind?.finish(); thinking.finish(); answer.finish() }
         let hold = ReplyHold(message: replyID)
         computerReply = hold
         defer { if computerReply === hold { computerReply = nil } }
@@ -2732,14 +2775,23 @@ final class Chat: ObservableObject {
                                              self?.noteStatus(s, into: replyID)
                                          },
                                          thought: { [weak self] t in
-                                             thinking.add(t)
-                                             // the "Loading model…" line would otherwise stay while it thinks
-                                             if let self, self.live?.step == nil, self.busy != self.thinkingLabel {
-                                                 self.busy = self.thinkingLabel
-                                                 self.noteStatus(self.thinkingLabel, into: replyID)
+                                             if let mind = ear.mind { mind.add(t) } else { thinking.add(t) }
+                                             // an older computer sends its reasoning without a line that says so
+                                             if let self, !ear.told, self.live?.step == nil, self.busy != "Thinking…" {
+                                                 self.busy = "Thinking…"
+                                                 self.noteStatus("Thinking…", into: replyID)
                                              }
                                          },
                                          agent: { [weak self] in self?.agentTurn = true },
+                                         step: { [weak self] value in
+                                             ear.told = true
+                                             if self?.live?.message == replyID { self?.live?.told = true }
+                                             ear.mind?.finish()
+                                             ear.mind = nil
+                                             guard let value, let step = self?.takeStep(value, into: replyID),
+                                                   step.kind == .think, step.isOpen else { return }
+                                             ear.mind = PacedText { [weak self] t in self?.setStepText(replyID, step.id, t) }
+                                         },
                                          wrote: { [weak self] name in self?.setWriter(replyID, name) },
                                          proof: { [weak self] line in self?.setRead(replyID, line) },
                                          job: { [weak self] id in
@@ -2768,9 +2820,10 @@ final class Chat: ObservableObject {
                                          },
                                          skill: { [weak self] f in self?.setSkill(replyID, f) })
         for try await chunk in stream {
-            // the agent's "Searching…" line stays until its next words arrive
-            if busy != thinkingLabel, !agentTurn || !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                busy = thinkingLabel
+            // An older computer's "Searching…" line stays until its next words arrive; a newer one says "Writing…" itself.
+            if !ear.told, busy != working, busy != "Writing…",
+               !agentTurn || !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                busy = working
             }
             if live?.step != nil, live?.message == replyID, !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 closeStep()                            // the answer's words have started

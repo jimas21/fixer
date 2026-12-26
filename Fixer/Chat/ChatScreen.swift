@@ -477,9 +477,11 @@ struct ChatScreen: View {
         var group: [Message] = []
         let writing: UUID? = chat.busy != nil ? chat.messages.last?.id : nil
         func close() {
-            if let first = group.first(where: { $0.workSeconds != nil || !($0.thought ?? "").isEmpty }) {
+            if let first = group.first(where: { $0.workSeconds != nil || !($0.thought ?? "").isEmpty || $0.steps != nil }) {
                 marks.worked.insert(first.id)
             }
+            // an answer that went on after its picture has steps of its own
+            for m in group where m.steps?.contains(where: { $0.key != nil }) == true { marks.worked.insert(m.id) }
             if let last = group.last, last.id != writing, let info = quietInfo(group) { marks.quiet[last.id] = info }
             group = []
         }

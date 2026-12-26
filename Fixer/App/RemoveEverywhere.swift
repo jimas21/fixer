@@ -8,6 +8,7 @@ import SwiftUI
 enum AppWipe {
     /// Everything in the app's own folders, its keychain items and its settings.
     static func everything() {
+        SecretPrefs.forget()
         SealedFiles.forgetAll()                    // every key held in memory, and the decrypted temporary copies
         let jar = HTTPCookieStorage.shared
         for cookie in jar.cookies ?? [] { jar.deleteCookie(cookie) }
@@ -130,7 +131,7 @@ struct RemoveEverywhereView: View {
         }
         pcDone = true
         SongPlayer.shared.stop()
-        SongStore.shared.cancel()
+        SongStore.shared.cancelAll()
         chat.wipeSession()
         CreateStore.shared.clear()
         History.deleteAll()

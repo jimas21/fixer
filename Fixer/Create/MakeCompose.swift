@@ -6,13 +6,33 @@ import SwiftUI
 /// the words, and one group of rows that open the rest as pages (MakePages.swift). Create is pinned at the bottom
 /// (it rides above the keyboard when the words have it).
 extension CreateScreen {
+    /// The form shows only in its own mode, and not while Fixer is locked.
     @ViewBuilder var makeComposeStage: some View {
+        let shown = !lock.sessionHidden && formRoom == modes.room
+        composeStage
+            .opacity(shown ? 1 : 0)
+            .allowsHitTesting(shown)
+            .accessibilityHidden(!shown)
+            .overlay { if lock.sessionHidden { lockedStage } }
+    }
+
+    @ViewBuilder private var composeStage: some View {
         if mode == "song" {
             SongMakerView()                              // 11-20: songs have their own form (SongMaker.swift)
+                .id(modes.room)                          // its own state (a loaded recording, a search) starts afresh
                 .safeAreaInset(edge: .top, spacing: 0) { makeHeader }
         } else {
             pictureComposeStage
         }
+    }
+
+    private var lockedStage: some View {
+        FxEmpty(mode == "song" ? "Songs Locked" : "Pictures Locked", icon: "lock", button: "Unlock") {
+            Task { await AppLock.shared.unlock() }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Fx.canvas)
+        .safeAreaInset(edge: .top, spacing: 0) { makeHeader }
     }
 
     private var pictureComposeStage: some View {
@@ -51,17 +71,16 @@ extension CreateScreen {
         // 11-19 (the owner): the model / shape / pictures tiles sit right under the picture, before any other
         // setting, in every mode.
         if let tiles = composeTiles { out.append(MakeSection("tiles", tiles)) }
-        if desktop.isOn, !lock.sessionHidden, !store.results.isEmpty {
+        if desktop.isOn, !store.results.isEmpty {
             out.append(MakeSection("roll", AnyView(resultsRoll)))
         }
         out.append(contentsOf: composeSections)
         return out
     }
 
-    /// The picture; a way to check the connection when the computer is off; or the lock over this session's pictures.
+    /// The picture; or a way to check the connection when the computer is off.
     private var canvasSections: [MakeSection] {
         if !desktop.isOn { return [MakeSection("offline", AnyView(offlineCard))] }
-        if lock.sessionHidden { return [MakeSection("locked", AnyView(lockedPictures))] }
         return [MakeSection("picture", AnyView(composePicture))]
     }
 
@@ -69,11 +88,6 @@ extension CreateScreen {
         FxAskCard(desktop.link?.name ?? "Computer", value: "Not Connected", trailing: false) {
             FxButton("Check Connection", kind: .small) { checkConnection() }
         }
-    }
-
-    private var lockedPictures: some View {
-        FxEmpty("Pictures Locked", icon: "lock", button: "Unlock") { Task { await AppLock.shared.unlock() } }
-            .frame(height: Size.canvas)
     }
 
     private func checkConnection() {

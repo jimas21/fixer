@@ -7,6 +7,8 @@ struct QueueScreen: View {
     var inSheet = false
     var chat: Chat?                              // handed to the free-up flow; nil where the screen has none
     @ObservedObject private var desktop = Desktop.shared
+    @ObservedObject private var modes = Modes.shared
+    @ObservedObject private var lock = AppLock.shared
     @State private var queue: PCQueue?
     @State private var failed: String?
     @State private var oldComputer = false
@@ -96,8 +98,9 @@ struct QueueScreen: View {
     }
 
     private func progressLine(_ job: PCJob) -> String {
-        guard let eta = job.etaSeconds, eta > 0 else { return job.status }
-        return "\(job.status) · \(max(1, Int((Double(eta) / 60).rounded()))) min left"
+        let line = sealed(job) ? "" : job.status
+        guard let eta = job.etaSeconds, eta > 0 else { return line }
+        return [line, "\(max(1, Int((Double(eta) / 60).rounded()))) min left"].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     private var lineSection: some View {
@@ -121,7 +124,7 @@ struct QueueScreen: View {
             Button("Move Down", systemImage: "arrow.down") { move(job, to: (job.position ?? 1) + 1) }
             Button("Stop", systemImage: "xmark", role: .destructive) { stop(job) }
         }
-        .swipeToDelete(job.label) { stop(job) }
+        .swipeToDelete(title(job)) { stop(job) }
         .accessibilityElement(children: .combine)
         .accessibilityAction(named: "Run Next") { move(job, to: 1) }
     }
@@ -147,7 +150,8 @@ struct QueueScreen: View {
                 }
             }
             if job.state == "failed" {
-                Text(job.error ?? "It didn’t work.").font(FxFont.small).foregroundStyle(Fx.errorText)
+                Text(sealed(job) || (job.error ?? "").isEmpty ? "It didn’t work." : job.error ?? "")
+                    .font(FxFont.small).foregroundStyle(Fx.errorText)
             }
         }
         .frame(maxWidth: .infinity, minHeight: Size.row, alignment: .leading)
@@ -155,7 +159,7 @@ struct QueueScreen: View {
         .contextMenu {
             Button("Remove", systemImage: "trash", role: .destructive) { stop(job) }
         }
-        .swipeToDelete(job.label) { stop(job) }
+        .swipeToDelete(title(job)) { stop(job) }
     }
 
     @ViewBuilder private var computerSection: some View {
@@ -263,7 +267,14 @@ struct QueueScreen: View {
 
     // MARK: words
 
-    private func title(_ job: PCJob) -> String { Self.kindWord(job.kind) + ": " + job.label }
+    /// Another mode's work, another phone's, or everything while Fixer is locked: what kind it is, never its words.
+    private func sealed(_ job: PCJob) -> Bool {
+        lock.sessionHidden || !job.mine || !Modes.belongs(job.mode ?? JobRooms.room(job.id), to: modes.room)
+    }
+
+    private func title(_ job: PCJob) -> String {
+        sealed(job) || job.label.isEmpty ? Self.kindWord(job.kind) : Self.kindWord(job.kind) + ": " + job.label
+    }
 
     static func kindWord(_ kind: String) -> String {
         switch kind {

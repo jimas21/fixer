@@ -6,8 +6,10 @@ import Foundation
 /// Anything missing falls back to the text built into the app.
 enum RemoteConfig {
     private static let key = "remote.config"
+    private static let secret = "default_personality"      // his own words: not in the plain settings
 
     nonisolated static func string(_ name: String) -> String? {
+        if name == secret { return SecretPrefs.string("remote." + secret).flatMap { $0.isEmpty ? nil : $0 } }
         guard let s = UserDefaults.standard.dictionary(forKey: key)?[name] as? String, !s.isEmpty else { return nil }
         return s
     }
@@ -23,6 +25,12 @@ enum RemoteConfig {
         for (k, v) in config {
             if let s = v as? String { clean[k] = s } else if let l = v as? [String] { clean[k] = l }
         }
+        SecretPrefs.set(clean.removeValue(forKey: secret), forKey: "remote." + secret)
         UserDefaults.standard.set(clean, forKey: key)
+    }
+
+    /// Moves an older build's plain copy of the default personality out of the settings file.
+    nonisolated static func tidy() {
+        if let old = UserDefaults.standard.dictionary(forKey: key), old[secret] != nil { save(old) }
     }
 }

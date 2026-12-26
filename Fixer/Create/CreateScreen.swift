@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Photos
 import PhotosUI
 import SwiftUI
@@ -105,6 +106,8 @@ struct CreateResult: Identifiable {
     var loras: [LoraSetting] = []           // the add-ons it was made with (a redraw can reuse them)
     var words: String?                      // 12-17: the exact words it was drawn from: the next change starts from them
     var fromPhoto = false                   // it began as one of the owner's photos: a change never draws it from nothing
+    var mode: String                        // the key of the mode it was made in
+    var seconds: Int?                       // a video's length
 
     /// What this picture shows, in words: what it was drawn from, else what was typed.
     var drawnWords: String { [words, enhanced, texts["prompt"]].compactMap { $0 }.first { !$0.isEmpty } ?? "" }
@@ -123,7 +126,8 @@ struct CreateResult: Identifiable {
          numbers: [String: Double] = [:], menus: [String: String] = [:], shape: String = "square",
          toggles: [String] = [], note: String? = nil, libraryID: UUID? = nil, videoURL: URL? = nil,
          explicit: String? = nil, enhanced: String? = nil, loras: [LoraSetting] = [],
-         words: String? = nil, fromPhoto: Bool = false) {
+         words: String? = nil, fromPhoto: Bool = false, mode: String) {
+        self.mode = mode
         self.seed = seed
         self.words = words; self.fromPhoto = fromPhoto
         self.recipeID = recipeID; self.texts = texts; self.numbers = numbers; self.menus = menus
@@ -133,32 +137,48 @@ struct CreateResult: Identifiable {
     }
 }
 
+/// The place a Make job holds on the computer: one per mode, so a new one replaces only its own mode's.
+enum MakeSlot {
+    static func of(_ what: String, _ room: String) -> String { "make:\(what):\(room)" }
+}
+
 /// Pictures made on the Create screen: in memory only (never written to disk); "Clear everything" empties it.
 @MainActor
 final class CreateStore: ObservableObject {
     static let shared = CreateStore()
-    @Published var results: [CreateResult] = []
+    /// This session's pictures and videos of the current mode.
+    @Published private(set) var results: [CreateResult] = []
+    private var every: [CreateResult] = [] { didSet { show() } }        // every mode's
+    /// Bumped by each new one of the current mode.
+    @Published private(set) var madeCount = 0
+    private var moves: AnyCancellable?
     /// "1 picture blocked by your content filter": shown on the Make screen after a run.
     @Published var blockedNote: String?
     /// A revision in progress ("Revising…"), a message about the last one, and the result it added (the viewer moves to it).
-    @Published var reviseStatus: String?
+    /// What runs is kept and told per mode: one mode's run never replaces or stops another's.
+    private struct Run {
+        var token: UUID                 // 11-17: a replaced (older) task never clears the newer one's status
+        var line: String
+        var progress = 0.0
+        var task: Task<Void, Never>?
+        var baseID: UUID?
+        var preview: UIImage?
+    }
+    @Published private var changes: [String: Run] = [:]
+    var reviseStatus: String? { changes[Modes.shared.room]?.line }
     @Published var reviseNote: String?
     @Published var revisedResultID: UUID?
     /// The change being made: which picture, the computer's live preview of the new one, and how far along it is.
-    @Published var reviseBaseID: UUID?
-    @Published var revisePreview: UIImage?
-    @Published var reviseProgress: Double = 0
+    var reviseBaseID: UUID? { changes[Modes.shared.room]?.baseID }
+    var revisePreview: UIImage? { changes[Modes.shared.room]?.preview }
+    var reviseProgress: Double { changes[Modes.shared.room]?.progress ?? 0 }
     /// Bumped by `clear()`, so a run that was still going when Clear everything ran adds nothing afterwards.
     private(set) var epoch = 0
-    fileprivate var revising: Task<Void, Never>?
     /// A video being made (from the Video form, or "Animate" in the viewer): status, progress and a message.
-    @Published var videoStatus: String?
-    @Published var videoProgress: Double = 0
+    @Published private var videos: [String: Run] = [:]
+    var videoStatus: String? { videos[Modes.shared.room]?.line }
+    var videoProgress: Double { videos[Modes.shared.room]?.progress ?? 0 }
     @Published var videoNote: String?
-    fileprivate var videoJob: Task<Void, Never>?
-    /// 11-17: which task is the current one, so a replaced (older) task never clears the newer one's status when it ends.
-    fileprivate var videoToken: UUID?
-    fileprivate var reviseToken: UUID?
     private var lastChange = ""             // the last change asked for: asking it again gets a new try, not the same picture
     /// 11-22: the recipe the Make form shows now (kept by the screen). A picture filed from the job inbox has no recipe of
     /// its own, so a change on it uses this one.
@@ -166,37 +186,57 @@ final class CreateStore: ObservableObject {
     var videoRunning: Bool { videoStatus != nil }
 
     init() {
-        Self.sweepTempVideos()
         // Finished work the computer kept while Fixer was closed is filed here.
-        JobInbox.shared.toMake = { [weak self] kind, words, frames in
-            Task { await self?.adopt(kind: kind, words: words, frames: frames) }
+        JobInbox.shared.toMake = { [weak self] kind, words, said, frames in
+            Task { await self?.adopt(kind: kind, words: words, said: said, frames: frames) }
+        }
+        moves = Modes.shared.moved.sink { [weak self] _ in
+            guard let self else { return }
+            self.show()
+            self.blockedNote = nil
+            self.reviseNote = nil
+            self.videoNote = nil
+            self.revisedResultID = nil
         }
     }
 
-    /// Videos made in Make wait in the temp folder (so they can play); they never outlive the app run.
-    private static func sweepTempVideos() {
-        let dir = FileManager.default.temporaryDirectory
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-        for n in names where n.hasPrefix("make-") && n.hasSuffix(".mp4") {
-            try? FileManager.default.removeItem(at: dir.appendingPathComponent(n))
-        }
+    /// Every mode's.
+    var count: Int { every.count }
+
+    private func show() { results = every.filter { Modes.belongs($0.mode, to: Modes.shared.room) } }
+
+    func here(_ home: AppMode) -> Bool { home.room == Modes.shared.room }
+
+    func keep(_ made: CreateResult, showing: Bool = false) {
+        every.append(made)
+        guard Modes.belongs(made.mode, to: Modes.shared.room) else { return }       // it waits in its own mode
+        madeCount += 1
+        if showing { revisedResultID = made.id }
     }
 
     func clear() {
         epoch += 1
-        revising?.cancel(); revising = nil
-        videoJob?.cancel(); videoJob = nil
-        for r in results { if let u = r.videoURL { try? FileManager.default.removeItem(at: u) } }
+        for run in changes.values { run.task?.cancel() }
+        for run in videos.values { run.task?.cancel() }
+        for r in every { if let u = r.videoURL { try? FileManager.default.removeItem(at: u) } }
         MakeMedia.shared.clearAll()                      // forget cached bitmaps and wipe the encrypted scratch
-        results = []; blockedNote = nil; reviseStatus = nil; reviseNote = nil; revisedResultID = nil
-        reviseBaseID = nil; revisePreview = nil; reviseProgress = 0
-        videoStatus = nil; videoProgress = 0; videoNote = nil
+        every = []; blockedNote = nil; reviseNote = nil; revisedResultID = nil
+        changes = [:]; videos = [:]
+        videoNote = nil
     }
     func noteBlocked(_ what: String = "picture") { blockedNote = "1 \(what) blocked by your content filter." }
     /// 11-17: stops this screen's own changes and video on the computer (by place), not everything there.
     func cancelRevise() { cancelChange(); cancelVideo() }
-    func cancelChange() { revising?.cancel(); Desktop.shared.cancel(slot: "make:change") }
-    func cancelVideo() { videoJob?.cancel(); Desktop.shared.cancel(slot: "make:video") }
+    func cancelChange() {
+        let room = Modes.shared.room
+        changes[room]?.task?.cancel()
+        Desktop.shared.cancel(slot: MakeSlot.of("change", room))
+    }
+    func cancelVideo() {
+        let room = Modes.shared.room
+        videos[room]?.task?.cancel()
+        Desktop.shared.cancel(slot: MakeSlot.of("video", room))
+    }
 
     /// Makes a video on the computer, from words and/or a start photo, checks it with the content filter and adds it to
     /// this session's results and the Library. One at a time. Used by the Video form and by "Animate" in the viewer.
@@ -214,37 +254,44 @@ final class CreateStore: ObservableObject {
         let myEpoch = epoch
         let filter = cg == nil ? Rules.shared.newFilter : Rules.shared.editFilter
         let startPhoto = cg
-        videoJob?.cancel()
         let mine = UUID()
-        videoToken = mine
-        videoStatus = "Starting…"
-        videoProgress = 0
+        let home = Modes.shared.current
+        videos[home.room]?.task?.cancel()
+        videos[home.room] = Run(token: mine, line: "Starting…")
         videoNote = nil
         blockedNote = nil
-        videoJob = Task {
+        let work: Task<Void, Never> = Task {
             do {
                 let data = try await Desktop.shared.video(
-                    prompt: sent, start: startPhoto, explicit: explicit, slot: "make:video", style: style,
+                    prompt: sent, start: startPhoto, explicit: explicit, mode: home, slot: MakeSlot.of("video", home.room), style: style,
                     loras: loras, seconds: seconds,
-                    status: { msg in Task { @MainActor in if myEpoch == self.epoch { self.videoStatus = msg } } },
-                    progress: { v in Task { @MainActor in if myEpoch == self.epoch { self.videoProgress = v } } })
+                    status: { msg in Task { @MainActor in
+                        if myEpoch == self.epoch, self.videos[home.room]?.token == mine { self.videos[home.room]?.line = msg } } },
+                    progress: { v in Task { @MainActor in
+                        if myEpoch == self.epoch, self.videos[home.room]?.token == mine { self.videos[home.room]?.progress = v } } })
                 if await ContentGate.blocksVideo(data, filter) {
-                    if myEpoch == epoch { noteBlocked("video"); videoNote = blockedNote }
+                    if myEpoch == epoch, here(home) { noteBlocked("video"); videoNote = blockedNote }
                 } else if myEpoch == epoch, !Task.isCancelled {
-                    await addVideo(data, words: typed, explicit: explicit, parent: parent, action: action, epoch: myEpoch)
+                    await addVideo(data, words: typed, explicit: explicit, parent: parent, action: action, epoch: myEpoch,
+                                   home: home)
                 }
             } catch is CancellationError {
             } catch PCError.stopped(_) {
             } catch {
-                if myEpoch == epoch, videoToken == mine { videoNote = error.localizedDescription }
+                if myEpoch == epoch, videos[home.room]?.token == mine, here(home) { videoNote = error.localizedDescription }
             }
-            if myEpoch == epoch, videoToken == mine { videoStatus = nil; videoJob = nil }
+            if myEpoch == epoch, videos[home.room]?.token == mine { videos[home.room] = nil }
         }
+        videos[home.room]?.task = work
     }
 
     /// Finished work the computer held while Fixer was closed, filed into Make (11-17).
-    func adopt(kind: String, words: String, frames: [[String: Any]]) async {
-        if kind == "song" || kind == "album" || kind == "artwork" { SongStore.shared.adopt(words: words, frames: frames); return }   // 11-20
+    func adopt(kind: String, words: String, said: String?, frames: [[String: Any]]) async {
+        let home = Modes.shared.mode(in: said ?? Modes.defaultRoom)
+        if kind == "song" || kind == "album" || kind == "artwork" {                                         // 11-20
+            SongStore.shared.adopt(words: words, mode: home.room, frames: frames)
+            return
+        }
         let myEpoch = epoch
         let filter = (kind == "edit" || kind == "change" || kind == "upscale") ? Rules.shared.editFilter : Rules.shared.newFilter
         for fr in frames {
@@ -254,42 +301,60 @@ final class CreateStore: ObservableObject {
                 guard let ui = UIImage(data: data), let cg = ui.cgImage else { continue }
                 let fresh = fr["how"] as? String == "fresh"          // a change that was drawn anew is a new picture
                 if await ContentGate.blocks(cg, fresh ? Rules.shared.newFilter : filter) {
-                    if myEpoch == epoch { noteBlocked() }; continue
+                    if myEpoch == epoch, here(home) { noteBlocked() }; continue
                 }
                 guard myEpoch == epoch else { return }
                 let drawn = (fr["words"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 let info = Made(source: .make, action: (kind == "edit" || kind == "change") ? "edit" : "make",
                                 words: words.isEmpty ? nil : words)
-                var meta = info.meta(kind: .picture, conversation: nil)
+                var meta = info.meta(kind: .picture, conversation: nil, mode: home.room)
                 meta.enhanced = drawn == words ? nil : drawn
                 let id = LibraryStore.shared.add(picture: ui, meta: meta)
-                results.append(CreateResult(image: ui, seed: (fr["seed"] as? NSNumber)?.intValue ?? 0,
-                                            recipeID: (fr["recipe"] as? String) ?? "",
-                                            texts: ["prompt": words], libraryID: id, words: drawn,
-                                            fromPhoto: (kind == "edit" || kind == "change") && !fresh))
+                keep(CreateResult(image: ui, seed: (fr["seed"] as? NSNumber)?.intValue ?? 0,
+                                  recipeID: (fr["recipe"] as? String) ?? "",
+                                  texts: ["prompt": words], libraryID: id, words: drawn,
+                                  fromPhoto: (kind == "edit" || kind == "change") && !fresh, mode: home.room))
             case "video":
-                if await ContentGate.blocksVideo(data, filter) { if myEpoch == epoch { noteBlocked("video") }; continue }
-                await addVideo(data, words: words, explicit: "auto", parent: nil, action: "video", epoch: myEpoch)
+                if await ContentGate.blocksVideo(data, filter) {
+                    if myEpoch == epoch, here(home) { noteBlocked("video") }
+                    continue
+                }
+                await addVideo(data, words: words, explicit: "auto", parent: nil, action: "video", epoch: myEpoch, home: home)
             default: break
             }
         }
     }
 
-    private func addVideo(_ data: Data, words: String, explicit: String, parent: UUID?, action: String, epoch myEpoch: Int) async {
+    private func addVideo(_ data: Data, words: String, explicit: String, parent: UUID?, action: String, epoch myEpoch: Int,
+                          home: AppMode) async {
+        // Plain only while it is read here; it is kept sealed, and made playable again when it is opened.
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("make-\(UUID().uuidString).mp4")
         do { try data.write(to: url, options: [.atomic, .completeFileProtection]) }
-        catch { videoNote = "Couldn't keep the video."; return }
+        catch {
+            if here(home) { videoNote = "Couldn't keep the video." }
+            return
+        }
         let frame = await Self.firstFrame(url)
-        guard myEpoch == epoch else { try? FileManager.default.removeItem(at: url); return }   // Clear everything ran meanwhile
+        let length = try? await AVURLAsset(url: url).load(.duration)
+        try? FileManager.default.removeItem(at: url)
+        guard myEpoch == epoch else { return }                      // Clear everything ran meanwhile
         var info = Made(source: .make, action: action, words: words.isEmpty ? nil : words)
         info.model = Rules.shared.pcVideoID
         info.explicitVideo = explicit
         info.parent = parent
-        let libraryID = LibraryStore.shared.addVideo(data, meta: info.meta(kind: .video, conversation: nil), source: url)
-        let made = CreateResult(image: frame, seed: 0, texts: ["prompt": words], note: action == "animate" ? "Animated" : nil,
-                                libraryID: libraryID, videoURL: url, explicit: explicit)
-        results.append(made)
-        revisedResultID = made.id
+        let libraryID = LibraryStore.shared.addVideo(data, meta: info.meta(kind: .video, conversation: nil, mode: home.room),
+                                                     source: nil)
+        var made = CreateResult(image: frame, seed: 0, texts: ["prompt": words], note: action == "animate" ? "Animated" : nil,
+                                libraryID: libraryID, videoURL: url, explicit: explicit, mode: home.room)
+        made.seconds = length.flatMap { $0.seconds.isFinite ? Int($0.seconds.rounded()) : nil }
+        let id = made.id
+        let stored = await Task.detached(priority: .userInitiated) { MakeMedia.shared.keepClip(id, data) }.value
+        guard myEpoch == epoch else { MakeMedia.shared.drop(id); return }
+        guard stored else {
+            if here(home) { videoNote = "Couldn't keep the video." }
+            return
+        }
+        keep(made, showing: true)
     }
 
     private static func firstFrame(_ url: URL) async -> UIImage {
@@ -384,22 +449,22 @@ final class CreateStore: ObservableObject {
         let origForSpot: CGImage? = mask != nil ? cg : nil      // the untouched pixels outside a painted spot
         let myEpoch = epoch
         // 11-17: a new change from here replaces the unfinished one (the computer drops the old one itself).
-        revising?.cancel()
         let mine = UUID()
-        reviseToken = mine
-        reviseStatus = vary ? "Making more like it…" : "Changing it…"
+        let home = Modes.shared.mode(in: base.mode)
+        changes[home.room]?.task?.cancel()
+        changes[home.room] = Run(token: mine, line: vary ? "Making more like it…" : "Changing it…", baseID: baseID)
         reviseNote = nil
-        reviseBaseID = baseID
-        revisePreview = nil
-        reviseProgress = 0
-        revising = Task {
+        let work: Task<Void, Never> = Task {
             do {
-                try await Desktop.shared.create(recipe: recipeToUse, values: payload, slot: "make:change") { event in
+                try await Desktop.shared.create(recipe: recipeToUse, values: payload, mode: home, slot: MakeSlot.of("change", home.room)) { event in
                     Task { @MainActor in
                         switch event {
-                        case .status(let st): if myEpoch == self.epoch, self.reviseToken == mine { self.reviseStatus = st }
-                        case .progress(let v): if myEpoch == self.epoch { self.reviseProgress = v }
-                        case .preview(let ui): if myEpoch == self.epoch { self.revisePreview = ui }
+                        case .status(let st):
+                            if myEpoch == self.epoch, self.changes[home.room]?.token == mine { self.changes[home.room]?.line = st }
+                        case .progress(let v):
+                            if myEpoch == self.epoch, self.changes[home.room]?.token == mine { self.changes[home.room]?.progress = v }
+                        case .preview(let ui):
+                            if myEpoch == self.epoch, self.changes[home.room]?.token == mine { self.changes[home.room]?.preview = ui }
                         case .image(var ui, let seed, _, let sentWords, let how, _):
                             // The next change, "Make another" and the words shown all start from this description.
                             let described = !sentWords.isEmpty ? sentWords
@@ -416,13 +481,13 @@ final class CreateStore: ObservableObject {
                             }
                             if let cg = ui.cgImage, await ContentGate.blocks(cg, how == "fresh" ? Rules.shared.newFilter
                                                                                              : Rules.shared.editFilter) {
-                                if myEpoch == self.epoch { self.reviseNote = "1 picture blocked by your content filter." }
+                                if myEpoch == self.epoch, self.here(home) { self.reviseNote = "1 picture blocked by your content filter." }
                                 return
                             }
                             guard myEpoch == self.epoch else { return }          // Clear everything ran meanwhile
                             var meta = Made(source: .make, action: "change", words: change, model: recipeToUse,
                                             recipeID: recipeToUse, choice: recipeToUse, seed: seed,
-                                            parent: base.libraryID).meta(kind: .picture, conversation: nil)
+                                            parent: base.libraryID).meta(kind: .picture, conversation: nil, mode: home.room)
                             meta.texts = texts
                             meta.numbers = base.numbers
                             meta.menus = base.menus
@@ -437,21 +502,19 @@ final class CreateStore: ObservableObject {
                                                     toggles: base.toggles, note: vary ? "More like this" : "Changed: \(change)",
                                                     libraryID: libraryID,
                                                     loras: base.loras, words: described,
-                                                    fromPhoto: base.fromPhoto && how != "fresh")
-                            self.results.append(made)
-                            self.revisedResultID = made.id
+                                                    fromPhoto: base.fromPhoto && how != "fresh", mode: home.room)
+                            self.keep(made, showing: true)
                         }
                     }
                 }
             } catch is CancellationError {
             } catch PCError.stopped(_) {
             } catch {
-                if myEpoch == epoch, reviseToken == mine { reviseNote = error.localizedDescription }
+                if myEpoch == epoch, changes[home.room]?.token == mine, here(home) { reviseNote = error.localizedDescription }
             }
-            if myEpoch == epoch, reviseToken == mine {
-                reviseStatus = nil; revising = nil; reviseBaseID = nil; revisePreview = nil; reviseProgress = 0
-            }
+            if myEpoch == epoch, changes[home.room]?.token == mine { changes[home.room] = nil }
         }
+        changes[home.room]?.task = work
     }
 
 }
@@ -548,10 +611,12 @@ struct CreateScreen: View {
     @State var askMacroName = false                    // "Save as macro": the name prompt
     @State var macroName = "My macro"
     @State var macroResult: String?                    // its outcome: "Saved as a macro" or why not
-    @AppStorage("make.offTriggers") var offTriggersRaw = ""   // trigger words switched off (one per line, lowercased)
+    @State var offTriggersRaw = SecretPrefs.string("make.offTriggers") ?? ""   // trigger words switched off (one per line, lowercased)
 
     @ObservedObject var modes = Modes.shared
     @ObservedObject var lock = AppLock.shared
+    @State var forms: [String: MakeForm] = [:]        // the other modes' forms, in memory only
+    @State var formRoom = Modes.shared.room           // the mode the form belongs to
     @State var makePage: MakePage?                     // the page in the sheet (MakePages.swift)
     @State var modeMenuOpen = false
     @State var makeToast: FxToast?                     // the quiet line under the header
@@ -579,7 +644,7 @@ struct CreateScreen: View {
                 photoMode = "start"
             }
             LibraryStore.shared.add(picture: first, meta: Made(source: .added, action: "added")
-                .meta(kind: .picture, conversation: nil))
+                .meta(kind: .picture, conversation: nil, mode: formRoom))
         }
     }
 
@@ -611,17 +676,18 @@ struct CreateScreen: View {
                 }
             }
             .onChange(of: store.revisedResultID) { _, id in if let id { workingID = id } }
-            .onChange(of: store.results.count) { old, new in
-                if new > old, store.reviseStatus == nil { workingID = nil }       // a new picture: work on it
+            .onChange(of: store.madeCount) { _, _ in
+                if store.reviseStatus == nil { workingID = nil }                  // a new picture: work on it
             }
             // 11-18: no automatic jump to "Change this" after a Create; the sheet stays on New.
             .onChange(of: working?.id) { _, _ in
                 if working == nil || working?.videoURL != nil { target = .new }
             }
             .onChange(of: morePick) { _, item in
+                let home = formRoom                 // a photo still loading belongs to the mode it was picked in
                 Task {
                     if let data = try? await item?.loadTransferable(type: Data.self), let ui = UIImage(data: data),
-                       morePhotos.count < 2 {
+                       home == formRoom, morePhotos.count < 2 {
                         morePhotos.append(ImageKit.upright(ui))
                     }
                     morePick = nil
@@ -633,6 +699,7 @@ struct CreateScreen: View {
                 // more than one, the editor must keep the extras, so never leave it on "start".
                 guard !items.isEmpty else { return }
                 let picks = Array(items.prefix(3))
+                let home = formRoom
                 Task {
                     var imgs: [UIImage] = []
                     for it in picks {
@@ -640,22 +707,25 @@ struct CreateScreen: View {
                             imgs.append(ImageKit.upright(ui))
                         }
                     }
-                    takePhotos(imgs)
                     photoPicks = []
+                    guard home == formRoom else { return }
+                    takePhotos(imgs)
                 }
             }
             .onChange(of: videoPhotoPick) { _, item in
+                let home = formRoom
                 Task {
-                    if let data = try? await item?.loadTransferable(type: Data.self), let ui = UIImage(data: data) {
+                    if let data = try? await item?.loadTransferable(type: Data.self), let ui = UIImage(data: data),
+                       home == formRoom {
                         let up = ImageKit.upright(ui)
                         videoPhoto = up
                         videoPhotoID = LibraryStore.shared.add(picture: up, meta: Made(source: .added, action: "added")
-                            .meta(kind: .picture, conversation: nil))
+                            .meta(kind: .picture, conversation: nil, mode: formRoom))
                     }
                     videoPhotoPick = nil
                 }
             }
-            .onChange(of: makeExplicit) { _, on in explicitSwitchChanged(on) }
+            .onChange(of: modes.current) { old, now in modeChanged(from: old, to: now) }
             .onChange(of: recipeID) { _, id in
                 store.fallbackRecipeID = id                      // a picture with no recipe of its own is changed with this one
                 alignModelToExplicit(turnedOn: false)            // e.g. Make again, 18+ off
@@ -682,6 +752,7 @@ struct CreateScreen: View {
             // One sheet for every page of Make; what a page opens is attached inside that page (MakePages.swift).
             .sheet(item: $makePage) { page in makePageView(page) }
             .onChange(of: router.clearedCount) { _, _ in
+                forms = [:]
                 workingID = nil; changeText = ""
                 makePage = nil
                 running?.cancel(); running = nil; runToken = nil
@@ -705,7 +776,7 @@ struct CreateScreen: View {
             }
             .sensoryFeedback(.impact, trigger: startTick)
             .sensoryFeedback(.impact(weight: .light), trigger: stopTick)
-            .sensoryFeedback(.success, trigger: store.results.count)
+            .sensoryFeedback(.success, trigger: store.madeCount)
             .sensoryFeedback(.selection, trigger: applied?.id)
             .sensoryFeedback(.selection, trigger: quickTick)
     }
@@ -713,7 +784,10 @@ struct CreateScreen: View {
     /// What follows the app's mode, and the other screens' requests. Nothing here ever changes the mode back.
     var screenModes: some View {
         screenEffects
-            .onAppear { takeSongRequest() }
+            .onAppear { modeChanged(from: modes.current, to: modes.current); takeSongRequest() }
+            .onChange(of: lock.sessionHidden) { _, shut in
+                if shut { makePage = nil; showQueue = false; viewing = nil; quickSheet = nil; tipSheet = nil; Self.hideKeyboard() }
+            }
             .onChange(of: router.songRequest) { _, _ in takeSongRequest() }
             .onChange(of: showMacroManager) { _, open in
                 if open { showMacroManager = false; makePage = .macros }
@@ -745,7 +819,12 @@ struct CreateScreen: View {
 
     /// Something that needs 18+ was tapped. True: the mode is 18+ now. False: there is no 18+ mode, and a line says so.
     func needAdultMode() -> Bool {
-        if Modes.shared.needAdult() { return true }
+        let before = form                     // as it was before the tap: the mode it leaves keeps that
+        let was = Modes.shared.room
+        if Modes.shared.needAdult() {
+            if Modes.shared.room != was, was == formRoom { forms[was] = before }
+            return true
+        }
         toastOpensModes = true
         makeToast = FxToast("No 18+ Mode", action: "Modes")
         return false
@@ -1061,28 +1140,29 @@ struct CreateScreen: View {
         let formLoras = picked.map { LoraSetting(name: $0.name, strength: $0.strength, triggers: loraSendTriggers($0.name)) }
         let formMode = hasPhoto ? photoMode : nil
         let formStrength = hasPhoto && photoMode == "start" ? strength : nil
+        let home = modes.current
         running?.cancel()                                  // 11-17: a new Create replaces the one in progress
         let mine = UUID()
         runToken = mine
         running = Task {
             do {
-                try await Desktop.shared.create(recipe: r.id, values: values, slot: "make:create") { event in
+                try await Desktop.shared.create(recipe: r.id, values: values, mode: home, slot: MakeSlot.of("create", home.room)) { event in
                     Task { @MainActor in
                         switch event {
-                        case .status(let s): status = s
-                        case .progress(let p): progress = p
-                        case .preview(let ui): preview = ui
+                        case .status(let s): if runToken == mine { status = s }
+                        case .progress(let p): if runToken == mine { progress = p }
+                        case .preview(let ui): if runToken == mine { preview = ui }
                         case .image(let ui, let seed, let enhanced, let sentWords, _, let sentNote):
-                            preview = nil
+                            if runToken == mine { preview = nil }
                             let f = hasPhoto ? Rules.shared.editFilter : Rules.shared.newFilter
                             if let cg = ui.cgImage, await ContentGate.blocks(cg, f) {
-                                if epoch == store.epoch { store.noteBlocked() }            // not shown, not kept
+                                if epoch == store.epoch, store.here(home) { store.noteBlocked() }   // not shown, not kept
                                 return
                             }
                             guard epoch == store.epoch else { return }          // Clear everything ran meanwhile
                             var meta = Made(source: .make, action: hasPhoto ? "edit" : "make",
                                             words: formTexts["prompt"], model: r.model ?? r.id, recipeID: r.id,
-                                            choice: r.id, seed: seed).meta(kind: .picture, conversation: nil)
+                                            choice: r.id, seed: seed).meta(kind: .picture, conversation: nil, mode: home.room)
                             meta.texts = formTexts
                             meta.numbers = formNumbers
                             meta.menus = formMenus
@@ -1093,14 +1173,14 @@ struct CreateScreen: View {
                             meta.strength = formStrength
                             meta.enhanced = enhanced
                             let libraryID = LibraryStore.shared.add(picture: ui, meta: meta)
-                            store.results.append(CreateResult(image: ui, seed: seed, recipeID: r.id, texts: formTexts,
+                            store.keep(CreateResult(image: ui, seed: seed, recipeID: r.id, texts: formTexts,
                                                               numbers: formNumbers, menus: formMenus, shape: formShape,
                                                               toggles: formToggles, note: sentNote.isEmpty ? nil : sentNote,
                                                               libraryID: libraryID, enhanced: enhanced,
                                                               loras: formLoras,
                                                               words: formMode == "edit" || formMode == "reference"
                                                                   ? nil : (sentWords.isEmpty ? enhanced : sentWords),
-                                                              fromPhoto: hasPhoto))
+                                                              fromPhoto: hasPhoto, mode: home.room))
                         }
                     }
                 }
@@ -1112,7 +1192,14 @@ struct CreateScreen: View {
                     try? await Task.sleep(nanoseconds: 2_500_000_000)
                 }
             }
-            if runToken == mine { running = nil }
+            if runToken == mine {
+                running = nil
+            } else {                        // its form is waiting in another mode
+                for r in Array(forms.keys) where forms[r]?.runToken == mine {
+                    forms[r]?.running = nil
+                    forms[r]?.status = nil
+                }
+            }
         }
     }
 }
@@ -1168,7 +1255,7 @@ struct MakeMediaViewer: View {
         // 11-21: oldest -> newest, so the newest sits on the right (a left-to-right timeline).
         store.results.map {
             if let url = $0.videoURL {
-                return MediaItem(id: $0.id, kind: .video, source: .chatVideo(url), libraryID: $0.libraryID, note: $0.note)
+                return MediaItem(id: $0.id, kind: .video, source: .sessionClip($0.id, url), libraryID: $0.libraryID, note: $0.note)
             }
             return MediaItem(id: $0.id, kind: .picture, source: .sessionPicture($0.id), libraryID: $0.libraryID,
                              recipeID: $0.recipeID, note: $0.note, enhanced: $0.drawnWords)

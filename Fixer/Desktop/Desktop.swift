@@ -121,7 +121,10 @@ final class Desktop: ObservableObject {
     /// UserDefaults is thread-safe, so the request code reads it off the main actor.
     nonisolated static var forgetOwed: Bool {
         get { UserDefaults.standard.bool(forKey: "pc.forgetOwed") }
-        set { UserDefaults.standard.set(newValue, forKey: "pc.forgetOwed") }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "pc.forgetOwed")
+            if newValue { UserDefaults.standard.removeObject(forKey: "pc.forgetTried") }
+        }
     }
     var forgetOwed: Bool {
         get { Self.forgetOwed }
@@ -132,10 +135,33 @@ final class Desktop: ObservableObject {
     /// their own (a second one arriving late would stop the chat model mid-answer).
     nonisolated static let forgetGate = ForgetGate()
 
+    /// The computer erased all but something: that waits ten minutes, or every message would start by erasing again (which
+    /// stops its chat model).
+    private nonisolated static var forgetDue: Bool {
+        forgetOwed && abs(Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: "pc.forgetTried")) > 600
+    }
+
+    /// Only the computer's own sealed word settles it, never a status code.
+    private nonisolated static func noteForget(_ report: ForgetReport?) {
+        if let report, report.left.isEmpty {
+            forgetOwed = false
+            UserDefaults.standard.removeObject(forKey: owedChatsKey)        // everything includes every deleted chat
+        } else {
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "pc.forgetTried")
+        }
+    }
+
+    /// The computer keeps modes apart itself (info.config.modes, wire 4).
+    nonisolated static var knowsModes: Bool {
+        get { UserDefaults.standard.bool(forKey: "pc.modes") }
+        set { UserDefaults.standard.set(newValue, forKey: "pc.modes") }
+    }
+
     /// 11-19: contacts the computer at once: a new pairing code works only if it is used within 60 s, and this first
     /// request is what confirms it (the computer then keeps the pairing for good).
     func pair(_ l: PCLink) {
         l.save(); link = l; Rules.shared.usePC = true
+        Self.knowsModes = false                                     // until this computer says so
         brainReadyAt = nil
         Task {
             await Self.routeMemory.clear()             // the new addresses race fresh
@@ -144,6 +170,7 @@ final class Desktop: ObservableObject {
     }
     func unpair() {
         PCLink.forget(); link = nil; Rules.shared.usePC = false
+        Self.knowsModes = false
         try? FileManager.default.removeItem(at: Self.recipeFile)      // 11-19: that computer's recipe list
     }
 
@@ -165,20 +192,18 @@ final class Desktop: ObservableObject {
                         do {
                             // A "clear everything" the PC hasn't confirmed yet goes first: the PC must not hold
                             // the old conversation while it serves anything new.
-                            if op != "forget", Self.forgetOwed {
+                            if op != "forget", Self.forgetDue {
                                 try await Self.forgetGate.run {
-                                    guard Self.forgetOwed else { return }       // another request just delivered it
-                                    let (_, sink) = AsyncThrowingStream<[String: Any], Error>.makeStream()
-                                    do {
-                                        try await Self.exchange(base: base, op: "forget", body: Data("{}".utf8),
-                                                                key: key, link: link, into: sink)
-                                    } catch let e as URLError {
-                                        throw e                                 // not reached: stays owed, next address
-                                    } catch PCError.refused {
-                                        // The PC no longer knows this phone (unpaired): nothing of it to erase
-                                        // there, and owing it forever would fail every request.
-                                    }
-                                    Self.forgetOwed = false
+                                    guard Self.forgetDue else { return }        // another request just delivered it
+                                    let (frames, sink) = AsyncThrowingStream<[String: Any], Error>.makeStream()
+                                    // Not reached (next address), or a 401 (this request fails with its message): the
+                                    // clear stays owed.
+                                    try await Self.exchange(base: base, op: "forget", body: Data("{}".utf8),
+                                                            key: key, link: link, into: sink)
+                                    sink.finish()
+                                    var report: ForgetReport?
+                                    for try await f in frames { report = ForgetReport(f) ?? report }
+                                    Self.noteForget(report)
                                 }
                             }
                             try await Self.exchange(base: base, op: op, body: body, key: key, link: link, into: continuation,
@@ -256,6 +281,13 @@ final class Desktop: ObservableObject {
         let (bytes, response) = try await session.bytes(for: req)
         guard let http = response as? HTTPURLResponse else { throw PCError.bad }
         if http.statusCode == 401 {
+            // A computer that says why (wire 3): only a sealed frame ever counts as "done", never a status code.
+            switch http.value(forHTTPHeaderField: "X-Why") {
+            case "clock": throw PCError.server("The time on your iPhone and your computer differ by more than 2 minutes. Set both to automatic time, then try again.")
+            case "sealed": throw PCError.bad
+            case "unknown": throw PCError.refused
+            default: break
+            }
             // The computer answers 401 for a clock that is off too, not only for an unknown phone. Its own Date
             // header tells them apart; a clock problem is not "this phone is unknown", so nothing is forgotten.
             if let said = http.value(forHTTPHeaderField: "Date"), let theirs = httpDate(said), abs(theirs.timeIntervalSinceNow) > 100 {
@@ -316,10 +348,11 @@ final class Desktop: ObservableObject {
     // MARK: jobs
 
     /// A chat turn on the PC's brain. The PC keeps no memory, so the conversation so far travels with it.
-    func chat(history: [(role: String, text: String)], text: String, image: CGImage?,
+    func chat(history: [(role: String, text: String)], text: String, image: CGImage?, mode: AppMode,
               slot: String? = nil, plain: String? = nil, scanning: Bool = false, attached: Bool = false,
               files: [(name: String, data: Data)] = [], others: [CGImage] = [],
               carry: [String: Any]? = nil,
+              hold: ReplyHold? = nil,
               status: @escaping (String) -> Void,
               thought: @escaping (String) -> Void = { _ in },
               agent: @escaping () -> Void = {},
@@ -343,6 +376,7 @@ final class Desktop: ObservableObject {
              datas.map { $0.base64EncodedString() })
         }
         try Task.checkCancellation()                // Stop was pressed meanwhile: nothing is sent
+        guard mode.room == Modes.shared.room else { throw CancellationError() }   // never another mode's model
         if let jpeg = packed.image { turn["image"] = jpeg }
         if attached, !others.isEmpty { turn["images"] = packed.more }
         if !files.isEmpty { turn["files"] = zip(files, packed.files).map { ["name": $0.0.name, "v": $0.1] } }
@@ -369,9 +403,10 @@ final class Desktop: ObservableObject {
         // 12-24: "carry": this phone can bring a finished picture back to the model.
         payload["caps"] = ["queue", "agent", "files", "pick"] + (rules.lookAtResults ? ["carry"] : [])
         if let carry { payload["carry"] = carry }
-        payload["safe"] = !rules.explicitNow            // picture searches keep to the 18+ switch
+        payload["mode"] = mode.room
+        payload["safe"] = !mode.adult                   // picture searches keep to the 18+ switch
         payload["exact_words"] = rules.useMyWords       // the computer's model builds the prompt from my own wording
-        if let notes = MemoryStore.shared.payload, plain != nil { payload["memory"] = notes }
+        if plain != nil, let notes = MemoryStore.shared.payload(for: mode.room) { payload["memory"] = notes }
         // 12-23: the reply is a job of its own on the computer: it finishes without this phone, and the part that was missed
         // comes when the phone is back. An older computer ignores this and streams as before.
         payload["background"] = true
@@ -407,7 +442,8 @@ final class Desktop: ObservableObject {
             continuation.onTermination = { reason in
                 task.cancel()
                 // Stop was pressed: losing the connection no longer ends the reply, so the computer is told.
-                guard case .cancelled = reason else { return }
+                // A mode change is not Stop: the reply goes on and is collected later.
+                guard case .cancelled = reason, hold?.left != true else { return }
                 Task { @MainActor in await Desktop.shared.stopReply(mine.id, slot: slot) }
             }
         }
@@ -468,7 +504,7 @@ final class Desktop: ObservableObject {
 
     /// One image from the PC: a new one from `prompt`, or an edit of `start`. `explicit` is the chat model's call on
     /// whether the request is nude or sexual (nil = it didn't say); `enhance` asks the computer to enrich the prompt.
-    func image(prompt: String, start: CGImage?, slot: String? = nil, explicit: Bool? = nil, enhance: Bool = false,
+    func image(prompt: String, start: CGImage?, mode: AppMode, slot: String? = nil, explicit: Bool? = nil, enhance: Bool = false,
                change: PCChange? = nil, vary: Double? = nil, others: [CGImage] = [], mask: CGImage? = nil,
                queued: @escaping @Sendable (String) -> Void = { _ in },
                status: @escaping @Sendable (String) -> Void,
@@ -490,7 +526,8 @@ final class Desktop: ObservableObject {
                                       "longest": rules.pcSize, "width": rules.pcSize, "height": rules.pcSize]
         if let explicit { payload["explicit"] = explicit }
         // 11-19: Explicit off this session -> the computer uses no explicit model, editor or add-on, whatever the words.
-        payload["safe"] = !rules.explicitNow
+        payload["mode"] = mode.room
+        payload["safe"] = !mode.adult
         if enhance { payload["enhance"] = true }
         if start == nil {
             // 12-17: the same two saved switches as Make's tiles (the chat's + menu shows them too).
@@ -561,7 +598,7 @@ final class Desktop: ObservableObject {
 
     /// A short video from the computer: from `prompt`, or animating `start` when given. Returns MP4 data.
     /// `explicit` is "off", "on" or "auto" (the chat always sends "auto": the computer decides from the words).
-    func video(prompt: String, start: CGImage?, explicit: String, slot: String? = nil,
+    func video(prompt: String, start: CGImage?, explicit: String, mode: AppMode, slot: String? = nil,
                style: String? = nil, loras: [LoraSetting] = [], seconds: Int = 5,
                queued: @escaping @Sendable (String) -> Void = { _ in },
                status: @escaping @Sendable (String) -> Void,
@@ -569,7 +606,7 @@ final class Desktop: ObservableObject {
         guard let link else { throw PCError.notPaired }
         var payload: [String: Any] = ["prompt": prompt, "model": Rules.shared.pcVideoID,
                                       "explicit": explicit, "seconds": seconds,
-                                      "safe": !Rules.shared.explicitNow]       // 11-19: see image()
+                                      "mode": mode.room, "safe": !mode.adult]  // 11-19: see image()
         if let style { payload["style"] = style }
         if !loras.isEmpty {
             payload["loras"] = loras.map { l -> [String: Any] in
@@ -598,11 +635,12 @@ final class Desktop: ObservableObject {
 
     /// 11-20: a song or an album ("song" / "album") on the computer. Every frame is handed over as it comes: status,
     /// progress, note, album (the tracklist), cover, and one audio frame per song.
-    func music(_ op: String, _ payload: [String: Any], slot: String?,
+    func music(_ op: String, _ payload: [String: Any], mode: AppMode, slot: String?,
                frame: @escaping ([String: Any]) -> Void) async throws {
         guard let link else { throw PCError.notPaired }
         var p = payload
-        p["safe"] = !Rules.shared.explicitNow                     // 11-19: 18+ off keeps the written lyrics clean
+        p["mode"] = mode.room
+        p["safe"] = !mode.adult                                   // 11-19: 18+ off keeps the written lyrics clean
         for try await f in jobStream(op, p, slot: slot, link: link) { frame(f) }
     }
 
@@ -642,13 +680,13 @@ final class Desktop: ObservableObject {
 
     /// What to keep for a cut-out, as a mask the size of `photo`. `boxes` (0–1) limit it to those things; none =
     /// the main subject. The computer picks a hair-and-fur model for people and animals, a crisp one otherwise.
-    func cutoutMask(_ photo: CGImage, boxes: [CGRect], labels: [String], slot: String? = nil,
+    func cutoutMask(_ photo: CGImage, boxes: [CGRect], labels: [String], mode: AppMode, slot: String? = nil,
                     queued: @escaping @Sendable (String) -> Void = { _ in },
                     status: @escaping @Sendable (String) -> Void) async throws -> CGImage {
         guard let link else { throw PCError.notPaired }
         guard let jpeg = await Self.away({ Desktop.jpeg(photo, longest: 2560) }) else { throw PCError.bad }
         try Task.checkCancellation()
-        let payload: [String: Any] = ["image": jpeg, "labels": labels,
+        let payload: [String: Any] = ["image": jpeg, "labels": labels, "mode": mode.room,
                                       "boxes": boxes.map { [Double($0.minX), Double($0.minY), Double($0.maxX), Double($0.maxY)] }]
         for try await f in jobStream("cutout", payload, slot: slot, link: link, queued: queued) {
             switch f["t"] as? String {
@@ -666,7 +704,7 @@ final class Desktop: ObservableObject {
     }
 
     /// A 4x larger, sharper photo from the computer's photo upscaler (longest side up to 8192 px).
-    func upscale(_ photo: CGImage, slot: String? = nil,
+    func upscale(_ photo: CGImage, mode: AppMode, slot: String? = nil,
                  queued: @escaping @Sendable (String) -> Void = { _ in },
                  status: @escaping @Sendable (String) -> Void,
                  progress: @escaping @Sendable (Double) -> Void) async throws -> CGImage {
@@ -674,7 +712,7 @@ final class Desktop: ObservableObject {
         let side = CGFloat(max(photo.width, photo.height))
         guard let jpeg = await Self.away({ Desktop.jpeg(photo, longest: side, quality: 0.95) }) else { throw PCError.bad }
         try Task.checkCancellation()
-        for try await f in jobStream("upscale", ["image": jpeg], slot: slot, link: link, queued: queued) {
+        for try await f in jobStream("upscale", ["image": jpeg, "mode": mode.room], slot: slot, link: link, queued: queued) {
             switch f["t"] as? String {
             case "progress": progress(f["v"] as? Double ?? 0)
             case "status": status(f["v"] as? String ?? "")
@@ -697,7 +735,16 @@ final class Desktop: ObservableObject {
     }
 
     /// What the PC said after "forget": what it erased, and anything it found still there afterwards.
-    struct ForgetReport: Sendable { var erased: [String]; var left: [String] }
+    struct ForgetReport: Sendable {
+        var erased: [String]
+        var left: [String]
+        /// nil unless the computer's own frame says it forgot.
+        init?(_ f: [String: Any]) {
+            guard f["forgot"] as? Bool == true else { return nil }
+            erased = f["erased"] as? [String] ?? ["Its memory of your conversations"]
+            left = f["left"] as? [String] ?? []
+        }
+    }
 
     /// Tells the PC to erase everything it holds about this phone's conversations (chat model memory, the picture
     /// and video engine with any photo it was working on, their temporary files). The report once the PC confirms;
@@ -706,13 +753,10 @@ final class Desktop: ObservableObject {
         guard let link else { return nil }
         let work = Task { () -> ForgetReport? in
             do {
-                for try await f in self.call("forget", [:], link: link) where f["forgot"] as? Bool == true {
-                    return ForgetReport(erased: f["erased"] as? [String] ?? ["Its memory of your conversations"],
-                                        left: f["left"] as? [String] ?? [])
+                for try await f in self.call("forget", [:], link: link) {
+                    if let report = ForgetReport(f) { return report }
                 }
-            } catch PCError.refused {
-                self.forgetOwed = false        // the PC doesn't know this phone: nothing of it there to erase
-            } catch {}                         // anything else: stays owed until the PC confirms
+            } catch {}                         // anything, a 401 too: stays owed until the PC confirms
             return nil
         }
         let timer = Task {
@@ -721,8 +765,40 @@ final class Desktop: ObservableObject {
         }
         let report = (try? await work.value) ?? nil
         timer.cancel()
-        if report != nil { forgetOwed = false }
+        if let report { Self.noteForget(report) }
         return report
+    }
+
+    /// Chats deleted here that the computer hasn't confirmed as gone (ids only, oldest first).
+    private nonisolated static let owedChatsKey = "pc.forgetChats"
+    private var owedChats: [String] {
+        get { UserDefaults.standard.stringArray(forKey: Self.owedChatsKey) ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: Self.owedChatsKey) }
+    }
+    private var settling = false
+
+    func forgetChat(_ id: UUID) {
+        if !owedChats.contains(id.uuidString) { owedChats.append(id.uuidString) }
+        settleChats()
+    }
+
+    /// Tells the computer which chats are gone. Only an id it names as gone is settled; the rest go again: when Fixer
+    /// opens and after each answer. Never holds another request back.
+    func settleChats() {
+        guard isOn, let link, !settling, !owedChats.isEmpty else { return }
+        settling = true
+        let ids = Array(owedChats.prefix(200))
+        Task {
+            var gone: Set<String> = []
+            do {
+                for try await f in call("forget_chat", ["chats": ids], link: link) {
+                    for id in f["forgot_chats"] as? [String] ?? [] { gone.insert(id.uppercased()) }
+                }
+            } catch {}                                   // away, an older computer, or its model at work: still owed
+            if !gone.isEmpty { owedChats.removeAll { gone.contains($0.uppercased()) } }
+            settling = false
+            if !gone.isEmpty { settleChats() }           // deleted meanwhile, or more than one request holds
+        }
     }
 
     /// The models downloaded on the PC, by Hugging Face id, with their size in bytes.
@@ -1311,14 +1387,14 @@ final class Desktop: ObservableObject {
     }
 
     /// Runs a recipe: `onEvent` gets status lines, progress, live previews and each finished picture.
-    func create(recipe: String, values: [String: Any], slot: String? = nil,
+    func create(recipe: String, values: [String: Any], mode: AppMode, slot: String? = nil,
                 queued: @escaping @Sendable (String) -> Void = { _ in },
                 onEvent: @escaping (CreateEvent) -> Void) async throws {
         guard let link else { throw PCError.notPaired }
         var enhanced: String?                       // 11-17: sent once, before drawing; goes with every picture of this run
-        let safe = !Rules.shared.explicitNow                // 11-19: see image()
-        for try await f in jobStream("comfy_run", ["recipe": recipe, "values": values, "safe": safe], slot: slot,
-                                     link: link, queued: queued) {
+        let payload: [String: Any] = ["recipe": recipe, "values": values, "mode": mode.room,
+                                      "safe": !mode.adult]          // 11-19: see image()
+        for try await f in jobStream("comfy_run", payload, slot: slot, link: link, queued: queued) {
             switch f["t"] as? String {
             case "status": onEvent(.status(f["v"] as? String ?? ""))
             case "progress": onEvent(.progress(f["v"] as? Double ?? 0))
@@ -1365,6 +1441,7 @@ final class Desktop: ObservableObject {
                     if let c = f["config"] as? [String: Any] {
                         gotConfig = true
                         await MainActor.run {
+                            Desktop.knowsModes = (c["modes"] as? NSNumber)?.intValue == 1
                             RemoteConfig.save(c)
                             Rules.shared.refreshDefaultPersonality()
                         }
@@ -1381,6 +1458,7 @@ final class Desktop: ObservableObject {
                 return
             }
             if !gotConfig { await Desktop.shared.refreshConfig() }      // a computer from before 11-19
+            await Desktop.shared.settleChats()                          // chats deleted while it was away
             if held ?? 1 > 0 { await JobInbox.shared.sweep() }           // unknown (older computer): look anyway
         }
     }
@@ -1408,6 +1486,7 @@ final class Desktop: ObservableObject {
     /// background (only one already downloaded and loaded before, never a download), so the first answer is quick.
     func noteBrain(ready: Bool) {
         brainReadyAt = ready ? Date() : nil
+        if ready { settleChats() }                    // a deletion still owed goes after an answer
         // Only while Fixer is on screen: a load during the background window after leaving could get it killed.
         if !ready, Brain.shared.hasLocalModel, UIApplication.shared.applicationState == .active {
             Task { try? await Brain.shared.load() }
@@ -1501,6 +1580,7 @@ final class Desktop: ObservableObject {
         p["ack"] = true
         let first = resume.map { call("queue", ["action": "watch", "id": $0.id, "after": $0.after], link: link) }
             ?? call(op, p, link: link)
+        let mark = payload["mode"] as? String
         let single = op != "chat" && op != "hunt" && op != "comfy_run" && op != "album" && op != "song" && op != "video_scan"   // an album sends one song per track; a song may send its artwork after it
         return AsyncThrowingStream { continuation in
             let task = Task {
@@ -1523,6 +1603,7 @@ final class Desktop: ObservableObject {
                                 }
                                 if jobID == nil, let id = f["id"] as? String {
                                     jobID = id
+                                    if let mark { JobRooms.set(id, mark) }
                                     await Self.live.add(id)
                                     queued(id)
                                 }
@@ -1543,7 +1624,8 @@ final class Desktop: ObservableObject {
                                 Task.detached(priority: .userInitiated) { await self.ackNow(id, link: link) }
                             }
                         }
-                        if !single, let id = jobID {
+                        // A chat reply no longer listened to is not collected: the computer keeps it.
+                        if !single, !(op == "chat" && Task.isCancelled), let id = jobID {
                             await Self.live.markCollected(id)
                             // Its own task: finishing below cancels this one, and waiting for the computer's answer
                             // here kept the chat on "Thinking…" with the whole reply already on the screen.
@@ -1611,7 +1693,8 @@ final class Desktop: ObservableObject {
     /// What the computer is making, what waits, what is held, and how full its memory is.
     func queueList() async throws -> PCQueue {
         guard let link else { throw PCError.notPaired }
-        for try await f in call("queue", ["action": "list"], link: link) where f["t"] as? String == "info" {
+        let ask: [String: Any] = ["action": "list", "mode": Modes.shared.room]
+        for try await f in call("queue", ask, link: link) where f["t"] as? String == "info" {
             if let q = f["queue"] as? [String: Any] { return PCQueue(q) }
         }
         throw PCError.bad
@@ -1686,6 +1769,7 @@ final class Desktop: ObservableObject {
         do {
             for try await f in call("config", [:], link: link) where f["t"] as? String == "info" {
                 if let c = f["config"] as? [String: Any] {
+                    Desktop.knowsModes = (c["modes"] as? NSNumber)?.intValue == 1
                     RemoteConfig.save(c)
                     Rules.shared.refreshDefaultPersonality()
                 }
@@ -1774,6 +1858,17 @@ actor RouteMemory {
 
 /// Job ids that a live task on this phone is still following.
 /// The computer's id for a running reply, set from the stream and read when it is stopped.
+/// One reply being heard from the computer. `left`: the mode changed, so only the listening ends.
+final class ReplyHold: @unchecked Sendable {
+    let message: UUID                       // its bubble
+    var queued = false                      // the computer has it in line (main actor only)
+    private let lock = NSLock()
+    private var gone = false
+    init(message: UUID) { self.message = message }
+    var left: Bool { lock.withLock { gone } }
+    func leave() { lock.withLock { gone = true } }
+}
+
 final class JobIDBox: @unchecked Sendable {
     private let lock = NSLock()
     private var value: String?
@@ -1830,6 +1925,7 @@ struct PCJob: Identifiable, Equatable {
     let status: String
     let slot: String?
     let mine: Bool
+    let mode: String?            // the key of its mode, when the computer says (its own phone's rows only)
     let etaSeconds: Int?
     let keepSeconds: Int?
     let error: String?
@@ -1845,6 +1941,7 @@ struct PCJob: Identifiable, Equatable {
         status = d["status"] as? String ?? ""
         slot = d["slot"] as? String
         mine = d["mine"] as? Bool ?? false
+        mode = d["mode"] as? String
         etaSeconds = (d["eta_s"] as? NSNumber)?.intValue
         keepSeconds = (d["keep_s"] as? NSNumber)?.intValue
         error = d["error"] as? String

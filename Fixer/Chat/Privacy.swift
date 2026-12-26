@@ -16,6 +16,7 @@ enum Privacy {
         if !d.dictionaryRepresentation().keys.contains(where: { $0.hasPrefix("rules.") }) {
             PCLink.forget()
             LibraryKeys.forget()                    // the Library's keys outlive a deleted app too
+            SecretPrefs.forget()                    // and so would these
         }
         d.set(true, forKey: "app.installed")
     }

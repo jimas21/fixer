@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import CryptoKit
 import LocalAuthentication
 import SwiftUI
@@ -14,7 +15,10 @@ final class LibraryStore: ObservableObject {
     enum State: Equatable { case locked, unlocking, unlocked, unavailable(String) }
 
     @Published private(set) var state: State = .locked
+    /// The current mode's items, newest first.
     @Published private(set) var entries: [LibraryEntry] = []
+    private var every: [LibraryEntry] = [] { didSet { show() } }        // every mode's
+    private var moves: AnyCancellable?
     /// What is on disk, from file names alone (known even while locked).
     @Published private(set) var counts = LibraryVault.inventory()
     @Published var message: String?
@@ -28,7 +32,9 @@ final class LibraryStore: ObservableObject {
     private var suppressAuto = false              // the owner said no to the prompt: don't ask again until the app has left
     private let thumbs = NSCache<NSUUID, UIImage>()
 
-    private init() {}
+    private init() { moves = Modes.shared.moved.sink { [weak self] _ in self?.show() } }
+
+    private func show() { entries = every.filter { Modes.belongs($0.meta.mode, to: Modes.shared.room) } }
 
     // MARK: adding (works while locked)
 
@@ -83,9 +89,7 @@ final class LibraryStore: ObservableObject {
     }
 
     private func insert(_ e: LibraryEntry) {
-        entries.removeAll { $0.id == e.id }
-        entries.append(e)
-        entries.sort { $0.meta.created > $1.meta.created }
+        every = (every.filter { $0.id != e.id } + [e]).sorted { $0.meta.created > $1.meta.created }
     }
 
     /// Waits until everything handed to `add` has been written.
@@ -145,7 +149,7 @@ final class LibraryStore: ObservableObject {
             context = ctx
             SealedFiles.unlocked(master: master, priv: priv)   // conversations and songs open with the same unlock
             deks = Dictionary(loaded.map { ($0.meta.id, $0.dek) }, uniquingKeysWith: { a, _ in a })
-            entries = loaded.map { LibraryEntry(id: $0.meta.id, meta: $0.meta, isProtected: $0.isProtected) }
+            every = loaded.map { LibraryEntry(id: $0.meta.id, meta: $0.meta, isProtected: $0.isProtected) }
                 .sorted { $0.meta.created > $1.meta.created }
             for s in arrivedWhileUnlocking {              // saved while this was opening: add what the listing missed
                 deks[s.meta.id] = s.dek
@@ -168,7 +172,7 @@ final class LibraryStore: ObservableObject {
         master = nil
         SealedFiles.lockNow()
         deks = [:]
-        entries = []
+        every = []
         arrivedWhileUnlocking = []
         thumbs.removeAllObjects()
         context?.invalidate()
@@ -215,14 +219,14 @@ final class LibraryStore: ObservableObject {
     func setProtected(_ id: UUID, _ on: Bool) -> Bool {
         if !on, state != .unlocked { return false }
         LibraryVault.setProtected(id, on)
-        if let i = entries.firstIndex(where: { $0.id == id }) { entries[i].isProtected = on }
+        if let i = every.firstIndex(where: { $0.id == id }) { every[i].isProtected = on }
         counts = LibraryVault.inventory()
         return true
     }
 
     func delete(_ id: UUID) {
         LibraryVault.delete(id)
-        entries.removeAll { $0.id == id }
+        every.removeAll { $0.id == id }
         arrivedWhileUnlocking.removeAll { $0.meta.id == id }
         deks[id] = nil
         thumbs.removeObject(forKey: id as NSUUID)
@@ -240,8 +244,8 @@ final class LibraryStore: ObservableObject {
             for id in ids { LibraryVault.delete(id) }
             return ids.count
         }.value
-        let ids = Set(entries.filter { !$0.isProtected }.map(\.id))
-        entries.removeAll { ids.contains($0.id) }
+        let ids = Set(every.filter { !$0.isProtected }.map(\.id))
+        every.removeAll { ids.contains($0.id) }
         for id in ids { deks[id] = nil }
         counts = LibraryVault.inventory()
         return gone

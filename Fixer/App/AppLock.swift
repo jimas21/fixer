@@ -25,7 +25,7 @@ final class AppLock: ObservableObject {
     @Published var delay: Delay { didSet { UserDefaults.standard.set(delay.rawValue, forKey: "lock.after") } }
     /// The chat that was open when Fixer locked: its messages stay hidden until Face ID. nil at launch and when unlocked.
     @Published private(set) var hiddenChat: UUID?
-    /// Pictures made this session are hidden in Make too.
+    /// Fixer is locked: Make, the words in the message bar and the names in the Queue are hidden too.
     @Published private(set) var sessionHidden = false
     /// Set by RootTabs: the open conversation when it has messages.
     var openChat: @MainActor () -> UUID? = { nil }
@@ -96,6 +96,7 @@ final class AppLock: ObservableObject {
             lock()
         } else {
             SealedFiles.removeTempCopies()           // players make their copy again
+            LibraryVault.removeTempVideos()
         }
     }
 
@@ -108,9 +109,11 @@ final class AppLock: ObservableObject {
     private func lock() {
         guard !isUnavailable else { return }
         hiddenChat = openChat()
-        sessionHidden = !CreateStore.shared.results.isEmpty
+        sessionHidden = true                        // all of Make, whatever is in it: pictures, a photo just added, the words
         SealedFiles.forgetKept(under: History.root)
         History.dropCaches()                        // History's rows and the decoded pictures go with the keys
         LibraryStore.shared.lock()
+        MemoryStore.shared.lock()                   // after the Library: its key must be gone
+        SongStore.shared.lock()
     }
 }

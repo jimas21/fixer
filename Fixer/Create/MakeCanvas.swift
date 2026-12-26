@@ -1,4 +1,3 @@
-import AVFoundation
 import SwiftUI
 import UIKit
 
@@ -73,10 +72,10 @@ extension CreateScreen {
             canvasNote(note)
                 .onTapGesture { noteDismissed = note }
                 .accessibilityHint("Tap to dismiss")
-        } else if let url = working?.videoURL {
+        } else if let w = working, w.videoURL != nil {
             canvasPill {
                 FxIcon("play.fill", .s)
-                MakeVideoLength(url: url)
+                Text(w.seconds.map { "\($0) seconds" } ?? "Video")
             }
             .padding(.bottom, 10)
             .frame(maxHeight: .infinity, alignment: .bottom)
@@ -217,20 +216,5 @@ extension CreateScreen {
             Button { moreLike(r, strong: false) } label: { Label("More Like This (Subtle)", systemImage: "square.on.square") }
             Button { moreLike(r, strong: true) } label: { Label("More Like This (Strong)", systemImage: "square.on.square.dashed") }
         }
-    }
-}
-
-/// A finished video's length, read from its file.
-private struct MakeVideoLength: View {
-    let url: URL
-    @State private var seconds: Int?
-
-    var body: some View {
-        Text(seconds.map { "\($0) seconds" } ?? "Video")
-            .task(id: url) {
-                seconds = nil
-                guard let length = try? await AVURLAsset(url: url).load(.duration), length.seconds.isFinite else { return }
-                seconds = Int(length.seconds.rounded())
-            }
     }
 }

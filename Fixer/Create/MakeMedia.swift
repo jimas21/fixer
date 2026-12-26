@@ -18,8 +18,8 @@ import UIKit
 ///     memory** and is never written to disk or the keychain. When the app exits the key is gone, so the files are
 ///     unreadable by anyone — not recoverable at rest. The directory is also wiped on launch and by "Clear everything",
 ///     and each file carries iOS file protection as a second layer.
-///   * Nothing plaintext is written to disk for pictures (a made video waits in tmp so it can play; it is deleted by
-///     "Clear everything" and swept at the next launch). The authoritative, restart-surviving copy of a result is still the
+///   * Nothing plaintext is written to disk for pictures (a made video is sealed here too; its playable copy lives in
+///     tmp only while it is watched). The authoritative, restart-surviving copy of a result is still the
 ///     encrypted Library (per-item key); this scratch is a fast, session-only cache that works even while the Library
 ///     is locked (Make saves while locked), so you never have to unlock just to scroll back through this session.
 ///   * Fewer plaintext bitmaps are resident than before, which only reduces exposure in memory.
@@ -102,6 +102,18 @@ final class MakeMedia: @unchecked Sendable {       // internally synchronized: N
         return Self.placeholder
     }
 
+    // MARK: videos
+
+    /// A video's file, sealed like the pictures.
+    func keepClip(_ id: UUID, _ data: Data) -> Bool { writeSealed(id, "v", data) }
+
+    /// Its playable copy at `url`, made when it is opened and removed when the viewer closes or Fixer is left.
+    func clip(_ id: UUID, at url: URL) -> Bool {
+        if FileManager.default.fileExists(atPath: url.path) { return true }
+        guard let data = readSealed(id, "v") else { return false }
+        return (try? data.write(to: url, options: [.atomic, .completeFileProtection])) != nil
+    }
+
     // MARK: lifecycle
 
     /// Drop one result's pixels (RAM + scratch). Safe to call for an id that was never ingested.
@@ -110,7 +122,7 @@ final class MakeMedia: @unchecked Sendable {       // internally synchronized: N
         full.removeObject(forKey: key); thumbs.removeObject(forKey: key)
         io.async { [weak self] in
             guard let self else { return }
-            for ext in ["f", "t"] { try? FileManager.default.removeItem(at: self.file(id, ext)) }
+            for ext in ["f", "t", "v"] { try? FileManager.default.removeItem(at: self.file(id, ext)) }
         }
     }
 
@@ -128,11 +140,12 @@ final class MakeMedia: @unchecked Sendable {       // internally synchronized: N
 
     private func file(_ id: UUID, _ ext: String) -> URL { dir.appendingPathComponent(id.uuidString + "." + ext) }
 
-    private func writeSealed(_ id: UUID, _ ext: String, _ data: Data) {
-        guard !data.isEmpty, let sealed = try? AES.GCM.seal(data, using: key).combined else { return }
+    @discardableResult
+    private func writeSealed(_ id: UUID, _ ext: String, _ data: Data) -> Bool {
+        guard !data.isEmpty, let sealed = try? AES.GCM.seal(data, using: key).combined else { return false }
         // "Clear everything" (and the system's tmp cleanup) can remove the folder; make sure it is there before writing.
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? sealed.write(to: file(id, ext), options: [.atomic, .completeFileProtectionUnlessOpen])
+        return (try? sealed.write(to: file(id, ext), options: [.atomic, .completeFileProtectionUnlessOpen])) != nil
     }
 
     private func readSealed(_ id: UUID, _ ext: String) -> Data? {

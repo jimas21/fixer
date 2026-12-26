@@ -43,6 +43,7 @@ struct ScanLive {
     }
 
     var conversation = UUID()      // the chat it was started in (its pictures and answer go there)
+    var mode = Modes.defaultRoom   // that chat's mode
     var anchor: UUID?              // the message the card is drawn under
     var status = ""                // the computer's current line ("Listing the videos…")
     var changes: [String] = []     // what was changed from the chat while it ran, oldest first

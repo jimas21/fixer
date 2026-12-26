@@ -8,6 +8,8 @@ struct FixerApp: App {
 
     init() {
         Privacy.forgetOldInstallKey()
+        SecretPrefs.adopt(["rules.instructions", "modes.adult", "modes.lastAdult", "make.offTriggers"])   // out of the plain settings
+        RemoteConfig.tidy()
         Privacy.excludeFromBackup()
         LibraryVault.sweepOrphans()               // half-saved Library files nobody can read; before any save starts
         SealedFiles.removeTempCopies()            // decrypted copies a player needed; none may outlive the app run

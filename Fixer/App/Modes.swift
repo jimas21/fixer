@@ -7,6 +7,7 @@ struct AppMode: Identifiable, Equatable {
     var modelID: String?
     var modelName: String            // "" when it has none or it isn't on the computer
     var adult: Bool
+    let room: String                 // what belongs to it is kept under this key; a rename keeps it
     var id: String { name }
     var title: String { Modes.oldTitles[name.lowercased()] ?? name }
 }
@@ -28,6 +29,19 @@ final class Modes: ObservableObject {
 
     @Published private(set) var list: [AppMode] = []
     @Published private(set) var current: AppMode
+    /// The current mode's key. What was made in a mode is kept under it and shown only there.
+    @Published private(set) var room = Modes.defaultRoom
+    /// Told after everything here has changed: the stores and the open chat follow.
+    let moved = PassthroughSubject<String, Never>()
+    /// The ordinary mode, whatever he calls it. Things without a key (made before 12-25) belong to it.
+    nonisolated static let defaultRoom = "default"
+    nonisolated static func belongs(_ mark: String?, to room: String) -> Bool { (mark ?? defaultRoom) == room }
+    nonisolated private static func firstRoom(_ name: String) -> String {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["sfw": defaultRoom, "uncensored": "open", "nsfw": "private"][n] ?? n
+    }
+    private var rooms: [String: String]          // a mode's name, lower case -> its key
+    private var usedRooms: Set<String>           // every key ever given: a new mode never gets an old one's
     /// The computer has told no slots (never connected, or an older one): two modes of the phone's own.
     @Published private(set) var isLocal = true
     /// Fixer switched by itself: the line to show ("Switched to Private", Undo). nil when gone, undone, or after a pick
@@ -54,10 +68,12 @@ final class Modes: ObservableObject {
     private var carry: String?                   // an 18+ mode the computer's list has just been entered with (`rebuild`)
 
     private init() {
-        let kept = Self.d.stringArray(forKey: "modes.adult")
+        let kept = SecretPrefs.strings("modes.adult")
         adultNames = Set(kept ?? ["private", "nsfw"])
+        rooms = SecretPrefs.value("modes.rooms") as? [String: String] ?? [:]
+        usedRooms = Set(SecretPrefs.strings("modes.roomsUsed") ?? [])
         offAfter = Self.d.integer(forKey: "modes.offAfter")
-        current = AppMode(name: "Default", modelID: nil, modelName: "", adult: false)
+        current = AppMode(name: "Default", modelID: nil, modelName: "", adult: false, room: Modes.defaultRoom)
         if kept == nil { keepAdultNames() }
         // The old "Always explicit" and the flame are gone. A stored one needs nothing more: 18+ no longer goes off by
         // itself, and the first launch opens in the mode the computer last reported (ChatModels).
@@ -85,7 +101,7 @@ final class Modes: ObservableObject {
     @discardableResult
     func needAdult() -> Bool {
         if current.adult { return true }
-        let last = Self.d.string(forKey: "modes.lastAdult")
+        let last = SecretPrefs.string("modes.lastAdult")
         guard let to = list.first(where: { $0.adult && $0.name == last }) ?? list.first(where: { $0.adult }) else { return false }
         let from = current.name
         go(to.name)
@@ -144,7 +160,10 @@ final class Modes: ObservableObject {
         slots[i].name = title
         let old = name.lowercased(), now = title.lowercased()
         let adult = adultNames.contains(old)
+        let before = rooms[now]
         if old != now {
+            rooms[now] = rooms[old]                  // the same room, before the list changes
+            keepRooms()
             // Under the new name before the list changes, so an 18+ mode is never without its flag for a moment.
             if adult { adultNames.insert(now) } else { adultNames.remove(now) }
             keepAdultNames()
@@ -153,14 +172,13 @@ final class Modes: ObservableObject {
             let active = ChatModels.shared.active
             try await ChatModels.shared.save(slots, active: active == name ? title : active)
         } catch {
-            if old != now { adultNames.remove(now); keepAdultNames() }
+            if old != now { adultNames.remove(now); keepAdultNames(); rooms[now] = before; keepRooms() }
             throw error
         }
-        if old != now { adultNames.remove(old); keepAdultNames() }
+        if old != now { adultNames.remove(old); keepAdultNames(); rooms[old] = nil; keepRooms() }
         ChatModels.shared.moveEffortNow(from: name, to: title)
-        for key in ["modes.lastAdult", "modes.lastPlain"] where Self.d.string(forKey: key) == name {
-            Self.d.set(title, forKey: key)
-        }
+        if SecretPrefs.string("modes.lastAdult") == name { SecretPrefs.set(title, forKey: "modes.lastAdult") }
+        if Self.d.string(forKey: "modes.lastPlain") == name { Self.d.set(title, forKey: "modes.lastPlain") }
         if let s = switched, s.from == name || s.to == name {
             switched = Switched(from: s.from == name ? title : s.from, to: s.to == name ? title : s.to)
         }
@@ -189,6 +207,8 @@ final class Modes: ObservableObject {
         try await ChatModels.shared.save(slots, active: active == name ? slots[0].name : active)
         adultNames.remove(name.lowercased())
         keepAdultNames()
+        rooms[name.lowercased()] = nil               // made again under this name, it is another room
+        keepRooms()
         ChatModels.shared.dropEffortNow(name)
         if let s = switched, s.from == name || s.to == name { switched = nil }
     }
@@ -224,12 +244,47 @@ final class Modes: ObservableObject {
 
     // MARK: Keeping up with the computer
 
+    /// The key of one of the computer's modes; a name seen for the first time gets one.
+    private func key(for name: String) -> String {
+        let n = name.lowercased()
+        if let mine = rooms[n] { return mine }
+        let plain = Self.firstRoom(name)
+        let mine = usedRooms.contains(plain) ? plain + "-" + UUID().uuidString.prefix(8).lowercased() : plain
+        rooms[n] = mine
+        usedRooms.insert(mine)
+        keepRooms()
+        return mine
+    }
+
+    private func keepRooms() {
+        SecretPrefs.set(rooms, forKey: "modes.rooms")
+        SecretPrefs.set(usedRooms.sorted(), forKey: "modes.roomsUsed")
+    }
+
+    /// The computer's first list. The ordinary mode may have another name by now: the first one that isn't 18+ is it.
+    private func findDefault(_ slots: [ChatSlot]) {
+        guard usedRooms.isEmpty, !slots.contains(where: { Self.firstRoom($0.name) == Self.defaultRoom }) else { return }
+        let plain = slots.filter { !adultNames.contains($0.name.lowercased()) }
+        guard let it = plain.first(where: { !["open", "private"].contains(Self.firstRoom($0.name)) }) ?? plain.first
+                ?? slots.first else { return }
+        rooms[it.name.lowercased()] = Self.defaultRoom
+        usedRooms.insert(Self.defaultRoom)
+        keepRooms()
+    }
+
+    /// The mode a key stands for; one that is gone from the list counts as not 18+.
+    func mode(in room: String) -> AppMode {
+        list.first { $0.room == room } ?? (current.room == room ? current
+            : AppMode(name: "", modelID: nil, modelName: "", adult: false, room: room))
+    }
+
     private func rebuild(_ slots: [ChatSlot], _ active: String, _ installed: [InstalledModel]) {
         if slots.isEmpty { rebuildLocal(); return }
+        findDefault(slots)
         let all = slots.map { slot -> AppMode in
             AppMode(name: slot.name, modelID: slot.model,
                     modelName: installed.first(where: { $0.id == slot.model })?.name ?? "",
-                    adult: adultNames.contains(slot.name.lowercased()))
+                    adult: adultNames.contains(slot.name.lowercased()), room: key(for: slot.name))
         }
         // The slots arrive a moment before the active one: a name that isn't there yet is on its way.
         guard let mine = all.first(where: { $0.name == carry }) ?? all.first(where: { $0.name == active }) else { return }
@@ -253,7 +308,8 @@ final class Modes: ObservableObject {
     private func rebuildLocal() {
         let was = list.isEmpty || isLocal ? nil : current
         list = ["Default", "Private"].map { name in
-            AppMode(name: name, modelID: nil, modelName: "", adult: adultNames.contains(name.lowercased()))
+            AppMode(name: name, modelID: nil, modelName: "", adult: adultNames.contains(name.lowercased()),
+                    room: Self.firstRoom(name))
         }
         isLocal = true
         var name = Self.d.string(forKey: "modes.local") ?? "Default"
@@ -266,9 +322,17 @@ final class Modes: ObservableObject {
     /// The current mode, and everything that follows from it.
     private func settle(on mode: AppMode) {
         if current != mode { current = mode }
-        Self.d.set(mode.name, forKey: mode.adult ? "modes.lastAdult" : "modes.lastPlain")
+        if mode.adult {
+            if SecretPrefs.string("modes.lastAdult") != mode.name { SecretPrefs.set(mode.name, forKey: "modes.lastAdult") }
+        } else {
+            Self.d.set(mode.name, forKey: "modes.lastPlain")
+        }
         if Rules.shared.explicitNow != mode.adult { Rules.shared.explicitNow = mode.adult }
+        if room != mode.room {
+            room = mode.room
+            moved.send(room)
+        }
     }
 
-    private func keepAdultNames() { Self.d.set(adultNames.sorted(), forKey: "modes.adult") }
+    private func keepAdultNames() { SecretPrefs.set(adultNames.sorted(), forKey: "modes.adult") }
 }

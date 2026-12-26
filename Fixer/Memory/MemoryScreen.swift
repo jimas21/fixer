@@ -4,6 +4,7 @@ import SwiftUI
 struct MemoryScreen: View {
     private let leading: FxLeading
     @ObservedObject private var store = MemoryStore.shared
+    @ObservedObject private var modes = Modes.shared
     @State private var search = ""
     @State private var editing: Memo?
     @State private var adding = false
@@ -27,7 +28,7 @@ struct MemoryScreen: View {
             deleteAll
         }
         .confirmationDialog("Delete All Memories?", isPresented: $askAll, titleVisibility: .visible) {
-            Button("Delete All", role: .destructive) { store.deleteAll() }
+            Button("Delete All", role: .destructive) { store.deleteShown() }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This can’t be undone.")
@@ -35,6 +36,12 @@ struct MemoryScreen: View {
         .sheet(item: $editing) { memo in MemoEditor(memo: memo) }
         .sheet(isPresented: $adding) { MemoEditor(memo: nil) }
         .onAppear { store.load() }
+        .onChange(of: modes.room) { _, _ in editing = nil; adding = false; search = "" }
+    }
+
+    /// The app's own mark for an 18+ thing.
+    @ViewBuilder private var mark: some View {
+        if modes.isAdult { Text("18+").font(FxFont.tinyBold).foregroundStyle(Fx.adult) }
     }
 
     @ViewBuilder private var unlockGroup: some View {
@@ -75,7 +82,7 @@ struct MemoryScreen: View {
     }
 
     private func cardRow(_ memo: Memo) -> some View {
-        Button { editing = memo } label: { FxRow(memo.text, chevron: true) }
+        Button { editing = memo } label: { FxRow(memo.text, chevron: true) { mark } }
             .buttonStyle(FxPressStyle())
             .contextMenu { menu(memo) }
             .swipeToDelete("Memory") { store.delete(memo.id) }
@@ -84,6 +91,7 @@ struct MemoryScreen: View {
     private func plainRow(_ memo: Memo) -> some View {
         Button { editing = memo } label: {
             FxPlainRow(memo.text, leading: { EmptyView() }, trailing: {
+                mark
                 FxIcon("chevron.right", .s).foregroundStyle(Fx.offDot)
             })
         }
@@ -98,7 +106,7 @@ struct MemoryScreen: View {
     }
 
     @ViewBuilder private var deleteAll: some View {
-        if !store.memos.isEmpty || store.locked {
+        if !store.memos.isEmpty, !store.locked {          // locked ones can't be told apart by mode
             FxGroup {
                 FxButtonRow("Delete All Memories", tint: Fx.danger) { askAll = true }
             }
@@ -110,6 +118,7 @@ struct MemoryScreen: View {
 struct MemoEditor: View {
     let memo: Memo?
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var modes = Modes.shared
     @State private var text = ""
     @FocusState private var typing: Bool
 
@@ -142,16 +151,32 @@ struct MemoEditor: View {
                 }
             }
             .padding(.top, Space.compact)
+            FxSheetRows("Mode") {
+                ForEach(modes.list) { mode in
+                    FxPickRow(mode.title, on: mode.room == (memo.mode ?? Modes.defaultRoom),
+                              tint: mode.adult ? Fx.adult : Fx.text) {
+                        keep()
+                        MemoryStore.shared.move(memo.id, to: mode.room)
+                        dismiss()
+                    }
+                }
+            }
+            .padding(.top, Space.compact)
         }
     }
 
     private func day(_ date: Date) -> String { date.formatted(date: .abbreviated, time: .omitted) }
 
     /// Empty words change nothing.
-    private func save() {
+    private func keep() {
         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if let memo { MemoryStore.shared.edit(memo.id, text: text) } else { MemoryStore.shared.add(text, byFixer: false) }
+            if let memo { MemoryStore.shared.edit(memo.id, text: text, in: memo.mode ?? Modes.defaultRoom) }
+            else { MemoryStore.shared.add(text, byFixer: false, mode: modes.room) }
         }
+    }
+
+    private func save() {
+        keep()
         dismiss()
     }
 }

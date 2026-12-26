@@ -9,6 +9,7 @@ struct JobContext {
     let conversation: UUID
     let slot: String
     let mask: CGImage?              // 12-24: the paint as it was when the job began (the chat's own is cleared then)
+    let mode: AppMode               // the chat's mode: everything the job asks for names it
 }
 
 /// Carries out a Plan on the current photo, one action at a time, posting results into the chat.
@@ -138,6 +139,7 @@ enum Agent {
         let rules = Rules.shared
         let pc = Desktop.shared.isOn
         let r = report(chat, job)
+        let home = job?.mode ?? Modes.shared.current
         // 11-17: the photo and the painted area as they were when this started; the owner may add another photo
         // or paint again while the computer works.
         var photoNow = chat.cgImage
@@ -153,10 +155,11 @@ enum Agent {
             s.status = { msg in Task { @MainActor in r.status(msg) } }
             s.remote = remote
             s.slot = r.slot
+            s.mode = home
             s.queued = r.queued
             s.preview = r.preview
             if creative {
-                s.explicit = Rules.shared.explicitNow ? plan.explicit : false   // 11-19: off this session = never
+                s.explicit = home.adult ? plan.explicit : false   // 11-19: off this session = never
                 s.enhance = enhance && remote
             }
             return s
@@ -212,7 +215,7 @@ enum Agent {
                 if pc, paintedNow == nil || !boxes.isEmpty {
                     do {
                         picked = try await Desktop.shared.cutoutMask(photo, boxes: boxes, labels: targets.map(\.label),
-                                                                     slot: r.slot, queued: r.queued,
+                                                                     mode: home, slot: r.slot, queued: r.queued,
                                                                      status: { msg in Task { @MainActor in r.status(msg) } })
                     } catch let e as PCError where e.isUnreachable {
                         r.status("Your computer isn't reachable. Using this iPhone…")
@@ -235,7 +238,7 @@ enum Agent {
                 if pc {
                     r.status("Upscaling…")
                     do {
-                        out = try await Desktop.shared.upscale(photo, slot: r.slot, queued: r.queued,
+                        out = try await Desktop.shared.upscale(photo, mode: home, slot: r.slot, queued: r.queued,
                                                                status: { msg in Task { @MainActor in r.status(msg) } },
                                                                progress: r.progress)
                     } catch let e as PCError where e.isUnreachable {
@@ -328,9 +331,9 @@ enum Agent {
                 r.status("Creating video…")
                 // The chat model's own call when it made one; otherwise the computer decides from the words.
                 // 11-19: always "off" while Explicit is off this session.
-                let explicitWord = !Rules.shared.explicitNow ? "off" : (plan.explicit.map { $0 ? "on" : "off" } ?? "auto")
+                let explicitWord = !home.adult ? "off" : (plan.explicit.map { $0 ? "on" : "off" } ?? "auto")
                 let data = try await Desktop.shared.video(prompt: prompt.isEmpty ? "natural, gentle motion" : prompt,
-                                                          start: start, explicit: explicitWord, slot: r.slot, queued: r.queued,
+                                                          start: start, explicit: explicitWord, mode: home, slot: r.slot, queued: r.queued,
                                                           status: { msg in Task { @MainActor in r.status(msg) } },
                                                           progress: r.progress)
                 let f = fromPhoto ? rules.editFilter : rules.newFilter

@@ -39,6 +39,7 @@ struct LibraryMeta: Codable, Equatable {
     var width: Int?
     var height: Int?
     var thumbnail: Data?
+    var mode: String?              // the key of the mode it was made in; nil = older than that: Default's
 
     init(kind: LibraryKind, source: LibrarySource, action: String? = nil) {
         id = UUID()
@@ -63,7 +64,7 @@ struct Made {
     var enhanced: String?
     var parent: UUID?
 
-    func meta(kind: LibraryKind, conversation: UUID?) -> LibraryMeta {
+    func meta(kind: LibraryKind, conversation: UUID?, mode: String) -> LibraryMeta {
         var m = LibraryMeta(kind: kind, source: source, action: action)
         m.words = words
         m.model = model
@@ -74,6 +75,7 @@ struct Made {
         m.enhanced = enhanced
         m.parent = parent
         m.conversation = conversation
+        m.mode = mode
         return m
     }
 }

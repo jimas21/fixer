@@ -10,6 +10,7 @@ struct LibraryScreen: View {
     @ObservedObject private var store = LibraryStore.shared
     @ObservedObject private var songs = SongStore.shared
     @ObservedObject private var desktop = Desktop.shared
+    @ObservedObject private var modes = Modes.shared
     @EnvironmentObject private var router: AppRouter
 
     enum Filter: String, CaseIterable, Identifiable {
@@ -36,6 +37,7 @@ struct LibraryScreen: View {
                 // Automatic: a prompt he turned down at opening does not come back by itself.
                 .task(id: router.tab) { if router.tab == .library { await store.unlock(automatic: true) } }
                 .onChange(of: store.state) { _, now in if now != .unlocked { viewing = nil } }
+                .onChange(of: modes.room) { _, _ in query = ""; viewing = nil }
                 .fullScreenCover(item: $viewing) { entry in
                     LibraryMediaViewer(start: entry.id, filter: filter, chat: chat, router: router)
                 }

@@ -2,11 +2,29 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Copying out of Fixer (12-23, the owner: "copy paste of text and images… just don't work right").
+/// Copying out of Fixer (12-23, the owner: "copy paste of text and images… just don't work right"). What is copied stays
+/// on this iPhone (not on his other Apple devices) and is gone after ten minutes.
 @MainActor
 enum Clip {
-    static func copy(_ text: String) { UIPasteboard.general.string = text }
-    static func copy(_ image: UIImage) { UIPasteboard.general.image = image }
+    private static var limits: [UIPasteboard.OptionsKey: Any] {
+        [.localOnly: true, .expirationDate: Date().addingTimeInterval(600)]
+    }
+
+    static func copy(_ text: String) {
+        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]], options: limits)
+    }
+
+    /// Encoded off the main thread: a large picture takes a second.
+    static func copy(_ image: UIImage) {
+        Task {
+            let item = await Task.detached(priority: .userInitiated) { () -> (type: String, data: Data)? in
+                let alpha = image.cgImage.map { ![.none, .noneSkipLast, .noneSkipFirst].contains($0.alphaInfo) } ?? false
+                if alpha { return image.pngData().map { (type: UTType.png.identifier, data: $0) } }
+                return image.jpegData(compressionQuality: 0.95).map { (type: UTType.jpeg.identifier, data: $0) }
+            }.value
+            if let item { UIPasteboard.general.setItems([[item.type: item.data]], options: limits) }
+        }
+    }
 }
 
 /// Whether the clipboard holds a picture that hasn't been pasted here yet. Asking that never reads the picture, so iOS
@@ -83,11 +101,18 @@ struct SelectTextSheet: View {
     }
 }
 
+/// The system's Copy on a selection goes through the same limits.
+private final class LimitedTextView: UITextView {
+    override func copy(_ sender: Any?) {
+        if let range = selectedTextRange, let part = text(in: range), !part.isEmpty { Clip.copy(part) }
+    }
+}
+
 private struct SelectableText: UIViewRepresentable {
     let text: String
 
     func makeUIView(context: Context) -> UITextView {
-        let v = UITextView()
+        let v = LimitedTextView()
         v.isEditable = false
         v.isSelectable = true
         v.dataDetectorTypes = [.link]

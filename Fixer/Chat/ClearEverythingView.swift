@@ -12,7 +12,7 @@ struct ClearEverythingView: View {
     @Environment(\.fxInSheet) private var inSheet
 
     @State private var inventory = History.inventory()
-    @State private var created = CreateStore.shared.results.count
+    @State private var created = CreateStore.shared.count            // every mode's
     @State private var library = LibraryVault.inventory()
     @State private var stage = Stage.review
     @State private var steps: [Step] = []
@@ -20,7 +20,7 @@ struct ClearEverythingView: View {
     @State private var summary: [String] = []
     @State private var computerNotes: [String] = []      // what the computer says it erased, and what it couldn't
     private var takeSongs: Bool { !keepSongs }
-    private var songCount: Int { SongStore.shared.songs.count }
+    private var songCount: Int { SongStore.count }                  // every mode's
 
     enum Stage { case review, erasing, finished }
     enum Mark { case waiting, working, done, warning, failed }
@@ -222,8 +222,8 @@ struct ClearEverythingView: View {
                 SealedFiles.forgetAll()                    // the songs are gone: their keys go from memory too
                 return "\(n)"
             }
-            SongStore.shared.cancel()
-            SongStore.shared.draft = SongDraft.fresh()     // the typed idea, lyrics and link are not a song: they go
+            SongStore.shared.cancelAll()
+            SongStore.shared.clearForms()                  // the typed idea, lyrics and link are not a song: they go
             return songsBefore == 0 ? "0" : "Kept"
         }
         await step("scratch") {
@@ -261,7 +261,7 @@ struct ClearEverythingView: View {
                 }
             } else {
                 set("pc", .warning, "Waiting")
-                computerNotes = ["Erases When Next Reached, or After 20 Idle Minutes"]
+                computerNotes = ["Erases When Next Reached"]
                 pcLine = "Computer Not Erased Yet"
             }
         }

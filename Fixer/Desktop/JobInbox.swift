@@ -7,10 +7,10 @@ import Foundation
 final class JobInbox {
     static let shared = JobInbox()
     /// Set by Chat and CreateStore at start-up.
-    var toChat: ((_ conversation: UUID, _ kind: String, _ words: String, _ frames: [[String: Any]]) -> Void)?
-    var toMake: ((_ kind: String, _ words: String, _ frames: [[String: Any]]) -> Void)?
+    var toChat: ((_ conversation: UUID, _ kind: String, _ words: String, _ said: String?, _ frames: [[String: Any]]) -> Void)?
+    var toMake: ((_ kind: String, _ words: String, _ said: String?, _ frames: [[String: Any]]) -> Void)?
     /// 12-23: a chat reply or a picture hunt that runs, or finished, with nobody on this phone following it.
-    var follow: ((_ conversation: UUID, _ kind: String, _ id: String, _ label: String) -> Void)?
+    var follow: ((_ conversation: UUID, _ kind: String, _ id: String, _ label: String, _ said: String?) -> Void)?
     private var sweeping = false
 
     private init() {}
@@ -23,7 +23,7 @@ final class JobInbox {
         for job in q.jobs where job.mine && (job.kind == "chat" || job.kind == "hunt") {
             guard let follow, !(await Desktop.live.contains(job.id)), let slot = job.slot, slot.hasPrefix("chat:"),
                   let conv = UUID(uuidString: String(slot.dropFirst(5).prefix(36))) else { continue }
-            follow(conv, job.kind, job.id, job.label)
+            follow(conv, job.kind, job.id, job.label, job.mode ?? JobRooms.room(job.id))
         }
         for job in q.jobs where job.mine && job.state == "ready" && job.kind != "chat" && job.kind != "hunt" {
             if job.kind == "cutout" { continue }                          // its mask frame is not filed here: let it expire
@@ -34,12 +34,14 @@ final class JobInbox {
             if slot0.hasPrefix("make:"), toMake == nil { continue }
             var frames: [[String: Any]] = []
             var words = "", slot = slot0
+            var said = job.mode ?? JobRooms.room(job.id)      // the mode it belongs to
             do {
                 for try await f in Desktop.shared.watch(job.id, link: link) {
                     let t = f["t"] as? String ?? ""
                     if t == "queued" {
                         words = f["words"] as? String ?? ""
                         slot = f["slot"] as? String ?? slot
+                        if let m = f["mode"] as? String { said = m }
                     } else if t == "image" || t == "video" || t == "audio" || t == "cover"
                                 || t == "scan_video" || t == "file" || t == "info" {      // 12-20: a video scan's results
                         frames.append(f)
@@ -49,10 +51,26 @@ final class JobInbox {
             await Desktop.live.markCollected(job.id)
             Desktop.shared.ack(job.id, link: link)
             if slot.hasPrefix("chat:"), let conv = UUID(uuidString: String(slot.dropFirst(5).prefix(36))) {
-                toChat?(conv, job.kind, words, frames)
+                toChat?(conv, job.kind, words, said, frames)
             } else if slot.hasPrefix("make:") {
-                toMake?(job.kind, words, frames)
+                toMake?(job.kind, words, said, frames)
             }
         }
+    }
+}
+
+/// Which mode a job on the computer belongs to, by its id, for a computer that doesn't say. Ids and keys only.
+enum JobRooms {
+    private static let key = "jobs.rooms"
+    private static let lock = NSLock()
+    static func set(_ id: String, _ room: String) {
+        lock.withLock { () -> Void in
+            let old = (UserDefaults.standard.stringArray(forKey: key) ?? []).filter { !$0.hasPrefix(id + "|") }
+            UserDefaults.standard.set(Array((old + [id + "|" + room]).suffix(80)), forKey: key)
+        }
+    }
+    static func room(_ id: String) -> String? {
+        (UserDefaults.standard.stringArray(forKey: key) ?? []).last { $0.hasPrefix(id + "|") }
+            .map { String($0.dropFirst(id.count + 1)) }
     }
 }

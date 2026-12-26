@@ -53,13 +53,14 @@ enum SealedFiles {
         removeTempCopies()
     }
 
-    /// Forgets the keys this run kept for the files in a folder and its subfolders (the chats, when Fixer locks): they
-    /// open again with Face ID or the passcode. Songs and memories keep theirs, so music goes on.
-    static func forgetKept(under root: URL) {
+    /// Forgets the keys this run kept for the files in a folder and its subfolders (chats, songs and memories, when
+    /// Fixer locks): they open again with Face ID or the passcode. `stay`: what is playing keeps its keys.
+    static func forgetKept(under root: URL, except stay: [URL] = []) {
         let folder = name(root) + "/"
+        let held = Set(stay.map { name($0) })
         lock.withLock {
-            kept = kept.filter { !$0.key.hasPrefix(folder) }
-            opened = opened.filter { !$0.key.hasPrefix(folder) }
+            kept = kept.filter { !$0.key.hasPrefix(folder) || held.contains($0.key) }
+            opened = opened.filter { !$0.key.hasPrefix(folder) || held.contains($0.key) }
         }
     }
 
@@ -213,8 +214,16 @@ enum SealedFiles {
     static func removeTempCopies() {
         let tmp = FileManager.default.temporaryDirectory
         for url in (try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil)) ?? []
-        where url.lastPathComponent.hasPrefix(tempPrefix) {
+        where url.lastPathComponent.hasPrefix(tempPrefix)
+            || (url.lastPathComponent.hasPrefix("make-") && url.pathExtension == "mp4") {     // a Make video being watched
             try? FileManager.default.removeItem(at: url)
         }
+    }
+
+    /// The decrypted copies of one file (it is being deleted).
+    static func removeTempCopy(of url: URL) {
+        let fm = FileManager.default, stem = url.deletingPathExtension().lastPathComponent
+        try? fm.removeItem(at: fm.temporaryDirectory.appendingPathComponent(tempPrefix + stem).appendingPathExtension(url.pathExtension))
+        try? fm.removeItem(at: fm.temporaryDirectory.appendingPathComponent(tempPrefix + "named-" + stem, isDirectory: true))
     }
 }

@@ -78,6 +78,7 @@ struct ComputerPage: View {
     @ViewBuilder private var pairing: some View {
         FxGroup {
             FxRow("Fixer Desktop", value: "Not Connected", dot: Fx.offDot)
+            if desktop.forgetOwed { FxRow("Computer Not Erased Yet", tint: Fx.pending) }
         }
         FxGroup("Pair Computer") {
             step(1, "Open Fixer Desktop")

@@ -39,6 +39,7 @@ struct SongItem: Codable, Identifiable, Hashable {
     var language: String?
     var seed: Int?
     var art: String?
+    var mode: String?                  // the key of the mode it was made in; nil = older than that: Default's
 
     /// The key of its artwork file (cover-<key>.png): an album's id for album tracks, else its own.
     var artKey: String { album ?? art ?? id.uuidString }
@@ -171,11 +172,25 @@ enum MusicBrainz {
 final class SongStore: ObservableObject {
     static let shared = SongStore()
 
+    /// The current mode's songs, newest first. None while the list is locked.
     @Published private(set) var songs: [SongItem] = []
-    @Published var status: String?
-    @Published var progress: Double = 0
+    private var every: [SongItem] = [] { didSet { showSongs() } }       // every mode's
+    @Published private(set) var status: String?
+    @Published private(set) var progress: Double = 0
     @Published var note: String?
-    @Published var albumPlan: (title: String, titles: [String])?
+    @Published private(set) var albumPlan: (title: String, titles: [String])?
+    /// Each mode's running job and what it says: it shows only there, and only there is it replaced or stopped.
+    private struct Live {
+        var token: UUID
+        var job: Task<Void, Never>?
+        var status: String?
+        var progress = 0.0
+        var plan: (title: String, titles: [String])?
+    }
+    private var lives: [String: Live] = [:] { didSet { showLive() } }
+    private var room = Modes.defaultRoom                                 // the mode on screen
+    private var drafts: [String: SongDraft] = [:]                        // the other modes' forms
+    private var moves: AnyCancellable?
     @Published var draft = SongDraft.fresh() {
         didSet {
             if draft.artwork != oldValue.artwork { UserDefaults.standard.set(draft.artwork, forKey: "song.artwork") }
@@ -186,15 +201,13 @@ final class SongStore: ObservableObject {
     }
     @Published var writing = false
     /// True while the saved list exists but can't be read yet (sealed, and the Library hasn't been unlocked this run).
-    @Published private(set) var locked = false
+    @Published private(set) var locked = false { didSet { showSongs() } }
     /// True once the saved list has been read (or there is none). Until then `save()` refuses to write: the list is one
     /// file rewritten from `songs`, so writing it before it is read would replace every saved song with this run's few.
     private var indexLoaded = false
     private var unlockWatch: AnyCancellable?
     private var sealing: Task<Void, Never>?                     // upgrading an older build's plain files, one at a time
-    private var job: Task<Void, Never>?
     private var artJobs: [String: Task<Void, Never>] = [:]      // artwork being painted, by key (Clear everything cancels them)
-    private var token: UUID?
 
     var running: Bool { status != nil }
 
@@ -207,12 +220,60 @@ final class SongStore: ObservableObject {
     private static var index: URL { folder.appendingPathComponent("songs.json") }
 
     private init() {
+        room = Modes.shared.room
+        moves = Modes.shared.moved.sink { [weak self] next in self?.enter(next) }
         reload()
         // The Library opening (Face ID or passcode) is what makes a sealed list readable.
         unlockWatch = LibraryStore.shared.$state.sink { [weak self] state in
             guard state == .unlocked else { return }
             Task { @MainActor in self?.reload() }          // after the state has changed, with the keys already in place
         }
+    }
+
+    // MARK: the mode wall
+
+    private func showSongs() { songs = locked ? [] : every.filter { Modes.belongs($0.mode, to: room) } }
+
+    private func showLive() {
+        let mine = lives[room]
+        status = mine?.status
+        progress = mine?.progress ?? 0
+        albumPlan = mine?.plan
+    }
+
+    private func enter(_ next: String) {
+        guard next != room else { return }
+        SongPlayer.shared.stop()                         // its Stop is in the list it leaves
+        drafts[room] = draft
+        room = next
+        note = nil
+        var d = drafts.removeValue(forKey: next) ?? SongDraft.fresh()
+        d.artwork = draft.artwork                        // two saved switches, not words
+        d.explicitLyrics = draft.explicitLyrics
+        draft = d
+        showSongs()
+        showLive()
+    }
+
+    /// Fixer locked: the list, its covers and the keys leave memory (what is playing goes on).
+    func lock() {
+        SealedFiles.forgetKept(under: Self.folder, except: SongPlayer.shared.files)
+        every = []
+        covers.removeAllObjects()
+        indexLoaded = false
+        reload()                                         // finds the list shut, or finds there is none
+    }
+
+    /// The songs on disk, every mode's, by their names alone (known while locked).
+    static var count: Int {
+        ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "mp3" }.count
+    }
+
+    /// Erase Everything: what is typed in every mode goes.
+    func clearForms() {
+        drafts = [:]
+        draft = SongDraft.fresh()
     }
 
     // MARK: the saved list (sealed)
@@ -237,9 +298,9 @@ final class SongStore: ObservableObject {
             let legacy = fm.fileExists(atPath: Self.index.path) && !SealedFiles.isSealed(Self.index)
             guard let stored = readIndex() else { locked = true; return }
             let known = Set(stored.map(\.id))
-            let fresh = songs.filter { !known.contains($0.id) }          // made this run while the list was shut
+            let fresh = every.filter { !known.contains($0.id) }          // made this run while the list was shut
             let alive = stored.filter { fm.fileExists(atPath: url(of: $0).path) }
-            songs = fresh + alive
+            every = fresh + alive
             indexLoaded = true
             locked = false
             artVersion += 1
@@ -280,10 +341,10 @@ final class SongStore: ObservableObject {
         where u.lastPathComponent.hasPrefix("pending-") && u.pathExtension == "json" {
             guard let d = SealedFiles.read(u), let s = try? JSONDecoder().decode(SongItem.self, from: d) else { continue }
             read.append(u)
-            if !songs.contains(where: { $0.id == s.id }), fm.fileExists(atPath: url(of: s).path) { added.append(s) }
+            if !every.contains(where: { $0.id == s.id }), fm.fileExists(atPath: url(of: s).path) { added.append(s) }
         }
         guard !read.isEmpty else { return }
-        if !added.isEmpty { songs = (songs + added).sorted { $0.made > $1.made } }   // newest first, as ever
+        if !added.isEmpty { every = (every + added).sorted { $0.made > $1.made } }   // newest first, as ever
         guard save() else { return }                                     // keep the side files until the list has them
         for u in read { try? fm.removeItem(at: u); SealedFiles.forget(u) }
     }
@@ -341,16 +402,17 @@ final class SongStore: ObservableObject {
         painting.insert(key)
         let p: [String: Any] = ["art_id": key, "title": title, "tags": tags, "lyrics": String(lyrics.prefix(1500)),
                                 "idea": idea, "prompt": wish, "label": "Artwork: " + (title.isEmpty ? "song" : title)]
+        let home = Modes.shared.current
         artJobs[key] = Task {
             do {
-                try await Desktop.shared.music("artwork", p, slot: "make:art:" + key) { [weak self] f in
+                try await Desktop.shared.music("artwork", p, mode: home, slot: "make:art:" + key) { [weak self] f in
                     // painting no longer holds the key once Clear everything has cancelled it: a late cover is dropped.
                     guard let self, self.painting.contains(key) else { return }
-                    if f["t"] as? String == "cover" { self.handle(f, idea: idea) }
+                    if f["t"] as? String == "cover" { self.handle(f, idea: idea, mode: home.room) }
                 }
             } catch is CancellationError {
             } catch {
-                if painting.contains(key) {
+                if painting.contains(key), home.room == room {
                     note = (error as? LocalizedError)?.errorDescription ?? "The artwork couldn't be painted."
                 }
             }
@@ -361,7 +423,7 @@ final class SongStore: ObservableObject {
     /// The only place that writes songs.json. Refuses until the saved list has been read (see `indexLoaded`).
     @discardableResult
     private func save() -> Bool {
-        guard indexLoaded, let d = try? JSONEncoder().encode(songs) else { return false }
+        guard indexLoaded, let d = try? JSONEncoder().encode(every) else { return false }
         return SealedFiles.write(d, to: Self.index)
     }
 
@@ -442,56 +504,64 @@ final class SongStore: ObservableObject {
 
     private func run(_ op: String, _ p: [String: Any], idea: String) {
         let t = UUID()
-        token = t
         note = nil
-        albumPlan = nil
-        status = "Sending to your computer…"
-        progress = 0
-        job?.cancel()
-        job = Task {
+        let home = Modes.shared.current
+        lives[home.room]?.job?.cancel()
+        lives[home.room] = Live(token: t, status: "Sending to your computer…")
+        let work: Task<Void, Never> = Task {
             do {
-                try await Desktop.shared.music(op, p, slot: "make:song") { [weak self] f in
-                    guard let self, self.token == t else { return }
-                    self.handle(f, idea: idea)
+                try await Desktop.shared.music(op, p, mode: home, slot: MakeSlot.of("song", home.room)) { [weak self] f in
+                    guard let self, self.lives[home.room]?.token == t else { return }
+                    self.handle(f, idea: idea, mode: home.room)
                 }
             } catch is CancellationError {
             } catch {
-                if token == t, !Task.isCancelled {
+                if lives[home.room]?.token == t, home.room == room, !Task.isCancelled {
                     note = (error as? LocalizedError)?.errorDescription ?? "That didn't work. Try again."
                 }
             }
-            if token == t { status = nil; progress = 0; albumPlan = nil }
+            if lives[home.room]?.token == t { lives[home.room] = nil }
         }
+        lives[home.room]?.job = work
     }
 
-    private func handle(_ f: [String: Any], idea: String) {
+    private func handle(_ f: [String: Any], idea: String, mode: String) {
         switch f["t"] as? String {
-        case "status": status = f["v"] as? String ?? status
-        case "progress": progress = f["v"] as? Double ?? progress
-        case "note": note = f["v"] as? String
+        case "status": if let v = f["v"] as? String { lives[mode]?.status = v }
+        case "progress": if let v = f["v"] as? Double { lives[mode]?.progress = v }
+        case "note": if mode == room { note = f["v"] as? String }
         case "album":
-            albumPlan = (f["album_title"] as? String ?? "Album", f["titles"] as? [String] ?? [])
+            lives[mode]?.plan = (title: f["album_title"] as? String ?? "Album", titles: f["titles"] as? [String] ?? [])
         case "cover":
             if let key = (f["album_id"] as? String) ?? (f["art_id"] as? String), let b64 = f["v"] as? String,
                let d = Data(base64Encoded: b64) {
                 setArt(key, png: d)
             }
         case "audio":
-            if let b64 = f["v"] as? String, let d = Data(base64Encoded: b64) { add(d, meta: f, idea: idea) }
+            if let b64 = f["v"] as? String, let d = Data(base64Encoded: b64) { add(d, meta: f, idea: idea, mode: mode) }
         default: break
         }
     }
 
+    /// The Stop on screen: this mode's song only.
     func cancel() {
-        job?.cancel(); job = nil
-        token = nil
-        status = nil; progress = 0; albumPlan = nil
-        Desktop.shared.cancel(slot: "make:song")
+        lives[room]?.job?.cancel()
+        lives[room] = nil
+        Desktop.shared.cancel(slot: MakeSlot.of("song", room))
+    }
+
+    /// Clearing: every mode's.
+    func cancelAll() {
+        let rooms = Set(lives.keys).union(Modes.shared.list.map(\.room)).union([room])
+        for run in lives.values { run.job?.cancel() }
+        lives = [:]
+        for r in rooms { Desktop.shared.cancel(slot: MakeSlot.of("song", r)) }
     }
 
     /// "Write the lyrics first": fills the form with the computer's title, style and lyrics to read and change.
     func writeFirst() async {
         guard !writing else { return }
+        let mine = room
         writing = true
         note = nil
         defer { writing = false }
@@ -499,6 +569,7 @@ final class SongStore: ObservableObject {
             var p = payload(draft, ref: nil)
             p["reference_url"] = nil
             let plan = try await Desktop.shared.songWrite(p)
+            guard mine == room else { return }           // another mode's form is shown now: nothing goes into it
             if let ly = plan["lyrics"] as? String, !ly.isEmpty, ly != "[Instrumental]" {
                 draft.lyrics = ly
                 draft.lyricMode = .mine
@@ -506,22 +577,25 @@ final class SongStore: ObservableObject {
             if let tags = plan["tags"] as? String, !tags.isEmpty { draft.style = tags; draft.picks = [:] }
             if let title = plan["title"] as? String, !title.isEmpty, draft.idea.isEmpty { draft.idea = title }
         } catch {
-            note = (error as? LocalizedError)?.errorDescription ?? "Nothing was written. Try again."
+            if mine == room { note = (error as? LocalizedError)?.errorDescription ?? "Nothing was written. Try again." }
         }
     }
 
     /// A finished song: written to the app's folder and put first in the list.
-    func add(_ data: Data, meta: [String: Any], idea: String) {
+    func add(_ data: Data, meta: [String: Any], idea: String, mode: String) {
         func int(_ k: String) -> Int? { (meta[k] as? NSNumber)?.intValue }
         let s = SongItem(title: meta["title"] as? String ?? "", idea: idea, tags: meta["tags"] as? String ?? "",
                          lyrics: meta["lyrics"] as? String ?? "", seconds: int("seconds") ?? 0,
                          file: UUID().uuidString + ".mp3", album: meta["album_id"] as? String,
                          albumTitle: meta["album_title"] as? String, track: int("track"), bpm: int("bpm"),
                          key: meta["key"] as? String, language: meta["language"] as? String, seed: int("seed"),
-                         art: meta["art_id"] as? String)
-        guard SealedFiles.write(data, to: url(of: s)) else { note = "The song couldn't be saved."; return }
+                         art: meta["art_id"] as? String, mode: mode)
+        guard SealedFiles.write(data, to: url(of: s)) else {
+            if mode == room { note = "The song couldn't be saved." }
+            return
+        }
         if indexLoaded {
-            songs.insert(s, at: 0)
+            every.insert(s, at: 0)
             save()
         } else {
             // The saved list is sealed and unread: it must not be rewritten from this run's songs alone. The song gets
@@ -529,25 +603,27 @@ final class SongStore: ObservableObject {
             guard let d = try? JSONEncoder().encode(s), SealedFiles.write(d, to: pendingURL(s)) else {
                 try? FileManager.default.removeItem(at: url(of: s))
                 SealedFiles.forget(url(of: s))
-                note = "The song couldn't be saved."
+                if mode == room { note = "The song couldn't be saved." }
                 return
             }
-            songs.insert(s, at: 0)
+            every.insert(s, at: 0)
         }
     }
 
     /// Finished while Fixer was closed: filed by JobInbox.
-    func adopt(words: String, frames: [[String: Any]]) {
-        for f in frames where f["t"] as? String == "cover" || f["t"] as? String == "audio" { handle(f, idea: words) }
+    func adopt(words: String, mode: String, frames: [[String: Any]]) {
+        for f in frames where f["t"] as? String == "cover" || f["t"] as? String == "audio" {
+            handle(f, idea: words, mode: mode)
+        }
     }
 
     func delete(_ s: SongItem) {
-        guard indexLoaded else { note = "Unlock to see your songs first."; return }     // the list is rewritten from `songs`
+        guard indexLoaded else { note = "Unlock to see your songs first."; return }     // the list is rewritten from `every`
         if SongPlayer.shared.playing == s.id { SongPlayer.shared.stop() }
         try? FileManager.default.removeItem(at: url(of: s))
         SealedFiles.forget(url(of: s))
-        songs.removeAll { $0.id == s.id }
-        if s.album == nil || !songs.contains(where: { $0.album == s.album }) {
+        every.removeAll { $0.id == s.id }
+        if s.album == nil || !every.contains(where: { $0.album == s.album }) {
             try? FileManager.default.removeItem(at: coverURL(s.artKey))
             SealedFiles.forget(coverURL(s.artKey))
             covers.removeAllObjects()
@@ -566,9 +642,9 @@ final class SongStore: ObservableObject {
     /// Erase everything with "songs too": every song, cover and the list.
     @discardableResult
     func deleteAll() -> Int {
-        let n = songs.count
+        let n = Self.count
         SongPlayer.shared.stop()
-        cancel()
+        cancelAll()
         for (key, t) in artJobs {                              // artwork still being painted would recreate its cover
             t.cancel()
             Desktop.shared.cancel(slot: "make:art:" + key)
@@ -578,12 +654,12 @@ final class SongStore: ObservableObject {
         covers.removeAllObjects()
         sealing?.cancel(); sealing = nil
         try? FileManager.default.removeItem(at: Self.folder)    // removes files; needs nothing readable, so works while locked
-        songs = []
+        every = []
         if !FileManager.default.fileExists(atPath: Self.index.path) {
             indexLoaded = true                                 // nothing is left to protect: the next save starts a new list
             locked = false
         }
-        draft = SongDraft.fresh()                              // the typed idea, lyrics, link and artists
+        clearForms()                                           // the typed idea, lyrics, link and artists
         erased += 1                                            // the screen drops its loaded recording
         return n
     }
@@ -625,6 +701,12 @@ final class SongPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var played: [SongItem] = []                       // for "previous track"
     private var current: SongItem?
     private var commandsReady = false
+
+    /// What is playing, what comes next and what came before: the music goes on while Fixer is locked.
+    var files: [URL] {
+        ([current].compactMap { $0 } + queue + played)
+            .flatMap { [SongStore.shared.url(of: $0), SongStore.shared.coverURL($0.artKey)] }
+    }
 
     func toggle(_ s: SongItem) {
         if playing == s.id { if paused { resume() } else { stop() }; return }
@@ -714,17 +796,21 @@ final class SongPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private func updateNowPlaying() {
         guard let s = current, let p = player else { return }
+        // A sealed mode's song shows no name and no picture outside Fixer; no song shows the words of its idea there.
+        let plain = Modes.belongs(s.mode, to: Modes.defaultRoom)
         var info: [String: Any] = [
-            MPMediaItemPropertyTitle: s.displayTitle,
+            MPMediaItemPropertyTitle: plain && !s.title.isEmpty ? s.title : "Song",
             MPMediaItemPropertyArtist: "Fixer",
             MPMediaItemPropertyPlaybackDuration: p.duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: p.currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: paused ? 0.0 : 1.0,
         ]
-        if let a = s.albumTitle { info[MPMediaItemPropertyAlbumTitle] = a }
-        if let n = s.track { info[MPMediaItemPropertyAlbumTrackNumber] = n }
-        if let img = SongStore.shared.cover(s.artKey) {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+        if plain {
+            if let a = s.albumTitle { info[MPMediaItemPropertyAlbumTitle] = a }
+            if let n = s.track { info[MPMediaItemPropertyAlbumTrackNumber] = n }
+            if let img = SongStore.shared.cover(s.artKey) {
+                info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+            }
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }

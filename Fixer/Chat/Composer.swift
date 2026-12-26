@@ -29,7 +29,9 @@ struct QuietComposer: View {
 
     private var typed: Bool { !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty || !files.isEmpty }
     private var minePending: Bool { chat.jobs.contains { $0.conversation == chat.conversation.id } }
-    private var elsewhere: Int { chat.jobs.filter { $0.conversation != chat.conversation.id }.count }
+    private var elsewhere: Int {
+        chat.jobs.filter { $0.conversation != chat.conversation.id && Modes.belongs($0.mode, to: Modes.shared.room) }.count
+    }
     /// Something of this chat runs: Stop stands beside Send.
     private var running: Bool { chat.busy != nil || minePending || chat.phoneWork }
     /// 12-23: only what goes with THIS message: a photo just added, or the open one with an area painted on it. A picture
@@ -38,7 +40,7 @@ struct QuietComposer: View {
     /// 12-20: a video scan runs beside the chat, and its card scrolls away as the conversation goes on: one small
     /// pill says it is still running (tap: this chat's card, or the queue for a scan in another chat).
     private var scanPill: String? {
-        guard let live = chat.scanLive else { return nil }
+        guard let live = chat.scanLive, Modes.belongs(live.mode, to: Modes.shared.room) else { return nil }
         if live.conversation != chat.conversation.id { return "Scan in Another Chat" }
         if live.videos.count > 1 { return "Scanning video \(min(live.current + 1, live.videos.count)) of \(live.videos.count)" }
         return "Scanning Video"

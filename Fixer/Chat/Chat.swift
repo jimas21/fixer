@@ -74,6 +74,7 @@ struct Conversation: Identifiable, Codable, Equatable {
     var archived: Bool? = nil
     var unread: Bool? = nil             // something arrived while another chat was open
     var named: Bool? = nil              // renamed by hand: `save` leaves the title alone
+    var mode: String? = nil             // the key of the mode it belongs to; nil = older than that: Default's
 }
 
 /// A message sent while Fixer was busy. Kept in memory only, like the words in the bar.
@@ -96,9 +97,11 @@ struct ChatSummary: Identifiable, Equatable, Sendable {
     let detail: String?
     let asked: Date?            // a skill question still without an answer
     let words: String
+    let mode: String?
 
     init(_ c: Conversation) {
         id = c.id
+        mode = c.mode
         title = c.title
         updated = c.updated
         pinned = c.pinned == true
@@ -344,7 +347,7 @@ enum History {
     static func delete(_ id: UUID) {
         let dir = folder(id)
         dropArriving(under: dir)
-        for url in contents(of: dir) { SealedFiles.forget(url) }
+        for url in contents(of: dir) { SealedFiles.removeTempCopy(of: url); SealedFiles.forget(url) }
         try? FileManager.default.removeItem(at: dir)
         dropCaches()
     }
@@ -658,6 +661,7 @@ final class Chat: ObservableObject {
     private var photoUnseen = false        // the brain hasn't been shown the current photo yet
     private var photoLibraryID: UUID?      // the Library copy of the photo being worked on (the parent of what comes next)
     private var task: Task<Void, Never>?
+    private var computerReply: ReplyHold?  // the reply being heard from the computer now
     private var sendGen = 0                // which send() is the latest (a stopped one must not touch busy)
     private var thinkingLabel = "Thinking…"    // "Writing the prompt…" while a picture's prompt is being written
 
@@ -666,6 +670,7 @@ final class Chat: ObservableObject {
         let id = UUID()
         let conversation: UUID
         let slot: String
+        let mode: String                    // the chat's mode: its result is filed there whatever is picked by then
         var title: String
         var status = "Starting…"
         var progress: Double?
@@ -686,11 +691,15 @@ final class Chat: ObservableObject {
     var canSend: Bool { busy == nil && !phoneWork }
 
     init() {
-        JobInbox.shared.toChat = { [weak self] conv, kind, words, frames in
-            Task { await self?.adopt(conv, kind: kind, words: words, frames: frames) }
+        room = Modes.shared.room
+        conversation.mode = room
+        roomWatch = Modes.shared.moved.sink { [weak self] next in self?.enter(next) }
+        JobInbox.shared.toChat = { [weak self] conv, kind, words, said, frames in
+            Task { await self?.adopt(conv, kind: kind, words: words, said: said, frames: frames) }
         }
-        JobInbox.shared.follow = { [weak self] conv, kind, id, label in
-            if kind == "hunt" { self?.followHunt(id, label: label, in: conv) } else { self?.finishReply(id, in: conv) }
+        JobInbox.shared.follow = { [weak self] conv, kind, id, label, said in
+            if kind == "hunt" { self?.followHunt(id, label: label, in: conv, said: said) }
+            else { self?.finishReply(id, in: conv, said: said) }
         }
         // 12-25: iOS closes Fixer when it has been away for a while, and it then opened on an empty new chat: the
         // thread he was in was gone from the screen. The chat that was open comes back, once its files can be read
@@ -705,20 +714,106 @@ final class Chat: ObservableObject {
 
     private var reopenWatch: AnyCancellable?
     private static let lastOpenKey = "chat.lastOpen"
+    private static let openKey = "chat.lastOpenBy"                  // a mode's key -> its open chat
 
-    /// Which thread to come back to: the open one when it has something in it, none after New Chat.
-    private func rememberOpen() {
-        if conversation.messages.isEmpty { UserDefaults.standard.removeObject(forKey: Self.lastOpenKey) }
-        else { UserDefaults.standard.set(conversation.id.uuidString, forKey: Self.lastOpenKey) }
+    /// The mode on screen. The open chat always belongs to it.
+    private var room = Modes.defaultRoom
+    private var roomWatch: AnyCancellable?
+    private var reopenOwed = true                                   // this mode's open chat still has to come back
+    private var heldChoice: (room: String, choice: ScanChoice)?     // a checklist that came while another mode was shown
+
+    private func fresh() -> Conversation {
+        var c = Conversation()
+        c.mode = room
+        return c
     }
 
-    /// Once per launch, and only into an untouched new chat.
+    /// The app's mode changed: the open chat stays in the mode it belongs to, and this mode's own open chat takes its place.
+    private func enter(_ next: String) {
+        guard next != room else { return }
+        if let choice = scanChoice { heldChoice = (room: room, choice: choice) }
+        leave(keepReply: true)
+        notice = nil
+        room = next
+        conversation = fresh()
+        reopenOwed = true
+        reopenLast()
+        Task { await JobInbox.shared.sweep() }        // a reply left running is followed again, into its own chat
+        if let held = heldChoice, held.room == next {
+            heldChoice = nil
+            scanChoice = held.choice
+        }
+    }
+
+    /// The mode a chat belongs to. One that can't be read now is known from its running job, or from what the computer said.
+    private func roomOf(_ conv: UUID, said: String? = nil, job: String? = nil) -> String {
+        if conv == conversation.id { return conversation.mode ?? Modes.defaultRoom }
+        if let c = History.peek(conv) { return c.mode ?? Modes.defaultRoom }
+        return jobs.first { $0.conversation == conv }?.mode ?? said ?? job.flatMap { JobRooms.room($0) } ?? Modes.defaultRoom
+    }
+
+    /// The chat is still there: a result for a deleted one must not make its folder again.
+    private func exists(_ conv: UUID) -> Bool { conv == conversation.id || History.canReceive(conv) }
+
+    /// Ends the open chat's reply and saves it. One hidden by the lock stays locked: the save must not leave its key behind.
+    /// `keepReply`: a mode change ends only the listening. The computer finishes the reply and it is collected into
+    /// this chat; Stop, New Chat and opening another chat still stop it.
+    private func closeOpen(keepReply: Bool = false) {
+        holdLine(conversation.id)
+        if keepReply, let hold = computerReply {
+            hold.leave()                              // before the task is cancelled, which is what stops the reply
+            computerReply = nil
+            finishWork()
+            // not in line yet: its bubble can't be found again, so the reply will come as a new one
+            if !hold.queued { dropIfEmpty(hold.message) }
+        } else {
+            finishWork(stopped: true)  // an answer cut by leaving the chat says "Stopped", not an empty "Worked for"
+        }
+        stop()
+        save()
+        if AppLock.shared.hiddenChat == conversation.id { SealedFiles.forgetKept(under: History.folder(conversation.id)) }
+    }
+
+    private func leave(keepReply: Bool = false) {
+        closeOpen(keepReply: keepReply)
+        conversation = fresh()
+        photo = nil
+        otherPhotos = []
+        photoLibraryID = nil
+        undoStack = []
+        clearMask()
+        Brain.shared.resetChat()
+    }
+
+    /// Which thread to come back to in this mode: the open one when it has something in it, none after New Chat.
+    private func rememberOpen() {
+        let d = UserDefaults.standard
+        var all = d.dictionary(forKey: Self.openKey) as? [String: String] ?? [:]
+        let now = conversation.messages.isEmpty ? nil : conversation.id.uuidString
+        if all[room] != now {
+            all[room] = now
+            d.set(all, forKey: Self.openKey)
+        }
+        if room == Modes.defaultRoom { d.removeObject(forKey: Self.lastOpenKey) }        // an older build's
+    }
+
+    private static func lastOpen(in room: String) -> UUID? {
+        let d = UserDefaults.standard
+        let mine = (d.dictionary(forKey: openKey) as? [String: String])?[room]
+            ?? (room == Modes.defaultRoom ? d.string(forKey: lastOpenKey) : nil)
+        return mine.flatMap { UUID(uuidString: $0) }
+    }
+
+    /// Only into an untouched new chat. Still locked: it comes once Face ID has been answered.
     private func reopenLast() {
-        guard reopenWatch != nil else { return }
-        reopenWatch = nil
-        guard conversation.messages.isEmpty, busy == nil,
-              let raw = UserDefaults.standard.string(forKey: Self.lastOpenKey), let id = UUID(uuidString: raw),
-              let c = History.load(id), !c.messages.isEmpty else { return }
+        guard reopenOwed else { return }
+        guard conversation.messages.isEmpty, busy == nil, let id = Self.lastOpen(in: room) else {
+            reopenOwed = false
+            return
+        }
+        if History.isLocked(id) { return }
+        reopenOwed = false
+        guard let c = History.load(id), !c.messages.isEmpty, Modes.belongs(c.mode, to: room) else { return }
         open(c)
     }
 
@@ -737,31 +832,22 @@ final class Chat: ObservableObject {
     // MARK: conversations
 
     func newChat() {
-        holdLine(conversation.id)
-        finishWork(stopped: true)      // an answer cut by leaving the chat says "Stopped", not an empty "Worked for"
-        stop()
-        save()
-        conversation = Conversation()
-        photo = nil
-        otherPhotos = []
-        photoLibraryID = nil
-        undoStack = []
-        clearMask()
-        Brain.shared.resetChat()
+        leave()
         rememberOpen()
     }
 
-    /// Deletes a saved conversation. If it is the open one, the in-memory copy goes too (without saving), so the
-    /// next New chat or send can't write the deleted chat back.
+    /// Deletes a saved conversation, here and on the computer. If it is the open one, the in-memory copy goes too (without
+    /// saving), so the next New chat or send can't write the deleted chat back.
     func deleteConversation(_ id: UUID) {
         if scanLive?.conversation == id { stopScan() }         // 12-20: its scan has nowhere to put what it finds
         waiting.removeAll { $0.conversation == id }
         held.remove(id)
         if pendingPlanChat == id { pendingPlan = nil }
+        for j in jobs where j.conversation == id { cancelJob(j.id) }
         if id == conversation.id {
-            stopThisChat()
+            if phoneWork { stop() }
             stop()
-            conversation = Conversation()
+            conversation = fresh()
             photo = nil
             otherPhotos = []
             photoLibraryID = nil
@@ -773,14 +859,12 @@ final class Chat: ObservableObject {
             rememberOpen()
         }
         History.delete(id)
+        Desktop.shared.forgetChat(id)
     }
 
     func open(_ c: Conversation) {
         History.keepOpen(c.id)        // keeps every key in its folder, so it stays readable after the Library re-locks
-        holdLine(conversation.id)
-        finishWork(stopped: true)
-        stop()
-        save()
+        closeOpen()
         conversation = c
         if c.unread == true {
             conversation.unread = nil
@@ -819,8 +903,10 @@ final class Chat: ObservableObject {
         waiting = []
         held = []
         stop()
-        conversation = Conversation()
-        rememberOpen()
+        heldChoice = nil
+        reopenOwed = false
+        conversation = fresh()
+        for key in [Self.openKey, Self.lastOpenKey] { UserDefaults.standard.removeObject(forKey: key) }   // every mode's
         photo = nil
         otherPhotos = []
         photoLibraryID = nil
@@ -1130,7 +1216,8 @@ final class Chat: ObservableObject {
     /// A tool's result: becomes the current photo and appears in the conversation.
     /// `made` says how it was made; the picture is then also kept in the Library. `libraryID` is for a picture that is
     /// already in the Library (sent over from Make), so it isn't saved twice.
-    func commit(_ cg: CGImage, caption: String, made: Made? = nil, libraryID: UUID? = nil, into conv: UUID? = nil) {
+    func commit(_ cg: CGImage, caption: String, made: Made? = nil, libraryID: UUID? = nil, into conv: UUID? = nil,
+                mode: String? = nil) {
         guard !Task.isCancelled else { return }        // stopped job: nothing is kept
         if let conv, conv != conversation.id {
             // 11-17: the result of work started in another chat lands in that chat, not in the one on screen.
@@ -1140,7 +1227,8 @@ final class Chat: ObservableObject {
             m.enhanced = made?.enhanced
             m.fromPhoto = made?.fromPhoto
             if let made {
-                m.libraryID = LibraryStore.shared.add(picture: ui, meta: made.meta(kind: .picture, conversation: conv))
+                m.libraryID = LibraryStore.shared.add(picture: ui, meta: made.meta(kind: .picture, conversation: conv,
+                                                                                   mode: mode ?? roomOf(conv)))
             } else {
                 m.libraryID = libraryID
             }
@@ -1160,7 +1248,8 @@ final class Chat: ObservableObject {
         if let made {
             var info = made
             info.parent = info.parent ?? photoLibraryID
-            m.libraryID = LibraryStore.shared.add(picture: ui, meta: info.meta(kind: .picture, conversation: conversation.id))
+            m.libraryID = LibraryStore.shared.add(picture: ui, meta: info.meta(kind: .picture, conversation: conversation.id,
+                                                                               mode: conversation.mode ?? Modes.defaultRoom))
         } else {
             m.libraryID = libraryID
         }
@@ -1171,14 +1260,15 @@ final class Chat: ObservableObject {
     }
 
     /// A video result: appears in the conversation (it doesn't replace the photo being worked on).
-    func commitVideo(_ data: Data, made: Made? = nil, into conv: UUID? = nil) {
+    func commitVideo(_ data: Data, made: Made? = nil, into conv: UUID? = nil, mode: String? = nil) {
         guard !Task.isCancelled else { return }        // stopped job: nothing is kept
         if let conv, conv != conversation.id {
             guard History.canReceive(conv) else { return }        // gone (a locked one still takes it, see `post`)
             let name = History.storeVideo(data, in: conv)
             var m = Message(role: .fixer, text: name == nil ? "Couldn't save the video." : "", video: name)
             if let made {
-                m.libraryID = LibraryStore.shared.addVideo(data, meta: made.meta(kind: .video, conversation: conv),
+                m.libraryID = LibraryStore.shared.addVideo(data, meta: made.meta(kind: .video, conversation: conv,
+                                                                                 mode: mode ?? roomOf(conv)),
                                                            source: nil)     // the Library takes the first frame from `data`
             }
             post(m, to: conv)
@@ -1190,7 +1280,8 @@ final class Chat: ObservableObject {
         if let made {
             var info = made
             info.parent = info.parent ?? photoLibraryID
-            m.libraryID = LibraryStore.shared.addVideo(data, meta: info.meta(kind: .video, conversation: conversation.id),
+            m.libraryID = LibraryStore.shared.addVideo(data, meta: info.meta(kind: .video, conversation: conversation.id,
+                                                                             mode: conversation.mode ?? Modes.defaultRoom),
                                                        source: nil)         // the Library takes the first frame from `data`
         }
         append(m)
@@ -1300,7 +1391,8 @@ final class Chat: ObservableObject {
             for j in jobs where j.slot == slot { jobTasks[j.id]?.cancel(); jobTasks[j.id] = nil }
             jobs.removeAll { $0.slot == slot }
         }
-        var made = Job(conversation: conv, slot: slot, title: Agent.title(plan))
+        let home = Modes.shared.mode(in: conversation.mode ?? Modes.defaultRoom)
+        var made = Job(conversation: conv, slot: slot, mode: home.room, title: Agent.title(plan))
         made.answer = answer
         if let first = plan.actions.first(where: { !$0.isQueueControl }) {
             // the card needs no full photo
@@ -1313,7 +1405,7 @@ final class Chat: ObservableObject {
         }
         let job = made
         jobs.append(job)
-        let ctx = JobContext(id: job.id, conversation: conv, slot: slot, mask: mask)
+        let ctx = JobContext(id: job.id, conversation: conv, slot: slot, mask: mask, mode: home)
         clearMask()             // 12-24: the paint goes with this job; left on, it would catch my next change too
         let sent = sendCount
         jobsStarted[conv, default: 0] += 1
@@ -1516,9 +1608,10 @@ final class Chat: ObservableObject {
 
     /// A picture hunt runs on the computer by itself. This only collects: each find goes into the chat it belongs to, and
     /// after a lost connection or a restart it goes on after the last one this phone has.
-    private func followHunt(_ id: String, label: String, in conv: UUID) {
+    private func followHunt(_ id: String, label: String, in conv: UUID, said: String? = nil) {
         guard !jobs.contains(where: { $0.pcID == id }), let link = Desktop.shared.link else { return }
-        var made = Job(conversation: conv, slot: "chat:\(conv.uuidString):hunt", title: label.isEmpty ? "Finding pictures" : "Finding: \(label)")
+        var made = Job(conversation: conv, slot: "chat:\(conv.uuidString):hunt", mode: roomOf(conv, said: said, job: id),
+                       title: label.isEmpty ? "Finding pictures" : "Finding: \(label)")
         made.pcID = id
         made.status = "Looking…"
         let job = made
@@ -1572,7 +1665,7 @@ final class Chat: ObservableObject {
 
     /// A reply the computer finished (or is still writing) after Fixer was closed: the words go into the bubble that was
     /// waiting for them, its files below. Picture work it wanted to start is offered with one tap, not started unasked.
-    private func finishReply(_ id: String, in conv: UUID) {
+    private func finishReply(_ id: String, in conv: UUID, said: String? = nil) {
         guard let link = Desktop.shared.link else { return }
         Task {
             var full = "", isAgent = false
@@ -1592,11 +1685,13 @@ final class Chat: ObservableObject {
                         if let v = f["v"] as? [String: Any], let d = try? JSONSerialization.data(withJSONObject: v),
                            let s = String(data: d, encoding: .utf8) { full += Plan.mark + s }
                     case "started":
-                        if let hunt = f["id"] as? String { followHunt(hunt, label: f["label"] as? String ?? "", in: conv) }
+                        if let hunt = f["id"] as? String {
+                            followHunt(hunt, label: f["label"] as? String ?? "", in: conv, said: said)
+                        }
                     case "memory":
                         if n > Got.number(id) {
                             await MemoryStore.shared.ready()
-                            remember(f, in: conv)
+                            remember(f, in: conv, job: id, said: said)
                             Got.set(id, n)
                         }
                     case "file":
@@ -1651,7 +1746,7 @@ final class Chat: ObservableObject {
                 }
             }
             if !carried, !plan.actions.isEmpty || plan.videoScan != nil, let mine = messages.last(where: { $0.role == .me })?.text, !mine.isEmpty {
-                var m = Message(role: .fixer, text: "Fixer was closed before this could start.")
+                var m = Message(role: .fixer, text: "Not started.")
                 m.error = true
                 m.retry = mine
                 post(m, to: conv)
@@ -1671,8 +1766,9 @@ final class Chat: ObservableObject {
     }
 
     /// Finished work the computer held while Fixer was closed, filed into the chat that asked for it (11-17).
-    func adopt(_ conv: UUID, kind: String, words: String, frames: [[String: Any]]) async {
+    func adopt(_ conv: UUID, kind: String, words: String, said: String?, frames: [[String: Any]]) async {
         if kind == "video_scan" { await adoptScan(conv, frames: frames); return }      // 12-20
+        let mine = roomOf(conv, said: said)
         let rules = Rules.shared
         let filter = (kind == "edit" || kind == "change" || kind == "upscale") ? rules.editFilter : rules.newFilter
         for f in frames {
@@ -1682,10 +1778,10 @@ final class Chat: ObservableObject {
             case "image":
                 guard let cg = UIImage(data: data)?.cgImage, !Detector.blocks(cg, filter) else { continue }
                 let action = (kind == "edit" || kind == "change") ? "edit" : kind == "upscale" ? "upscale" : "make"
-                commit(cg, caption: "", made: Made(action: action, words: note), into: conv)
+                commit(cg, caption: "", made: Made(action: action, words: note), into: conv, mode: mine)
             case "video":
                 if await ContentGate.blocksVideo(data, filter) { continue }
-                commitVideo(data, made: Made(action: "video", words: note), into: conv)
+                commitVideo(data, made: Made(action: "video", words: note), into: conv, mode: mine)
             default: break
             }
         }
@@ -1725,7 +1821,7 @@ final class Chat: ObservableObject {
             photoFile = msg.image
             // A photo the owner adds is kept in the Library too, so it can be found and used again.
             msg.libraryID = LibraryStore.shared.add(picture: up, meta: Made(source: .added, action: "added")
-                .meta(kind: .picture, conversation: conversation.id))
+                .meta(kind: .picture, conversation: conversation.id, mode: conversation.mode ?? Modes.defaultRoom))
             photoLibraryID = msg.libraryID
             otherPhotos = attachments.dropFirst().map { ImageKit.upright($0) }
             let files = otherPhotos.compactMap { History.store($0, in: conversation.id) }
@@ -1886,7 +1982,7 @@ final class Chat: ObservableObject {
                 plan = plan.withPrompts(userText: text, useMyWords: Rules.shared.useMyWords, agent: agent)
                 // 12-20: the brain stopping the scan through the line (queue_cancel) keeps what it found, like the
                 // card's "Stop and show me", unless my words say to throw it away.
-                if let scanID = scanJobID, !Plan.saysDiscard(text) {
+                if let scanID = scanJobID, scanHere != nil, !Plan.saysDiscard(text) {
                     var kept = false
                     plan.actions = plan.actions.compactMap { a -> Plan.Action? in
                         guard case .queueCancel(let ids) = a, ids.contains(scanID) else { return a }
@@ -1958,7 +2054,10 @@ final class Chat: ObservableObject {
         if UserDefaults.standard.bool(forKey: "scan.pick"), req["urls"] == nil, Self.manyVideos(req) { req["choose"] = true }
         let every = UserDefaults.standard.integer(forKey: "scan.every")      // the saved "Look every"; chat words win
         if req["survey_s"] == nil, (1...3).contains(every) { req["survey_s"] = every }
+        let home = roomOf(conv)
+        req["mode"] = home
         var live = ScanLive()
+        live.mode = home
         live.conversation = conv
         live.anchor = anchor
         live.status = "Asking your computer to watch…"
@@ -2040,7 +2139,8 @@ final class Chat: ObservableObject {
                 choice.conversation = conv
                 if !choice.candidates.isEmpty {
                     chose = true
-                    scanChoice = choice
+                    let home = roomOf(conv)
+                    if home == room { scanChoice = choice } else { heldChoice = (room: home, choice: choice) }
                     if mine { scanLive = nil }          // the listing is done: the checklist takes over from the card
                 }
             case "info":
@@ -2184,10 +2284,13 @@ final class Chat: ObservableObject {
         scanJobID = nil
     }
 
+    /// The running scan, when it belongs to the mode on screen. Another mode's scan is told to nothing here.
+    private var scanHere: ScanLive? { scanLive.flatMap { $0.mode == room ? $0 : nil } }
+
     /// One line about the running scan, added to the end of my message (never kept in the conversation), so the
     /// brain can answer questions about it and steer it. No video titles: those are other people's words.
     private func scanNote() -> String? {
-        guard let live = scanLive else { return nil }
+        guard let live = scanHere else { return nil }
         var parts: [String] = []
         if !live.looking.isEmpty { parts.append("looking for \(live.looking)") }
         if live.videos.count > 1 {
@@ -2204,7 +2307,7 @@ final class Chat: ObservableObject {
     /// Carries out the brain's scan_control: update (a change the running scan takes in between frames), finish
     /// (stop and show me) or stop (throw it away: only when my words say so). Returns the line for the chat.
     private func controlScan(_ control: [String: Any], text: String) async -> String {
-        guard let live = scanLive, Desktop.shared.isOn, let link = Desktop.shared.link else {
+        guard let live = scanHere, Desktop.shared.isOn, let link = Desktop.shared.link else {
             return "No video scan is running right now."
         }
         var action = control["action"] as? String ?? "update"
@@ -2260,6 +2363,7 @@ final class Chat: ObservableObject {
     /// A scan that finished while Fixer was closed (the inbox found it): its pictures (filtered), report and
     /// findings go into its chat.
     private func adoptScan(_ conv: UUID, frames: [[String: Any]]) async {
+        guard exists(conv) else { return }
         for f in frames {
             switch f["t"] as? String {
             case "scan_video":
@@ -2333,16 +2437,21 @@ final class Chat: ObservableObject {
             self.update(replyID, text: Self.visible(t, agent: self.agentTurn))
         }
         defer { thinking.finish(); answer.finish() }
+        let hold: ReplyHold? = pc ? ReplyHold(message: replyID) : nil
+        computerReply = hold
+        defer { if computerReply === hold { computerReply = nil } }
         if pc {
             let conv = conversation.id
             let running = JobIDBox()
             stream = try await Desktop.shared.chat(history: history, text: prompt, image: image,
+                                             mode: Modes.shared.mode(in: conversation.mode ?? Modes.defaultRoom),
                                              slot: "chat:\(conversation.id.uuidString)",
-                                             plain: carry == nil ? plainPrompt : nil, scanning: scanLive != nil,
+                                             plain: carry == nil ? plainPrompt : nil, scanning: scanHere != nil,
                                              attached: photoAdded,
                                              files: filesNow.map { (name: $0.name, data: $0.data) },
                                              others: image == nil ? [] : otherPhotos.compactMap { ImageKit.cgImage($0) },
                                              carry: carry,
+                                             hold: hold,
                                              status: { [weak self] s in
                                                  self?.busy = s
                                                  self?.noteStatus(s, into: replyID)
@@ -2360,6 +2469,7 @@ final class Chat: ObservableObject {
                                              job: { [weak self] id in
                                                  Task { @MainActor in
                                                      running.id = id
+                                                     hold?.queued = true
                                                      self?.setReplyPlace(id, replyID)
                                                      if carrying { self?.markCarry(id) }
                                                  }
@@ -2418,15 +2528,17 @@ final class Chat: ObservableObject {
     }
 
     /// The computer asks to remember, correct or forget something. The memory itself is only here; the chat shows each change.
-    private func remember(_ f: [String: Any], in conv: UUID) {
+    private func remember(_ f: [String: Any], in conv: UUID, job: String? = nil, said: String? = nil) {
         let store = MemoryStore.shared
+        // The computer says which mode it was said in; an older one doesn't, and the chat's own mode counts.
+        let home = f["mode"] as? String ?? roomOf(conv, said: said, job: job)
         guard store.use, let action = f["action"] as? String else { return }
         let text = f["text"] as? String ?? ""
         var id = (f["id"] as? String).flatMap { UUID(uuidString: $0) }
         switch action {
-        case "add": id = store.add(text, byFixer: true)?.id
-        case "change": if let id { store.edit(id, text: text) }
-        case "forget": if let id { store.delete(id) }
+        case "add": id = store.add(text, byFixer: true, mode: home)?.id
+        case "change": if let id { store.edit(id, text: text, in: home) }
+        case "forget": if let id { store.delete(id, in: home) }
         default: return
         }
         guard let id else { return }
@@ -2439,6 +2551,7 @@ final class Chat: ObservableObject {
     /// What the computer hands over in a reply, sealed as it came: a real picture or clip shows in the chat, anything else is
     /// a file to open or share. A picture also becomes the photo to work on, or joins it, so "make it red" can follow.
     private func receive(_ h: Handed, in conv: UUID) {
+        guard exists(conv) else { return }
         var m = Message(role: .fixer, text: "")
         m.source = h.title.isEmpty ? h.name : h.title
         m.link = h.link.isEmpty ? nil : h.link

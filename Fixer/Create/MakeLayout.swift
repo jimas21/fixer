@@ -64,7 +64,7 @@ extension CreateScreen {
         stopTick += 1
         if createRunning {
             running?.cancel()
-            Desktop.shared.cancel(slot: "make:create")
+            Desktop.shared.cancel(slot: MakeSlot.of("create", formRoom))
             status = "Stopping…"
         } else if changeRunning {
             store.cancelChange()

@@ -501,7 +501,9 @@ extension CreateScreen {
         var off = offTriggers
         let k = word.lowercased()
         if off.contains(k) { off.remove(k) } else { off.insert(k) }
-        offTriggersRaw = off.sorted().joined(separator: "\n")
+        let kept = off.sorted().joined(separator: "\n")
+        offTriggersRaw = kept
+        SecretPrefs.set(kept, forKey: "make.offTriggers")
         quickTick += 1
     }
 

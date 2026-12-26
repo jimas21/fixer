@@ -72,13 +72,17 @@ struct ChatScreen: View {
     @State private var afterOptions: AfterOptions?          // what Options asked for, opened once it has closed
 
     private enum AfterOptions { case memory, queue }
+    private struct Draft { var input = "", attachments: [UIImage] = [], files: [FileToSend] = [] }
+    @State private var drafts: [String: Draft] = [:]         // what is typed in the other modes stays there
+    @State private var draftRoom = Modes.shared.room          // the mode the words in the bar belong to
+    @State private var shutDraft: (room: String, draft: Draft)?     // what was typed when Fixer locked
 
     /// This chat was open when Fixer locked: its messages wait for Face ID.
     private var hidden: Bool { lock.hiddenChat == chat.conversation.id }
 
     var body: some View {
         NavigationStack {
-            watched
+            walled
                 .navigationDestination(isPresented: $showHistory) {
                     HistoryScreen(chat: chat, close: { showHistory = false })
                 }
@@ -158,6 +162,7 @@ struct ChatScreen: View {
         pickers
             .onChange(of: router.clearedCount) { _, _ in
                 input = ""; attachments = []; files = []; picks = []; viewer = nil; plusOpen = false; cleared += 1
+                drafts = [:]; shutDraft = nil
             }
             .onChange(of: hidden) { _, now in
                 if now { viewer = nil; plusOpen = false; showOptions = false; typing = false }
@@ -184,6 +189,39 @@ struct ChatScreen: View {
             }
     }
 
+    /// What is typed stays in its mode, and none of it shows while Fixer is locked.
+    private var walled: some View {
+        watched
+            .onChange(of: modes.room) { _, now in
+                drafts[draftRoom] = Draft(input: input, attachments: attachments, files: files)
+                let mine = drafts.removeValue(forKey: now) ?? Draft()
+                input = mine.input
+                attachments = mine.attachments
+                files = mine.files
+                draftRoom = now
+                picks = []
+                viewer = nil
+                plusOpen = false
+                showOptions = false
+                cleared += 1                                   // photos still loading were for the other mode
+            }
+            .onChange(of: lock.sessionHidden) { _, shut in
+                if shut {
+                    shutDraft = (room: draftRoom, draft: Draft(input: input, attachments: attachments, files: files))
+                    input = ""
+                    attachments = []
+                    files = []
+                    showMemory = false
+                } else if let kept = shutDraft {
+                    shutDraft = nil
+                    guard kept.room == draftRoom else { drafts[kept.room] = kept.draft; return }
+                    input = [kept.draft.input, input].filter { !$0.isEmpty }.joined(separator: "\n")
+                    attachments = Array((kept.draft.attachments + attachments).prefix(QuietComposer.maxPhotos))
+                    files = kept.draft.files + files
+                }
+            }
+    }
+
     private func openAfterOptions() {
         let next = afterOptions
         afterOptions = nil
@@ -194,7 +232,7 @@ struct ChatScreen: View {
     // MARK: header and bar
 
     private var subtitle: String {
-        let title = chat.conversation.title
+        let title = hidden ? "Chat" : chat.conversation.title
         switch desktop.answerSource {
         case .computer: return title
         case .iPhoneWarming, .iPhone: return title + " · On iPhone"
@@ -238,6 +276,7 @@ struct ChatScreen: View {
                     composer
                 }
             }
+            .opacity(draftRoom == modes.room ? 1 : 0)       // another mode's words are never shown, not for a frame
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { composerTop = $0 }
         }
     }

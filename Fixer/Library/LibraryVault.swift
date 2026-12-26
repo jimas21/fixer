@@ -189,11 +189,13 @@ enum LibraryVault {
         FileManager.default.temporaryDirectory.appendingPathComponent("lib-\(id.uuidString).mp4")
     }
 
-    /// `includingChecks` also removes the content filter's own "check-" copies; only at launch, when none is in use.
+    /// `includingChecks` also removes the "lib-src-" copies of a video being saved and the content filter's own "check-"
+    /// copies; only at launch, when none is in use (whoever makes one removes it).
     static func removeTempVideos(includingChecks: Bool = false) {
         let tmp = FileManager.default.temporaryDirectory
         for url in (try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil)) ?? []
-        where url.lastPathComponent.hasPrefix("lib-") || (includingChecks && url.lastPathComponent.hasPrefix("check-")) {
+        where (url.lastPathComponent.hasPrefix("lib-") && !url.lastPathComponent.hasPrefix("lib-src-"))
+            || (includingChecks && (url.lastPathComponent.hasPrefix("lib-src-") || url.lastPathComponent.hasPrefix("check-"))) {
             try? FileManager.default.removeItem(at: url)
         }
     }

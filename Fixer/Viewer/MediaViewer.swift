@@ -14,7 +14,7 @@ struct MediaItem: Identifiable {
         case library(UUID)
         case memory(UIImage)
         case sessionPicture(UUID)       // 11-22: a Make result; its pixels are faulted from MakeMedia on demand
-        case chatVideo(URL)
+        case sessionClip(UUID, URL)     // a Make video: sealed, its playable copy is made at the URL when it is shown
         case chatClip(conv: UUID, file: String)     // a sealed chat video: its playable copy is made when it is shown
     }
     let id: UUID
@@ -58,6 +58,7 @@ final class MediaLoader: ObservableObject {
     @Published private(set) var failed: Set<UUID> = []
     @Published private(set) var clipRound = 0       // bumped when chat videos were made playable again
     private var temp: Set<UUID> = []
+    private var clips: [URL] = []     // playable copies of this session's videos: gone when the viewer closes
 
     func load(_ item: MediaItem) async {
         guard images[item.id] == nil, videos[item.id] == nil else { return }
@@ -77,8 +78,9 @@ final class MediaLoader: ObservableObject {
             if let loaded { images[item.id] = loaded } else { failed.insert(item.id) }
         case .chat(let conv, let file):
             if let ui = await History.whole(file, in: conv) { images[item.id] = await Self.ready(ui) } else { failed.insert(item.id) }
-        case .chatVideo(let url):
-            videos[item.id] = url
+        case .sessionClip(let rid, let url):
+            let ok = await Task.detached(priority: .userInitiated) { MakeMedia.shared.clip(rid, at: url) }.value
+            if ok { clips.append(url); videos[item.id] = url } else { failed.insert(item.id) }
         case .chatClip(let conv, let file):
             // Decrypted off the main thread (a clip can be large); the copy is removed when the Library locks.
             let url = await Task.detached(priority: .userInitiated) { History.playableVideo(file, in: conv) }.value
@@ -100,8 +102,11 @@ final class MediaLoader: ObservableObject {
     func refreshClips(_ items: [MediaItem]) async {
         var again: [MediaItem] = []
         for item in items {
-            guard case .chatClip = item.source, let url = videos[item.id],
-                  !FileManager.default.fileExists(atPath: url.path) else { continue }
+            switch item.source {
+            case .chatClip, .sessionClip, .library: break
+            case .chat, .memory, .sessionPicture: continue
+            }
+            guard let url = videos[item.id], !FileManager.default.fileExists(atPath: url.path) else { continue }
             videos[item.id] = nil
             failed.remove(item.id)
             again.append(item)
@@ -127,6 +132,8 @@ final class MediaLoader: ObservableObject {
     func cleanUp() {
         for id in temp { LibraryStore.shared.removeTempVideo(id) }
         temp = []
+        for url in clips { try? FileManager.default.removeItem(at: url) }
+        clips = []
     }
 }
 
@@ -146,6 +153,7 @@ struct MediaViewer: View {
     @Environment(\.scenePhase) private var phase
     @ObservedObject private var library = LibraryStore.shared
     @ObservedObject private var lock = AppLock.shared
+    @ObservedObject private var modes = Modes.shared
     @StateObject private var loader = MediaLoader()
     @State private var painting = false
     @State private var erasing = false
@@ -194,6 +202,7 @@ struct MediaViewer: View {
         // What was locked away does not stay on screen.
         .onChange(of: lock.hiddenChat) { _, hidden in if hidden != nil { dismiss() } }
         .onChange(of: lock.sessionHidden) { _, hidden in if hidden { dismiss() } }
+        .onChange(of: modes.room) { _, _ in dismiss() }         // another mode's picture does not stay on screen
         .onChange(of: library.state) { old, now in if old == .unlocked, now != .unlocked { dismiss() } }
         .onChange(of: strokes) { _, s in
             paintOverlay = image.flatMap { BrushMask.tint(s, size: CGSize(width: $0.size.width * $0.scale,
@@ -220,7 +229,10 @@ struct MediaViewer: View {
     // MARK: pages
 
     private func failedMessage(_ it: MediaItem) -> String {
-        if case .sessionPicture = it.source { return "No Longer Available" }
+        switch it.source {
+        case .sessionPicture, .sessionClip: return "No Longer Available"
+        default: break
+        }
         return "Couldn’t Open"
     }
 

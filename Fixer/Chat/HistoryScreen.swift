@@ -8,6 +8,7 @@ struct HistoryScreen: View {
     @EnvironmentObject private var router: AppRouter
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var library = LibraryStore.shared
+    @ObservedObject private var modes = Modes.shared
     @State private var items: [ChatSummary] = []
     @State private var loaded = false           // the first read is in: "No Chats" may be said
     @State private var reading: Task<Void, Never>?
@@ -60,6 +61,7 @@ struct HistoryScreen: View {
             .onChange(of: chat.busy == nil) { _, _ in reload() }
             .onChange(of: chat.jobs.count) { _, _ in reload() }
             .onChange(of: chat.doneCount) { _, _ in reload() }
+            .onChange(of: modes.room) { _, _ in renaming = nil; query = ""; lockedNote = nil; reload() }
     }
 
     private var page: some View {
@@ -91,9 +93,12 @@ struct HistoryScreen: View {
 
     // MARK: rows
 
+    /// No other mode's chat is listed, searched or counted.
+    private var mine: [ChatSummary] { items.filter { Modes.belongs($0.mode, to: modes.room) } }
+
     private var shown: [ChatSummary] {
         let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return items.filter { c in
+        return mine.filter { c in
             guard c.archived == archived else { return false }
             switch filter {
             case .all: break
@@ -111,7 +116,7 @@ struct HistoryScreen: View {
         let all = shown
         let pinned = archived ? [] : all.filter { $0.pinned }
         let rest = archived ? all : all.filter { !$0.pinned }
-        let archivedCount = items.filter { $0.archived }.count
+        let archivedCount = mine.filter { $0.archived }.count
         return LazyVStack(alignment: .leading, spacing: 0) {
             if all.isEmpty, loaded, archived || lockedCount == 0 {
                 Text(query.isEmpty && filter == .all ? "No Chats" : "No Results")
@@ -312,7 +317,8 @@ struct HistoryScreen: View {
         }
         // the open one stays as it is (opening it again would stop its reply)
         if id != chat.conversation.id {
-            guard let saved = History.load(id) else { reload(); return }    // with any results that arrived while it was locked
+            // with any results that arrived while it was locked; never another mode's chat
+            guard let saved = History.load(id), Modes.belongs(saved.mode, to: modes.room) else { reload(); return }
             chat.open(saved)
         }
         leave()
@@ -320,7 +326,8 @@ struct HistoryScreen: View {
 
     private var lockedRow: some View {
         VStack(alignment: .leading, spacing: 0) {
-            FxPlainRow("\(lockedCount) Locked \(lockedCount == 1 ? "Chat" : "Chats")") {
+            // no number: a locked chat's mode can't be read, and the count would tell of other modes' chats
+            FxPlainRow("Locked Chats") {
                 FxIcon("lock")
             } trailing: {
                 if library.state == .unlocking {

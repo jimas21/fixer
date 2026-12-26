@@ -176,12 +176,15 @@ actor Generator {
         var vary: Double? = nil                              // 12-17: "More like this": how much may move (0.35 / 0.6)
         var others: [CGImage] = []                           // 12-23: photos 2 and 3, to take something from
         var mask: CGImage? = nil                             // 12-24: the painted spot, sent with the whole photo
+        var mode: AppMode? = nil                             // the chat's mode
     }
 
     /// One 512×512 image. `start` makes it an edit of that picture.
     private func render(_ s: Settings, start: CGImage?, progress: @escaping @Sendable (Double) -> Void) async throws -> CGImage {
         if s.remote {
-            return try await Desktop.shared.image(prompt: s.prompt, start: start, slot: s.slot, explicit: s.explicit,
+            let home: AppMode
+            if let m = s.mode { home = m } else { home = await Modes.shared.current }
+            return try await Desktop.shared.image(prompt: s.prompt, start: start, mode: home, slot: s.slot, explicit: s.explicit,
                                                   enhance: s.enhance, change: start == nil ? nil : s.change,
                                                   vary: start == nil ? nil : s.vary,
                                                   others: start == nil ? [] : s.others, mask: start == nil ? nil : s.mask,

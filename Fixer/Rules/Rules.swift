@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Everything the owner decides about how Fixer behaves. Stored on the phone only (UserDefaults).
+/// Everything the owner decides about how Fixer behaves. Stored on the phone only (UserDefaults; Custom Instructions in
+/// the keychain, SecretPrefs).
 /// The owner's standing instructions are the assistant's rules; Fixer adds only the technical
 /// action format it needs to work on photos, shown in full on the Settings screen.
 @MainActor
@@ -40,12 +41,12 @@ final class Rules: ObservableObject {
     repeat the question back, don't close with a menu of things you could do, and don't talk about yourself, your \
     tools or how you work unless I ask. Give real opinions when asked, say when you're unsure, and match my mood.
     """
-    @Published var instructions: String = Rules.d.string(forKey: "rules.instructions") ?? Rules.defaultPersonality {
-        didSet { if !refreshing { Self.d.set(instructions, forKey: "rules.instructions") } } }
+    @Published var instructions: String = SecretPrefs.string("rules.instructions") ?? Rules.defaultPersonality {
+        didSet { if !refreshing { SecretPrefs.set(instructions, forKey: "rules.instructions") } } }
     private var refreshing = false
     /// A new default from the computer reaches an owner who never wrote his own instructions.
     func refreshDefaultPersonality() {
-        guard Self.d.string(forKey: "rules.instructions") == nil, instructions != Self.defaultPersonality else { return }
+        guard SecretPrefs.string("rules.instructions") == nil, instructions != Self.defaultPersonality else { return }
         refreshing = true
         instructions = Self.defaultPersonality
         refreshing = false

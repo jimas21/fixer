@@ -52,7 +52,7 @@ check(ba.PROMPT_OWN_WORDS in shown, "what replaces the prompt advice with my own
 # ---- the personality: one constant. Its wording is pinned so a change can't leave phones holding the old one behind:
 # put the old text in brain_agent.FORMER, then update this hash.
 check(hashlib.sha256(ba.PERSONALITY.encode("utf-8")).hexdigest()
-      == "1bc6e5b88a8ba3cd079d451ab64ad065a9794938fdd80be27b7e31b5e8f54a92",
+      == "a9c23e91f476735e8fdc42237bf54301e0dadf713483eae56866c411bda0d232",
       "PERSONALITY changed: put the old text in FORMER, then update the hash here")
 check(ba.PERSONALITY not in ba.FORMER and all(ba.FORMER), "FORMER holds only earlier texts")
 check(fd._phone_config_for_send()["default_personality"] == ba.PERSONALITY, "the served key is the constant")

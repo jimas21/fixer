@@ -774,6 +774,29 @@ def read_text(path: str | os.PathLike) -> str | None:
     return raw.decode("utf-8-sig")       # legacy plaintext (tolerate a BOM)
 
 
+# 12-26: whoever can open one of these can speak to the server as his phone, or as this PC's own programs. DPAPI opens a file for
+# every program of the owner's, also for one behind the wall; so these can't be read from there at all (fixer_wall.close_file).
+PROOF = ("keys.json", "local_key")
+
+
+def shut(path: str | os.PathLike) -> bool:
+    """Programs behind the wall can't open this file, not even to read or to lock it. False: it could not be done."""
+    try:
+        import fixer_wall
+        fixer_wall.close_file(path)
+        return True
+    except Exception:                                      # noqa: BLE001 - (no Windows, or a disk without its rights)
+        return False
+
+
+def shut_proof(root: str | os.PathLike) -> list[str]:
+    """At the server's start: all there is of them, also what earlier versions wrote and the copies kept for going back. Returns what
+    could not be shut."""
+    root = Path(root)
+    there = [p for n in PROOF for place in (root, *root.glob("self/gens/*/sealed"), *root.glob("self/records/*")) for p in place.glob(n + "*")]
+    return [str(p.relative_to(root)) for p in there if p.is_file() and not shut(p)]
+
+
 def write_text(path: str | os.PathLike, text: str) -> None:
     """Seal `text` and write it atomically. Verifies the round-trip first, so the file is never left unreadable."""
     p = Path(path)
@@ -783,6 +806,9 @@ def write_text(path: str | os.PathLike, text: str) -> None:
         raise RuntimeError("DPAPI round-trip check failed; refusing to write")
     tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.seal.tmp")   # unique per process AND thread
     try:
+        if p.name in PROOF:
+            tmp.touch()
+            shut(tmp)                    # before anything is in it; the mark goes along
         tmp.write_bytes(blob)
         os.replace(tmp, p)
     finally:
@@ -866,6 +892,8 @@ def file_lock(path: str | os.PathLike, timeout: float = 10.0):
     try:
         lp.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(lp, os.O_RDWR | os.O_CREAT, 0o600)
+        if p.name in PROOF:
+            shut(lp)                     # (a lock can be held by whoever may read the file)
         _os_lock(fd, deadline, p.name)
         held[key] = 1
         try:

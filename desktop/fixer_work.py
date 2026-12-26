@@ -1991,14 +1991,15 @@ class Session:
         shut in, on a copy."""
         import fixer_yes
         s = self.s
-        if not (s["read_web"] or not self.me.clean) or s.get("may_run") or not fixer_yes.after_web():
+        if not (s["read_web"] or not self.me.clean or s.get("own") and fu.work_meta().get("outside")) or s.get("may_run") or not fixer_yes.after_web():
             return True
         if fixer_yes.agreed(s["slot"], "web", s["pid"]):
             s["may_run"] = True                          # for as long as this work goes on
             return True
         if not any(a["kind"] == "run" and a.get("sid") == s["id"] for a in _asks(s["slot"])):
-            a = _ask_him(kind="run", slot=s["slot"], sid=s["id"], pid=s["pid"], what=f"running {s['title']} for real")
-            text = f"**Run {s['title']} for real?** This work read things from the web. Programs run as you: they can read your files and use the internet."
+            a = _ask_him(kind="run", slot=s["slot"], sid=s["id"], pid=s["pid"], what="running the tests of this change to Fixer" if s.get("own") else f"running {s['title']} for real")
+            text = ("**Run the tests of this change to Fixer?** This work read things from the web. The tests can read your files and use the internet." if s.get("own") else
+                    f"**Run {s['title']} for real?** This work read things from the web. Programs run as you: they can read your files and use the internet.")
             self.say("ask", text + "\n\n" + _REPLY["run"], ask={"id": a["id"], "kind": "question", "items": [], "text": text, "yes": "yes", "no": "no"})
         return False
 
@@ -2163,6 +2164,9 @@ class Session:
                 self._fact("change", path=str(a.get("path")))
             return got
         if name == "update_myself":
+            if not self._free():
+                return "Not run: I am asked first whether its tests may run. Go on with what doesn't need them."
+            self.me.may_test = True
             got = self.me.update({"action": "test", "only": a.get("only")})
             s["used"]["runs"] += 1
             self._fact("run", what="tests", words="; ".join(f"{n} {'passed' if ok else 'failed'}" for n, ok in self.me.tests.items())[:300] or got[:200])
@@ -2472,6 +2476,10 @@ class Session:
             self._snap(f"step {x['n']} left")
             self._fact("step", state="left")
             return "Noted."
+        if self.s["own"] and x["check"]["kind"] != "look" and not self._free():
+            ask = next((a["id"] for a in _asks(self.s["slot"]) if a["kind"] == "run" and a.get("sid") == self.s["id"]), None)
+            x.update(state="open", ask=ask, note="")     # (his yes opens it again, his no leaves it)
+            return "The computer's check of this step runs its tests, and I am asked first whether they may run. The step opens again when I say yes."
         self.status(self._where() + ": the check")
         ok, words, out = self._check(x)
         if ok and not self.s["own"] and x["check"]["kind"] != "look" and (got := self._tests()):
@@ -2499,7 +2507,11 @@ class Session:
         if c["kind"] == "look":
             return None, "", ""
         if s["own"]:
-            res = fs.run_tests([c["path"]])
+            res, end = fs.run_tests([c["path"]]), time.monotonic() + self.env.tune("work_wait_minutes", 30) * 60
+            while res.get("busy") and time.monotonic() < end and not self.cancel.wait(5):      # (another chat's check: it is no failure of this step)
+                res = fs.run_tests([c["path"]])
+            if self.cancel.is_set():
+                raise _Ended
             s["used"]["runs"] += 1
             if res.get("why"):
                 return False, res["why"].rstrip("."), ""

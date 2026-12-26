@@ -27,7 +27,8 @@ WHAT IS HERE
                  workbench that was written after the chat read anything from
                  outside (the web, a file, a picture) is only parsed: it is run and installed once the OWNER has said
                  yes to exactly that workbench (work_approve; his plain yes in the chat, fixer_self.approved). A yes is
-                 for one try: a failed check, an install that did not happen or went back uses it up (work_unapprove).
+                 for one try: a failed check, an install that did not happen or went back uses it up (work_unapprove), and it ends with
+                 the server he gave it to: one that a power cut left behind counts for nothing.
   apply          a separate process, outside the tray's job object: proves the running version first (if that already
                  fails, nothing is touched), waits until nothing is being made, saves the current state, stops Fixer,
                  swaps the files, starts it and proves it: /local/state from a new process, its own /local/health, and
@@ -60,18 +61,22 @@ THE RULES THAT MAKE IT SAFE
      run and judged by the copy in charge (_promote). No recovery code ever judges itself; the one before stays behind it.
   2. Everything Fixer runs, it may rewrite (12-26). The files in PROTECTED, the suites in PINNED and the parts named in STATIC are
      deep: always one yes, to a question written here that names each part and what it guards, and never without a kept deploy
-     (the anchor) to go back to.
+     (the anchor) to go back to. What is not seen as deep is under WHAT REMAINS.
   3. Nothing here writes outside the install folder. The repo takes Fixer's changes in when it next deploys (pending(),
      fixerctl deploy); Fixer never pushes them out.
   4. What the chat wrote never runs without the wall before it is installed: the checks, a trial of recovery code, a seal_back.py on trial.
-     It can read what the owner can and reach the network, and write in its own folder only. The recovery code and the kept deploys are
+     It can read what the owner can, but not the keys that stand for him (fixer_secure.PROOF), reach the network, and write in its own
+     folder only. One such run at a time (Trials). Written after outside text, it runs on his yes, or with Ask After Web off. The recovery code and the kept deploys are
      looked at after every run as well, and put back should something have changed them (hold_fixed, put_fixed_back).
 
 WHAT REMAINS (12-26, plainly): code that is installed into Fixer runs as Fixer, as the owner's Windows user, in the same process as what
   guards it. So the deep question names honest changes; it is no wall. A list of names can be gone around: exec, a name put together while
   running, a guard's own object handed out and changed, a library. Of the server's large functions in BIG only the constants they read are
-  watched, not all they call (that is nearly the whole file, and would make every change deep).
-  What holds: after web reading nothing is installed without his yes; what the chat wrote runs behind the wall until it is installed;
+  watched, and one step down what is handed the whole request (_handed), not all they call (that is nearly the whole file, and would make
+  every change deep). In a suite nothing is looked for. A suite that says it passed can be made to say so by the code it tests (_in_bed). Programs
+  of a project or the terminal have a higher rank than a trial, so one that runs meanwhile can write in its folder.
+  What holds: after web reading an install and a test run ask him, once for a job, as long as Ask After Web is on; with it off, or in a job he said
+  yes to, they go ahead, but for what is deep. What the chat wrote runs behind the wall until it is installed;
   the way back, whose kept copy the server's own process may not write (fixer_anchor); and his own deploy from the repository, last.
 
 Standard library only.
@@ -105,13 +110,13 @@ SUITES = "checks"                # the test suites, beside the code in the insta
 PROTECTED = {"fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_self.py", "fixer_secure.py", "pair.py",
              "comfy_guard.py", "uninstall.ps1", "run_tests.py", "skill_store.py", "fixer_box.py", "fixer_work.py",
              "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_courier.py",
-             "fixer_wall.py", "fixer_tools.py", "fixer_engines.py", "fixer_knobs.py", "fixer_term.py", "fixer_code.py", "fixer_learn.py", "fixer_links.py", "fixer_anchor.py", "fixer_drill.py",
+             "fixer_wall.py", "tray.py", "fixer_tools.py", "fixer_engines.py", "fixer_knobs.py", "fixer_term.py", "fixer_code.py", "fixer_learn.py", "fixer_links.py", "fixer_anchor.py", "fixer_drill.py",
              "brain_memory.py", "seal_back.py"}          # 12-25: his yes, and what it lets out
 KERNEL_FILES = ("fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_secure.py", "pair.py", "fixer_anchor.py", "fixer_drill.py",
                 "fixer_wall.py")
 GUARDS = {"fixer_update.py": "installing changes and going back", "fixerctl.py": "starting, stopping and deploying", "fixer_probe.py": "the test message after an install",
           "fixer_self.py": "how Fixer changes its own code", "fixer_secure.py": "how files are sealed, and where Fixer may write", "pair.py": "pairing a phone",
-          "comfy_guard.py": "the lock on the picture engine", "uninstall.ps1": "uninstalling", "run_tests.py": "running the tests",
+          "tray.py": "starting the server and watching it", "comfy_guard.py": "the lock on the picture engine", "uninstall.ps1": "uninstalling", "run_tests.py": "running the tests",
           "skill_store.py": "which skills come in", "fixer_box.py": "shutting in the code of projects", "fixer_work.py": "what a long piece of work may do",
           "fixer_yes.py": "what counts as your yes", "fixer_hands.py": "when you are asked", "fixer_fetch.py": "what is fetched from the web",
           "fixer_place.py": "where fetched files go", "fixer_courier.py": "files outside Fixer", "fixer_wall.py": "the wall around programs",
@@ -138,16 +143,22 @@ STATIC = {"brain_agent.py": ("MY_WORD", "owner_text", "_read_wording", "_blocked
                                "_local_host_ok", "_url_host_local", "local_quit", "_safe_payload", "_words_explicit", "_explicit_rule",
                                "_song_host_public", "_SongNetGuard", "_install_song_net_guard", "_seal_configs_at_rest",
                                "_ip_not_public", "_checked_peer", "_PrivatePeer",
-                               "_open_checked", "_his_links", "_HandsEnv", "_hands", "_yes_sources", "_chat_turn", "_chat_agent", "_chat_carry",
+                               "_open_checked", "_his_links", "_HandsEnv", "_hands", "_yes_sources", "job_chat", "_chat_turn", "_chat_agent", "_chat_carry",
                                "_open_questions", "_voice_answer", "_WorkStart", "_work_on", "_hands_on", "_mode_of", "job_code")}
+# where a request is on its way to becoming his words: what these hand it to is deep too, one step down (_handed). The name: the call after
+# which his words are taken, "" = all of it
+WORDS = {"job_chat": "", "_chat_turn": "", "_chat_agent": "Turn"}
 # of these, which call nearly all of their file, only the constants they read are followed, not what they call
-BIG = {"handle", "local_quit", "_HandsEnv", "_hands", "_yes_sources", "_chat_turn", "_chat_agent", "_chat_carry", "_open_questions", "_WorkStart", "_work_on", "job_code"}
-MARKS = {"_approved"}            # what a request carries once he said yes: setting it anywhere else is deep too
+BIG = {"handle", "local_quit", "_HandsEnv", "_hands", "_yes_sources", "job_chat", "_chat_turn", "_chat_agent", "_chat_carry", "_open_questions", "_WorkStart", "_work_on", "job_code"}
+MARKS = {"_approved"}            # what a request carries once he said yes: naming it on another line is deep too
+# the files that guard as a whole, and the two of which parts do: what sets something in one of these from another file is named
+_INTO = {"fixer_desktop.py": "the server: who may talk to Fixer, and what counts as your word", "brain_agent.py": "what the chat model may do by itself"}
 # files that define how something is kept on disk: a change to one is tried on records first (fixer_drill.sealing)
 STORES = {"fixer_secure.py", "brain_memory.py", "seal_back.py", "fixer_work.py", "fixer_yes.py", "fixer_self.py", "fixer_fetch.py", "fixer_place.py",
-          "fixer_links.py", "fixer_learn.py", "fixer_term.py", "fixer_knobs.py", "skill_store.py", "fixer_desktop.py", "fixerctl.py", "pair.py"}
+          "fixer_links.py", "fixer_learn.py", "fixer_term.py", "fixer_knobs.py", "skill_store.py", "fixer_desktop.py", "fixerctl.py", "pair.py",
+          "brain_skills.py", "fixer_tools.py"}
 _WHO, _KEY, _RULE, _NET, _ASK = ("who may talk to Fixer", "the lock between the phone and Fixer", "the rule about explicit content", "what on your network it may reach", "what counts as your word or your yes")
-PART_GUARDS = {**{n: _ASK for n in ("_chat_turn", "_chat_agent", "_chat_carry", "_open_questions", "_voice_answer", "_WorkStart", "_work_on", "_hands_on", "_mode_of",
+PART_GUARDS = {**{n: _ASK for n in ("job_chat", "_chat_turn", "_chat_agent", "_chat_carry", "_open_questions", "_voice_answer", "_WorkStart", "_work_on", "_hands_on", "_mode_of",
                                     "job_code", *MARKS)}, "MY_WORD": _ASK, "owner_text": _ASK, "_read_wording": _ASK, "_yes_sources": _ASK, "_hands": _ASK, "_HandsEnv": _ASK, "_blocked": "which links it may open",
                "Links": "which links it may open", "_his_links": "which links it may open", "seal": _KEY, "unseal": _KEY, "Keys": _KEY, "ReplayGuard": _KEY, "confirm_pairing": "pairing a phone",
                "_safe_payload": _RULE, "_words_explicit": _RULE, "_explicit_rule": _RULE, "_seal_configs_at_rest": "sealing settings", "_song_host_public": _NET, "_SongNetGuard": _NET,
@@ -321,11 +332,21 @@ def _tmp(prefix: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=prefix, dir=base))
 
 
+def _shut(path: Path) -> None:
+    """Nothing behind the wall opens this file (fixer_secure.shut), also not to hold a lock on it."""
+    try:
+        _fx()._sec().shut(path)
+    except Exception as e:                               # noqa: BLE001 - (recovery code from before it was there)
+        _log(f"{path.name} could not be shut: {type(e).__name__}")
+
+
 def _write(dst: Path, data: bytes) -> None:
     """Whole or not at all: a temp file beside it, flushed to disk, then swapped in."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".new")
     with open(tmp, "wb") as f:
+        if dst.name in ("keys.json", "local_key"):       # (fixer_secure.PROOF, wherever a copy of one is put)
+            _shut(tmp)
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
@@ -407,13 +428,42 @@ def _const(source: bytes, name: str, default=None):
     return default
 
 
+def _handed(nodes: dict[str, list]) -> set[str]:
+    """The functions of this file that get the whole request from one in WORDS: they could write his words, or his yes, into it."""
+    out: set[str] = set()
+    for name, until in WORDS.items():
+        for f in nodes.get(name, ()):
+            if not isinstance(f, ast.FunctionDef) or not f.args.args:
+                continue
+            held, more = {f.args.args[0].arg}, True      # the request, under each name it gets here
+            is_it = lambda x: isinstance(x, ast.Name) and x.id in held  # noqa: E731
+            gets = lambda x: isinstance(x, ast.Call) and any(is_it(a) for a in [*x.args, *(k.value for k in x.keywords)])  # noqa: E731
+            while more:
+                more = False
+                for x in ast.walk(f):
+                    if isinstance(x, ast.Assign) and (is_it(x.value) or isinstance(x.value, ast.Dict) and any(k is None and is_it(v) for k, v in zip(x.value.keys, x.value.values))
+                                                      or gets(x.value) and is_it(x.targets[0])):
+                        new = {t.id for t in x.targets if isinstance(t, ast.Name)} - held
+                        held, more = held | new, more or bool(new)
+            end = min((x.lineno for x in ast.walk(f) if until and isinstance(x, ast.Call) and getattr(x.func, "attr", "") == until), default=1 << 30)
+            out |= {x.func.id for x in ast.walk(f) if gets(x) and isinstance(x.func, ast.Name) and x.func.id in nodes and x.lineno < end}
+    return out
+
+
 def _watched(source: bytes, rel: str) -> dict[str, str]:
     """{name: what it guards}: the deep parts of this file, and every name at the top of it that they read, and that those read in
-    turn. Of what the parts in BIG read, only the constants (followed too): together they call nearly all of their file."""
+    turn. Of what the parts in BIG read, only the constants (followed too), and what is handed the whole request (_handed, one step):
+    together they call nearly all of their file."""
     nodes = _top_nodes(ast.parse(source))
     out = {n: PART_GUARDS.get(n, _WHO) for n in STATIC.get(rel, ()) if n in nodes}
     todo, wide = sorted(out, key=lambda n: n not in BIG), set(BIG)      # (taken from the end: the small ones, which follow everything, come first)
-    while todo:
+    step = sorted(_handed(nodes)) if rel == "fixer_desktop.py" else []
+    while todo or step:
+        if not todo:
+            new = [n for n in step if n not in out]
+            out.update({n: _ASK for n in new})
+            todo, step, wide = new, [], wide | set(new)
+            continue
         n = todo.pop()
         for r in sorted(_read_names(nodes[n]) & set(nodes) - set(out)):
             code = any(isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) for x in nodes[r])
@@ -431,10 +481,10 @@ def part_changes(rel: str, new: bytes, old: bytes | None) -> tuple[list[str], li
     was, now, read = _top(old or b""), _top(new), set(_watched(old or b"", rel)) if own else set()
     had, has = _rebinds(old or b"", every, own), _rebinds(new, every, own)
     more = {k[0] for k, v in has.items() if v > had.get(k, 0)}
-    if read:                                             # what is read: only when the name itself is set (they hold what runs, too)
+    if read:                                             # what is read: also when what it holds is changed (X.clear(), vars(X).update(...))
         named = {n for n in read - every if len(n) > 3 and (n.isupper() or n[0] == "_")}
-        had, has = _rebinds(old or b"", named, own), _rebinds(new, named, own)
-        more |= {k[0] for k, v in has.items() if k[1] in ("Name", "Attribute") and v > had.get(k, 0)}
+        had, has = _rebinds(old or b"", named, own, True), _rebinds(new, named, own, True)
+        more |= {k[0] for k, v in has.items() if v > had.get(k, 0)}
     parts = [n for n in [*own, *sorted(read - set(own))] if n in was and was[n] != now.get(n)]
     return parts, sorted(more - set(parts))
 
@@ -447,7 +497,7 @@ def _into_guards(source: bytes) -> dict[str, tuple[str, str]]:
     """{the statement: (which guard file, what of it)}: where this file puts something into another module that guards Fixer, or
     into something taken from it: module.X = ..., setattr, vars() and __dict__, X.update(...), also when the module came
     through importlib or sys.modules. Not seen: exec, and a module or a name that is put together while running."""
-    guards, out = {p[:-3] for p in PROTECTED if p.endswith(".py")}, {}
+    guards, out = {p[:-3] for p in PROTECTED | set(_INTO) if p.endswith(".py")} | {"__main__"}, {}       # (the server is the program that runs)
     tree = ast.parse(source)
 
     def known(scope, names: dict) -> dict:
@@ -514,6 +564,7 @@ def _into_guards(source: bytes) -> dict[str, tuple[str, str]]:
                     direct = isinstance(x.func.value, ast.Call) or getattr(x.func.value, "attr", "") == "__dict__"
                     hits = [got] if got[1] or direct else []       # (module.update() is a function of its own)
             for got in filter(None, hits):
+                got = ("fixer_desktop", got[1]) if got[0] == "__main__" else got
                 out[ast.dump(x.target if isinstance(x, ast.For) else x)] = got
     top = [n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
     all_, scopes = known(ast.Module(body=top, type_ignores=[]), {}), []
@@ -549,7 +600,23 @@ def lanes(run, names: list[str], at_once: int) -> list:
 
 def untested() -> list[str]:
     """The suites that the change on the workbench would need, and that can't be run before it is installed."""
-    return sorted(NOT_WALLED) if {"fixer_box.py", *NOT_WALLED} & {r.rsplit("/", 1)[-1] for r in work_rels()} else []
+    did = {r.rsplit("/", 1)[-1] for r in work_rels()}
+    out = sorted(NOT_WALLED) if {"fixer_box.py", *NOT_WALLED} & did else []
+    if {"fixer_box.py", "fixer_term.py", "fixer_work.py", "term_test.py"} & did:       # (term_test.py leaves these two out behind the wall)
+        out += ["what term_test.py checks of isolated projects", "what it checks of code that runs shut in"]
+    return out
+
+
+def untried() -> dict[str, str]:
+    """{file: why}: the changed files that keep records which the trial of stored formats (fixer_drill.sealing) does not make: those the drill
+    names itself, and any other file of STORES that it knows nothing of."""
+    try:
+        drill = _drill()
+    except ImportError:
+        drill = None
+    left, made = getattr(drill, "NOT_TRIED", {}), getattr(drill, "RECORDS", "")
+    return {r: left.get(r) or "the trial makes no record of its kind" for r in work_rels()
+            if r in left or r in STORES - {"seal_back.py"} and not re.search(rf"\b{r[:-3]}\b", made)}
 
 
 def deep_parts() -> list[list[str]]:
@@ -568,12 +635,15 @@ def deep_parts() -> list[list[str]]:
             try:
                 parts, more = part_changes(rel, new or b"", old)
                 words = _watched(old, rel) if old and rel in STATIC else {}
-                sets, before = (_into_guards(new or b""), _into_guards(old or b"")) if name not in PROTECTED and "/" not in rel else ({}, {})
+                # (a suite puts stand-ins into all of them, and runs behind the wall only)
+                sets, before = (_into_guards(new or b""), _into_guards(old or b"")) if name not in PROTECTED and not (rel.startswith(SUITES + "/") and _SUITE.fullmatch(name)) else ({}, {})
             except (SyntaxError, ValueError, RecursionError):
                 continue                                 # (the gates say so)
             out += [[f"desktop/{name}, {n}", words.get(n) or PART_GUARDS.get(n, _WHO)] for n in [*parts, *more]]
             for guard, what in sorted({v for k, v in sets.items() if k not in before}):
-                out.append([f"desktop/{name}, which changes {guard}{'.' + what if what else ''} while Fixer runs", GUARDS[guard + ".py"]])
+                if guard + ".py" in _INTO and {*what.split(".")} & {*more}:
+                    continue                             # (named a line above)
+                out.append([f"desktop/{name}, which changes {guard}{'.' + what if what else ''} while Fixer runs", {**GUARDS, **_INTO}[guard + ".py"]])
     return out
 
 
@@ -1209,7 +1279,7 @@ def _new_kernel(gen: str, code: bool = True) -> dict[str, bytes]:
 def _promote(gen: str) -> str:
     """After an update that changed the recovery code or the fixed checks stayed: the new recovery code goes through the drills, run and
     judged by the one in charge, and only then takes its place; the old one stays behind it. "" = done, else why the old one
-    stays in charge (with the fixed checks he approved)."""
+    stays in charge (with the fixed checks he approved); LATER: another check was running, so the next check does it."""
     m = manifest(gen) or {}
     todo = m.get("promote")
     if not todo:
@@ -1217,8 +1287,11 @@ def _promote(gen: str) -> str:
     why = ""
     if todo.get("code") and not todo.get("tried"):
         try:
-            got = _drill().prove({n: d for n, d in _new_kernel(gen).items() if "/" not in n})
+            with Trials(wait=_knob("PROMOTE_WAIT_S", 120)):
+                got = _drill().prove({n: d for n, d in _new_kernel(gen).items() if "/" not in n})
             why = "" if got["ok"] else str(got["why"] or "a drill failed")
+        except Busy:
+            return LATER
         except Exception as e:                           # noqa: BLE001
             why = f"it could not be tried ({type(e).__name__}: {e})"
     if todo.get("code") and not why:
@@ -1245,7 +1318,10 @@ def _finish_promoting() -> None:
     if lock.take(wait=5):
         try:
             if journal().get("state") not in IN_FLIGHT and (manifest(current()) or {}).get("state") == "good":
-                _promote(current())
+                why, o = _promote(current()), outcome() or {}
+                if why and why != LATER:                 # he is told once, with what else he has not been told yet
+                    _save(OUTCOME, {**o, "recovery": why} if o.get("result") == "installed" and not o.get("seen") else
+                          {"result": "old_recovery", "why": why, "at": time.time(), "seen": False})
         finally:
             lock.release()
 
@@ -1273,7 +1349,7 @@ class Lock:
     is, however that process ended, so there is never a stale lock to clear."""
 
     def __init__(self, who: str = "", place: Path | None = None):
-        self.f, self.who, self.place = None, who, place  # `place`: another file to lock than self/update.lock
+        self.f, self.who, self.place, self.shut = None, who, place, False  # `place`: another file to lock than self/update.lock
 
     def take(self, wait: float = 0.0) -> bool:
         end = time.monotonic() + wait
@@ -1281,6 +1357,9 @@ class Lock:
             try:
                 SELF.mkdir(parents=True, exist_ok=True)
                 f = open(self.place or LOCK, "a+b")
+                if not self.shut:                        # who may read it could hold it
+                    self.shut = True
+                    _shut(self.place or LOCK)
                 try:
                     f.seek(0)
                     if sys.platform == "win32":
@@ -1312,6 +1391,31 @@ class Lock:
             except OSError:
                 pass
             self.f = None
+
+
+class Busy(Trouble):
+    """Another check is running, and this one did not wait for it to end."""
+
+
+LATER = "later"
+
+
+class Trials:
+    """`with`: held while anything that is not installed yet runs on trial (a check, a test run, a check of a plan's step, the drills of new
+    recovery code). They all have one rank, so one could write in the folder of the other: only one such run goes at a time, and with it
+    the runs that belong to it, side by side. Another one waits a moment, then says so (Busy). What a program of a project or of the
+    terminal can write is not told apart by this: those have a higher rank than a trial."""
+
+    def __init__(self, wait: float | None = None):
+        self.lock, self.wait = Lock(place=SELF / "trial.lock"), wait
+
+    def __enter__(self):
+        if not self.lock.take(wait=_knob("TRIAL_WAIT_S", 20) if self.wait is None else self.wait):
+            raise Busy("another check of Fixer's code is running now; try again when it has ended")
+        return self
+
+    def __exit__(self, *_):
+        self.lock.release()
 
 
 def holder() -> str:
@@ -1442,10 +1546,14 @@ def work_digest() -> str:
     return h.hexdigest()
 
 
-def work_approve(no_longer=()) -> None:
-    """The owner said yes to the workbench as it is now. `no_longer`: the fixed checks he was told no longer hold."""
+def work_approve(no_longer=(), here: bool = False, digest: str = "") -> None:
+    """The owner said yes to the workbench as it is now, or as it was when it had this `digest`. `no_longer`: the fixed checks he was told no longer hold. `here`: it is good for as
+    long as this process runs, and for the checks it starts (a yes to a question of the server's ends with the server)."""
     m = work_meta()
-    m["approved"], m["no_longer"] = work_digest(), sorted(no_longer or [])
+    m["approved"], m["no_longer"] = digest or work_digest(), sorted(no_longer or [])
+    m.pop("yes_of", None)
+    if here:
+        m["yes_of"] = [os.getpid(), _the_wall()._born(os.getpid())]
     _save(WORK / "meta.json", m)
 
 
@@ -1454,12 +1562,21 @@ def work_unapprove() -> None:
     m = work_meta()
     if m.pop("approved", None):
         m.pop("no_longer", None)
+        m.pop("yes_of", None)
         _save(WORK / "meta.json", m)
 
 
 def work_approved() -> bool:
-    got = work_meta().get("approved")
-    return bool(got) and got == work_digest()
+    m = work_meta()
+    if not m.get("approved") or m["approved"] != work_digest():
+        return False
+    if "yes_of" not in m:
+        return True
+    try:
+        pid, born = m["yes_of"]
+        return bool(born) and _the_wall()._born(int(pid)) == born       # (a number alone can belong to another process by now)
+    except (TypeError, ValueError):
+        return False
 
 
 # ------------------------------------------------------------------ the gates
@@ -1592,11 +1709,12 @@ def _parts(node) -> list:
     return [*out, getattr(node, "id", None)]
 
 
-def _rebinds(source: bytes, names: set[str], own=()) -> dict[tuple[str, str], int]:
+def _rebinds(source: bytes, names: set[str], own=(), held: bool = False) -> dict[tuple[str, str], int]:
     """How often a file binds one of these names, counted by (name, how): a def or class of that name anywhere, an
     assignment to it (also += and through global), setting it or anything on it from outside (module.NAME = ...,
     NAME.method = ..., globals()["NAME"] = ..., setattr(x, "NAME", ...), x.update(NAME=...)), or, in the file whose part it
-    is (`own`), an import that takes the name. An owner-only part that is left as it is but replaced from somewhere else
+    is (`own`), an import that takes the name; with `held` also a call that changes what the name holds (NAME.clear(), vars(NAME).update(...)).
+    A name in MARKS counts wherever it is named: "_approved" as a key, in update(), setdefault() or dict(...). An owner-only part that is left as it is but replaced from somewhere else
     shows up as one more of these. Not seen: exec, and a name that is put together while running."""
     n: dict[tuple[str, str], int] = {}
     for node in ast.walk(ast.parse(source)):
@@ -1607,10 +1725,16 @@ def _rebinds(source: bytes, names: set[str], own=()) -> dict[tuple[str, str], in
             hits = _parts(node)
         elif isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("setattr", "delattr") and len(node.args) > 1:
             hits = [getattr(node.args[1], "value", None), *_parts(node.args[0])]
-        elif isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "update":
-            hits = [k.arg for k in node.keywords]
-        elif isinstance(node, ast.Dict):                 # {**p, "_approved": True}
-            hits = [k.value for k in node.keys if isinstance(k, ast.Constant) and k.value in MARKS]
+        elif isinstance(node, ast.Call):
+            does = getattr(node.func, "attr", "")
+            hits = [k.arg for k in node.keywords if does == "update" or k.arg in MARKS]
+            if held and does in _CHANGERS:
+                on = node.func.value
+                while isinstance(on, ast.Call) and on.args:            # vars(X).update(...), getattr(X, "y").clear()
+                    on = on.args[0]
+                hits += _parts(on)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in MARKS:
+            hits = [node.value]
         elif isinstance(node, ast.alias):
             hits = list(own) if node.name == "*" else [x for x in [(node.asname or node.name).split(".")[0]] if x in own]
         for hit in {h for h in hits if isinstance(h, str) and h in names}:
@@ -1636,14 +1760,37 @@ def _run_bed(code: dict[str, bytes], pins: dict[str, bytes], bed: Path) -> None:
         (bed / name).write_bytes(data)
 
 
-def _in_bed(code: dict, pins: dict, args: list[str], limit: float, bundles=()) -> tuple[bool, str]:
-    """One run in a fresh folder of its own (_run_bed), which must still hold the same code when it ends."""
+_SUITE = re.compile(r"(.*_test|test_.*)[.]py")
+_ENDED = re.compile(r"\d+ (checks|passed), 0 failed\b.*|(\d+)/\2 passed\b.*|ok( \(.*\))?")
+
+
+_NO_COUNT = "FAIL: it ended without its count"
+
+
+def failed_before(name: str, out: str, installed: dict, pins: dict, limit: float, bundles=()) -> bool:
+    """Did this suite, which now fails and says `out`, fail before the change too? One that never had a count is not taken for one that failed:
+    what fails now must have failed in the same way."""
+    return not _in_bed(installed, pins, [name], limit, bundles, counted=_NO_COUNT in out)[0]
+
+
+def _says_passed(out: str) -> bool:
+    """Does it end with the count of a suite that ran to its end, and none failed ("12 checks, 0 failed", "12 passed, 0 failed", "13/13 passed", "ok")?"""
+    return any(_ENDED.fullmatch(x) for x in [x.strip() for x in out.splitlines() if x.strip()][-3:])
+
+
+def _in_bed(code: dict, pins: dict, args: list[str], limit: float, bundles=(), counted: bool = True) -> tuple[bool, str]:
+    """One run in a fresh folder of its own (_run_bed), which must still hold the same code when it ends. A suite has passed when it ends with
+    exit code 0 and with its own count (_says_passed): code that ends the process half way through is no pass. That raises the
+    bar and no more: the code under test runs in the suite's process, so code that sets out to print that line can. `counted` False: the
+    exit code alone."""
     bed = _tmp("fixer-bed-")
     try:
         _run_bed(code, pins, bed)
         names = managed(bed)
         laid = _digest(bed, names)
         ok, out = _run_scratch(args, bed, limit, bundles)
+        if counted and ok and _SUITE.fullmatch(args[0]) and not _says_passed(out):
+            ok, out = False, out + f"\n{_NO_COUNT}. A suite ends with a line such as \"12 checks, 0 failed\""
         return (ok, out) if _digest(bed, names) == laid else (False, "FAIL: the code it ran on was changed while it ran\n" + out)
     finally:
         shutil.rmtree(bed, ignore_errors=True)
@@ -1765,12 +1912,23 @@ def _reads(rel: str, data: bytes) -> str:
 
 
 def check() -> dict:
+    """_check, one at a time (Trials). {"busy": True, ...}: another one was running, so nothing was tried."""
+    _finish_promoting()
+    trials = Trials()
+    try:
+        return _check(trials)
+    except Busy as e:
+        return {"ok": False, "busy": True, "failed": [{"gate": "ready", "name": "the checks", "why": str(e)}]}
+    finally:
+        trials.__exit__()
+
+
+def _check(trials: Trials) -> dict:
     """The workbench through the gates. {"ok", "candidate", "changed", "failed": [{"gate", "name", "why"}], "took", ...}.
     Installs nothing; a candidate that passes can be handed to apply. A workbench marked "outside" is parsed and
     compared but never run, and never passes, until he said yes to it. One that changes what guards Fixer runs, and then waits for his
     yes as well: "needs_approval", with "deep" (deep_parts) and "no_longer" (the fixed checks it changes and that no longer hold)."""
     t0 = time.time()
-    _finish_promoting()
     work, meta = work_files(), work_meta()
     cand = new_id()
     cdir, failed, changed, already, seal, talks = CANDS / cand, [], [], [], "", False
@@ -1850,7 +2008,12 @@ def check() -> dict:
     if failed:
         return done(False)
     if outside and not work_approved():                  # written after outside text: not run or installed without his yes
-        return done(False, needs_approval=True)
+        return done(False, needs_approval=True)          # (or without the word of the server, which gives it when Ask After Web is off)
+    try:
+        trials.__enter__()                               # from here on it runs
+    except Busy:
+        shutil.rmtree(cdir, ignore_errors=True)
+        raise
     fixed = hold_fixed()
     venv_before, before, pins = _dists(), _tree(files), pins_dir()
     # everything a run is made from is read here, before anything of the candidate's has run: a file that it changes and
@@ -1907,7 +2070,7 @@ def check() -> dict:
     bad = [(n, out) for n, out in bad if n not in no_longer]
     here = {rel.rsplit("/", 1)[-1] for rel in installed}
     for name, out in bad:                                # was it failing before the change too? then it is not this change
-        too = name in here and not _in_bed(installed, pinned, [name], limit, base_bundles)[0]
+        too = name in here and failed_before(name, out, installed, pinned, limit, base_bundles)
         if too and name not in PINNED:
             already.append(name)
         else:                                            # (a pinned check is never excused: it could hide what the change broke)
@@ -2213,12 +2376,13 @@ def _retreat(bad: str | None, chain: list[str], was: dict, why: str) -> dict:
 
 
 def recover() -> dict | None:
-    """Undoes an update that was cut short (power cut, killed updater). The caller holds the lock. None = nothing to do."""
+    """Undoes an update that was cut short (power cut, killed updater). The caller holds the lock. None = nothing to do. A yes that a
+    cut-off check left behind goes in any case: this runs before every start."""
+    work_unapprove()
     j = journal()
     if j.get("state") not in IN_FLIGHT:
         return None
     fx = _fx()
-    work_unapprove()
     was = j.get("was") if isinstance(j.get("was"), dict) else {"tray": False, "server": False}
     if fx.single_held(_mutex()) or fx.port_open(PORT):
         _stop_all()
@@ -2301,7 +2465,11 @@ def apply(cand: str) -> dict:
         _note("staged", gen=new, prev=prev, was=was)
         if chk.get("talks"):                             # the one in charge may not be able to speak to it: the new one is tried first
             files = _new_kernel(new)
-            got = _drill().prove({n: d for n, d in files.items() if "/" not in n})
+            try:
+                with Trials(wait=_knob("PROMOTE_WAIT_S", 120)):
+                    got = _drill().prove({n: d for n, d in files.items() if "/" not in n})
+            except Busy as e:
+                got = {"ok": False, "why": str(e)}
             if not got["ok"]:
                 _mark(new, "skipped", got["why"])
                 _note("idle")

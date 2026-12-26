@@ -58,7 +58,7 @@ def _call_of(part: dict) -> tuple[str, dict]:
         return "projects", {"action": {"delete": "delete", "packages": "add_packages"}.get(kind, "bring_in"), "name": part.get("name")}
     if do == "self":
         named = (part.get("request") or {}).get("packages")
-        return "update_myself", {"action": kind if kind in ("install", "undo") else "", **({"packages": named} if named else {})}
+        return "update_myself", {"action": kind if kind in ("install", "undo", "test") else "", **({"packages": named} if named else {})}
     return {"get": "fetch", "set": "settings", "skill": "suggest_skill"}.get(do, do), {
         "action": do, "name": part.get("label") or part.get("name"), "item": part.get("item")}
 
@@ -269,7 +269,7 @@ class Hands:
             return True
         note = Note("(Added automatically: I said yes, and the computer did this: " + "\n".join(said) + "\nGo on with what I asked for, if "
                     "anything is left. Don't do these again.)")
-        note.approved = all(p["do"] == "self" or _switch(p) for p in parts) and any(p["do"] == "self" for p in parts)
+        note.approved = all(p["do"] == "self" or _switch(p) for p in parts) and any(p["do"] == "self" and p["kind"] != "test" for p in parts)
         return note
 
     def _renew(self, ask: dict) -> bool:

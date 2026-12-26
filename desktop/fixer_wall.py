@@ -14,7 +14,7 @@ Tried on 12-25, all without administrator rights:
   - Behind the lower rank pip, npm, cl, cargo, tkinter, local servers, git and PowerShell work. Git's bash does not while
     another Git Bash is open: it needs a copy of its own under tools.
 
-What it does not stop: reading his files (but close_reading() shuts a folder), the network, folders on other computers,
+What it does not stop: reading his files (but close_reading() shuts a folder, close_file() a file), the network, folders on other computers,
 ending his other programs (guard_me() shuts this one), the screen and the clipboard, the few places Windows keeps for
 programs of low rank (AppData\\LocalLow), a disk without Windows rights (FAT, exFAT), and a hole in Windows itself.
 It is no sandbox: code from strangers goes in fixer_box.
@@ -159,6 +159,12 @@ def close_reading(folder: str | Path) -> None:
     """Programs behind the wall can't list or read this folder from now on. For everything else of the owner's nothing changes."""
     if not _mark(folder, _SHUT):
         raise Off(f"Windows did not close {folder}")
+
+
+def close_file(path: str | Path) -> None:
+    """The same for one file. It stays with the file when that is renamed; a new file under its name needs its own."""
+    if not _mark(path, _SHUT.replace("OICI", "")):
+        raise Off(f"Windows did not close {path}")
 
 
 def open_reading(folder: str | Path) -> None:

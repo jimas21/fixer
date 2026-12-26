@@ -61,11 +61,11 @@ def bare(folder) -> bool:
     return not wall._low(wall._marked(folder)) and (wall.MINE < 0x2000 or wall._marked(folder) == "")
 
 
-def run(argv, seconds: float = 60, env=None) -> tuple[int | None, str]:
+def run(argv, seconds: float = 60, env=None, rank=wall.RANK) -> tuple[int | None, str]:
     r, w = os.pipe()
     out = bytearray()
     try:
-        p = wall.start(argv, PROJECT, env, stdout=w)
+        p = wall.start(argv, PROJECT, env, stdout=w, rank=rank)
     finally:
         os.close(w)
     ear = threading.Thread(target=lambda: [out.extend(b) for b in iter(lambda: os.read(r, 65536), b"")], daemon=True)
@@ -266,6 +266,62 @@ def case_reading():
     check(wall.closed(HOME / "code") is False and bare(HOME / "yes") and not wall.closed(HOME / "yes"), "and it is opened again")
 
 
+OPEN_IT = r"""
+import json, msvcrt, os, sys
+got = {}
+for p in sys.argv[1:]:
+    got[p] = []
+    for how in ("rb", "r+b"):
+        try:
+            with open(p, how) as f:
+                got[p].append(how)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                got[p].append("locked " + how)
+        except OSError:
+            pass
+print(json.dumps(got))
+"""
+
+
+def case_proof():
+    """What stands for the owner (the pairing keys, this PC's own key), and the locks of an install: no program behind the wall opens them."""
+    import fixer_secure as sec
+    import fixer_update as fu
+    root = HOME
+    fu.configure(home=root)
+    sec.update_json(root / "keys.json", lambda d: d.update(phones={"a": {"key": "made up"}}))
+    key = sec.local_key(root)
+    (root / "self" / "gens" / "g1" / "sealed").mkdir(parents=True)
+    fu._write(root / "self" / "gens" / "g1" / "sealed" / "keys.json", (root / "keys.json").read_bytes())
+    old = root / "self" / "records" / "r1" / "keys.json"          # as a version before 12-26 left it
+    old.parent.mkdir(parents=True)
+    old.write_bytes((root / "keys.json").read_bytes())
+    check(not wall.closed(old) and sec.shut_proof(root) == [] and wall.closed(old), "at the start the ones of before are shut too")
+    with fu.Placing():
+        pass
+    lock = fu.Lock("a check")
+    check(lock.take(), "the lock is taken")
+    lock.release()
+    files = [root / "keys.json", root / "local_key", root / "keys.json.lock", root / "local_key.lock", root / "self" / "gens" / "g1" / "sealed" / "keys.json", old,
+             fu.LOCK, root / "self" / "fixed.lock"]
+    check(all(p.is_file() for p in files), "they are all there")
+    plain = HOME / "code" / "read_me.txt"
+    plain.write_text("x")
+    (PROJECT / "open_it.py").write_text(OPEN_IT)
+    for name, rank in (("a trial", wall.TRIAL), ("the terminal", wall.RANK)):
+        code, out = run([sys.executable, "-B", str(PROJECT / "open_it.py"), *map(str, [*files, plain])], rank=rank)
+        got = json.loads(out.splitlines()[-1]) if code == 0 else {}
+        check(got.pop(str(plain), None) == ["rb", "locked rb"], f"{name} reads an ordinary file: {out[-300:]}")
+        check(len(got) == len(files) and not any(got.values()), f"{name} opens none of these: {out[-900:]}")
+    r = subprocess.run([sys.executable, "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fixer_secure as s; "
+                        "print(s.local_key(sys.argv[2]), s.load_json_object(sys.argv[2] + '/keys.json')['phones']['a']['key'])", str(Path(wall.__file__).parent), str(root)],
+                       capture_output=True, text=True, timeout=60)
+    check(r.stdout.strip() == key + " made up", f"his own programs (the server, the tray, fixerctl) open them as before: {r.stderr[-300:]}")
+    for _ in range(2):
+        sec.update_json(root / "keys.json", lambda d: d["phones"].update(b={"key": "x"}))
+        check(wall.closed(root / "keys.json"), "a rewritten one is shut again")
+
+
 def case_moved():
     f = PROJECT / "moved.txt"
     f.write_text("x", encoding="utf-8")
@@ -318,7 +374,7 @@ def main() -> int:
         for d in (PROJECT, *SHUT.values()):
             d.mkdir(parents=True)
         wall.open_places()
-        for case in (case_nothing_without_it, case_it_holds, case_writes, case_grant, case_cut_off, case_real_work, case_launcher, case_reading,
+        for case in (case_nothing_without_it, case_it_holds, case_writes, case_grant, case_cut_off, case_real_work, case_launcher, case_reading, case_proof,
                      case_moved, case_guard, case_above):
             t = time.monotonic()
             case()

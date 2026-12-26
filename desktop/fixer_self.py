@@ -12,10 +12,11 @@
 THE RULE (12-23: the owner's own approval is sufficient; 12-26: one yes book): what the owner asked for in his own words is
 installed without a question. After a chat has taken in anything from outside (the web, a found picture, an attached file or
 photo, a capability such as the browser, a video) the first install of the job is in the job's one question (fixer_hands.py),
-as a first command is, while Ask After Web is on; with it off it goes ahead. Deep, so asked every time, whatever the switches
-say: new packages, services, the files that guard Fixer. The switch "Fixer May Update Itself" being off is asked about in the
+as a first command is, while Ask After Web is on; with it off it goes ahead. So is a first run of its tests: what they run can read
+his files and use the internet. Deep, so asked every time, whatever the switches
+say: new packages, services, the files that guard Fixer (as far as fixer_update.deep_parts sees them). The switch "Fixer May Update Itself" being off is asked about in the
 same question. His yes is acted on before any model runs (fixer_yes.owner_said), so a page can ask for an install but never
-give that yes; it is for exactly the copy he was shown (changed). Running the tests waits for nothing. So a chat that has read
+give that yes; it is for exactly the copy he was shown (changed), once, while this server runs. So a chat that has read
 the web still makes the change and calls install, and the texts the model gets say so (ASKS, ASK_NEXT).
 
 BIG CODE, SMALL MEMORY (12-25). my_code outlines a file and reads one function by name. For each chat the computer
@@ -23,8 +24,8 @@ keeps what was read (never the text) and the model's working notes, sealed in se
 answer. A "job" names what must be read in full: the computer counts the lines, and while some are unread the answer
 goes on in fresh parts (brain_agent.run, fixer_desktop._agent_run), each starting from that record and the notes.
 
-Every file may be changed, this one too (12-26). What guards Fixer (fixer_update.deep_parts) is asked about every time, in a question
-that names each part and what it guards, written here (_guarded).
+Every file may be changed, this one too (12-26). What guards Fixer is asked about every time, in a question that names each part and what it
+guards, written here (_guarded). What counts as that is a list of names and ways to set them (fixer_update.deep_parts, with its limits).
 """
 from __future__ import annotations
 
@@ -562,6 +563,7 @@ class Turn:
         self._hinted: set[str] = set()                   # files whose "set a job" reminder was given
         self.tests: dict[str, bool] = {}                 # run in this answer on the working copy: name -> passed
         self.tests_old = False                           # ...and the copy was changed after that
+        self.may_test = False                            # a piece of work that goes on by itself asked about its test runs (fixer_work.Session._free)
         self._told = False                               # ASKS was given in this answer
         self.beside: list = []                           # what else is said in the line under the answer (fixer_work)
         self.carried: list = []                          # what else a fresh part is told (fixer_work, fixer_hands): each gives lines
@@ -681,7 +683,10 @@ class Turn:
     def _need(self, part: dict, whys: list[tuple[str, str]]) -> None:
         import fixer_knobs
         a = self.asker()
-        a.needs[:] = [n for n in a.needs if (n["part"].get("do"), n["part"].get("path")) != ("self", part["path"])]       # the last word about it counts
+        if part["kind"] == "test" and any(n["part"].get("do") == "self" and n["part"].get("path") == "install" for n in a.needs):
+            return                                       # (an install runs them all)
+        over = {part["path"], *(["test"] if part["kind"] == "install" else [])}
+        a.needs[:] = [n for n in a.needs if n["part"].get("do") != "self" or n["part"].get("path") not in over]       # the last word about it counts
         if part["kind"] in ("install", "packages", "service") and not may_install():
             a.need(fixer_knobs.updating(), "deep")
         for why, text in whys:
@@ -1390,13 +1395,23 @@ class Turn:
         if not fu.work_rels() and not meta.get("bundles") and not meta.get("services"):
             return "There is nothing to " + act + ": change something with change_code first."
         if act == "test":
-            return self._test(args.get("only"))
+            only = args.get("only")
+            only = [str(x) for x in only] if isinstance(only, list) else [only] if isinstance(only, str) and only else []
+            if not self.may_test and self._web(bool(meta.get("outside"))):        # what it runs can read his files and reach the web
+                self._need({"do": "self", "path": "test", "kind": "test", "only": only, "digest": fu.work_digest()}, [("web", "")])
+                return ("The tests run on the owner's yes: the computer shows him the question. Don't ask it yourself; say so in a sentence and stop. "
+                        "On his yes they run, and you get what they say.")
+            return self._test(only)
         why = self.why_ask()
-        if not why and (not self.clean or meta.get("outside")):
-            fu.work_approve()                            # the kernel runs nothing written after outside text without this word
         self.emit({"t": "status", "v": "Checking my changes…"})
-        res = _kernel(["check"])
-        fu.work_unapprove()                              # (that word was for this run)
+        try:
+            if not why and (not self.clean or meta.get("outside")):
+                fu.work_approve(here=True)               # the kernel runs nothing written after outside text without this word
+            res = _kernel(["check"])
+        finally:
+            fu.work_unapprove()                          # (that word was for this run)
+        if res.get("busy"):
+            return "Not checked: another check of Fixer's code is running now. Try again when it has ended; the copy stays as it is."
         if not res.get("ok") and not res.get("needs_approval"):
             if res.get("nothing"):
                 return "The working copy is the same as what is running: there is nothing to install."
@@ -1428,11 +1443,11 @@ class Turn:
                 "myself. That takes a few minutes and I can't talk meanwhile. Now tell me in plain words what you "
                 "changed and what to try. Don't say it is installed: say it is being installed.")
 
-    def _test(self, only) -> str:
+    def _test(self, only: list[str]) -> str:
         """The suites on the working copy, all or the ones named, as the checks of an install run them. Makes no candidate, so
         nothing it says can be installed."""
         self.emit({"t": "status", "v": "Running my tests…"})
-        res = run_tests([str(x) for x in only] if isinstance(only, list) else [only] if isinstance(only, str) and only else [])
+        res = run_tests(only)
         if res.get("why"):
             return "Not run: " + res["why"]
         for s in res["suites"]:
@@ -1642,7 +1657,8 @@ def _kernel(command: list[str], limit: float = 2400) -> dict:
 def run_tests(only: list[str]) -> dict:
     """{"suites": [{"name", "ok", "secs", "out", "already"}]} or {"why"}. What fixer_update.check does with the workbench, without a
     candidate: the same files refused, the fixed suites from the frozen kernel (one that was changed as it is now), each run in
-    a folder of its own behind the wall (fixer_update._run_scratch), and what must not be touched looked at afterwards."""
+    a folder of its own behind the wall (fixer_update._run_scratch), and what must not be touched looked at afterwards. While another
+    check runs: {"why", "busy"} (fixer_update.Trials)."""
     kernel, pins = fu.kernel_dir(), fu.pins_dir()
     if kernel is None or pins is None:
         return {"why": "the checks are not set up on this computer yet."}
@@ -1672,14 +1688,22 @@ def run_tests(only: list[str]) -> dict:
         return {"why": ", ".join(sorted(fu.NOT_WALLED)) + " can't run behind the wall, and nothing that is not installed runs without it."}
     if not pick:
         return {"why": "no suite is called that. There are: " + ", ".join(names) + "."}
-    limit, at_once = fu._knob("SUITE_S", 900), int(fu._knob("AT_ONCE", 4))
     mine = [*fu.installed_bundles(), *(b for b in fu.work_meta().get("bundles") or [] if (fu.SITE / b / "bundle.json").is_file())]
+    try:
+        with fu.Trials():
+            return _run_picked(pick, code, pinned, installed, mine)
+    except fu.Busy as e:
+        return {"why": f"{e}.", "busy": True}
+
+
+def _run_picked(pick: list[str], code: dict, pinned: dict, installed: dict, mine: list) -> dict:
+    limit, at_once = fu._knob("SUITE_S", 900), int(fu._knob("AT_ONCE", 4))
     fixed, before = fu.hold_fixed(), fu._tree(fu.WORK / "files")
 
     def one(n):
         t = time.monotonic()
         ok, out = fu._in_bed(code, pinned, [n], limit, mine)
-        already = not ok and n in {r.rsplit("/", 1)[-1] for r in installed} and not fu._in_bed(installed, pinned, [n], limit, fu.installed_bundles())[0]
+        already = not ok and n in {r.rsplit("/", 1)[-1] for r in installed} and fu.failed_before(n, out, installed, pinned, limit, fu.installed_bundles())
         return {"name": n, "ok": ok, "secs": time.monotonic() - t, "out": "" if ok else fu._why(out), "already": already}
     got = fu.lanes(one, pick, at_once)
     after = fu._tree(fu.WORK / "files")
@@ -1726,6 +1750,8 @@ def outcome_note(slot=None) -> str:
                 f"installed the change to your own code ({files})")
         kept = str(o.get("recovery") or "")
         kept = "" if not kept else (" Its new recovery code passed its trial and is in charge." if kept == "new" else
+                                    " Its new recovery code was not tried yet, because another check was running. The next check tries it, and until then the "
+                                    "one from before stays in charge; say that too." if kept == fu.LATER else
                                     f" Its new recovery code did not pass its trial ({kept}), so the one from before stays in charge; say that too.")
         return (f"(Added automatically: at {when} you {what}. It restarted, passed its checks and answered a real test "
                 f"message, so it is what is running now.{kept}{left} Tell me so in a sentence, once.)")
@@ -1735,6 +1761,9 @@ def outcome_note(slot=None) -> str:
                 f"{o.get('why')}. The version before is running again{left or ' and nothing else was lost'}"
                 + ("; it had to be the last version the owner deployed" if o.get("last_resort") else "") + ". The end of "
                 f"the server's log:\n{fu._fx()._sec().open_str(str(o.get('log') or ''))[-1500:]}\nTell me plainly what happened; fix the copy only if I ask.)")
+    if o.get("result") == "old_recovery":
+        return (f"(Added automatically: at {when} the new recovery code of your last update was tried once more and did not pass ({o.get('why')}). "
+                "The one from before stays in charge; the update itself stays. Tell me so in a sentence, once.)")
     if o.get("result") == "not_installed":
         return (f"(Added automatically: the change to your own code was not installed at {when}: {o.get('why')}. "
                 "Nothing was touched. Tell me in a sentence.)")
@@ -1744,7 +1773,7 @@ def outcome_note(slot=None) -> str:
 
 # ------------------------------------------------------------------ its part of a question (fixer_hands.py)
 #
-# A part: {"do": "self", "path": one for each thing asked about, "kind": install, packages, service, undo or discard, and
+# A part: {"do": "self", "path": one for each thing asked about, "kind": install, test, packages, service, undo or discard, and
 # "digest": the working copy he is asked about, or "request": what the kernel worked out}.
 
 def _install_part(no_longer=None) -> dict:
@@ -1778,11 +1807,16 @@ def _guarded(part: dict) -> list[str]:
     out = ["This changes what guards Fixer:", *(f"- {what}: {guards}" for what, guards in deep)]
     if part.get("no_longer"):
         out.append("These checks no longer hold: " + ", ".join(part["no_longer"]) + ".")
-    if left := fu.untested():
-        out.append("Not tested before it goes in: " + ", ".join(left) + " can't run behind the wall.")
     if any(r in fu.KERNEL_FILES for r in fu.work_rels()):
         out.append("New recovery code is tried on throwaway copies before it takes over.")
     return out
+
+
+def _not_tried() -> list[str]:
+    """The lines about what no check here can say of it."""
+    return [*(["Not tested before it goes in, because it can't run behind the wall: " + ", ".join(left) + "."] if (left := fu.untested()) else []),
+            *(["Not tried first, whether what these files keep on disk still opens after going back:", *(f"- desktop/{r}: {why}" for r, why in left.items())]
+              if (left := fu.untried()) else [])]
 
 
 def _request(command: list[str], limit: float) -> tuple[dict, dict | None]:
@@ -1810,6 +1844,14 @@ def _into_the_book() -> None:
     fu.drop_request()
 
 
+def begin() -> None:
+    """When the server starts: a yes that was being acted on when it last ended is no yes any more."""
+    try:
+        fu.work_unapprove()
+    except OSError as e:                                 # (it names the process it was good for, so it counts for nothing in any case)
+        fu._log(f"an old yes could not be cleared: {type(e).__name__}")
+
+
 def carry_over() -> None:
     if (fu.SELF / "ask.json").exists() and _ASKING.acquire(blocking=False):      # (held: it carries a request to the kernel just now)
         try:
@@ -1832,13 +1874,13 @@ def _close(kinds, slot: str | None = None) -> int:
 def throw_away() -> None:
     """The working copy, and the questions that were about it."""
     fu.work_clear()
-    _close(("install",))
+    _close(("install", "test"))
 
 
 def head(parts: list[dict]) -> str:
     kinds = {p["kind"] for p in parts}
     return "Do these?" if len(kinds) > 1 else {
-        "install": "Install this change to Fixer?", "packages": "Add these packages to Fixer?", "service": "Run this beside Fixer?",
+        "install": "Install this change to Fixer?", "test": "Run the tests of this change to Fixer?", "packages": "Add these packages to Fixer?", "service": "Run this beside Fixer?",
         "undo": "Take the last update back?", "discard": "Throw the working copy away?"}[kinds.pop()]
 
 
@@ -1846,7 +1888,9 @@ def describe(part: dict, ctx) -> list[str]:
     """The computer's lines about it in a question."""
     kind, a = part["kind"], part.get("request") or {}
     if kind == "install":
-        return [*_changes(), *_guarded(part), "Checked and tested first. If anything fails, the version before comes back."]
+        return [*_changes(), *_guarded(part), *_not_tried(), "Checked and tested first. If anything fails, the version before comes back."]
+    if kind == "test":
+        return [*_changes(), "Tests: " + (", ".join(part.get("only") or []) or "all of them") + ". They can read your files and use the internet; they write in a folder of their own."]
     if kind == "packages":
         was = a.get("replaces") or {}
         rows = [(x, was.get(fu._norm(x))) for x in a["packages"]]
@@ -1868,7 +1912,7 @@ def deep(part: dict) -> bool:
 
 def changed(part: dict, parts: list[dict]) -> bool:
     """Is it no longer what he was asked about?"""
-    if part["kind"] in ("install", "discard") and part.get("digest") != fu.work_digest():
+    if part["kind"] in ("install", "discard", "test") and part.get("digest") != fu.work_digest():
         return True
     return part["kind"] in ("install", "packages", "service") and not may_install() and not any(p["do"] == "set" and p["path"] == "install" for p in parts)
 
@@ -1876,7 +1920,7 @@ def changed(part: dict, parts: list[dict]) -> bool:
 def renewed(part: dict, parts: list[dict]) -> list[dict]:
     """The part as things are now, with the switch when that is off; [] = there is nothing left of it."""
     import fixer_knobs
-    if part["kind"] in ("install", "discard"):
+    if part["kind"] in ("install", "discard", "test"):
         meta = fu.work_meta()
         if not (fu.work_rels() or meta.get("bundles") or meta.get("services")):
             return []
@@ -1910,13 +1954,30 @@ def approved(part: dict, ctx) -> str:
         got = "Fetched: " + ", ".join(res.get("packages") or []) if kind == "packages" else f"Approved: the service {(res.get('service') or {}).get('name')}"
         emit({"t": "text", "v": got + ".\n\n"})
         return got + (". Your checks can use them." if kind == "packages" else ". The next install starts it.") + " Carry on and install it; that yes covers it."
-    # an install: his yes is for exactly what is on the workbench (changed). Checked now, then installed, without any model.
+    if kind == "test":
+        return ctx.me._test(part.get("only") or [])
+    # an install: his yes is for exactly the copy he was shown. Something else in the same question may have taken a while, so it is
+    # looked at again here, and the kernel compares it with that copy too. Checked now, then installed, without any model.
+
+    def once_more(why: str, said: str) -> str:
+        ctx.needs = []
+        for x in renewed(part, [part]):
+            ctx.need(x, "again")
+        text = ctx.written()
+        emit({"t": "text", "v": f"{why}\n\n{text}\n\n" if text else "There is nothing left to install.\n\n"})
+        return fixer_hands.Done(said)
+    if changed(part, [part]):
+        return once_more("Not installed: it changed since the question. As it is now:", "It changed since the question, so he is asked again.")
     emit({"t": "status", "v": "Checking the change…"})
-    fu.work_approve(part.get("no_longer"))
     try:
+        fu.work_approve(part.get("no_longer"), here=True, digest=part["digest"])
         chk = _kernel(["check"])
     finally:
         fu.work_unapprove()                              # his yes is used once: what is not installed now is asked about again
+    if chk.get("busy"):
+        return once_more("Not installed yet: another check of Fixer's code is running now. Answer this when it has ended:", "Another check is running, so he is asked again.")
+    if chk.get("needs_approval") and changed(part, [part]):
+        return once_more("Not installed: it changed since the question. As it is now:", "It changed since the question, so he is asked again.")
     if chk.get("needs_approval"):                        # nothing of it ran before his yes, so only now is it known which checks no longer hold
         ctx.needs = []
         ctx.need(_install_part(chk.get("no_longer")), "deep")

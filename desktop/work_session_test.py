@@ -563,11 +563,17 @@ def case_own_code():
         w = chat("chat:out")
         w.call("start_work", {"goal": "make X two", "self": True})
         ok[:] = [True] * 9
-        _, frames, s = go(w.start.went[-1][0], [plan(own), change, DONE, "", "", "", "x"])
-        check(s["plan"][0]["proven"] is True and len(ok) == 8, f"after outside text its tests run: {s['plan'][0]['note']}")
+        sid = w.start.went[-1][0]
+        env, frames, s = go(sid, [plan(own), change, [("update_myself", {"action": "test"})], DONE, "", "", "", "x"])
         card = next(f["work"] for f in frames if f.get("work", {}).get("kind") == "ask")
-        check("Install this change to Fixer?" in said(frames) and "always" in said(frames) and not applied and card["ask"]["yes"] == "yes", f"and he is asked before it goes in: {asked}")
-        check(answer("yes", "chat:out")[0] is True and applied == [["apply", "cand"]], "his yes installs it")
+        check(s["plan"][0]["note"] == "waits for your yes" and s["plan"][0]["tries"] == 0 and len(ok) == 9 and card["ask"]["yes"] == "yes"
+              and said(frames).count("Run the tests of this change to Fixer?") == 1 and not applied, f"after outside text he is asked once before its tests run: {s['plan'][0]} {said(frames)}")
+        check(any("I am asked first whether its tests may run" in str(m["content"]) for m in env.asked[-1][0]) or any("asked first" in str(m["content"]) for x in env.asked for m in x[0]), "and the model is told")
+        went = []
+        check(fw.owner_said("yes", [].append, "chat:out", lambda s, old: went.append(s["id"])) is True and went == [sid], "his yes takes the work up again")
+        _, frames, s = go(sid, [DONE, "", "", "", "x"])
+        check(s["plan"][0]["proven"] is True and len(ok) == 8, f"then the computer's check runs: {s['plan'][0]}")
+        check(applied == [["apply", "cand"]] and "Install this change" not in said(frames), f"that yes was for the job, so the install is no second question: {applied} {said(frames)}")
         # the web in the work itself, a file that needs his yes, and Ask After Web off
         fu.work_clear()
         applied.clear()

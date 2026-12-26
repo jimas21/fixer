@@ -202,17 +202,21 @@ itself in `self\kernels`.
   question the PC writes, which names each part and what it guards. That needs a kept deploy to go back to. A fixed suite that is
   changed runs as it was and as it is; what no longer holds is named in the question. New recovery code takes over after its trial, else
   the one before stays in charge. The copies in `self\anchor`, the start file and the recovery folder are never written by a chat.
-  Files that keep chats and turn sealed records back guard as well, and so does code elsewhere that sets something in a guard file.
-  A yes is good for one try: what fails its checks or goes back is asked about again.
-- **Checks run behind the wall.** What a chat wrote runs with one folder of its own to write in, and not at all without the wall.
-  `box_test.py` can't run there (Windows gives such a program nothing in a folder the box uses), so it is left out of a check; the
-  question says so when the change is about the box. The drills of the way back (`anchor_test.py`, `recovery_test.py`,
+  Files that keep chats and turn sealed records back guard as well, and so does code elsewhere that sets something in a guard file, the
+  server or `brain_agent.py`, where that can be seen by reading it (`deep_parts` lists what can't).
+  A yes is for the copy that was shown, and for one try: what fails its checks or goes back is asked about again, and so is a copy that
+  changed meanwhile. It ends with the server: a power cut during the checks leaves no yes behind.
+- **Checks run behind the wall.** What a chat wrote runs with one folder of its own to write in, and not at all without the wall. It
+  can't open the pairing keys or this PC's own key. One check or test run goes at a time. After web reading a test run asks, as an
+  install does (Ask After Web). A suite passes with exit code 0 and its closing count (`12 checks, 0 failed`).
+  `box_test.py` can't run there (Windows gives such a program nothing in a folder the box uses), so it is left out of a check, and
+  `term_test.py` leaves out isolated projects and code that runs shut in; the question says so when the change is about those. The drills of the way back (`anchor_test.py`, `recovery_test.py`,
   `recovery_cuts_test.py`, `resealed_test.py`) run only for a change to what guards Fixer.
 - **Packages and services.** A package Fixer runs on can be replaced by another version: it comes as a new bundle that is read before the
   old one, and going back drops it. A service is a script of the code, or a program under `tools\`, which runs behind the wall.
 
 Installed code runs as Fixer, as the owner's Windows user: the question about a guard names honest changes and is no wall. What holds is
-his yes after web reading, the wall before an install, the way back, and his own `deploy` from the repo. Fixer writes only inside its
+the question after web reading (while Ask After Web is on; off, only what guards Fixer is asked about), the wall before an install, the way back, and his own `deploy` from the repo. Fixer writes only inside its
 install; `deploy` brings its changes back into the repo.
 
 ## Pictures, video, songs

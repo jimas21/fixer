@@ -17903,6 +17903,8 @@ def _seal_configs_at_rest() -> None:
                 log.warning("sealed %s at rest", path.name)
         except Exception as e:                         # noqa: BLE001
             log.warning("could not seal %s (left as-is): %s", path.name, e.__class__.__name__)
+    for name in sec.shut_proof(ROOT):                  # 12-26: and nothing behind the wall reads what stands for the owner
+        log.warning("%s can still be read by programs behind the wall", name)
     if sec.recovery_knows(ROOT):                       # 12-24: and the settings, once going back can open them again
         for name in sec.seal_settings(ROOT):
             log.warning("could not seal %s (left as-is)", name)
@@ -17931,6 +17933,7 @@ def main():
     sec.temp_inside(ROOT, empty=True)                  # what versions before this one left in ROOT/tmp
     sec.temp_inside(ROOT, folder=sec.run_folder(ROOT) / "tmp")   # before anything can write: temp files inside, and
     sec.confine(ROOT)                                  # nothing this server's code writes lands outside its folder
+    fixer_self.begin()
     try:
         brain_skills.make_first(SKILLS_DIR)              # the first time only, with the two examples
     except Exception as e:                               # noqa: BLE001

@@ -219,7 +219,7 @@ def case_his_yes_is_good():
     was = 0
     was = ran() if (fu.SELF / "update.log").is_file() else 0
     probe = ("change_code", {"path": "desktop/marker_test.py",
-                             "replace": "print('ran')\n"})
+                             "replace": "print('ran')\nprint('ok')\n"})
     frames, got, _ = talk([[("web_search", {"query": "how"})], [EDIT, probe], [INSTALL], "Asked."], slot="chat:web")
     shown = words(frames)
     check((waiting() or {}).get("kind") == "install" and not spawned and "asks for his yes" in got,
@@ -445,6 +445,75 @@ def case_yes_is_used_once():
     check(not spawned and waiting() and fixer_yes.switches()["after_web"] is not False and "Reply **yes** or **no**." in told and "**always**" not in told,
           f"it became deep since: asked again without it, and the switch stays: {told}")
     fresh()
+    # the copy changes after his yes was read and before it is acted on (a long download in the same question)
+    asks, passes = {**base, "ok": False, "failed": [], "needs_approval": True}, {**base, "ok": True}
+    real, first = fs.changed, []
+
+    def meanwhile(part, parts):
+        if first:
+            return real(part, parts)
+        first.append(real(part, parts))
+        fu.work_write("fixer_secure.py", (ROOT / "fixer_secure.py").read_text(encoding="utf-8") + "\n# x\n", by="chat:else")
+        return first[0]
+    with kernel_says(asks, passes) as k:
+        talk([[("web_search", {"query": "x"})], [EDIT], [INSTALL], "Asked."], slot="chat:swap")
+        fs.changed = meanwhile
+        try:
+            got, told = say("yes")
+        finally:
+            fs.changed = real
+        check(first == [False] and got is True and not spawned and len(k.asked) == 1 and "It changed since the question. As it is now:" in told.replace("Not installed: it", "It") and "fixer_secure.py" in told,
+              f"his yes was for the copy he was shown: he is asked again, with what is there now: {told}")
+        check(len(open_()) == 1 and "**always**" not in told, "once")
+        got, told = say("yes")
+        check(spawned == [["apply", "c1"]] and not fu.work_approved(), f"and that yes installs it: {told}")
+    fresh()
+    busy = {"ok": False, "busy": True, "failed": [{"gate": "ready", "name": "the checks", "why": "x"}]}
+    with kernel_says(busy, asks, busy) as k:
+        _, got, _ = talk([[EDIT], [INSTALL], "Later."], slot="chat:busy")
+        check("Not checked: another check" in got and not waiting(), f"another check is running: {got}")
+        talk([[("web_search", {"query": "x"})], [INSTALL], "Asked."], slot="chat:busy")
+        got, told = say("yes")
+        check(got is True and not spawned and waiting() and "another check of Fixer's code is running now" in told and not fu.work_approved(), f"his yes is not lost to it, he is asked again: {told}")
+    fresh()
+    # a kernel that breaks off leaves no yes behind
+    kernel, fs._kernel = fs._kernel, lambda *a, **k: 1 / 0
+    fixer_yes.switch("after_web", False)
+    try:
+        t = fs.Turn("chat:cut", "", lambda f: None, outside=True)
+        fu.work_write("brain_agent.py", "x = 1\n", outside=True, by="chat:cut")
+        try:
+            t.update({"action": "install"})
+            check(False, "it broke off")
+        except ZeroDivisionError:
+            check("approved" not in fu.work_meta(), "a check that breaks off leaves no yes behind")
+    finally:
+        fs._kernel = kernel
+        fixer_yes.switch("after_web", True)
+    fu.work_approve()
+    fs.begin()
+    check("approved" not in fu.work_meta(), "nor does the server start with one")
+    fresh()
+    # the tests of what was written after web reading: the same question as a command of the terminal
+    real, ran = fs.run_tests, []
+    fs.run_tests = lambda only: ran.append(only) or {"suites": [{"name": "agent_test.py", "ok": True, "secs": 1, "out": "", "already": False}]}
+    try:
+        frames, got, _ = talk([[("web_search", {"query": "x"})], [EDIT], [("update_myself", {"action": "test", "only": ["agent"]})], "Asked."], slot="chat:tests")
+        shown = words(frames)
+        check(not ran and "Run the tests of this change to Fixer?" in shown and "Tests: agent." in shown and "**always**" in shown, f"asked first: {shown}")
+        got, told = say("yes")
+        check(ran == [["agent"]] and "agent_test.py: passed" in str(got) and getattr(got, "approved", None) is False, f"his yes runs exactly those, and the answer goes on: {got}")
+        t = fs.Turn("chat:tests", "", lambda f: None, outside=True)
+        t.update({"action": "test"})
+        check(ran[1:] == [[]] and not waiting(), "asked once for the job")
+        fs.Turn("chat:tests-own", "", lambda f: None)
+    finally:
+        fs.run_tests = real
+    fresh()
+    for o, want in (({"result": "old_recovery", "why": "it did not start"}, "did not pass (it did not start)"), ({"result": "installed", "files": ["a.py"], "recovery": fu.LATER}, "The next check tries it")):
+        fu._save(fu.OUTCOME, {**o, "at": time.time(), "seen": False})
+        check(want in fs.outcome_note("chat:x") and fs.outcome_note("chat:x") == "", f"told once: {want}")
+    fu.OUTCOME.unlink()
     check(fs.deep({"kind": "packages"}) and fs.deep({"kind": "service"}) and not fs.deep({"kind": "undo"}), "what runs in Fixer has no always, going back does as before")
 
 
@@ -474,6 +543,16 @@ def case_delete_and_rename():
     (ROOT / "old_words.py").unlink()
     fresh()
     check(set(fu.GUARDS) == fu.PROTECTED, f"every deep file has the words for its question: {set(fu.GUARDS) ^ fu.PROTECTED}")
+    real, fu.untried = fu.untried, lambda: {"fixer_knobs.py": "that is why"}
+    try:
+        fu.work_write("fixer_knobs.py", "x = 1\n")
+        lines = fs.describe(fs._install_part(), None)
+        check("- desktop/fixer_knobs.py: that is why" in lines and any(x.startswith("Not tried first") for x in lines), f"a stored format that was not tried is said: {lines}")
+        fu.work_write("fixer_term.py", "x = 1\n")
+        check(any(x.startswith("Not tested before it goes in") and "isolated projects" in x for x in fs.describe(fs._install_part(), None)), "and what no check runs")
+    finally:
+        fu.untried = real
+    fresh()
     # his next deploy brings a deletion of Fixer's into the folder it is made from, but not over a change made there
     import fixerctl as fx
     repo, real = ROOT / "tmp" / "repo", (fx.HERE, fu.pending, fu.forget_own)

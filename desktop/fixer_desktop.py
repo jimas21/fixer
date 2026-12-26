@@ -1849,6 +1849,7 @@ class LlamaBrain:
         """12-25: another model was asked for while this one is answering. Its engine used to be stopped at once, which
         cut the answer off with a broken connection (seen when two chats asked for different models). Now the answer
         in progress is finished first, for two minutes at most."""
+        _filing_stop()
         end, told = time.monotonic() + limit, False
         while ANSWERING > 0 and time.monotonic() < end:
             if not told:
@@ -2086,6 +2087,7 @@ class LlamaBrain:
             self._stop()
 
     def _stop(self):
+        _filing_stop()
         if self.proc is not None:
             if isinstance(self.proc, _InUbuntu):
                 self.proc.end()              # closes its input: killing wsl.exe would leave the engine running
@@ -2146,6 +2148,7 @@ class LlamaBrain:
     def lend(self, mib: int | None = None, ram: bool = True) -> None:
         """Before picture work: hands most of the card over (about 0.2 s). The chat goes on, slower. `ram`: a video also needs
         the RAM a model file is held in; a voice doesn't."""
+        _filing_stop()
         video = mib is not None                              # only a video names its own share
         mib = int(mib or _tune("basalt_lend_mib", 8192))
         if not video:
@@ -2522,11 +2525,22 @@ def _pictures_give_way() -> None:
 
 ANSWERING = 0                             # requests the chat engine is answering right now (LlamaBrain._let_answers_finish)
 ANSWERING_LOCK = threading.Lock()
+FILING: dict | None = None                # {"cancel", "done"}: a chat's lines being written in the background (_filing_tick)
+
+
+def _filing_stop(wait: float = 0) -> None:
+    """Somebody needs the chat model or the card: writing lines ends at once, and nothing half done is kept."""
+    if now := FILING:
+        now["cancel"].set()
+        if wait:
+            now["done"].wait(wait)
 
 
 def _chat_llama_once(p: dict, emit, cancel, port: int):
     """Counts the request as one the engine is answering, so a switch to another model waits for it."""
     global ANSWERING
+    if not p.get("_filing"):
+        _filing_stop(2)
     with ANSWERING_LOCK:
         ANSWERING += 1
     try:
@@ -4195,6 +4209,7 @@ def _stop_answers(chats=None, phone: str = "") -> list[tuple[str, dict]]:
 
 
 def job_chat(p: dict, emit, cancel):
+    _filing_stop()
     _enter_room(p)                                       # 12-25: before anything reads the chat
     chat = _chat_of(p.get("slot")).casefold()
     if not chat.startswith("chat:"):
@@ -4566,11 +4581,90 @@ def _text_size(msgs: list, tools: list | None = None) -> int:
     return total
 
 
-def _fit_chat(p: dict, port: int, cancel, window: int, msgs: list, marks: list, system_for, tools: list, start: int):
+def _lines_room(window: int) -> tuple[int, int]:
+    """Characters for a chat's lines and for its standing requests, after a cut."""
+    return min(int(_tune("summary_chars", 24_000)), window // 5), int(_tune("rules_chars", 4000))
+
+
+def _write_piece(rec, port: int, cancel, before: int = 0) -> bool | None:
+    """Lines for the next piece of a chat, at the model's lowest effort and in a conversation of their own. True: written. False:
+    nothing usable, twice. None: nothing to do, or stopped."""
+    piece = brain_memory.RECORDS.piece(rec, int(_tune("file_piece_tokens", 6000)) * 4, _lines_room(_chat_ctx())[0], before)
+    if piece is None or cancel.is_set():
+        return None
+    for _ in range(2):
+        said, _calls = _chat_llama_once({"instructions": brain_memory.LINES_SYSTEM, "messages": [{"role": "user", "text": piece["text"]}],
+                                         "think": False, "temperature": 0.3, "presence_penalty": 0.0, "max_tokens": 3000,
+                                         "_slot": PROMPT_SLOT, "_filing": True}, lambda f: None, cancel, port)
+        if cancel.is_set():
+            return None
+        if brain_memory.RECORDS.file(rec, piece, said, cancel) is not None:
+            return True
+    return False
+
+
+class _Until:
+    """A cancel that also comes by itself after some seconds."""
+
+    def __init__(self, cancel, seconds: float):
+        self.cancel, self.end = cancel, time.monotonic() + seconds
+
+    def is_set(self) -> bool:
+        return self.cancel.is_set() or time.monotonic() > self.end
+
+
+def _filing_tick(now: float | None = None) -> bool:
+    """Every half minute, on the event loop (where a new message counts itself too, so neither misses the other): writes the lines
+    of a chat that is quiet, when the engine is up with the chat in it and nothing needs it. It never loads a model. True = begun."""
+    global FILING
+    key, port = getattr(LLAMA, "key", None), LLAMA.port
+    if (FILING is not None or _tune("chat_lines", 1) < 1 or _tune("chat_record", 1) < 1 or not key or not port or not LLAMA.running()
+            or LLAMA.starting or LLAMA.paused_for or CHATS_ACTIVE or ANSWERING or QUEUE.busy() or QUEUE.waiting() or GPU.locked()):
+        return False
+    left = None if LEFT_AT is None else (time.monotonic() if now is None else now) - LEFT_AT
+    if not _model_settings(LLAMA.repo)["start"].get("conversation_cache_mib"):
+        # writing would push the chat out of this model's memory: only when he left and that memory is about to go anyway
+        grace = _leave_grace_s(FREE_AFTER_MIN, _tune("leave_free_minutes", 5))
+        if left is None or grace <= 0 or left < max(grace, _tune("leave_chat_minutes", 0) * 60):
+            return False
+    quiet = 0 if left is not None and left >= 20 else _tune("file_quiet_minutes", 3) * 60
+    rec = brain_memory.RECORDS.waiting(key, int(_tune("file_piece_tokens", 6000)) * 4, quiet)
+    if rec is None:
+        return False
+    mine = {"cancel": threading.Event(), "done": threading.Event()}
+
+    def write():
+        global FILING
+        entry, pieces, more = None, 0, None
+        try:
+            entry = _answer_begins(rec.chat, mine["cancel"], rec.phone)      # deleting the chat stops it and waits for it
+            while getattr(LLAMA, "key", None) == key and (more := _write_piece(rec, port, mine["cancel"])):
+                pieces += 1
+        except Exception as e:                           # noqa: BLE001
+            more = False
+            if not mine["cancel"].is_set():
+                log.warning("lines not written: %s", e.__class__.__name__)
+        finally:
+            if more is False and not mine["cancel"].is_set():
+                rec.tired = rec.next_n                   # not again before his next message
+            if entry:
+                _answer_ends(rec.chat, entry)
+            log.info("lines: %d pieces written, %d lines in the chat%s", pieces, len(rec.lines),
+                     ", stopped" if mine["cancel"].is_set() else "")
+            FILING = None
+            mine["done"].set()
+    FILING = mine
+    threading.Thread(target=write, daemon=True, name="chat-lines").start()
+    return True
+
+
+def _fit_chat(p: dict, port: int, cancel, window: int, msgs: list, marks: list, system_for, tools: list, start: int,
+              rec=None, cold: bool = False, emit=None):
     """What of the chat is sent. Everything, while it fits. Else the oldest exchanges go whole, enough at once that the
     start then stays put for many messages. `marks`: where each message of mine begins ({"at", "i", "n"}); `system_for(k)`:
-    the system text when the k-th exchange is the first one sent; `start`: the number it began at last time. Returns
-    (messages, k, tokens counted)."""
+    the system text when the k-th exchange is the first one sent; `start`: the number it began at last time. With the
+    chat's record (`rec`) its lines stand in place of what goes: when the engine has to read a long chat again anyway
+    (`cold`), or near the limit. Returns (messages, k, tokens counted)."""
     most = int(_tune("chat_most_tokens", 0)) or window - _reply_room(window) - ROOM_FOR_LOOKUPS - 256
     free = min(int(_tune("chat_step_tokens", 12_000)), window // 8)
 
@@ -4587,11 +4681,54 @@ def _fit_chat(p: dict, port: int, cancel, window: int, msgs: list, marks: list, 
     n, exact = count(got)
     if n > most and not exact:                           # asked once more before anything is left out
         n, exact = count(got)
+    lines = rec is not None and _tune("chat_lines", 1) >= 1
+    RECORDS, caps = brain_memory.RECORDS, _lines_room(window)
+    near = window - _reply_room(window) - min(int(_tune("trim_spare_tokens", 24_000)), window // 6)
+    if lines and len(marks) - 2 > k and (cold or n > near):
+        per = n / max(1, _text_size(got, tools))
+        ends = [x["at"] for x in marks[1:]] + [len(msgs)]
+        sizes = [_text_size(msgs[x["at"]:e]) * per for x, e in zip(marks, ends)]
+        keep = min(int(_tune("trim_keep_tokens", 20_000)), window // 6)
+        to = len(marks) - 2                              # whole exchanges, at least the last two
+        while to > k and sum(sizes[to - 1:]) <= keep:
+            to -= 1
+        # one very long message (a pasted document) doesn't count toward the first limit, and that cut stops before it
+        long = {i: x for i in range(k, len(marks) - 1) if (x := _text_size(msgs[marks[i]["at"]:marks[i]["at"] + 1]) * per) > keep}
+        early = min([to, *long])
+        whole = _tune("keep_long_chats_whole", 0) >= 1
+        if (cold and exact and not whole and early > k and n - sum(long.values()) > _tune("trim_cold_tokens", 80_000)
+                and not RECORDS.due(rec, marks[early]["n"])):
+            to, how = early, "cold"
+        elif n > near and to > k:
+            how, before = "near the limit", marks[to]["n"]
+            if RECORDS.due(rec, before):
+                if emit:
+                    emit({"t": "status", "v": "Summarizing…"})
+                until = _Until(cancel, _tune("file_wait_s", 90))
+                try:
+                    while _write_piece(rec, port, until, before):
+                        pass
+                except Exception as e:                   # noqa: BLE001 - the answer goes on without them
+                    log.warning("lines not written: %s", e.__class__.__name__)
+            if RECORDS.due(rec, before) and n <= most:
+                how = ""                                 # lines are missing and it still fits: nothing is cut
+        else:
+            how = ""
+        if how and not cancel.is_set():
+            missing = RECORDS.stand_in(rec, marks[to]["n"])
+            RECORDS.cut(rec, marks[to]["n"], *caps)
+            was, k = n, to
+            got = cut(k)
+            n, exact = count(got)
+            log.info("cut: %s, from %d to %d tokens, %d messages without lines", how, was, n, missing)
     while n > most and k < len(marks) - 1:               # never the newest message
         per, left = n / max(1, _text_size(got, tools)), n
         while k < len(marks) - 1 and left > most - free:
             left -= _text_size(msgs[marks[k]["at"] if k else 1:marks[k + 1]["at"]]) * per
             k += 1
+        if lines:
+            RECORDS.stand_in(rec, marks[k]["n"])
+            RECORDS.cut(rec, marks[k]["n"], *caps)
         got = cut(k)
         n, exact = count(got)
     return got, k, n
@@ -4647,9 +4784,10 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     # 12-25: the front (everything before my newest message) stays byte for byte the same from message to message, so the
     # engine does not read a long chat again. It is placed anew only for the reasons below. Only ids, prints and numbers
     # are remembered of it.
-    front, why = dict(chatrec.front) if chatrec else {}, ""
+    front, why, cold = dict(chatrec.front) if chatrec else {}, "", False
     if chatrec:
         engine = getattr(LLAMA, "key", None)
+        cold = bool(front) and front.get("engine") != engine      # its memory was freed since: it reads all of this anyway
         settings = brain_memory.print_of(p.get("instructions"), memory is not None, bool(memory and memory.get("locked")),
                                          bool(memory and memory.get("auto")), p.get("exact_words") is True, listed,
                                          [t["function"]["name"] for t in skills.tools()], _effort(_turn_asks(p), cfg),
@@ -4678,11 +4816,11 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     if chatrec and front["day"] != today.isoformat():     # the day in front stays; today's is said at the end
         tail = "\n\n".join(x for x in (tail, brain_memory.NEW_DAY.format(day=f"{today:%A} {today.day} {today:%B %Y}")) if x)
 
-    def system_with(left: int) -> str:
-        """The system text; `left`: how many of the oldest messages are not sent."""
+    def system_with(left: int, earlier: str = "") -> str:
+        """The system text; `left`: how many of the oldest messages are not sent; `earlier`: their lines."""
         return "\n\n".join([(p.get("instructions") or "").strip(), brain_agent.GUIDE, *([brain_files.HOW] if hands else []),
                             *([listed] if listed else []), *([notes.prompt()] if notes.on else []),
-                            *([brain_memory.LEFT_NOTE.format(count=left)] if left else []),
+                            *([earlier or brain_memory.LEFT_NOTE.format(count=left)] if left else []),
                             _day_line(family, p["_day"])])      # last: _full_day may swap it
     system = system_with(0)
     msgs: list[dict] = [{"role": "system", "content": system}]
@@ -4885,11 +5023,16 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     if chatrec:
         window = _chat_ctx(repo)
         msgs, first, counted = _fit_chat(p, port, cancel, window, msgs, marks, lambda k: system_with(
-            sum(m["n"] < marks[k]["n"] for m in chatrec.msgs)), tools, front.get("start", 0))
+            sum(m["n"] < marks[k]["n"] for m in chatrec.msgs), brain_memory.RECORDS.earlier(chatrec, marks[k]["n"])), tools,
+            front.get("start") or (chatrec.cut or {}).get("n", 0), chatrec, cold, emit)
         start = marks[first]["n"] if first else 0
         dropped = sum(m["n"] < start for m in chatrec.msgs)
         if start and start != front.get("said"):
             left_line = brain_memory.LEFT_LINE.format(what=f"{dropped} messages")
+            if brain_memory.RECORDS.earlier(chatrec, start):
+                left_line = brain_memory.SUMMED_LINE.format(what=f"{dropped} messages")
+                if missing := len(brain_memory.RECORDS.due(chatrec, start)):
+                    left_line += "\n\n" + brain_memory.UNSUMMED_LINE.format(what=f"{missing} messages")
         room = min(120_000, max(8000, (window - 256 - _reply_room(window) - counted) * 3))   # from the count
         # For the log: did the front come out as before? One word, and prints that never leave memory.
         before = [brain_memory.print_of(json.dumps(m, ensure_ascii=False, sort_keys=True)) for m in msgs]
@@ -8173,7 +8316,8 @@ def _above(phone: str, mode: str, other_phone: str, other: str) -> bool:
 
 def _move_up(chat: str, mode: str) -> None:
     """The chat belongs to `mode` from here on (ROOM_LOCK is held). What is kept by the chat's id goes with it by itself; its
-    jobs and its jobs' timings carry the mode they were made in, so those are rewritten."""
+    jobs, its jobs' timings and its record carry the mode they were made in, so those are rewritten."""
+    brain_memory.RECORDS.move(chat, mode)
     for j in QUEUE.all():
         if _chat_of(j.slot).casefold() == chat:
             j.mode = mode
@@ -14035,6 +14179,7 @@ class JobQueue:
 
     def submit(self, job: Job, loop) -> list[Job]:
         """Returns the jobs it replaced. Raises UserFacing when the line is full."""
+        _filing_stop()
         job.loop = loop
         if not job.hidden and len([j for j in self.waiting() if not j.hidden]) >= int(_tune("queue_max", 30)):
             raise UserFacing("Your computer already has 30 things waiting. Stop some first.")
@@ -14314,6 +14459,10 @@ def instruction_sections() -> list[dict]:
               "A tool that can't work right now answers: " + " ".join((brain_agent.CANT_PHOTO, brain_agent.CANT_LINE,
               brain_agent.CANT_NO_SCAN, brain_agent.CANT_SCANNING, brain_agent.CANT_PICTURES, brain_agent.CANT_FOUND,
               brain_agent.CANT_FILE))))),
+        S("Chat", "Summarizing a long chat", "Used while a chat is quiet. The lines then stand in place of its oldest messages.",
+          "\n\n".join((brain_memory.LINES_SYSTEM, "In front of the lines: " + brain_memory.EARLIER.format(last="(number)"),
+                       brain_memory.RULES_HEAD, brain_memory.MORE_RULES.format(count="(number)"),
+                       brain_memory.MORE_LINES.format(count="(number)")))),
         S("Chat", f"Its tools ({len(every)})", "What it may use, and what it is told about each. Some only work when they apply.",
           _tool_words(list(every.values()))),
         S("Pictures", "Judging pictures it finds", "Used by the deep search on every picture.",
@@ -14980,6 +15129,10 @@ async def _leave_check(now: float | None = None) -> bool:
     wait = grace if first or keep <= grace or grace <= 0 else keep
     if not _leave_free_due(now, LEFT_AT, wait, QUEUE.busy(), len(QUEUE.waiting()), CHATS_ACTIVE, GPU.locked()):
         return False
+    if FILING is not None and not first:                # a chat's lines are being written: that long, and no longer
+        if now - LEFT_AT < wait + _tune("file_hold_s", 120):
+            return False
+        _filing_stop()
     async with GPU:
         if LEFT_AT is None or QUEUE.busy() or QUEUE.waiting():     # someone came back while we waited for the lock
             return False
@@ -15160,6 +15313,7 @@ async def idle_unloader(app):
             if COMFY.running() and not GPU.locked() and idle > limit:
                 async with GPU:
                     await asyncio.get_running_loop().run_in_executor(None, COMFY.stop)
+            _quietly(_filing_tick)                 # 12-25: a quiet chat's lines, before its memory can be freed just below
             # A pause can never outlive its video, even if the runner's after-job step was skipped by an error.
             try:
                 await _leave_check()                   # 11-18: the phone left: free the PC after a short grace

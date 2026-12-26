@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -216,7 +217,8 @@ check(front_word() == "new", f"the log says the list was placed ({front_word()})
 c.say("and again")
 check(front_word() == "same", f"once ({front_word()})")
 
-# ---------------------------------------------------------------- 3. size
+# ---------------------------------------------------------------- 3. size (without lines: "chat_lines" 0)
+TUNE["chat_lines"] = 0
 long = [x for k in range(300) for x in (me(f"q{k} " + "word " * 200), it(f"a{k} " + "word " * 200))]
 c = Chat()
 c.say("sum it up", history=long)
@@ -256,6 +258,7 @@ c = Chat()
 c.say("hello", history=long[:4])
 check(len(asked) >= 3 and "Left out" in json.dumps(c.frames), "an engine that can't count is asked once more, then it is said")
 fd._prompt_tokens, WINDOW[0] = real_count, 192_144
+TUNE.pop("chat_lines")
 
 # ---------------------------------------------------------------- 5. sync
 R = bm.Records()
@@ -319,6 +322,11 @@ other.say("hi")
 other.say("look", [[("look_back", {"text": "otters"})], "ok"])
 check("not in the record" in other.results(), "another chat's record can't be read")
 check(bm.RECORDS.enter(c.slot, "private") is None, "another room gets no record")
+had = c.record()
+for mode, level in (("default", 0), ("private", 2)):
+    fd._enter_room({"slot": c.slot, "mode": mode, "mode_level": level, "_loop": 1, "_phone": "p1"})
+check(bm.RECORDS.enter(c.slot, "private", "p1", True) is had and had.msgs and not had.front and bm.RECORDS.enter(c.slot, "default") is None,
+      "a chat that went up takes its record along, and the lower mode has none")
 bm.RECORDS.enter("chat:sealed", "private", "p1", True)
 check(bm.RECORDS.enter("chat:sealed", "private", "p2", True) is None, "nor another phone in a sealed room")
 code = Chat()
@@ -440,6 +448,328 @@ check(fd._history_chars() == str(65_536 * 2 * 4), "by the largest window install
 TUNE["chat_history_chars"] = 100_000
 check(fd._history_chars() == "100000", "or what is set")
 fd._chat_packs, fd._model_settings = packs, settings
+
+# ---------------------------------------------------------------- 9. lines and the cut
+
+
+class Card:
+    def locked(self):
+        return False
+
+
+class Writer:
+    """The engine as the writer of lines: answers a piece with `rows(text)`, and holds what it was asked."""
+
+    def __init__(self, rows=lambda text: "none", wait=None):
+        self.rows, self.wait, self.asked = rows, wait, []
+
+    def __call__(self, p, emit, cancel, port):
+        self.asked.append(p)
+        if self.wait:
+            self.wait(cancel)
+        return self.rows(p["messages"][0]["text"]), []
+
+
+def every(text):
+    """One line for each message of a piece."""
+    return "\n".join(f"{n} | fact | {w[:60]} | -" for n, w in re.findall(r"^\[(\d+)\] (?:me|you): (.*)", text, re.M)) or "none"
+
+
+def writing(writer, do):
+    """Runs `do` with the writer in place of the engine; the chat's own answers go through Chat.say's model."""
+    real = fd._chat_llama_once
+    fd._chat_llama_once = writer
+    try:
+        return do()
+    finally:
+        fd._chat_llama_once = real
+
+
+def file_all(rec, writer):
+    def go():
+        while (got := fd._write_piece(rec, 1, threading.Event())):
+            pass
+        return got
+    return writing(writer, go)
+
+
+def fresh(history, lines=every, **payload):
+    """A long chat the engine has read, with its lines written."""
+    c = Chat(**payload)
+    c.history = list(history)
+    fd.LLAMA.key = "start-1"
+    c.say("and now")
+    if lines:
+        file_all(c.record(), Writer(lines))
+    return c
+
+
+# ---- a line against its message
+src = {4: {"words": "Use composite, not cedar. The bill was 1,240 for Carla. For this chat keep answers short.", "me": True, "out": False},
+       5: {"words": "I never liked that movie. " + "It is long. " * 60, "me": True, "out": False},
+       6: {"words": "The page says the ferry leaves at 9:40.", "me": False, "out": True}}
+L = lambda n, k, t: bm.checked_line(src, n, k, t)  # noqa: E731
+check(L(4, "fact", "The bill for Carla was 1,240")["text"] == "The bill for Carla was 1,240", "a line that agrees stays")
+check(L(4, "fact", "The bill for Carla was 1,420")["text"] == src[4]["words"], "a wrong number: the message's own words")
+check(L(4, "fact", "The bill for Karen was 1,240")["text"] == src[4]["words"], "a strange name too")
+check(L(4, "decided", "Use cedar")["text"] == src[4]["words"] and L(4, "decided", "Use cedar, not composite")["text"] == src[4]["words"],
+      "a lost or turned 'not' too")
+check(L(5, "fact", "He liked that movie")["text"] == "I never liked that movie.", "of a long message: the sentence")
+check(L(4, "rule", "short answers")["text"] == src[4]["words"], "a standing request of a short message is the whole message")
+src[7] = {"words": "Never use bullet points in the replies you give me. The cat is asleep.", "me": True, "out": False}
+src[8] = {"words": "Never use bullet points in the replies you give me. " + "The cat is asleep. " * 30, "me": True, "out": False}
+check(all(L(7, "rule", t)["text"] == src[7]["words"] for t in ("wants the answers as plain prose", "no lists, the user says")),
+      "a reworded request is never filed as another sentence of his")
+check(L(8, "rule", "wants the answers as plain prose")["text"] == src[8]["words"][:bm.QUOTE].rstrip() + "…",
+      "of a long message: its start")
+check(L(8, "rule", "never use bullet points")["text"] == "Never use bullet points in the replies you give me.",
+      "or the sentence that has most of the line's words")
+check(L(99, "rule", "the answers as plain prose") is None, "a request with a wrong number is not moved to another message")
+src[11] = {"words": "Alice owes me 40 dollars for the tickets.", "me": True, "out": False}
+check(all(L(11, "fact", t)["text"] == src[11]["words"] for t in ("Bob owes me 40 dollars for the tickets.",
+          "He is owed. Bob owes 40 dollars.", "He says Bob owes 40 dollars.")), "a wrong name that starts a line or a sentence")
+check(L(11, "fact", "The tickets: Alice owes 40 dollars")["text"] == "The tickets: Alice owes 40 dollars", "an everyday first word is no name")
+check(L(6, "rule", "the ferry leaves at 9:40")["kind"] == "fact" and L(6, "fact", "ferry at 9:40")["out"], "and only his; outside is the record's word")
+check(L(9, "fact", "ferry leaves at 9:40")["n"] == 6 and L(9, "fact", "zzz") is None, "a wrong message number: the message it came from, or none")
+check(bm.parse_lines("message | kind | text | replaces\n[4] | fact | a | b | 2\n| 5 | done | x | - |\nchat") == [(4, "fact", "a | b", 2), (5, "done", "x", 0)]
+      and bm.parse_lines("None.") == [] and bm.parse_lines("Sure!") is None and bm.parse_lines("") is None, "what the model may write")
+
+# ---- pieces, corrections, what the writer is asked
+talk = [x for k in range(12) for x in (me(f"q{k} " + "word " * 1500), it(f"a{k} " + "word " * 1500))]
+talk[0] = me("The boards are cedar. " + "word " * 1500)
+talk[10] = me("For this chat never use lists. " + "word " * 1500)
+talk[22] = me("The boards are composite now. I never liked that movie. Always check \"Always on\".")
+c = fresh(talk, lines=None)
+rec = c.record()
+seen_lines = []
+
+
+def scribe(text):
+    seen_lines.append(text)
+    rows = []
+    if "The boards are cedar" in text.split("MESSAGES")[1]:
+        rows.append("1 | decided | The boards are cedar | -")
+    if "never use lists" in text.split("MESSAGES")[1]:
+        rows.append("11 | rule | no lists | -")
+    if "composite now" in text.split("MESSAGES")[1]:
+        old = re.search(r"^(\d+)\. 1 me, decided: The boards are cedar", text, re.M)
+        rows.append(f"23 | decided | The boards are composite now | {old[1] if old else '-'}")
+    return "\n".join(rows) or "none"
+
+
+w = Writer(scribe)
+check(file_all(rec, w) is None and len(w.asked) > 5, f"written piece by piece ({len(w.asked)})")
+check(all(p["_slot"] == fd.PROMPT_SLOT and p["think"] is False and p["_filing"] and "slot" not in p for p in w.asked), "lowest effort, a conversation of its own")
+check(max(len(t.split("MESSAGES")[1]) for t in seen_lines) < 26_000, "about 6,000 tokens each")
+check(not bm.RECORDS.due(rec) and rec.msgs[-1]["n"] not in rec.filed and rec.filed == {m["n"] for m in rec.msgs[:-1]}, "all but the newest exchange")
+live = [x["text"] for x in rec.lines if not x["old"]]
+check(any("composite now" in t for t in live) and not any("cedar" in t for t in live) and any("cedar" in x["text"] for x in rec.lines),
+      f"a correction names an old line of an earlier piece: {live}")
+rules = [x["text"] for x in rec.lines if x["kind"] == "rule"]
+check(len(rules) == 1 and rules[0].startswith("For this chat never use lists. word") and len(rules[0]) <= bm.QUOTE + 1, "no rule but the one the model marked")
+c.history.pop(22), c.history.pop(22)
+c.say("go on")
+check(any(x["text"].startswith("The boards are cedar") and not x["old"] for x in rec.lines), "a deleted message takes its line along; what it replaced stands again")
+huge = fresh([me("start " + "word " * 30_000 + "end"), it("ok")], lines=None).record()
+w = Writer(lambda t: "1 | fact | start | -")
+file_all(huge, w)
+check(len(w.asked) >= 6 and 1 in huge.filed and not huge.part and "end" in w.asked[-1]["messages"][0]["text"], f"a very long message goes in parts ({len(w.asked)})")
+
+# ---- the cold cut
+big = [x for k in range(100) for x in (me(f"q{k} " + "word " * 400), it(f"a{k} " + "word " * 400))]     # about 100,000 tokens
+big[4] = me("For this chat keep answers short. " + "word " * 400)
+rows = lambda t: every(t).replace("5 | fact | For this", "5 | rule | For this")  # noqa: E731
+c = fresh(big, rows)
+answer = c.say("still warm")
+check(len(c.first()) == 204 and "Summarized" not in answer, f"warm: whole ({len(c.first())})")
+file_all(c.record(), Writer(rows))
+fd.LLAMA.key = "start-2"
+answer = c.say("back again")
+size = count(1, {"messages": c.first(), "tools": c.tools[0]})[0]
+top = c.first()[0]["content"]
+check("**Summarized:** the oldest" in answer and "Not summarized" not in answer and size < 45_000, f"cold: cut and said ({size})")
+check("EARLIER IN THIS CHAT" in top and bm.RULES_HEAD + "\n- (5) For this chat keep answers short." in top and "of this chat are not in front" not in top,
+      "its lines and his own words stand in place of it")
+check(top.rstrip().rsplit("\n\n", 1)[-1].startswith("Today is"), "before the date")
+kept = sum(len(m["content"]) for m in c.first()[1:]) // 4
+check(10_000 < kept <= 21_000 and c.first()[1]["role"] == "user" and front_word() == "engine", f"the newest 20,000, whole exchanges ({kept})")
+begin = c.first()[1]["content"][:8]
+for k in range(3):
+    answer = c.say(f"next {k}")
+    file_all(c.record(), Writer(rows))
+    check(c.first()[1]["content"][:8] == begin and c.first()[0]["content"] == top and "Summarized" not in answer and front_word() == "same",
+          f"one cut, kept, whatever is written meanwhile ({k}: {front_word()})")
+fd.LLAMA.key = "start-3"
+check("Summarized" not in c.say("cold but short") and c.first()[0]["content"] == top, "a cold return below the size: the same cut")
+check("word" in c.record().msgs[0]["text"] and "q0" in bm.RECORDS.look_back(c.record(), {"message": 1})[0], "look_back still has the words")
+c = fresh(big, None)
+fd.LLAMA.key = "start-4"
+check("Summarized" not in c.say("back") and len(c.first()) == 204, "lines missing: nothing is cut")
+c = fresh(big, rows)
+TUNE["keep_long_chats_whole"] = 1
+fd.LLAMA.key = "start-5"
+check("Summarized" not in c.say("back") and len(c.first()) == 204, "Keep long chats whole: nothing is cut")
+TUNE.pop("keep_long_chats_whole")
+paste = big[:20] + [me("paste " + "word " * 40_000)] + big[21:60]
+c = fresh(paste, rows)
+fd.LLAMA.key = "start-6"
+check("Summarized" not in c.say("back") and any(m["content"].startswith("paste") for m in c.first()), "one very long message is not what makes it long")
+
+# ---- near the limit
+grown = [x for k in range(160) for x in (me(f"q{k} " + "word " * 400), it(f"a{k} " + "word " * 400))]     # about 160,000 tokens
+
+
+def near(writer, **tune):
+    c = Chat()
+    c.history = list(grown)
+    fd.LLAMA.key = "start-7"
+    TUNE.update(tune)
+    real = fd._write_piece
+    fd._write_piece = lambda *a: writing(writer, lambda: real(*a))
+    try:
+        return c, c.say("go on")
+    finally:
+        fd._write_piece = real
+        for k in tune:
+            TUNE.pop(k)
+
+
+w = Writer(every)
+c, answer = near(w)
+states = [f["v"] for f in c.frames if f["t"] == "status"]
+check(w.asked and states == ["Summarizing…"] and "**Summarized:** the oldest" in answer and "Not summarized" not in answer, "written first, and said")
+check(front_word() != "changed" and "EARLIER IN THIS CHAT" in c.first()[0]["content"], "then cut")
+c, answer = near(Writer(lambda t: "I can't."))
+check("ummarized" not in answer and len(c.first()) == 322, "a writer that fails, and it still fits: nothing is cut")
+c, answer = near(Writer(lambda t: "I can't."), chat_most_tokens=150_000)
+check("**Summarized:** the oldest" in answer and re.search(r"\*\*Not summarized:\*\* \d+ messages\.", answer) and "first words: q" in c.first()[0]["content"],
+      "it no longer fits: their first words, and the chat says so")
+check(bm.bare(answer) == "ok", "neither line comes back as its words")
+file_all(c.record(), Writer(every))
+check(not any(x["short"] for x in c.record().lines), "replaced once they are written")
+WINDOW[0] = 32_768
+c, answer = near(Writer(every))
+check(count(1, {"messages": c.first(), "tools": c.tools[0]})[0] <= 32_768 - 8192 - 2700 - 256, "32,768: it fits")
+WINDOW[0] = 192_144
+
+# ---- caps
+r = bm.RECORDS.enter("chat:caps", "default")
+bm.RECORDS.sync(r, [x for k in range(70) for x in (me(f"m{k}"), it("a"))])
+r.lines = [{"l": k, "n": 2 * k + 1, "kind": kind, "text": f"{kind} {k} " + "x" * 100, "me": True, "out": False, "old": 0, "short": False}
+           for k, kind in enumerate(["rule", "fact", "decided"] * 20)]
+bm.RECORDS.cut(r, r.msgs[-2]["n"], 3000, 1000)
+text = r.cut["text"]
+check(len(text) < 5000 and "decided 59" in text and "decided 2 " in text and "fact 1 " not in text and "rule 57" in text and "rule 0 " not in text,
+      "over the cap: the oldest facts go first, his decisions last, the newest requests stay")
+check(bm.MORE_RULES.format(count=20 - text.count(") rule ")) in text and "more lines did not fit" in text, "and what is not shown is counted")
+
+# ---- in the background: when it runs, and what stops it
+real_card, fd.GPU = fd.GPU, Card()
+engine = fd.LLAMA.running, fd.LLAMA.port, fd._model_settings
+fd.LLAMA.running, fd.LLAMA.port = (lambda: True), 1
+START = {"context": 192_144, "conversation_cache_mib": 6144}
+fd._model_settings = lambda repo=None, pack=None: {"start": START}
+
+
+def quiet_chat(age=1000):
+    bm.RECORDS.clear()
+    bm.RECORDS.gone_at.clear()
+    c = Chat()
+    c.history = [me("one " + MARK), it("two")]
+    fd.LLAMA.key = "start-8"
+    keep, fd._model_settings = fd._model_settings, engine[2]
+    try:
+        c.say("three")
+    finally:
+        fd._model_settings = keep
+    c.record().at -= age
+    return c.record()
+
+
+def ended():
+    end = time.monotonic() + 5
+    while fd.FILING is not None and time.monotonic() < end:
+        time.sleep(0.01)
+    return fd.FILING is None
+
+
+def block(cancel):
+    end = time.monotonic() + 5
+    while not cancel.is_set() and time.monotonic() < end:
+        time.sleep(0.01)
+
+
+def background():
+    fd.LEFT_AT = None
+    w, fd.LLAMA._resize = fd._chat_llama_once, lambda mib: False
+    rec = quiet_chat(age=0)
+    check(not fd._filing_tick(), "not while he may still be writing")
+    fd.LEFT_AT = time.monotonic() - 30
+    check(fd._filing_tick() and ended() and len(rec.lines) == 2, f"soon after the phone left ({len(rec.lines)})")
+    fd.LEFT_AT = None
+    rec = quiet_chat()
+    for name, value, was in (("CHATS_ACTIVE", 1, 0), ("ANSWERING", 1, 0)):
+        setattr(fd, name, value)
+        check(not fd._filing_tick(), f"not with {name}")
+        setattr(fd, name, was)
+    fd.LLAMA.key = "start-9"
+    check(not fd._filing_tick(), "never in an engine that has not read this chat (another mode's model)")
+    fd.LLAMA.key = "start-8"
+    START.pop("conversation_cache_mib")
+    check(not fd._filing_tick(), "not when it would push the chat out of the model's memory")
+    fd.LEFT_AT = time.monotonic() - 3600
+    check(fd._filing_tick() and ended() and rec.lines, "but then before that memory is freed")
+    START["conversation_cache_mib"], fd.LEFT_AT = 6144, None
+    check(not fd._filing_tick(), "nothing left to write")
+    w.rows = lambda t: "Sure."
+    rec = quiet_chat()
+    asked = len(w.asked)
+    check(fd._filing_tick() and ended() and len(w.asked) == asked + 2 and not rec.filed and not fd._filing_tick(), "a writer that fails twice waits for the next message")
+    w.rows, w.wait = every, block
+    for what, stop in (("a new message", lambda: fd._filing_stop()), ("another request", lambda: fd._filing_stop(2)),
+                       ("stopping the engine", lambda: fd.LLAMA._stop()), ("picture work", lambda: fd.LLAMA.lend())):
+        rec = quiet_chat()
+        check(fd._filing_tick(), what)
+        began = time.monotonic()
+        stop()
+        check(ended() and time.monotonic() - began < 2 and not rec.lines and not rec.filed and rec.tired != rec.next_n, f"{what} ends it; nothing half done")
+        fd.LLAMA.running, fd.LLAMA.port = (lambda: True), 1
+    for forget in (forget_chat_now, forget_all):
+        rec = quiet_chat()
+        check(fd._filing_tick(), "again")
+        forget(rec.chat)
+        check(ended() and rec.dead and not rec.lines and rec.chat not in fd.ANSWERS, "deleting ends it, and nothing is written after")
+        fd.LLAMA.running, fd.LLAMA.port = (lambda: True), 1
+    # freeing the memory waits for it, but not for ever
+    freed = []
+    real, fd._leave_free = fd._leave_free, lambda *a: freed.append(a)
+
+    async def leaving():
+        fd.GPU = asyncio.Lock()
+        fd.FREE_AFTER_MIN, fd.LEFT_AT = 5, 1000.0
+        rec = quiet_chat()
+        fd.LEFT_AT = None
+        check(fd._filing_tick(), "once more")
+        fd.LEFT_AT = 1000.0
+        check(not await fd._leave_check(1310.0) and not freed, "the memory is freed after the lines")
+        check(await fd._leave_check(1430.0) and freed and ended(), "two minutes at most")
+    asyncio.run(leaving())
+    fd._leave_free, fd.FREE_AFTER_MIN, fd.LEFT_AT = real, None, None
+
+
+def forget_chat_now(chat):
+    fd._stop_answers({chat})
+    fd._filing_stop(5)
+
+
+def forget_all(chat):
+    fd.job_forget({}, lambda f: None, threading.Event())
+
+
+writing(Writer(every), background)
+del fd.LLAMA._resize
+fd.LLAMA.running, fd.LLAMA.port, fd._model_settings = engine
+fd.GPU = real_card
 
 left = [f for f in Path(HOME).rglob("*") if f.is_file() and MARK.encode() in f.read_bytes()]
 check(not left and not any(MARK in x for x in logged), f"nothing of a chat is written or logged: {left}")

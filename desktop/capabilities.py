@@ -24,6 +24,7 @@ to also show it pictures. `ctx` is supplied by the server and offers:
 from __future__ import annotations
 
 import json
+import secrets
 import shutil
 import subprocess
 import threading
@@ -75,6 +76,8 @@ _BROWSER_SPECS = [
 
 def _browser(name: str, args: dict, ctx) -> object:
     from brain_agent import Page, addresses              # (it imports this file)
+    if name == "use_page":
+        return _use_page(args, ctx)
     url = str(args.get("url") or "").strip()
     # (what the browser says may hold the model's own words: it stands in the head, where no address becomes a known one)
     failed = lambda r: Page.of("", "", head=f"The browser couldn't load that: {r.get('error') or 'no page'}.", lists=False)  # noqa: E731
@@ -106,8 +109,343 @@ def _browser(name: str, args: dict, ctx) -> object:
     return f"There is no capability tool called {name}."
 
 
-BROWSER = Capability(name="browser", specs=_BROWSER_SPECS, handler=_browser,
-                     web={"render_page", "page_screenshot", "page_dom"})
+# ---------------------------------------------------------------- acting on a page (12-26)
+# One page per chat stays open in the browser service (browser_service.py, "a page that stays open"). What is typed goes to a site he named
+# in this chat, or said yes to: the service holds everything else back at the moment it would be typed or sent, and the question is asked
+# the way the hands ask theirs (fixer_hands.py: this module is one of its ASKERS). Only his own message answers it.
+STEPS = ("press", "type", "choose", "tick", "untick", "key", "scroll", "back", "wait")
+STEPS_MOST = 20
+DOTS = "\u2022" * 6
+_CONTROLS_FIRST = 3500                                   # characters of the controls that stand before a page's words
+_USE_PAGE = _fn(
+    "use_page", "Do things on a web page: press, type, choose, tick, log in, go from step to step. The page stays open in this chat, also in "
+    "later messages. Give url to open one, then steps by the numbers in its Controls and Links. You get what the page shows afterwards. "
+    "Without url and steps it shows the open page again.",
+    {"url": _s("a page to open first, a full link as for render_page"),
+     "steps": {"type": "array", "description": "done in this order; it ends at the first that fails", "items": {"type": "object", "properties": {
+         "do": {"type": "string", "enum": list(STEPS)},
+         "number": {"type": "integer", "description": "of the control or link"},
+         "text": _s("type: the words. choose: the choice. key: Enter, Tab, Escape, an arrow... scroll: down, up, top or bottom. wait: seconds, or "
+                    "words to wait for")}, "required": ["do"]}},
+     "picture": {"type": "boolean", "description": "true to see the page as well"}, "part": PART})
+
+
+SAID: dict[str, set[str]] = {}                           # chat -> the sites he said yes or no to
+
+
+class Chat:
+    """One answer's way to the page of its chat (`ctx` of `handle`). `key`: the chat and its mode, `slot`: the chat as the yes book knows it,
+    `hands`: the answer's fixer_hands.Hands (None = nothing can be asked), `sites`: gives the sites he named in this chat, `numbers`:
+    (idle minutes, pages open at once, seconds for a step)."""
+
+    def __init__(self, browser, key: str, slot, cancel, hands=None, sites=lambda: [], numbers=(15, 3, 15)):
+        self.browser, self.key, self.slot, self.cancel, self.hands, self.sites, self.numbers = browser, key, slot, cancel, hands, sites, numbers
+
+    def available(self, cap=None) -> bool:
+        return self.browser.available(cap)
+
+    def post(self, path: str, body: dict, timeout: float = 40) -> dict:
+        return self.browser.post(path, body, timeout)
+
+    def said(self, what: str) -> list[str]:
+        """The sites he said yes ("type:") or no ("type-no:") to in this chat."""
+        import fixer_yes
+        job = fixer_yes._job(fixer_yes._book(), str(self.slot or "chat"), self.hands.pid if self.hands else "")
+        return [x[len(what):] for x in {*job["ok"], *SAID.get(_chat(self.slot), ())} if x.startswith(what)]
+
+    def act(self, url: str, steps: list[dict], picture: bool, wrote: list[str]) -> dict | None:
+        """One call to the open page. None: he pressed Stop, which the browser hears at once."""
+        idle, most, step_s = self.numbers
+        ident, got, over = secrets.token_hex(8), {}, threading.Event()
+        body = {"chat": self.key, "id": ident, "url": url, "steps": steps, "typing": [*self.sites(), *self.said("type:")], "wrote": wrote,
+                "picture": picture, "idle_s": idle * 60, "most": most, "step_s": step_s}
+
+        def go():
+            try:
+                got["back"] = self.browser.post("/page", body, 60 + step_s * (len(steps) + 1) * 1.5 + 100)
+            except Exception as e:                       # noqa: BLE001 - raised below
+                got["error"] = e
+            finally:
+                over.set()
+        threading.Thread(target=go, daemon=True).start()
+        while not over.wait(0.05):
+            if self.cancel.is_set():
+                try:
+                    self.browser.post("/page/stop", {"id": ident}, 5)
+                except Exception:                        # noqa: BLE001 - it ended with the browser
+                    pass
+                return None
+        if "error" in got:
+            raise got["error"]
+        return got["back"]
+
+
+def _chat(slot) -> str:
+    return ":".join(str(slot or "chat").casefold().split(":")[:2])
+
+
+def _answered(slot, pid: str, what: str) -> None:
+    """His yes or no, for the rest of the chat: the yes book holds it for a day and over a restart."""
+    import fixer_yes
+    SAID.setdefault(_chat(slot), set()).add(what)
+    fixer_yes.agree(slot, [what], pid)
+
+
+def close_pages(browser, chats: set[str], gone: bool = False) -> bool:
+    """Chats that were deleted (`gone`), or went into another mode ("chat:<id>" in lower case): their page is out of reach at once.
+    True = it is."""
+    for x in chats if gone else ():
+        SAID.pop(x, None)
+    if not browser.running():
+        return True
+    try:
+        return browser.post("/page/close", {"chats": sorted(chats)}, 5).get("ok") is True
+    except Exception:                                    # noqa: BLE001
+        return browser.stop()
+
+
+def clean_steps(args: dict) -> list[dict]:
+    """The steps of a call: only what belongs to one."""
+    steps = args.get("steps")
+    if isinstance(steps, str):
+        try:
+            steps = json.loads(steps)
+        except ValueError:
+            steps = None
+    out = []
+    for x in [steps] if isinstance(steps, dict) else steps if isinstance(steps, list) else []:
+        if isinstance(x, dict):
+            step = {"do": str(x.get("do") or "").strip().casefold()}
+            if str(x.get("number") or "").strip().isdigit():
+                step["number"] = int(str(x["number"]).strip())
+            if x.get("text") not in (None, ""):
+                step["text"] = str(x["text"])
+            out.append(step)
+    return out
+
+
+def without(args: dict, secret) -> dict:
+    """The arguments with dots for the text of the steps at `secret`: those went to a password field."""
+    return {**args, "steps": [{**x, "text": DOTS} if i in secret else x for i, x in enumerate(clean_steps(args))]}
+
+
+def kept_args(args: dict, plain=(), site: str = "") -> dict:
+    """The arguments of a call as they may be kept: a typed text only where the browser said its field is an ordinary one (`plain`: the
+    places of those steps). The record keeps short ones whole: of a long text only its opening and what can be an address stay, and where
+    that is still too much, on which `site` something was typed that is not kept (Links.recall)."""
+    steps = [{**x, "text": DOTS} if x["do"] not in ("choose", "key", "scroll") and i not in plain and "text" in x and not (
+        x["do"] == "wait" and x["text"].strip().isdigit()) else x for i, x in enumerate(clean_steps(args))]
+    out = {**{k: args[k] for k in ("url", "picture", "part") if args.get(k) not in (None, "", False)}, **({"steps": steps} if args.get("steps") else {})}
+    if any(x["do"] == "type" and i not in plain and "." in x.get("text", "") and "/" in x["text"] for i, x in enumerate(clean_steps(args))):
+        out["not_kept"] = site or "?"                    # (it can have been an address)
+    if len(json.dumps(out, ensure_ascii=False)) > 1100:
+        out["steps"] = [{**x, "text": x["text"][:60] + "\u2026 " + " ".join(y for y in x["text"].split() if "." in y.strip("."))}
+                        if len(x.get("text") or "") > 80 else x for x in steps]
+    if len(json.dumps(out, ensure_ascii=False)) > 1100:
+        out = {"url": str(out.get("url") or "")[:250], "steps": f"{len(steps)} steps, too long to keep", "not_kept": site or "?"}
+    return out
+
+
+def typed_in(args: dict) -> list[str]:
+    return [x["text"] for x in clean_steps(args) if x["do"] == "type" and "text" in x]
+
+
+def _row(x: dict) -> str:
+    """One control, as the model is shown it."""
+    kind, label = x.get("kind") or "button", x.get("label") or ""
+    said = f"{x['n']}. {kind}" + (f' "{label}"' if label else "")
+    if kind == "password field":
+        said += f": {DOTS}" if x.get("full") else ": empty"
+    elif kind == "field":
+        said += (f" ({x['sort']})" if x.get("sort") else "") + (f': "{x["value"]}"' if x.get("value") else ": empty")
+    elif kind == "list":
+        said += f': "{x.get("value") or ""}"'
+    elif kind in ("tick box", "choice"):
+        said += ": on" if x.get("on") else ": off"
+    if x.get("choices"):
+        said += " (choices: " + ", ".join(x["choices"]) + (f", {x['more']} more" if x.get("more") else "") + ")"
+    if x.get("open") in ("true", "false"):
+        said += " (open)" if x["open"] == "true" else " (closed)"
+    return said + (" (not active)" if x.get("off") else "")
+
+
+def _controls(r: dict) -> list[str]:
+    """The controls of a page in rows, each form's together: the one in the middle of the page first, menus and the footer last."""
+    out, forms, now, rows = [], r.get("forms") or [], None, r.get("controls") or []
+    first = {}
+    for i, x in enumerate(rows):
+        first.setdefault((x["rank"], x["form"]), i)
+    for x in sorted(rows, key=lambda x: (x["rank"], first[(x["rank"], x["form"])])):
+        at = x["form"], x["rank"]
+        if at != now:
+            f = forms[x["form"]] if 0 <= x["form"] < len(forms) else None
+            if f is not None:
+                out.append("Form" + (f' "{f["name"]}"' if f.get("name") else "") + (f", sends to {f['to']}" if f.get("to") else "") + ":")
+            elif now is not None:
+                out.append("In a menu or the footer:" if x["rank"] >= 4 else "Not in a form:")
+            now = at
+        out.append(_row(x))
+    return out + ([f"({r['more']} more controls are not listed.)"] if r.get("more") else [])
+
+
+_FAILED = {
+    "gone": "there is no control {number} on the page any more; what is there now stands below",
+    "off": "control {number} is not active now",
+    "no field": "control {number} takes no typed words",
+    "no tick": "control {number} can't be ticked; press it",
+    "no list": "control {number} is not a list of the page's own; press it, and its choices become controls",
+    "no change": "control {number} did not change",
+    "no choice": "that is not one choice of the list. Its choices: {choices}",
+    "not taken": "control {number} did not take that",
+    "no key": "only keys like Enter, Tab, Escape and the arrows are pressed; words are typed",
+    "no back": "there is no page before this one",
+    "not there": "those words did not come up within {seconds} seconds",
+    "file": "that control takes a file, and none is handed to a page",
+    "long": "that is more than 5,000 characters for one field",
+    "unknown": "that is no step; the steps are " + ", ".join(STEPS),
+    "page": "the page could not be loaded",
+    "failed": "the page did not let it through",
+}
+_SAID = {
+    "window": "It opened a new window: that is the page now, and back leads to the one before.",
+    "closed": "That window closed: this is the page before it.",
+    "download": "The page offered a download: refused.",
+    "slow": "It was still loading after {0} seconds.",
+    "waited": "It waited {0} seconds, the most for one step.",
+}
+_WHY_GONE = {"idle": "The page of this chat was closed because nobody used it for a while.", "many": "The page of this chat was closed because other chats opened theirs.",
+             "lost": "The page of this chat was lost when the browser was restarted."}
+WAITS = ("Waits for my yes: the computer shows me the question under your answer. Don't ask it yourself. Tell me in a sentence what it is for, "
+         "and stop. My yes in this chat lets you type there.")
+
+
+def _use_page(args: dict, ctx) -> object:
+    from brain_agent import CANT_SEE, Page, whole
+    url, steps = str(args.get("url") or "").strip(), clean_steps(args)
+    plain = lambda text: Page.of("", "", head=text, lists=False)  # noqa: E731 - (no address in it becomes a known one)
+    if not isinstance(ctx, Chat):
+        return plain("Not done: no page can stay open here.")
+    if args.get("steps") and not steps:
+        return plain('Not done: steps is a list like [{"do": "press", "number": 3}].')
+    if len(steps) > STEPS_MOST:
+        return plain(f"Not done: at most {STEPS_MOST} steps in one call.")
+    if any(x["do"] == "type" and x.get("text", "").strip("\u2022 ") == "" != x.get("text", "").strip() for x in steps):
+        return plain("Not done: those dots only stand for what I typed in my message. Take the words from there, or ask me for them.")
+    sees = args.get("_sees") is not False
+    r = ctx.act(url, steps, args.get("picture") is True and sees, list(args.get("_wrote") or []))
+    if r is None or r.get("stopped"):
+        return plain("Stopped.")
+    if not r.get("ok"):
+        return plain(f"Not done: {r.get('error') or 'no page'}.")
+    if r.get("none"):
+        return plain(f"Not done: {_WHY_GONE.get(r.get('why'), 'No page is open in this chat.')} Open one with url.")
+    head, failed, done = [], r.get("failed") or {}, int(r.get("done") or 0)
+    if failed.get("code") == "ask":
+        head.append(_asked(r.get("asks") or [], steps, ctx))
+        if len(steps) > 1:
+            head.append(f"{done} of {len(steps)} steps are done.")
+    elif failed:
+        why = _FAILED.get(failed["code"], _FAILED["failed"]).format_map({
+            "number": failed.get("number") or "(none)", "seconds": failed.get("seconds"),
+            "choices": ", ".join(failed.get("choices") or []) + (f", {failed['more']} more" if failed.get("more") else "")})
+        head.append("Not done: " + (f"step {done + 1} of {len(steps)}, " if len(steps) > 1 else "") + why + "." + (
+            f" The {done} before it {'is' if done == 1 else 'are'} done." if done else ""))
+    elif steps:
+        head.append("Done." if len(steps) == 1 else f"All {len(steps)} steps are done.")
+    for code, words in r.get("said") or []:
+        head.append(f'The page asked "{words}": {"it got no answer" if code == "prompt" else "answered with OK"}.' if code in ("dialog", "prompt") else _SAID[code].format(words))
+
+    def told(got):                                       # what brain_agent.py needs to know beside the words
+        got.typed, got.secret, got.asks = r.get("typed") or [], r.get("secret") or [], failed.get("code") == "ask"
+        return got
+    if "url" not in r:
+        return told(plain(" ".join(head)))
+    if args.get("picture") is True and (not sees or r.get("no_picture")):
+        head.append(CANT_SEE if not sees else "No picture: a password would show in it.")
+    at = r["url"]
+    if not at:
+        return told(plain(" ".join([*head, "The page is empty or could not be loaded."])))
+    after = bool(steps) and "new" in r and not url       # the same page after steps: what is new on it, not all of it again
+    rows = _controls(r)
+    first, size = [], 0
+    while rows and size < _CONTROLS_FIRST:
+        first.append(rows.pop(0))
+        size += len(first[-1]) + 1
+    # (the address stands in the head: there no address becomes a known one by itself)
+    head.append(f"{'The same page' if after else 'Page'}: {at}" + (f" (status {r['status']})" if (r.get("status") or 200) != 200 else "") + (
+        f". Title: {r['title']}" if r.get("title") else "") + ".")
+    words = ("Controls on this page:\n" + "\n".join(first) + "\n\n" if first else "No controls on this page.\n\n") + (
+        ("New on it:\n" + r["new"] if r["new"].strip() else "No new words on it.") if after else r.get("text") or "(no readable text)") + (
+        "\n\nMore controls:\n" + "\n".join(rows) if rows else "")
+    page = Page.of(at, words, r.get("html") or "", " ".join(head) + "\n\n", more=r.get("links") or ())
+    numbers = {whole(u, u): n for u, n in (r.get("links") or {}).items()}
+    fresh = {whole(u, u) for u in r.get("new_links") or []}
+    links = [(row.split(". ", 1)[1], row.rpartition(" ")[2]) for row in page.links]
+    page.links = [f"{numbers[u]}. {x}" if u in numbers else f"- {x}" for x, u in links if not after or u in fresh]
+    if after:
+        page.pics, page.above = [], ""
+    out = Page(page.part(1, 10 ** 9))
+    out.__dict__.update(page.__dict__)
+    told(out).view = "after" if after else ""
+    return (out, [r["image_base64"]]) if r.get("image_base64") else out
+
+
+# ---- the question before something is typed on a site he did not name
+def _shown(text: str) -> str:
+    """Typed words as he is shown them: on one line, and nothing in them reads as part of the question."""
+    text = " ".join("".join(x if x.isprintable() else " " for x in text).replace("`", "'").split())
+    return f"`{text[:400]}`" + (f" and {len(text) - 400:,} more characters" if len(text) > 400 else "")
+
+
+def _asked(asks: list[dict], steps: list[dict], ctx) -> str:
+    """Puts what waits for his yes down for the question under this answer. What the model is told."""
+    sites: dict[str, list[str]] = {}
+    for x in asks:
+        texts = [(DOTS if x.get("secret") else _shown(steps[x["step"]].get("text") or ""))] if 0 <= x["step"] < len(steps) else [
+            *map(_shown, x.get("typed") or []), *([DOTS] if x.get("hidden") else [])]
+        for site in x.get("sites") or []:
+            sites.setdefault(site, []).extend(t for t in texts if t not in sites.get(site, []))
+    for x in asks:                                       # a field that is not there yet goes with the first site
+        if x.get("secret") and not x.get("sites") and sites and x["step"] >= 0 and DOTS not in next(iter(sites.values())):
+            next(iter(sites.values())).append(DOTS)
+    no = [s for s in sites if s in ctx.said("type-no:")]
+    if no or not ctx.hands or not sites:
+        return (f"Not typed: I said no to typing on {', '.join(no)} in this chat. Go on without it, and say so. If I want it after all, I name the site." if no else
+                "Not typed: that needs my yes, and asking is switched off on this computer. Naming the site in my message is enough.")
+    for site, texts in sites.items():
+        ctx.hands.need({"do": "type", "item": site, "texts": texts}, "type")
+    return WAITS
+
+
+# what fixer_hands.py asks of a module whose question it puts to him
+NAMES, DOES = (), ("type",)
+OUTSIDE = False                                          # his yes brings no words from outside in
+
+
+def tools() -> list[dict]:
+    return []
+
+
+def head(parts: list[dict]) -> str:
+    return f"Type this on {' and '.join(dict.fromkeys(p['item'] for p in parts))}?"
+
+
+def describe(part: dict, ctx) -> list[str]:
+    return [f"{part['item']}: " + ", ".join(part["texts"])]
+
+
+def approved(part: dict, ctx) -> str:
+    _answered(ctx.slot, ctx.pid, "type:" + part["item"])
+    return (f"typing on {part['item']} is allowed for the rest of this chat. Nothing of it was typed yet: use_page shows the open page, then "
+            "send those steps.")
+
+
+def dropped(part: dict, ctx) -> None:
+    _answered(ctx.slot, ctx.pid, "type-no:" + part["item"])
+
+
+BROWSER = Capability(name="browser", specs=[*_BROWSER_SPECS, _USE_PAGE], handler=_browser,
+                     web={"render_page", "page_screenshot", "page_dom", "use_page"})
 
 # ---------------------------------------------------------------- the pwrecover capability
 # Recovers the OWNER'S OWN forgotten passwords from files/archives/vaults/hashes already on this PC, on the GPU

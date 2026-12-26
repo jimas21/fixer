@@ -18,23 +18,28 @@ differently the second time. Only http/https are allowed; file:// and the rest a
 
 Check it: python browser_service.py --selftest      (renders a few public pages and prints the result)
 
-Nothing is kept: each request gets a fresh browser context, closed when the request ends.
+Nothing is kept: each request gets a fresh browser context, closed when the request ends. 12-26: but for the one page a chat may have
+open (/page, "a page that stays open" below): that lives in the memory of this process alone, until it is closed.
 """
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
+import html as markup
 import ipaddress
 import json
 import os
 import queue
+import re
 import select
+import signal
 import socket
 import socketserver
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -227,13 +232,19 @@ def _launch(port: int) -> dict:
 # ---------------------------------------------------------------- the browser, driven on one worker thread
 # Playwright's sync objects must be used on the thread that made them, so all browser work runs on a single worker and
 # HTTP handlers hand it jobs over a queue. One page at a time is plenty for an assistant and keeps memory flat.
+class _Job:
+    def __init__(self, fn, done):
+        self.fn, self.done, self.began, self.dropped = fn, done, 0.0, False
+
+
 class _Browser:
     def __init__(self):
-        self.jobs: "queue.Queue[tuple]" = queue.Queue()
+        self.jobs: "queue.Queue[_Job | None]" = queue.Queue()
         self.ready = threading.Event()
         self.error: str | None = None
         self.started = False
         self.lock = threading.Lock()
+        self.pid = 0                                     # of Chromium
 
     def start(self) -> None:
         with self.lock:
@@ -242,6 +253,16 @@ class _Browser:
             self.started = True
             threading.Thread(target=self._worker, name="browser", daemon=True).start()
         self.ready.wait(120)
+
+    def _launched(self, pw, launch: dict):
+        browser = pw.chromium.launch(**launch)
+        try:
+            session = browser.new_browser_cdp_session()
+            self.pid = next(int(x["id"]) for x in session.send("SystemInfo.getProcessInfo")["processInfo"] if x["type"] == "browser")
+            session.detach()
+        except Exception:                                # noqa: BLE001
+            self.pid = 0
+        return browser
 
     def _worker(self) -> None:
         try:
@@ -257,31 +278,66 @@ class _Browser:
                     launch["executable_path"] = EXECUTABLE
                 if CHANNEL:
                     launch["channel"] = CHANNEL
-                browser = pw.chromium.launch(**launch)
+                browser = self._launched(pw, launch)
                 self.ready.set()
                 while True:
-                    fn, done = self.jobs.get()
-                    if fn is None:
-                        break
                     try:
-                        done(("ok", fn(browser)))
+                        job = self.jobs.get(timeout=2)
+                    except queue.Empty:
+                        _tidy()
+                        continue
+                    if job is None:
+                        break
+                    if job.dropped:
+                        continue
+                    if not browser.is_connected():       # it was ended (kill): a new one, and what was open is gone
+                        _lost()
+                        browser = self._launched(pw, launch)
+                    job.began = time.monotonic()
+                    try:
+                        job.done(("ok", job.fn(browser)))
                     except Exception as e:               # noqa: BLE001
-                        done(("err", e))
+                        job.done(("err", e))
+                    _tidy()
+                for key in list(LIVE):
+                    close_pages({key})
+                _tidy()
                 browser.close()
         except Exception as e:                           # noqa: BLE001
             self.error = self.error or f"the browser couldn't start ({type(e).__name__}: {str(e)[:200]})"
             self.ready.set()
 
-    def do(self, fn, timeout: float = 60):
-        """Run fn(browser) on the worker; return its result or raise what it raised."""
+    def kill(self) -> None:
+        """Ends Chromium: a page whose script never ends would hold the worker, and with it every other page, for good."""
+        pid, self.pid = self.pid, 0
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    def do(self, fn, timeout: float = 60, stop: threading.Event | None = None):
+        """Run fn(browser) on the worker; return its result or raise what it raised. `stop`: set when nobody waits for it any more."""
         if self.error:
             raise Refused(self.error)
         box: "queue.Queue" = queue.Queue(maxsize=1)
-        self.jobs.put((fn, box.put))
-        try:
-            kind, val = box.get(timeout=timeout)
-        except queue.Empty:
-            raise Refused("the browser took too long") from None
+        job, asked, stopped = _Job(fn, box.put), time.monotonic(), 0.0
+        self.jobs.put(job)
+        while True:
+            try:
+                kind, val = box.get(timeout=0.2)
+                break
+            except queue.Empty:
+                now = time.monotonic()
+            if stop is not None and stop.is_set():
+                stopped = stopped or now
+            if not job.began:
+                if stopped or now - asked > max(timeout, 90):
+                    job.dropped = True
+                    raise Refused("stopped" if stopped else "the browser is busy")
+            elif now - job.began > timeout or stopped and now - stopped > 5:
+                self.kill()
+                raise Refused("the browser took too long")
         if kind == "err":
             raise val
         return val
@@ -290,7 +346,8 @@ class _Browser:
 BROWSER = _Browser()
 
 
-def _new_context(browser):
+def _new_context(browser, may=None):
+    """`may(request)`: a further say in what a page may ask for."""
     ctx = browser.new_context(
         accept_downloads=False, service_workers="block",
         viewport={"width": 1366, "height": 900}, locale="en-US", ignore_https_errors=False,
@@ -300,6 +357,9 @@ def _new_context(browser):
     def _guard(route):
         try:
             allowed = _request_allowed(route.request.url)
+            if allowed and may is not None and not may(route.request) and (allowed := route.request.is_navigation_request()):
+                route.fulfill(status=204)                # held back: the page stays as it is
+                return
         except Exception:                                # noqa: BLE001
             allowed = False
         (route.continue_ if allowed else route.abort)()
@@ -396,6 +456,793 @@ def dom(url: str, selector: str, want_all: bool = False, attr: str = "", timeout
     return BROWSER.do(job, timeout=timeout_ms / 1000 + 20)
 
 
+# ---------------------------------------------------------------- a page that stays open (12-26)
+# One page per chat, kept between the calls of an answer and between his messages, so that a task of several steps and a login last.
+# `chat` in a request is the server's name for the chat and its mode: nothing else reaches the page. Cookies, what was typed and what was
+# read are in this process and Chromium's memory only; nothing here writes a file or a log.
+#
+# What was typed goes only to a site of `typing` (those he named or said yes to; the server says which with every call):
+#   - a field is filled only when the page it stands on is such a site, and the address its form goes to;
+#   - a page that is opened by sending a form is held where it would carry what was typed to another site, whatever the page said before;
+#   - an address the model typed into a page is never asked for because that page made a link or a picture of it.
+STEPS_MOST, TYPED_MOST = 20, 5000                        # steps of one call; characters typed into one field
+SETTLE_S, QUIET_S = 6.0, 0.4                             # how long a page may go on loading after a step; when it counts as still
+CONTROLS_MOST, LINKS_MOST = 400, 600                     # of one page
+FRAMES_MOST = 12
+CALLS_KEPT = 200
+DOTS = "\u2022" * 6
+# sites whose parts belong to different people: a name under one of them is a site of its own
+SHARED = ("github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app", "web.app", "firebaseapp.com", "herokuapp.com", "blogspot.com",
+          "wordpress.com", "tumblr.com", "azurewebsites.net", "cloudfront.net", "amazonaws.com", "appspot.com", "run.app", "fly.dev", "onrender.com",
+          "glitch.me", "neocities.org", "wixsite.com", "weebly.com", "substack.com", "myshopify.com", "ngrok.io", "ngrok-free.app", "co.uk", "org.uk",
+          "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp", "co.za", "co.in", "co.kr", "com.br", "com.mx", "com.tr", "com.cn")
+KEYS = {"enter": "Enter", "return": "Enter", "tab": "Tab", "escape": "Escape", "esc": "Escape", "space": "Space", "backspace": "Backspace",
+        "delete": "Delete", "up": "ArrowUp", "down": "ArrowDown", "left": "ArrowLeft", "right": "ArrowRight", "arrowup": "ArrowUp",
+        "arrowdown": "ArrowDown", "arrowleft": "ArrowLeft", "arrowright": "ArrowRight", "pageup": "PageUp", "pagedown": "PageDown",
+        "home": "Home", "end": "End"}
+
+# What can be acted on in one document. `all`: what was numbered in it before (an element keeps its place in it), `secret`: fields whose
+# content is never read.
+_CONTROLS = r"""({all, secret, most}) => {
+  const at = new Map(all.map((e, i) => [e, i])), out = [], line = (s, n) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const shown = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})); };
+  const words = e => line(e.innerText || e.getAttribute('aria-label') || e.title || (e.querySelector('img[alt]') || {}).alt || (e.querySelector('svg title') || {}).textContent, 120);
+  const root = e => e.getRootNode();
+  const said = l => { const w = document.createTreeWalker(l, 4), t = []; while (w.nextNode()) if (!w.currentNode.parentElement.closest('select,textarea,script,style')) t.push(w.currentNode.data); return t.join(' '); };
+  const label = e => {
+    const by = (e.getAttribute('aria-labelledby') || '').split(/\s+/).map(i => i && root(e).getElementById && root(e).getElementById(i)).filter(Boolean);
+    const own = e.labels ? [...e.labels].map(said).join(' ') : '';
+    return line(by.map(x => x.innerText).join(' ') || e.getAttribute('aria-label') || own || e.getAttribute('placeholder') || e.title || e.alt || e.getAttribute('name') || e.id, 120);
+  };
+  const hidden = e => secret.includes(e) || e.type === 'password' || /password|one-time-code|cc-/i.test(e.getAttribute('autocomplete') || '') || /passw|pwd/i.test((e.getAttribute('name') || '') + ' ' + (e.id || ''));
+  const forms = [];
+  const formOf = e => { const f = e.form || e.closest('form'); if (!f || !f.querySelectorAll) return -1; let i = forms.indexOf(f); if (i < 0) i = forms.push(f) - 1; return i; };
+  const rank = (e, f) => {
+    if (e.closest('dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]')) return 0;
+    const asks = f >= 0 && !!forms[f].querySelector('input:not([type=hidden]):not([type=submit]):not([type=button]),textarea,select');
+    if (e.closest('footer,[role=contentinfo]')) return 6;
+    if (e.closest('nav,header,aside,[role=navigation],[role=banner]')) return asks ? 4 : 5;
+    return asks ? 1 : e.closest('main,article,[role=main]') ? 2 : 3;
+  };
+  const put = (e, row) => {
+    let i = at.get(e); if (i === undefined) { i = all.push(e) - 1; at.set(e, i); }
+    const f = formOf(e); out.push({i, form: f, rank: rank(e, f), off: !!e.disabled || e.getAttribute('aria-disabled') === 'true', ...row});
+  };
+  let looked = 0;
+  const walk = top => {
+    for (const e of top.querySelectorAll('*')) {
+      if (++looked > 20000 || out.length >= most) return;
+      if (e.shadowRoot) walk(e.shadowRoot);
+      const tag = e.tagName, role = (e.getAttribute('role') || '').toLowerCase(), type = String(e.type || '').toLowerCase();
+      if (tag === 'INPUT') {
+        if (type === 'hidden') continue;
+        const box = type === 'checkbox' || type === 'radio';
+        if (!shown(e) && !((box || type === 'file') && [...(e.labels || [])].some(shown))) continue;
+        if (box) put(e, {kind: type === 'radio' ? 'choice' : 'tick box', label: label(e), on: e.checked});
+        else if (['submit', 'button', 'reset', 'image'].includes(type)) put(e, {kind: 'button', label: line(e.value || label(e) || type, 120)});
+        else if (type === 'file') put(e, {kind: 'file field', label: label(e)});
+        else { const h = hidden(e); put(e, {kind: h ? 'password field' : 'field', label: label(e), secret: h, value: h ? '' : line(e.value, 200), full: !!e.value,
+                 choices: e.list ? [...e.list.options].slice(0, 30).map(o => line(o.value, 60)) : [], sort: ['text', 'search', ''].includes(type) ? '' : type}); }
+      } else if (tag === 'TEXTAREA') { if (shown(e)) put(e, {kind: 'field', label: label(e), secret: hidden(e), value: hidden(e) ? '' : line(e.value, 200), full: !!e.value}); }
+      else if (tag === 'SELECT') { if (shown(e) || [...(e.labels || [])].some(shown)) put(e, {kind: 'list', label: label(e), value: line([...e.selectedOptions].map(o => o.label).join(', '), 200),
+                 choices: [...e.options].slice(0, 30).map(o => line(o.label, 60)), more: Math.max(0, e.options.length - 30)}); }
+      else if (e.isContentEditable && !(e.parentElement && e.parentElement.isContentEditable)) { if (shown(e)) put(e, {kind: 'field', label: label(e), secret: hidden(e), value: hidden(e) ? '' : line(e.innerText, 200), full: !!line(e.innerText, 1)}); }
+      else if (tag === 'A' && /^https?:/.test(e.href) && !/^\s*#/.test(e.getAttribute('href'))) { if (shown(e)) put(e, {kind: 'link', label: words(e), href: e.href}); }
+      else if (tag === 'BUTTON' || tag === 'SUMMARY' || role === 'button') { if (shown(e)) put(e, {kind: 'button', label: words(e), open: e.getAttribute('aria-expanded') || ''}); }
+      else if (['checkbox', 'switch', 'radio', 'menuitemcheckbox', 'menuitemradio'].includes(role)) { if (shown(e)) put(e, {kind: 'tick box', label: label(e) || words(e), on: e.getAttribute('aria-checked') === 'true'}); }
+      else if (tag === 'A' || ['link', 'tab', 'menuitem', 'option', 'combobox', 'treeitem'].includes(role) || e.hasAttribute('onclick')) { if (shown(e) && (words(e) || label(e))) put(e, {kind: tag === 'A' || role === 'link' ? 'script link' : role || 'button', label: words(e) || label(e)}); }
+      else if (e.childElementCount < 6 && !['HTML', 'BODY', 'LABEL', 'IMG', 'SVG'].includes(tag.toUpperCase()) && getComputedStyle(e).cursor === 'pointer' && (!e.parentElement || getComputedStyle(e.parentElement).cursor !== 'pointer')
+               && !e.closest('a,button,label,summary,[role=button]') && !e.querySelector('a,button,input,select,textarea') && shown(e) && words(e)) put(e, {kind: 'button', label: words(e)});
+    }
+  };
+  if (document.documentElement) walk(document);
+  const name = f => line(f.getAttribute('aria-label') || (f.querySelector('legend,h1,h2,h3') || {}).innerText || f.getAttribute('name') || f.id, 80);
+  const goes = f => { try { return new URL(f.getAttribute('action') || location.href, document.baseURI).href; } catch (e) { return ''; } };
+  return {rows: out, forms: forms.map(f => ({name: name(f), to: goes(f)})), text: document.body ? document.body.innerText.slice(0, 200000) : ''};
+}"""
+_FIELD = r"""(all, i) => {
+  const e = all[i]; if (!e || !e.isConnected) return null;
+  const f = e.form || e.closest('form'), own = e.getAttribute('autocomplete') || '';
+  let to = ''; if (f && f.getAttribute && f.getAttribute('action')) { try { to = new URL(f.getAttribute('action'), document.baseURI).href; } catch (x) {} }
+  const link = e.closest('a[href]');
+  return {tag: e.tagName, type: String(e.type || '').toLowerCase(), role: (e.getAttribute('role') || '').toLowerCase(), off: !!e.disabled || e.getAttribute('aria-disabled') === 'true', fixed: !!e.readOnly,
+          edit: !!e.isContentEditable, to, href: link ? link.href : '', on: e.checked === true || e.getAttribute('aria-checked') === 'true',
+          secret: e.type === 'password' || /password|one-time-code|cc-/i.test(own) || /passw|pwd/i.test((e.getAttribute('name') || '') + ' ' + (e.id || '')),
+          label: String(e.getAttribute('aria-label') || (e.labels && e.labels[0] && e.labels[0].innerText) || e.getAttribute('placeholder') || e.getAttribute('name') || '').replace(/\s+/g, ' ').trim().slice(0, 80)};
+}"""
+
+
+class _No(Exception):
+    """A step that did not go through: `code` and what belongs to it. The server has the words for it."""
+
+    def __init__(self, code: str, **more):
+        super().__init__(code)
+        self.code, self.more = code, more
+
+
+class _Stopped(Exception):
+    pass
+
+
+def bare_host(host: str) -> str:
+    return re.sub(r"^www\.", "", (host or "").strip().rstrip(".").lower())
+
+
+def same_site(host: str, named: str) -> bool:
+    """Is it the site he named, or a part of it?"""
+    host, named = bare_host(host), bare_host(named)
+    return bool(host and named) and (host == named or host.endswith("." + named) and "." in named and named not in SHARED
+                                     and not re.fullmatch(r"[\d.]+", named))
+
+
+def letters(text: str) -> str:
+    """Its letters, digits, dots and slashes, however it was spelled (as brain_agent.Links._bare)."""
+    text = unicodedata.normalize("NFKC", str(text or ""))
+    for _ in range(6):
+        text = "".join(x for x in text if x.isprintable() and not x.isspace())
+        was, text = text, urllib.parse.unquote(markup.unescape(text), errors="ignore")
+        if text == was:
+            break
+    return re.sub(r"[^\w./]|_", "", unicodedata.normalize("NFKC", text).replace("\\", "/").replace("\u3002", ".")).casefold()
+
+
+def addresses_in(text: str) -> list[str]:
+    """What in a typed text can be an address, by its letters."""
+    return [said for x in dict.fromkeys([text, *text.split()]) if "." in (said := letters(x))]
+
+
+def names_it(url: str, typed: list[str]) -> bool:
+    """Is this an address the model typed (`typed`: addresses_in), or one made from it? The name of a site alone is not: there are no
+    words in it."""
+    host = bare_host(_host_of(url)[1])
+    if not typed or not (name := letters(host)):
+        return False
+    rest = letters(url).partition(name)[2].strip("/")
+    for said in typed:
+        i = said.find(name)
+        while i >= 0:
+            after = said[i + len(name):].strip("/")
+            if host.count(".") > 1 or after and rest and (after in rest or rest in after):
+                return True
+            i = said.find(name, i + 1)
+    return False
+
+
+def _carries(said: str, typed: list[str]) -> bool:
+    """Does a query or the body of a form hold something that was typed? A short word only as a whole value."""
+    flat = lambda x: " ".join(urllib.parse.unquote_plus(x, errors="replace").split()).casefold()  # noqa: E731
+    whole, values = flat(said), {flat(v) for part in re.split(r"[&;\r\n]", said) for v in (part, part.partition("=")[2])}
+    return any(t and (t in whole if len(t) >= 4 else t in values) for t in (" ".join(x.split()).casefold() for x in typed))
+
+
+class _Live:
+    """The page a chat has open. Used on the worker's thread only, but for `dead`."""
+
+    def __init__(self, key: str):
+        self.key, self.ctx, self.page, self.older, self.dead = key, None, None, [], False
+        self.used, self.idle = time.monotonic(), 900.0
+        self.born: list = []                             # windows its pages opened, not looked at yet
+        self.loading: dict = {}                          # requests under way -> is it a page
+        self.docs: dict = {}                             # frame -> (what is numbered in it, the numbers)
+        self.at: dict[int, tuple] = {}                   # number -> (frame, place in it)
+        self.next, self.hidden = 1, set()                # hidden: (frame, place) of fields whose content is never read
+        self.typed: list[str] = []
+        self.secrets: list[str] = []
+        self.wrote: list[str] = []                       # the addresses in what the model typed into pages of this chat, also before this page
+        self.typing: list[str] = []
+        self.offered: set[str] = set()                   # where the links of the page lead
+        self.held: list[str] = []                        # sites a request was held for
+        self.said: list = []                             # what happened beside a step: (code, words)
+        self.before: tuple | None = None                 # (address, its lines, its links) as the model was last shown it
+        self.status, self.stop = None, threading.Event()
+
+    # ---- what leaves
+    def allowed(self, host: str) -> bool:
+        return any(same_site(host, x) for x in self.typing)
+
+    def may(self, r) -> bool:
+        host = _host_of(r.url)[1]
+        if self.allowed(host):
+            return True
+        page = r.is_navigation_request()
+        held = names_it(r.url, self.wrote)
+        if not held and page and self.typed:
+            held = _carries(r.post_data or "", self.typed) or r.url not in self.offered and _carries(urllib.parse.urlsplit(r.url).query, self.typed)
+        if held and page and (r.method != "GET" or not self._framed(r)):        # (in a frame it is an advert or the like: held, and no question)
+            self.held.append(host)
+        return not held
+
+    @staticmethod
+    def _framed(r) -> bool:
+        try:
+            return r.frame.parent_frame is not None
+        except Exception:                                # noqa: BLE001 - a new window has none yet
+            return False
+
+    # ---- the browser's side
+    def watch(self, page) -> None:
+        page.on("dialog", self._dialog)
+        page.on("download", lambda d: self.said.append(("download", "")))
+
+    def _dialog(self, d) -> None:
+        ask = d.type == "prompt"
+        if d.type != "beforeunload":
+            self.said.append(("prompt" if ask else "dialog", " ".join(str(d.message).split())[:300]))
+        (d.dismiss if ask else d.accept)()
+
+    def open(self, browser) -> None:
+        self.ctx = _new_context(browser, self.may)
+        self.ctx.set_default_timeout(5000)
+        self.ctx.on("request", lambda r: self.loading.__setitem__(r, r.is_navigation_request()))
+        for over in ("requestfinished", "requestfailed"):
+            self.ctx.on(over, lambda r: self.loading.pop(r, None))
+        self.ctx.on("response", self._came)
+        self.page = self.ctx.new_page()
+        self.watch(self.page)
+        self.ctx.on("page", self.born.append)
+
+    def _came(self, r) -> None:
+        try:
+            if r.request.is_navigation_request() and self.page and r.frame == self.page.main_frame:
+                self.status = r.status
+        except Exception:                                # noqa: BLE001 - its frame is gone already
+            pass
+
+    def close(self) -> None:
+        self.dead = True
+        ctx, self.ctx, self.page, self.older = self.ctx, None, None, []
+        if ctx is not None:
+            try:
+                ctx.close()
+            except Exception:                            # noqa: BLE001 - Chromium ended already
+                pass
+
+    def follow(self) -> bool:
+        """A window its page opened is the page from here on; one that closed itself gives the page before it back."""
+        moved, new = False, [p for p in self.born if not p.is_closed()]
+        self.born.clear()
+        for p in new:
+            self.watch(p)
+            self.older.append(self.page)
+            self.page, moved = p, True
+            self.said.append(("window", ""))
+        while self.page.is_closed() and self.older:
+            self.page, moved = self.older.pop(), True
+            self.said.append(("closed", ""))
+        self.older = [p for p in self.older if not p.is_closed()]
+        while len(self.older) > 3:
+            self.older.pop(0).close()
+        if moved:
+            self.page.bring_to_front()
+        return moved
+
+    # ---- waiting
+    def pause(self, seconds: float) -> None:
+        if self.stop.is_set() or self.dead:
+            raise _Stopped
+        if self.page.is_closed():
+            time.sleep(min(seconds, 0.05))
+        else:
+            self.page.wait_for_timeout(seconds * 1000)
+        if self.stop.is_set() or self.dead:
+            raise _Stopped
+
+    def settle(self, step_s: float) -> None:
+        """Until the page is still: a page on its way gets the whole time of a step, anything else a few seconds."""
+        began, still = time.monotonic(), 0.0
+        while True:
+            self.pause(0.1)
+            if self.follow():
+                still = 0.0
+            now = time.monotonic()
+            if self.loading:
+                still = 0.0
+            else:
+                still = still or now
+                if now - still >= QUIET_S:
+                    return
+            late = now - began
+            if late > step_s or late > SETTLE_S and not any(self.loading.values()):
+                if any(self.loading.values()):
+                    self.said.append(("slow", f"{step_s:g}"))
+                self.loading.clear()
+                return
+
+    def goto(self, url: str, step_s: float) -> None:
+        host_public(url)
+        self.status, was = None, self.page.url
+        self.loading.clear()
+        self.offered.add(url)
+        try:
+            self.page.goto(url, wait_until="commit", timeout=400)       # (it goes on loading after that: Stop is heard in between)
+        except Exception as e:                           # noqa: BLE001
+            if type(e).__name__ != "TimeoutError" and "interrupted" not in str(e):
+                raise _No("page") from None
+        self.settle(step_s)
+        if not self.page.url.startswith("http") or self.status is None and self.page.url == was != url:
+            raise _No("page")
+
+    # ---- the steps
+    def find(self, number):
+        """(frame, what is numbered in it, place, what it is now)"""
+        try:
+            frame, i = self.at[int(number)]
+            all_ = self.docs[frame][0]
+            now = all_.evaluate("(all, i) => (" + _FIELD + ")(all, i)", i)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise _No("gone", number=number) from None
+        except Exception:                                # noqa: BLE001 - its document is gone
+            raise _No("gone", number=number) from None
+        if not now:
+            raise _No("gone", number=number)
+        now["secret"] = now["secret"] or (frame, i) in self.hidden
+        return frame, all_, i, now
+
+    def site_of(self, frame) -> str:
+        """The site a document belongs to, as the browser knows it; one without an address belongs to the page around it."""
+        while frame is not None:
+            scheme, host = _host_of(frame.url)
+            if scheme in ("http", "https"):
+                return host
+            frame = frame.parent_frame
+        return ""
+
+    def wants(self, step: dict) -> dict:
+        """What typing this step's text would need: the sites it goes to that he has not named or said yes to."""
+        frame, _, _, now = self.find(step.get("number"))
+        if not (here := self.site_of(frame)):
+            raise _No("no field", number=step.get("number"))
+        sites = [here] + ([_host_of(now["to"])[1]] if _host_of(now["to"])[0] in ("http", "https") else [])
+        return {"secret": now["secret"], "label": now["label"], "sites": [x for x in dict.fromkeys(map(bare_host, sites)) if not self.allowed(x)]}
+
+    def type_(self, step: dict) -> None:
+        text = str(step.get("text") or "")
+        frame, all_, i, now = self.find(step.get("number"))
+        if now["type"] == "file":
+            raise _No("file")
+        if now["tag"] == "SELECT" or now["type"] in ("checkbox", "radio", "submit", "button", "reset", "image") or not (now["tag"] in ("INPUT", "TEXTAREA") or now["edit"]):
+            raise _No("no field", number=step.get("number"))
+        if now["off"] or now["fixed"]:
+            raise _No("off", number=step.get("number"))
+        if len(text) > TYPED_MOST:
+            raise _No("long")
+        if self.wants(step)["sites"]:
+            raise _No("ask")
+        if now["secret"]:
+            self.hidden.add((frame, i))
+            if text and text not in self.secrets:
+                self.secrets.append(text)
+        if text and text not in self.typed:              # before it is there: a page can send it at the first letter
+            self.typed.append(text)
+            self.wrote += addresses_in(text)
+            del self.typed[:-200]
+        try:
+            all_.evaluate_handle("(all, i) => all[i]", i).as_element().fill(text, timeout=4000)
+        except Exception:                                # noqa: BLE001 - never its words: they hold the text
+            raise _No("not taken", number=step.get("number")) from None
+
+    def press(self, step: dict, tick: bool | None = None) -> None:
+        frame, all_, i, now = self.find(step.get("number"))
+        if now["off"]:
+            raise _No("off", number=step.get("number"))
+        if now["type"] == "file":
+            raise _No("file")
+        if tick is not None:
+            if now["type"] not in ("checkbox", "radio") and now["role"] not in ("checkbox", "switch", "radio", "menuitemcheckbox", "menuitemradio"):
+                raise _No("no tick", number=step.get("number"))
+            if now["on"] == tick:
+                return
+        self.offered.add(now["href"])
+        el = all_.evaluate_handle("(all, i) => all[i]", i).as_element()
+        try:
+            el.click(timeout=2500, no_wait_after=True)
+        except Exception:                                # noqa: BLE001 - something lies over it, or it moves: as a script does it
+            try:
+                el.evaluate("e => e.click()")
+            except Exception:                            # noqa: BLE001
+                raise _No("gone", number=step.get("number")) from None
+        if tick is not None:
+            self.pause(0.1)
+            try:
+                if self.find(step.get("number"))[3]["on"] != tick:
+                    raise _No("no change", number=step.get("number"))
+            except _No as e:
+                if e.code != "gone":
+                    raise
+
+    def choose(self, step: dict) -> None:
+        want = " ".join(str(step.get("text") or "").split()).casefold()
+        _, all_, i, now = self.find(step.get("number"))
+        if now["tag"] != "SELECT":
+            raise _No("no list", number=step.get("number"))
+        if now["off"]:
+            raise _No("off", number=step.get("number"))
+        options = all_.evaluate("(all, i) => [...all[i].options].map(o => [o.label.replace(/\\s+/g, ' ').trim(), o.disabled])", i)
+        names = [str(x[0]).casefold() for x in options]
+        hits = [k for k, x in enumerate(names) if x == want] or [k for k, x in enumerate(names) if want and x.startswith(want)] \
+            or [k for k, x in enumerate(names) if want and want in x]
+        if not hits or len(hits) > 1 and names[hits[0]] != want or options[hits[0]][1]:
+            near = [options[k][0] for k in hits] or [x[0] for x in options]
+            raise _No("no choice", choices=[x[:60] for x in near[:40]], more=max(0, len(near) - 40))
+        try:
+            all_.evaluate_handle("(all, i) => all[i]", i).as_element().select_option(index=hits[0], timeout=4000)
+        except Exception:                                # noqa: BLE001
+            raise _No("not taken", number=step.get("number")) from None
+
+    def key_(self, step: dict) -> None:
+        name = KEYS.get(re.sub(r"[\s_-]", "", str(step.get("text") or "enter")).casefold())
+        if not name:                                     # letters are typed, and that has its own rule
+            raise _No("no key")
+        if step.get("number") not in (None, ""):
+            _, all_, i, _ = self.find(step["number"])
+            all_.evaluate("(all, i) => all[i].focus()", i)
+        self.page.keyboard.press(name)
+
+    def scroll(self, step: dict) -> None:
+        if step.get("number") not in (None, ""):
+            _, all_, i, _ = self.find(step["number"])
+            all_.evaluate("(all, i) => all[i].scrollIntoView({block: 'center'})", i)
+            return
+        way = str(step.get("text") or "down").strip().casefold()
+        self.page.evaluate("way => { const d = document.scrollingElement || document.body, h = innerHeight * 0.9; "
+                           "scrollTo(0, way === 'top' ? 0 : way === 'bottom' ? d.scrollHeight : scrollY + (way === 'up' ? -h : h)); }", way)
+
+    def back(self) -> None:
+        session = self.ctx.new_cdp_session(self.page)
+        try:
+            past = session.send("Page.getNavigationHistory")
+            i = int(past["currentIndex"]) - 1
+            if i >= 0 and str(past["entries"][i]["url"]).startswith("http"):
+                session.send("Page.navigateToHistoryEntry", {"entryId": past["entries"][i]["id"]})
+                return
+        finally:
+            session.detach()
+        if not self.older:
+            raise _No("no back")
+        self.page.close()                                # a window of its own: back is the page that opened it
+
+    def wait(self, step: dict, step_s: float) -> None:
+        text = " ".join(str(step.get("text") or "2").split())
+        if m := re.fullmatch(r"(\d{1,6}(?:\.\d*)?) ?(?:s|sec|secs|seconds?)?", text, re.I):
+            seconds, words = float(m[1]), ""
+            if seconds > step_s:
+                self.said.append(("waited", f"{step_s:g}"))
+        else:
+            seconds, words = step_s, text.casefold()
+        end = time.monotonic() + min(seconds, step_s)
+        while time.monotonic() < end:
+            if words:
+                try:
+                    if words in " ".join(self.page.evaluate("() => document.body ? document.body.innerText : ''").split()).casefold():
+                        return
+                except Exception:                        # noqa: BLE001 - it is moving on
+                    pass
+            self.pause(min(0.25, max(0.01, end - time.monotonic())))
+        if words:
+            raise _No("not there", seconds=f"{step_s:g}")
+
+    def step(self, step: dict, step_s: float) -> None:
+        do = str(step.get("do") or "").strip().casefold()
+        self.held.clear()
+        if do == "type":
+            self.type_(step)
+        elif do in ("press", "tick", "untick"):
+            self.press(step, {"tick": True, "untick": False}.get(do))
+        elif do == "choose":
+            self.choose(step)
+        elif do == "key":
+            self.key_(step)
+        elif do == "scroll":
+            self.scroll(step)
+        elif do == "back":
+            self.back()
+        elif do == "wait":
+            self.wait(step, step_s)
+        else:
+            raise _No("unknown")
+        if do != "wait":
+            self.settle(step_s)
+        if self.held:                                    # it stands where it stood: nothing went out
+            raise _No("ask", sites=list(dict.fromkeys(map(bare_host, self.held))))
+
+    # ---- what it shows
+    def clean(self, text: str) -> str:
+        """Without a password that was typed, however the page spells it."""
+        for x in self.secrets:
+            if len(x) >= 3:
+                for y in dict.fromkeys((x, markup.escape(x), urllib.parse.quote(x), urllib.parse.quote(x, safe=""), urllib.parse.quote_plus(x), json.dumps(x)[1:-1])):
+                    text = text.replace(y, DOTS)
+        return text
+
+    def _read(self, frame, most: int) -> dict:
+        """The controls of one document, each with its number."""
+        have = self.docs.get(frame)
+        try:
+            if have:
+                have[0].evaluate("all => all.length")
+        except Exception:                                # noqa: BLE001 - another document stands there now
+            have = None
+        if not have:
+            self.hidden = {x for x in self.hidden if x[0] != frame}
+            have = self.docs[frame] = (frame.evaluate_handle("() => []"), [])
+        secret = [have[0].evaluate_handle("(all, i) => all[i]", i) for f, i in self.hidden if f == frame]
+        got = frame.evaluate(_CONTROLS, {"all": have[0], "secret": secret, "most": most})
+        for x in got["rows"]:
+            while len(have[1]) <= x["i"]:
+                have[1].append(self.next)
+                self.next += 1
+            x["n"] = have[1][x["i"]]
+            self.at[x["n"]] = (frame, x["i"])
+            if x.get("secret"):
+                self.hidden.add((frame, x["i"]))
+        return got
+
+    def _frames(self) -> list:
+        """The page and what is framed in it, but for the small and the hidden."""
+        out = [self.page.main_frame]
+        for f in self.page.frames:
+            if f != self.page.main_frame and len(out) < FRAMES_MOST:
+                try:
+                    box = f.frame_element().bounding_box()
+                    if box and box["width"] >= 60 and box["height"] >= 30:
+                        out.append(f)
+                except Exception:                        # noqa: BLE001 - gone meanwhile
+                    pass
+        return out
+
+    def view(self, shot: bool, step_s: float) -> dict:
+        end = time.monotonic() + step_s
+        while True:
+            self.follow()
+            try:
+                return self._view(shot)
+            except (Refused, _Stopped):
+                raise
+            except Exception:                            # noqa: BLE001 - it moved on while it was read
+                if time.monotonic() > end:
+                    raise _No("page") from None
+                self.pause(0.3)
+
+    def _view(self, shot: bool) -> dict:
+        url = self.page.url
+        if not url.startswith("http"):
+            return {"url": "", "title": "", "text": "", "html": "", "controls": [], "forms": [], "links": {}, "status": None}
+        host_public(url)                                 # a refused page gives nothing back
+        frames, rows, forms, links, texts = self._frames(), [], [], {}, []
+        self.docs = {f: d for f, d in self.docs.items() if f in self.page.frames or any(f in p.frames for p in self.older)}
+        self.at = {}
+        for f in frames:
+            main = f == self.page.main_frame
+            try:
+                got = self._read(f, CONTROLS_MOST + LINKS_MOST - len(rows))
+            except Exception:                            # noqa: BLE001
+                if main:
+                    raise
+                continue
+            base, here = len(forms), bare_host(self.site_of(f))
+            for x in got["forms"]:
+                to = _host_of(x["to"])
+                forms.append({"name": x["name"], "to": bare_host(to[1]) if to[0] in ("http", "https") and bare_host(to[1]) != here else ""})
+            for x in got["rows"]:
+                x["form"] = base + x["form"] if x["form"] >= 0 else -1
+                if x["kind"] == "link" and main:
+                    links.setdefault(x["href"], x["n"])
+                else:
+                    x.pop("href", None)
+                    rows.append(x)
+            texts.append(got["text"] if main else f"[Framed: {here}]\n{got['text'][:20_000]}" if got["text"].strip() else "")
+        rows.sort(key=lambda x: x["rank"])               # (each keeps its order on the page)
+        html = self.page.content()[:HTML_CAP]
+        text = "\n\n".join(x for x in texts if x.strip())
+        host_public(self.page.url)                       # it may have moved on while it was read
+        if self.page.url != url:
+            raise RuntimeError("moved on")
+        self.offered = set(links) | {self.page.url}
+        lines = [x for x in (" ".join(y.split()) for y in text.split("\n")) if x]
+        out = {"url": url, "title": (self.page.title() or "")[:300], "text": text[:TEXT_CAP], "html": html, "links": links, "status": self.status,
+               "controls": rows[:CONTROLS_MOST], "forms": forms, "more": max(0, len(rows) - CONTROLS_MOST)}
+        was, spot = self.before, url.partition("#")[0]
+        if was and was[0] == spot:
+            out["new"] = "\n".join(x for x in lines if x not in was[1])[:TEXT_CAP]
+            out["new_links"] = [x for x in links if x not in was[2]]
+        self.before = (spot, set(lines), set(links))
+        for k in ("url", "title", "text", "html", "new"):
+            if k in out:
+                out[k] = self.clean(out[k])
+        out["controls"] = [{k: self.clean(v) if isinstance(v, str) else [self.clean(c) for c in v] if k == "choices" else v for k, v in x.items()} for x in out["controls"]]
+        out["forms"] = [{k: self.clean(v) for k, v in x.items()} for x in forms]
+        out["links"], out["new_links"] = {self.clean(k): v for k, v in links.items()}, [self.clean(x) for x in out.get("new_links", [])]
+        if shot:
+            out.update(self._shot(self.clean(text) != text))
+        return out
+
+    def _shot(self, tells: bool) -> dict:
+        if tells:                                        # the page itself shows a password in its words
+            return {"no_picture": True}
+        hidden = [self.docs[f][0].evaluate_handle("(all, i) => all[i]", i) for f, i in self.hidden if f in self.docs]
+        dots = "(e, on) => { if (e && e.style) e.style.webkitTextSecurity = on ? 'disc' : ''; }"
+        for e in hidden:
+            e.evaluate(dots, True)
+        try:
+            img = self.page.screenshot(type="jpeg", quality=75, timeout=15_000)
+        finally:
+            for e in hidden:
+                e.evaluate(dots, False)
+        return {"image_base64": base64.b64encode(img).decode()} if len(img) <= SHOT_CAP else {"no_picture": True}
+
+
+LIVE: dict[str, _Live] = {}                              # chat and mode -> its page
+WENT: dict[str, str] = {}                                # why a chat's page was closed, for when it is asked for again: "idle", "many", "lost"
+DOOMED: list[_Live] = []                                 # out of reach already, for the worker to close
+RUNS: dict[str, tuple[str, threading.Event]] = {}        # a call under way -> (its chat and mode, its Stop)
+STOPPED: list[str] = []                                  # calls that were stopped, also one that was not here yet
+PAGES = threading.RLock()
+
+
+def _gone(key: str, why: str = "") -> None:
+    with PAGES:
+        live = LIVE.pop(key, None)
+        WENT.pop(key, None)
+        if live:
+            live.dead = True
+            DOOMED.append(live)
+            if why:
+                WENT[key] = why
+                while len(WENT) > CALLS_KEPT:
+                    WENT.pop(next(iter(WENT)))
+
+
+def close_pages(keys=None, chats=()) -> int:
+    """Out of reach from this moment on, whatever is under way in them: `keys`, and all of `chats` whatever their mode."""
+    with PAGES:
+        mine = {k for k in {*LIVE, *WENT, *(k for k, _ in RUNS.values())} if k in (keys or ()) or k.rpartition("|")[0] in chats}
+        for key, stop in RUNS.values():
+            if key in mine:
+                stop.set()
+        for k in mine:
+            _gone(k)
+        return len(mine)
+
+
+def _lost() -> None:
+    with PAGES:
+        for k in list(LIVE):
+            _gone(k, "lost")
+
+
+def _tidy() -> None:
+    """On the worker, between its jobs: pages nobody used for a while, and those that were given up."""
+    with PAGES:
+        for k, x in list(LIVE.items()):
+            if time.monotonic() - x.used > x.idle:
+                _gone(k, "idle")
+        gone, DOOMED[:] = DOOMED[:], []
+    for x in gone:
+        x.close()
+
+
+def act(key: str, ident: str, url: str, steps: list, typing: list, wrote: list, shot: bool, idle_s: float, most: int, step_s: float) -> dict:
+    """Opens an address in the chat's page, takes steps in it, and says what it shows after them. Ends at the first that fails."""
+    stop = threading.Event()
+    with PAGES:
+        if ident in STOPPED:
+            return {"ok": False, "stopped": True}
+        RUNS[ident] = (key, stop)
+    limit = 30 + step_s * (len(steps) + bool(url)) * 1.5
+
+    def job(browser) -> dict:
+        with PAGES:
+            live, why = LIVE.get(key), WENT.get(key, "")
+            if stop.is_set():
+                raise _Stopped
+            new = live is None
+            if new and not url:
+                return {"ok": True, "none": True, "why": why}
+            if new:
+                for k in sorted(LIVE, key=lambda k: LIVE[k].used)[:max(0, len(LIVE) + 1 - most)]:
+                    _gone(k, "many")
+                live = LIVE[key] = _Live(key)
+                WENT.pop(key, None)
+            live.used = time.monotonic()                 # (in use again: it does not end as idle now)
+        _tidy()
+        live.stop, live.idle, live.typing, live.wrote, live.said = stop, idle_s, typing, [y for x in wrote for y in addresses_in(x)] + (live.wrote if live.typed else []), []
+        out: dict = {"ok": True, "done": 0, "typed": [], "secret": []}
+
+        def kind(i: int) -> None:                        # a text for an ordinary field may be kept, one for a password never
+            if steps[i].get("do") == "type" and i not in out["typed"] + out["secret"]:
+                try:
+                    out["secret" if live.wants(steps[i])["secret"] else "typed"].append(i)
+                except _No:
+                    pass
+        try:
+            if new:
+                live.open(browser)
+            live.follow()
+            try:
+                if url:
+                    live.goto(url, step_s)
+                for i, step in enumerate(steps):
+                    kind(i)
+                    try:
+                        live.step(step, step_s)
+                    except (_No, _Stopped, Refused):
+                        raise
+                    except Exception:                    # noqa: BLE001 - never its words: they may hold what was typed
+                        raise _No("failed") from None
+                    out["done"] = i + 1
+            except _No as e:
+                out["failed"] = {"code": e.code, **e.more}
+                for i in range(out["done"], len(steps)):
+                    kind(i)
+                if e.code == "ask":
+                    out["asks"] = _asks(live, steps[out["done"]:], e.more.get("sites") or [], out["done"])
+                if e.code == "page" and new:             # nothing was opened: nothing stays
+                    _gone(key)
+                    return out
+            if live.dead:
+                raise _Stopped
+            out.update(live.view(shot, step_s))
+            out["said"] = [(code, live.clean(words)) for code, words in live.said][-12:]
+            return out
+        except _No:
+            return {**out, "failed": out.get("failed") or {"code": "page"}}
+        except Refused:                                  # it ended inside: nothing of it is given back, and it does not stay
+            _gone(key)
+            raise
+        finally:
+            live.used = time.monotonic()
+            live.stop = threading.Event()
+    try:
+        return BROWSER.do(job, timeout=limit, stop=stop)
+    except _Stopped:
+        return {"ok": False, "stopped": True}
+    except Refused as e:
+        return {"ok": False, "stopped": True} if stop.is_set() else {"ok": False, "error": str(e)}
+    except Exception as e:                               # noqa: BLE001
+        return {"ok": False, "error": type(e).__name__}
+    finally:
+        with PAGES:
+            RUNS.pop(ident, None)
+
+
+def _asks(live: _Live, steps: list, sites: list, at: int) -> list[dict]:
+    """What he has to be asked about: every text this call still wants to type, with the sites it would go to."""
+    out = []
+    for i, step in enumerate(steps):
+        if step.get("do") == "type":
+            try:
+                got = live.wants(step)
+            except _No:                                  # not on the page yet: what field it is is not known
+                got = {"secret": True, "label": "", "sites": []}
+            out.append({"step": at + i, **got})
+    if sites:                                            # a form that was held: it goes to these
+        out.append({"step": -1, "secret": False, "label": "", "sites": sites, "typed": [x for x in live.typed if x not in live.secrets][-10:],
+                    "hidden": bool(live.secrets)})
+    return out
+
+
+def _page(path: str, args: dict) -> dict:
+    """The requests about pages that stay open."""
+    if path == "/page/stop":
+        ident = str(args.get("id") or "")
+        with PAGES:
+            STOPPED.append(ident)
+            del STOPPED[:-CALLS_KEPT]
+            if ident in RUNS:
+                RUNS[ident][1].set()
+        return {"ok": True}
+    if path == "/page/close":
+        return {"ok": True, "closed": close_pages(chats=[str(x) for x in args.get("chats") or []])}
+    key, ident = str(args.get("chat") or ""), str(args.get("id") or "")
+    if not key or not ident:
+        return {"ok": False, "error": "no chat"}
+    BROWSER.start()
+    number = lambda k, usual, lo, hi: max(lo, min(hi, float(args.get(k) or usual)))  # noqa: E731
+    texts = lambda k: [str(x) for x in args.get(k) or []][:500]  # noqa: E731
+    return act(key, ident, str(args.get("url") or "").strip(), [x for x in args.get("steps") or [] if isinstance(x, dict)][:STEPS_MOST], texts("typing"),
+               texts("wrote"), bool(args.get("picture")), number("idle_s", 900, 1, 86_400), int(number("most", 3, 1, 20)), number("step_s", 15, 1, 60))
+
+
 # ---------------------------------------------------------------- the local HTTP service
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -461,6 +1308,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(400, {"ok": False, "error": "bad JSON body"})
             return
         path = self.path.split("?")[0].rstrip("/")
+        if path in ("/page", "/page/stop", "/page/close"):
+            self._send(200, _page(path, args if isinstance(args, dict) else {}))
+            return
         url = str(args.get("url") or "").strip()
         tmo = max(1000, min(NAV_TIMEOUT_MAX_MS, int(args.get("timeout_ms") or NAV_TIMEOUT_MS)))
         try:

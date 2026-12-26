@@ -6642,9 +6642,14 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
     def able(name, args):
         if name == "voices":
             return sec.marked(_voices_tool, begun)(args, p, emit)
-        got = sec.marked(capabilities.handle, begun)(name, args, BROWSER)
+        got = sec.marked(capabilities.handle, begun)(name, args, BROWSER if name != "use_page" else capabilities.Chat(
+            BROWSER, page_key, p.get("slot"), cancel, ctx.get("hands") if page_key.startswith("chat:") else None, lambda: _his_sites(p),
+            (_tune("page_idle_min", 15), int(_tune("page_open_most", 3)), _tune("page_step_s", 15))))
         me.saw(str(args.get("url") or ""))
         return got
+
+    # the open page belongs to this chat in this mode; an app that doesn't say which chat has one for this answer only
+    page_key = f"{_chat_of(p['slot']).casefold() if str(p.get('slot') or '').startswith('chat:') else 'once:' + secrets.token_hex(8)}|{_mode_of(p)}"
 
     def search(query):
         return "\n\n".join(f"{i}. {r['title']}\n{r['url']}\n{r['content']}" for i, r in enumerate(_web_results(query, 8), 1))
@@ -7539,6 +7544,7 @@ class Browser:
 
 
 BROWSER = Browser()
+fixer_hands.ASKERS += ("capabilities",)                # its question before something is typed on a site he did not name
 
 
 # ---------------------------------------------------------------- speaking (12-25)
@@ -8465,6 +8471,20 @@ def _his_links(p: dict) -> list[str]:
     """The links in the messages he typed himself, without what the phone adds to them in brackets."""
     return [u for m in p.get("messages") or [] if isinstance(m, dict) and m.get("role") != "assistant" and not str(m.get("text") or "").startswith("(")
             for u in fixer_yes.links_in(str(m.get("text") or "").split("\n(")[0])]
+
+
+def _his_sites(p: dict) -> list[str]:
+    """The sites he named in this chat in his own words, with a link or by their name: what is typed may go there."""
+    out = []
+    for m in p.get("messages") or []:
+        if isinstance(m, dict) and m.get("role") != "assistant":
+            words = fixer_yes.own_words(str(m.get("text") or ""))
+            links, names = fixer_yes.links_in(words), brain_agent.Links()
+            for link in links:                           # (a name inside a link is not one he gave)
+                words = words.replace(link, " ")
+            names.typed(words)
+            out += [brain_agent.host_of(x) for x in (*links, *("http://" + x for x in names.over))]
+    return [x for x in dict.fromkeys(out) if x]
 
 
 def _his_link(link: str, p: dict) -> bool:
@@ -10870,6 +10890,7 @@ def _move_up(chat: str, mode: str) -> None:
                 j.payload["mode"] = mode                 # one still waiting starts in the new mode
     fixer_work.moved(chat, mode)
     fixer_fetch.moved(chat, mode)
+    capabilities.close_pages(BROWSER, {chat})
     try:
         KEPT.moved(chat, mode)
     except Exception as e:                               # noqa: BLE001 - it stays in the mode it was kept in
@@ -18307,6 +18328,9 @@ def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | 
         for i in chats.values():
             left.setdefault(i, []).append("the record of the code it read")
     fixer_code.forget(set(chats))
+    if not capabilities.close_pages(BROWSER, set(chats), True):
+        for i in chats.values():
+            left.setdefault(i, []).append("the web page it had open")
     terminal_gone = fixer_term.forget(set(chats))        # before the projects: a program in one holds its folder
     if not (fixer_work.forget_chats(set(chats)) & terminal_gone):
         for i in chats.values():

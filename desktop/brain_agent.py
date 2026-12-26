@@ -300,6 +300,8 @@ FROM_OUTSIDE = frozenset(("web_search", "read_page", "find_pictures", "hunt_pict
                           "read_file", "look_again", "scan_pictures", "work_on_picture"))
 # results that can hold the model's own words from before: no link in them becomes one that may be opened
 OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place", "models", "settings", "terminal", "terminal_jobs", "keep_skill", "connections"))
+# what can put words into the files of a project
+WRITES_FILES = frozenset(("change_file", "run_code", "terminal", "terminal_jobs", "place"))
 # tool -> the phone's name for it. (`edit_photo` also turns "change" into the phone's "prompt".)
 PLAN = {"make_image": "make", "make_video": "video", "edit_photo": "redraw", "remove_from_photo": "remove",
         "cut_out": "cutout", "upscale_photo": "upscale", "another_take": "more", "watch_video": "watch_video",
@@ -821,6 +823,14 @@ class Page(str):
         return head + body[:kept] + cut + lists + tail(parts)
 
 
+def host_of(link: str) -> str:
+    """The site of an address, as the browser knows it ("" = none)."""
+    try:
+        return re.sub(r"^www\.", "", (urllib.parse.urlsplit(whole(link, link)).hostname or "").rstrip(".").lower())
+    except ValueError:
+        return ""
+
+
 class Links:
     """The links this chat knows, each whole, with where it came from: "him" (his own message), "search", or "page" (what a tool
     read in this chat). A link the model wrote itself is never one of them: an address can carry words away."""
@@ -836,6 +846,11 @@ class Links:
         self.wrote: list[str] = []                       # what the model wrote in this answer that a later result can bring back
         self.went: dict = {}                             # (tool, page) -> how far each part of it got
         self.sent: set[str] = set()                      # what was opened in this answer, letter for letter
+        self.put: list[str] = []                         # what the model typed into web pages in this chat and can be an address,
+        self._put: list[str] = []                        # and its letters: a page that shows it back makes no address of it known
+        self.put_on: set[str] = set()                    # sites where something was typed that the record did not keep
+        self.unsure = False                              # files of a project may hold what the model wrote, and it is not known what
+        self.at = ""                                     # the site of the open page, for the row on the phone
         for u in his:
             self._keep(u, "him")
 
@@ -871,7 +886,8 @@ class Links:
         except ValueError:
             return None
         # (a handed-over picture in the history is told in words the model can write itself: "send_to_me")
-        if name in OWN_WORDS_BACK or name == "send_to_me" or not isinstance(args, dict) or len(args) >= 4 or any(
+        # (and a file it reads or a skill it opens can be one it wrote in an earlier answer)
+        if name in OWN_WORDS_BACK or name in ("send_to_me", "read_file", brain_skills.OPEN) or not isinstance(args, dict) or len(args) >= 4 or any(
                 len(x) >= brain_memory.ARG_CHARS for x in cls.leaves(args)):
             return None
         return args
@@ -921,9 +937,45 @@ class Links:
         """The arguments of a call that can come back in the result of another one: a file it wrote, say."""
         self.wrote += [w for x in self.leaves(args) if "http" in (w := self._bare(x)) or "www." in w]
 
+    def typed_out(self, texts) -> None:
+        """What the model types into a page, or hands to a service: it leaves this computer, and comes back on a page."""
+        for x in texts:
+            if pieces := [w for y in dict.fromkeys([x, *x.split()]) if "." in (w := self._bare(y)).strip(".")]:
+                self.put.append(x)
+                self._put += pieces
+
+    def recall(self, name: str, args, looked) -> None:
+        """A call of an earlier answer, as the record has it. What the model wrote then is not known now either."""
+        try:
+            args = json.loads(args or "{}") if isinstance(args, str) else args
+        except ValueError:
+            args = {}
+        args = args if isinstance(args, dict) else {}
+        if name == "use_page":
+            self.typed_out(capabilities.typed_in(args))
+            if args.get("not_kept"):
+                self.put_on.add(str(args["not_kept"]))
+        elif name in ("connections", "use_connection"):
+            self.typed_out(self.leaves(args))
+        self.unsure = self.unsure or name in WRITES_FILES
+        if name not in looked and name != "use_page":    # (a whole link in what a picture tool was given was let through by the guard then)
+            self.heard({k: v for k, v in args.items() if not _linked(name, {k: v})})
+
+    def recall_all(self, record, looked) -> bool:
+        """The same for every earlier answer on record. False = there is none to ask."""
+        try:
+            rec = record.record
+            for e in [e for es in list(rec.work.values()) for e in es]:
+                self.recall(e["tool"], e["args"], looked)
+            self.unsure = self.unsure or rec.since > 1   # the oldest are no longer kept
+            return True
+        except AttributeError:
+            return False
+
     def opened(self, link: str, at: str) -> None:
         """A page was read: the same address may be opened again (its next part), and without a query it is known. It went out already."""
-        self.sent.add(link.strip())
+        if link.strip():
+            self.sent.add(link.strip())
         if "?" not in at:
             self._keep(at, "page")
 
@@ -931,7 +983,7 @@ class Links:
         """`wrote`: the arguments of the call whose result this is. What stands in them, whole or cut short and in whatever spelling, is
         not known because it came back. `all_of_it`: nor what the model wrote in the calls before (`heard`)."""
         raw = self.leaves(wrote if isinstance(wrote, (dict, list, tuple)) else [wrote])
-        own = [w for x in raw if (w := self._bare(x))] + (self.wrote if all_of_it else [])
+        own = [w for x in raw if (w := self._bare(x))] + (self.wrote if all_of_it else []) + self._put
         # an address that was known before is not the model's: another page of the same list may be a shorter form of it
         before = {self._key(x) for r in raw for u in self.FIND.findall(r) if self.opens(u) for x in (u, whole(u, u)) if x} if own else ()
         new = size = 0
@@ -939,7 +991,8 @@ class Links:
             u = m[0]
             if len(u) > 8000 or (key := self._key(u)) in self.by and "#" not in u:
                 continue
-            if own and ("#" in u or not any(x.startswith(key) for x in before)) and self._stood(u, own):
+            if own and ("#" in u or not any(x.startswith(key) for x in before)) and (
+                    self._stood(u, own) or self._put and (c := self._bare(u)) and any("/" in w.strip("/") and w in c for w in self._put)):
                 continue
             new, size = new + 1, size + len(u)
             if new > self.MOST or size > self.CHARS:
@@ -1057,7 +1110,7 @@ def _blocked(name: str, args: dict, read_web: bool, known: str, web_readers: fro
     # a capability that opens the web (the browser) obeys the same rule as read_page: once the turn has read the web, it may only
     # open an address that stood somewhere (Links), never one the model put together itself.
     may = lambda x, browser=False: known.opens(x, browser) if isinstance(known, Links) else x in known  # noqa: E731
-    if (name == "read_page" or name in web_readers) and read_web and not may(str(args.get("url") or "").strip(), name in web_readers):
+    if (name == "read_page" or name in web_readers) and read_web and (name != "use_page" or args.get("url")) and not may(str(args.get("url") or "").strip(), name in web_readers):
         return NOT_OPENED
     if read_web and not all(may(x) for x in _linked(name, args)):
         return "Not opened: only links from me, a search or a page read in this chat. Use the picture's number, or search for it."
@@ -1186,6 +1239,11 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     # What is refused is a link the model put together itself, in this answer or an earlier one: that is how something could
     # be carried out inside a link.
     known = Links(his or ())
+    looked = {"web_search", "read_page"} | set(cap_web)
+    if not resume:
+        on_record = known.recall_all(record, looked)     # first: what it wrote then is no address of anyone else
+        if not on_record:
+            known.unsure = any(m["role"] == "assistant" for m in msgs)
     earlier: dict = {}                                   # the calls of earlier answers: id -> what the model wrote in them
     for m in msgs if not resume else ():
         words = m["content"] if isinstance(m["content"], str) else "\n".join(x.get("text") or "" for x in m["content"] or [] if x.get("type") == "text")
@@ -1195,8 +1253,10 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             known.add(words if his is None else Links.brought_along(words), "him" if his is None else "page")
         for c in m.get("tool_calls") or ():
             earlier[c.get("id")] = Links.whole_call(c["function"]["name"], c["function"].get("arguments"))
+            if not on_record:
+                known.recall(c["function"]["name"], c["function"].get("arguments"), looked)
         if m["role"] == "tool" and (wrote := earlier.get(m.get("tool_call_id"))) is not None:
-            known.add(words, "search" if m.get("name") == "web_search" else "page", wrote)
+            known.add(words, "search" if m.get("name") == "web_search" else "page", wrote, m.get("name") not in looked)
     closed_making = False                                # the last look: judged in words, nothing more is made
     part = bool(resume and resume.get("part"))           # a fresh part of the same answer (nothing came back from outside)
     carried = bool(resume) and (not part or bool(resume.get("carried")))     # the phone brought a picture back
@@ -1412,7 +1472,9 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 rounds = max(rounds, DESK_ROUNDS)
                 seen_outside = seen_outside or skills.outside(args)
                 results[c["id"]] = skills.open(args, room - spent - sum(map(len, results.values())))
-                brought.add(c["id"])
+                asked = str(args.get("name") or "").strip().casefold()
+                if not any(s.get("origin") == "fixer" and str(s.get("name")).casefold() == asked for s in getattr(skills, "list", ())):
+                    brought.add(c["id"])                 # (one it kept itself holds its own words)
                 ran.add(c["id"])
             elif skills and skills.shop and name in skills.shop.tool_names:
                 rounds = max(rounds, DESK_ROUNDS)
@@ -1438,7 +1500,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 if outside:
                     read_web = seen_outside = True
                     foreign.add(c["id"])
-                    brought.add(c["id"])
+                    if not known.unsure:                 # (what it wrote into the project would come back as an address of it)
+                        brought.add(c["id"])
             elif hands and name in hands.names:          # fetching, putting in place: in the order asked, it asks him itself
                 running = name in ("terminal", "terminal_jobs")
                 at_work, rounds = at_work or running, CODE_ROUNDS if running else max(rounds, DESK_ROUNDS)
@@ -1520,7 +1583,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                     rounds = max(rounds, 20)
                 if name == "read_page" or name in cap_web:       # a site is gone through page by page
                     rounds = max(rounds, DESK_ROUNDS)
-                key = name + json.dumps(args, sort_keys=True)
+                key = name + json.dumps(args, sort_keys=True) + (c["id"] if name == "use_page" else "")       # (pressed twice is two steps)
                 if desk and name in brain_files.NAMES:   # never "you have that already": the second call is the one that sends
                     rounds = max(rounds, DESK_ROUNDS)
                     work.append((c["id"], name, args))
@@ -1579,12 +1642,17 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             # worked out before they run, so my_code records only what really reaches the model
             share = max(1500, min(RESULT_CHARS, (room - spent - sum(map(len, results.values()))) // len(work)))
 
-            def one(w):
+            def one(w, after=None):
                 PAGE.title = ""
-                step = steps.begin(step_of(w[1], w[2]))
+                if after is not None:                    # the page is one: its calls go one after another, and end where one failed
+                    before = after.result()
+                    before = before[0] if isinstance(before, tuple) else before
+                    if cancel.is_set() or not _worked("use_page", {}, str(before)) or getattr(before, "asks", False):
+                        return Page.of("", "", head="Not done: the call before it did not go through.", lists=False)
+                step = steps.begin(step_of(w[1], {**w[2], "_at": known.at} if w[1] == "use_page" else w[2]))
                 got = ask(w)
                 if not cancel.is_set():
-                    steps.end(step, got)
+                    steps.end(step, got, w[1] == "use_page" and not _worked(w[1], w[2], str(got[0] if isinstance(got, tuple) else got)))
                 return got
 
             def ask(w):
@@ -1604,6 +1672,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                         if desk and getattr(got, "picture", False):
                             return desk.call("look_again", {"items": [url]}) if sees else CANT_SEE
                         return got
+                    if caps and name == "use_page":
+                        return caps(name, {**args, "_wrote": known.put[-500:], "_sees": sees})
                     if caps and name in cap_names:       # a registered capability (e.g. the browser); see capabilities.py
                         return caps(name, args)
                     return lookup(args.get("what") or [])
@@ -1612,7 +1682,12 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                     why = str(e).rstrip(".") if type(e).__name__ == "UserFacing" else f"no answer ({type(e).__name__})"
                     return f"That didn't work: {why}. Try another way, or tell me what failed."
             ex = ThreadPoolExecutor(min(4, len(work)))
-            futures = [ex.submit(one, w) for w in work]
+            futures, page = [], None
+            for w in work:
+                if w[1] == "use_page":
+                    known.typed_out(capabilities.typed_in(w[2]))
+                futures.append(ex.submit(one, w, page if w[1] == "use_page" else None))
+                page = futures[-1] if w[1] == "use_page" else page
             while not cancel.is_set() and wait(futures, timeout=0.2).not_done:
                 pass
             ex.shutdown(wait=False, cancel_futures=True)  # Stop never waits for a slow page
@@ -1625,11 +1700,21 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                     if pictures and not sees:
                         got, pictures = got + "\n" + CANT_SEE, []
                     looks += pictures
+                if w[1] == "use_page":                   # what goes into the record: never the content of a password field
+                    known.at = host_of(getattr(got, "at", "")) or known.at
+                    parsed[w[0]] = capabilities.kept_args(w[2], getattr(got, "typed", ()), known.at)
+                    if secret := getattr(got, "secret", ()):
+                        next(x for x in msgs[-1]["tool_calls"] if x["id"] == w[0])["function"]["arguments"] = json.dumps(
+                            capabilities.without(w[2], secret), ensure_ascii=False)
                 if isinstance(got, Page):                # every address on it is known, also one that found no room here
-                    known.add(got.known, "page", w[2])
+                    if not known.put_on or not got.at or not any(host_of(got.at).endswith(x) or x == "?" for x in known.put_on):
+                        known.add(got.known, "page", w[2])
                     if got.at:
                         known.opened(str(w[2].get("url") or ""), got.at)
-                    got = got.part(w[2].get("part"), share, desk.on_page if desk else None, known.went.setdefault((w[1], got.at), {}))
+                    view = getattr(got, "view", "")      # (what is new after a step has no parts: the whole page has)
+                    got = got.part(1 if view else w[2].get("part"), share, desk.on_page if desk else None, known.went.setdefault((w[1] + view, got.at), {}))
+                elif isinstance(got, brain_files.Own):   # a file it wrote itself
+                    pass
                 else:
                     brought.add(w[0])
                 body, head, links = got.partition(LINKS_HEAD) if w[1] == "read_page" else (got, "", "")
@@ -1655,10 +1740,12 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 tools = with_photo(tools)
                 names |= {t["function"]["name"] for t in PHOTO}
                 needed |= {t["function"]["name"]: t["function"]["parameters"]["required"] for t in PHOTO}
-        looked = {"web_search", "read_page"} | set(cap_web)
         for c in calls:
+            known.unsure = known.unsure or c["name"] in WRITES_FILES
             if c["name"] not in looked:
                 known.heard(parsed[c["id"]])
+            if c["name"] in ("connections", "use_connection"):
+                known.typed_out(Links.leaves(parsed[c["id"]]))
         coding = any(c["name"] in ("my_code", "change_code") for c in calls)
         for c in calls:
             msgs.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": results[c["id"]]})
@@ -1793,6 +1880,10 @@ def _step_of(name: str, args: dict) -> dict:
         got = ("web", "Searching the Web", "Searched the Web", get("query"))
     elif name in ("read_page", "render_page", "page_screenshot", "page_dom"):
         got = ("page", "Reading a Page", "Read a Page", _site(args.get("url")), args.get("url"))
+    elif name == "use_page" and not args.get("steps"):
+        got = ("page", "Reading a Page", "Read a Page", _site(args.get("url")) or get("_at"), args.get("url"))
+    elif name in ("use_page", "type"):                   # (never what is typed; "type": his yes to typing on a site)
+        got = ("page", "Using a Tool", "Used a Tool", _site(args.get("url")) or get("_at") or get("item"))
     elif name == "find_pictures":
         got = ("picture", "Finding Pictures", "Found Pictures", many("queries") or _site(args.get("page")), args.get("page"))
     elif name == "hunt_pictures":

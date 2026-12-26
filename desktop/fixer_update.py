@@ -84,12 +84,12 @@ NO_WINDOW, BELOW_NORMAL = 0x08000000, 0x00004000
 SUITES = "checks"                # the test suites, beside the code in the install
 # only the owner changes these: what goes back, what proves, what holds the door, what decides which chat may install
 PROTECTED = {"fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_self.py", "fixer_secure.py", "pair.py",
-             "comfy_guard.py", "uninstall.ps1", "run_tests.py", "skill_store.py"}
+             "comfy_guard.py", "uninstall.ps1", "run_tests.py", "skill_store.py", "fixer_box.py", "fixer_work.py"}
 KERNEL_FILES = ("fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_secure.py", "pair.py")
 # suites the chat cannot change: the safety behaviour and the going-back itself (run from the frozen kernel's copies)
 PINNED = {"explicit_safe_test.py", "guard_test.py", "session_test.py", "lookup_test.py", "tray_test.py", "uninstall_test.py",
           "update_test.py", "self_test.py", "probe_test.py", "song_test.py", "browser_test.py",
-          "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py"}     # 12-25: alone in testing _blocked and MANAGE
+          "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py"}     # 12-25: alone in testing _blocked and MANAGE
 NOT_SUITES = {"client_test.py", "trace_test.py", "video_scan_e2e.py"}      # tools that need the live server
 # parts of otherwise changeable files that stay exactly as the owner left them (compared without running anything)
 STATIC = {"brain_agent.py": ("MY_WORD", "owner_text", "_read_wording", "MANAGE", "_blocked"),

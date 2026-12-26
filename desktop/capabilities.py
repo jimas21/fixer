@@ -94,10 +94,10 @@ def _browser(name: str, args: dict, ctx) -> object:
         if not r.get("ok"):
             return failed(r)
         at, html = r.get("final_url") or url, r.get("html") or ""
-        matches = addresses(html, at, str(args["attr"]), r.get("matches") or []) if args.get("attr") else r.get("matches") or []
+        matches, whole = addresses(html, at, str(args["attr"]), r.get("matches") or []) if args.get("attr") else (r.get("matches") or [], [])
         # (the selector is not said back: the model wrote it, and an address in it would read as one of the page)
         head = f"{len(matches)} match(es) on {at}:\n" if matches else f"Nothing on {at} matched that selector."
-        return Page.of(at, "\n".join(f"{i}. {m}" for i, m in enumerate(matches, 1)), html, head, lists=False)
+        return Page.of(at, "\n".join(f"{i}. {m}" for i, m in enumerate(matches, 1)), html, head, lists=False, more=whole)
     return f"There is no capability tool called {name}."
 
 

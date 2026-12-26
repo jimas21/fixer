@@ -111,6 +111,12 @@ known.add(r.known, "page")
 ok("1. https://x.example/g/a.png" in r and "evil" not in r, f"page_dom gives whole addresses, and never says the selector back: {r}")
 ok(all(known.opens("https://x.example/g/" + x, True) for x in ("", "sub/", "big.jpg", "a.png", "s.png", "l.png")) and not known.opens("https://evil.example/words"),
    "every address on a page that was queried is known")
+r = cap.handle("page_dom", {"url": "https://x.example/p", "selector": "img", "all": True, "attr": "data-large"}, FakeCtx(
+    {"ok": True, "status": 200, "final_url": "https://x.example/p", "matches": ["big/a.jpg", "photo/7", "12 May"], "html": HTML + '<p data-zoom="zoom/z.png" data-date="1/2">'}))
+known = brain_agent.Links()
+known.add(r.known, "page", {"url": "https://x.example/p"})
+ok("1. https://x.example/g/big/a.jpg\n2. photo/7\n3. 12 May" in r and all(known.opens("https://x.example/g/" + x) for x in ("big/a.jpg", "photo/7", "zoom/z.png"))
+   and not known.opens("https://x.example/g/1/2"), f"any attribute that holds an address counts: {r}")
 r = cap.handle("page_dom", {"url": "https://x.example/p", "selector": "img", "all": True, "attr": "srcset"}, FakeCtx(
     {"ok": True, "status": 200, "final_url": "https://x.example/p", "matches": ["s.png 100w, l.png 900w"], "html": HTML}))
 ok("https://x.example/g/s.png 100, https://x.example/g/l.png 900" in r, f"also in a srcset: {r}")

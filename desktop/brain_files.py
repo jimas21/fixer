@@ -33,6 +33,7 @@ from pathlib import Path
 POOL = 36                       # candidates looked at per search
 SEND_MAX = 30                   # files per call
 FILE_MAX = 25 * 1024 * 1024     # one download, or one file made here
+PAGE_MAX = 5_000_000            # of a web page's HTML
 ANSWER_MAX = 150 * 1024 * 1024   # everything one answer sends
 SHELF_MAX = 400 * 1024 * 1024
 SHELF_S = 24 * 3600
@@ -297,29 +298,59 @@ _JUNK = re.compile(r"(avatar|logo|sprite|icon|smil(ey|ie)|emoji|spacer|pixel|bad
 _ONWARD = re.compile(r"(next|page[-=/]?\d|[?&](p|page|start|offset)=\d|/p\d+|thread|topic|gallery|album|showthread|viewtopic|/t/|photos)", re.I)
 
 
+class Enough(Exception):
+    """A page has given all that is taken from one."""
+
+
+PARSE_S = 4.0                        # of this thread's own work on one page
+
+
+def feed(parser: HTMLParser, raw: str) -> bool:
+    """Gives a page to a parser, piece by piece: False = it ended before all was read (too much on it, or too much work)."""
+    parser.until, i = time.thread_time() + PARSE_S, 0
+    try:
+        while i < len(raw):
+            if time.thread_time() > parser.until:
+                return False
+            cut = raw.rfind("<", i + 1, i + 65536) if len(raw) > i + 65536 else len(raw)      # (no word is cut in two)
+            cut = cut if cut > i else i + 65536
+            parser.feed(raw[i:cut])
+            i = cut
+    except Enough:
+        return False
+    except Exception:                                    # noqa: BLE001 - what was read so far counts
+        pass
+    return True
+
+
 class _Pictures(HTMLParser):
     """The pictures of a page: the one it shows when shared, then its <img> and <source> tags."""
     def __init__(self, base: str):
         super().__init__(convert_charrefs=True)
         self.base, self.found, self.title, self._in = base, [], "", False
         self.links: list[list] = []                      # [address, its words]
+        self.had: set[str] = set()
+        self.until = float("inf")
 
     def add(self, src, alt=""):
         src = (src or "").strip()
-        if src and not src.startswith("data:"):
+        if src and not src.startswith("data:") and len(src) <= 3000 and len(self.found) < 2000:
             url = urllib.parse.urljoin(self.base, src)
-            if url.startswith(("http://", "https://")) and url not in [u for u, _ in self.found]:
-                self.found.append((url, alt or ""))
+            if url.startswith(("http://", "https://")) and url not in self.had:
+                self.had.add(url)
+                self.found.append((url, (alt or "")[:300]))
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
-        if tag == "a" and a.get("href") and len(self.links) < 1500:
+        if time.thread_time() > self.until:
+            raise Enough
+        if tag == "a" and a.get("href") and len(self.links) < 1500 and len(a["href"]) <= 3000:
             self.links.append([urllib.parse.urljoin(self.base, a["href"].strip()), a.get("title") or ""])
             if re.search(r"\.(jpe?g|png|webp)([?#]|$)", a["href"], re.I):    # a small picture that links to the large one
                 self.add(a["href"])
         if tag == "title":
             self._in = True
-        elif tag == "base" and a.get("href"):
+        elif tag == "base" and a.get("href") and len(a["href"]) <= 1500:
             self.base = urllib.parse.urljoin(self.base, a["href"])
         elif tag == "meta" and (a.get("property") or a.get("name") or "").lower() in ("og:image", "twitter:image", "og:image:url"):
             self.add(a.get("content"))
@@ -337,9 +368,9 @@ class _Pictures(HTMLParser):
 
     def handle_data(self, data):
         if self._in:
-            self.title += data
+            self.title += data[:400] if len(self.title) < 400 else ""
         elif self.links and len(self.links[-1][1]) < 200:
-            self.links[-1][1] += " " + data.strip()
+            self.links[-1][1] += " " + data.strip()[:300]
 
     def onward(self, here: str, words: set, depth: int) -> list[tuple]:
         """The links worth reading next, on the same site: they name what is looked for, or are a thread's or gallery's next page."""
@@ -459,6 +490,8 @@ class Desk:
                 with opener.open(urllib.request.Request(url, headers={
                         "User-Agent": "Mozilla/5.0 (compatible; FixerDesktop/1)", "Accept": "*/*"}), timeout=10) as r:
                     data, end = bytearray(), time.monotonic() + seconds_
+                    if "html" in (r.headers.get_content_type() or "").lower():
+                        limit = min(limit, PAGE_MAX)
                     while more := r.read1(262144):
                         data += more
                         if len(data) > limit:
@@ -514,10 +547,7 @@ class Desk:
             if "html" not in kind:
                 raise Trouble("that link is a file, not a page: hand it over with send_to_me")
             p = _Pictures(final)
-            try:
-                p.feed(raw.decode("utf-8", "replace"))
-            except Exception:                            # noqa: BLE001
-                pass
+            feed(p, raw.decode("utf-8", "replace"))
             found = [{"title": alt or p.title.strip(), "page": final, "url": u, "thumb": "", "size": ""} for u, alt in p.found[:80]]
         else:
             queries = args.get("queries") or args.get("query") or []
@@ -818,7 +848,7 @@ class Desk:
                 if "html" not in kind:
                     return None
                 p = _Pictures(final)
-                p.feed(raw.decode("utf-8", "replace"))
+                feed(p, raw.decode("utf-8", "replace"))
                 return p, final, depth
             if batch and len(hunt["own"]) < 60:       # whatever the picture search has: the sites are the point
                 tell("Reading forums and sites…")

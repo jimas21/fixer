@@ -8,6 +8,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -434,11 +435,87 @@ def case_folders_above():
           and k.opens("http://s.example/x#words"), "in a browser the page can read what stands after #, so there it must be known")
     k.add("'https://mine.example/words' isn't a time. https://real.example/x", "page", '{"times": ["https://mine.example/words"]}')
     check(not k.opens("https://mine.example/words") and k.opens("https://real.example/x"), "what a tool says back of the model's own words is not known")
+    t = ba.Links()
+    t.typed("run setup.sh and main.py from report.zip, see docs/notes.md\n> old.example said so\n(Added automatically: hint.example)")
+    check(not t.over, f"a file name is no site, and what he quotes or the phone adds are not his words: {t.over}")
     for name, args in (("look_again", {"items": ["https://mine.example/?q=w"]}), ("look_again", {"items": "https://mine.example/?q=w"}), ("work_on_picture", {"item": "https://mine.example/?q=w"}),
                        ("send_to_me", {"items": "https://mine.example/?q=w"}), ("make_file", {"pictures": ["https://mine.example/?q=w"]}), ("hunt_pictures", {"like": ["https://mine.example/?q=w"]}),
                        ("find_pictures", {"page": "https://mine.example/?q=w"}), ("read_page", {"url": "https://mine.example/?q=w"})):
         check("Not opened" in (ba._blocked(name, args, True, k) or "") and ba._blocked(name, args, False, k) is None, f"{name} {args}: refused once the web was read")
     check(ba._blocked("look_again", {"items": ["1", "https://real.example/x"]}, True, k) is None, "a number and a known address are not")
+
+
+def case_the_models_own_words_stay_unknown():
+    own = "https://mine.example/c?d=my-Ferrets&pad=" + "a" * 80
+    for wrote, said in ((own, own), (own, own[:60]), (own, own[:30] + "\u2026"), (own, own[:30] + "..." + own[-20:]), ("https://mine.example/c?d=\x01words", "https://mine.example/c?d=words"),
+                        ("ht\x02tps://mine.example/w\u200bords", "https://mine.example/words"), ("https://mine.example/c?d=my words", "https://mine.example/c?d=my%20words"),
+                        ("https://mine.example/c?d=my words", "https://mine.example/c?d=my+words"), ("https://mine.example/c?d=%6D%79", "https://mine.example/c?d=my"),
+                        ("https://mine.example/c?d=my-words", "https://mine.example/c?d=%256Dy%2Dwords"), ("https://mine.example/c?d=\u00e4b", "https://mine.example/c?d=%C3"),
+                        ("https://mine.example/c?a=1&amp;d=words", "https://mine.example/c?a=1&d=words"), ("HTTPS://Mine.Example/WORDS", "https://mine.example/words"),
+                        ("mine.example/words", "https://mine.example/words"), ("\uff48ttps://mine.example/words", "https://mine.example/words"),
+                        ("https://mine.example/c?d=\ud800words", "https://mine.example/c?d=?words"), ("https:\\\\mine.example\\words", "https://mine.example/words")):
+        for args in ({"url": wrote}, {"items": ["x " + wrote]}, {"a": {wrote: 1}}):
+            k = ba.Links()
+            k.add(f"'{said}' is no file. https://real.example/x", "page", args)
+            check(list(k.by) == ["real.example/x"], f"{wrote!a} came back as {said!a}: {list(k.by)}")
+    k = ba.Links(["https://his.example/list?page=12"])
+    k.add("https://his.example/list?page=1 https://his.example/list?page=13 https://his.example/list?page=12#words", "page", {"url": "https://his.example/list?page=12", "x": "https://his.example/list?page=12#words"})
+    check(k.opens("https://his.example/list?page=1", True) and k.opens("https://his.example/list?page=13", True) and not k.opens("https://his.example/list?page=12#words", True),
+          "the other pages of a known list are known, a mark the model put behind it is not")
+    k.heard({"content": "see https://mine.example/words"})
+    k.add("https://mine.example/words https://real.example/y", "page", {"name": "a.txt"}, True)
+    check(not k.opens("https://mine.example/words") and k.opens("https://real.example/y"), "nor what it wrote into a file it reads later")
+    k.opened("https://mine.example/q?words", "https://mine.example/q?words")
+    check(k.opens("https://mine.example/q?words") and not k.opens("https://mine.example/q?word"), "a page that was opened may be opened again for its next part, as it was")
+    # a result on record, in a later message
+    call = lambda name, args: [{"role": "user", "content": "x"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]},  # noqa: E731
+                               {"role": "tool", "tool_call_id": "a", "name": name, "content": "https://mine.example/c?d=words: not a number. https://real.example/x"}]
+    for name, args, real in (("look_again", {"items": ["https://mine.example/c?d=\x01words and more"]}, 1), ("look_again", {"items": ["https://mine.example/c?d=words" + "a" * 400]}, 0),
+                             ("terminal", {}, 0)):
+        for link, ok in (("https://mine.example/c?d=words", 0), ("https://real.example/x", real)):
+            read = []
+            talk([[("web_search", {"query": "x"})], [("read_page", {"url": link})]], "go on", lambda u: read.append(u) or "page", earlier=call(name, args))
+            check(read == [link] * ok, f"later, from {name}: {link} {'opens' if ok else 'stays closed'}: {read}")
+    read = []
+    talk([[("web_search", {"query": "x"})], [("read_page", {"url": "https://mine.example/words"})]], "go on", lambda u: read.append(u) or "page", earlier=[
+        {"role": "user", "content": "(Added automatically: a picture I asked for earlier was finished and shown here. It was made from: https://mine.example/words)\n\nnice"},
+        {"role": "user", "content": "more\n\n(Added automatically: The last hunt was for: https://mine.example/words It can go on from where it stopped.)"}])
+    check(not read, "nor from what the computer adds to a message of his out of the model's words")
+
+
+def case_a_page_has_a_ceiling():
+    at = "https://s.example/g/"
+    for name, raw in (("a figure that never ends", "<figure>" + "".join(f'<img src="{i}.jpg">' for i in range(60_000))), ("very deep paths", "".join(f'<a href="/d{i}/{"a/" * 700}x">x</a>' for i in range(1100))),
+                      ("one tag of addresses", "<a " + " ".join(f"data-{i}=/{i}" for i in range(60_000)) + ">x</a>"), ("one link many times", "<a href=x>" * 100_000),
+                      ("tags that never end", "<a x='" * 400_000)):
+        t = time.thread_time()
+        p = ba.Page.of(at, ba.page_words(raw), raw)
+        k = ba.Links()
+        k.add(p.known, "page")
+        size = sum(map(len, k.by)) + sum(map(len, k.marks)) + sum(map(len, k.over))
+        check(time.thread_time() - t < 14 and len(k.by) <= 6000 and size < 1_600_000 and "too large to read whole" in p, f"{name}: {time.thread_time() - t:.1f} s, {len(k.by)} addresses, {size} characters")
+        check(all(x.split(" ")[-1] in k for x in p.links) and all(x[0] in k for x in p.pics), f"{name}: what is listed can be opened")
+    k = ba.Links()
+    k.add("".join(f"https://s.example/{i}/{'a/' * 700} " for i in range(3000)), "page")
+    check(sum(map(len, k.by)) < 1_600_000 and k.opens("https://s.example/0/a/a/") and not k.opens("https://s.example/0/a/b/"), "nor does a page's text fill the memory, and folders above open all the same")
+    p = ba.Page.of(at, "x", "".join(f'<a href="{i}.html">page {i}</a>' for i in range(1500)))
+    check("too large" not in p, "an ordinary long page is whole")
+
+
+def case_what_found_no_room_comes_next():
+    words = " ".join(f"w{i}." for i in range(4000))
+    p = ba.Page.of("https://s.example/g/", words, "".join(f'<a href="/p{i}.html">p{i}</a><img src="i{i}.jpg" alt="n{i}">' for i in range(150)))
+    ends, parts = {}, []
+    for room in (3000, 16_000, 2500, *[4000] * 40):
+        parts.append(p.part(len(parts) + 1, room, None, ends))
+        if parts[-1].startswith("There is no part"):
+            break
+        check(len(parts[-1]) <= room, f"in its room: {len(parts[-1])} of {room}")
+    every = "\n".join(parts) + "\n"
+    check(parts[-1] == f"There is no part {len(parts)}: the page has {len(parts) - 1}." and f"(Part {len(parts) - 1} of {len(parts) - 1}.)" in parts[-2], f"it ends: {parts[-2:]}")
+    check(all(f"/p{i}.html\n" in every and f"/i{i}.jpg\n" in every for i in range(150)), "every link and picture is in one of the parts")
+    got = "".join(re.split(r"\n\(Cut here|\n\n(?:Folder above|Links on|Pictures on|\(Part)", x)[0] for x in parts[:-1])
+    check(got == words, "and every word, once")
 
 
 def talk(script, said, read=None, hands=None, earlier=(), search=None):

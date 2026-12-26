@@ -84,6 +84,7 @@ struct Conversation: Identifiable, Codable, Equatable {
     var unread: Bool? = nil             // something arrived while another chat was open
     var named: Bool? = nil              // renamed by hand: `save` leaves the title alone
     var mode: String? = nil             // the key of the mode it belongs to; nil = older than that: Default's
+    var rooms: [String]? = nil          // the modes it was in before it went up; nil = only the present one
 }
 
 /// A message sent while Fixer was busy. Kept in memory only, like the words in the bar.
@@ -641,6 +642,7 @@ final class Chat: ObservableObject {
     @Published var scanLive: ScanLive?
     private var plainPrompt: String?       // 12-23: this turn's words for the computer's agent (no tool text)
     private var filesNow: [FileToSend] = []      // 12-23: the files that go with this message
+    private var messageNow: UUID?          // the message this turn answers; nil for the app's own follow-ups
     private var photoAdded = false         // this message came with a photo, or with an area painted on the open one
     private var agentTurn = false          // the computer's agent is answering this turn
     @Published var scanChoice: ScanChoice?
@@ -833,6 +835,7 @@ final class Chat: ObservableObject {
         let id = conversation.id
         let next = room
         if heldChoice?.choice.conversation == id { heldChoice?.room = next }
+        conversation.rooms = (conversation.rooms ?? []) + [conversation.mode ?? Modes.defaultRoom]
         conversation.mode = next
         RaisedChats.set(id, next)
         save()
@@ -853,6 +856,11 @@ final class Chat: ObservableObject {
         if conv == conversation.id { return conversation.mode ?? Modes.defaultRoom }
         if let c = History.peek(conv) { return c.mode ?? Modes.defaultRoom }
         return RaisedChats.room(conv) ?? jobs.first { $0.conversation == conv }?.mode ?? said ?? job.flatMap { JobRooms.room($0) } ?? Modes.defaultRoom
+    }
+
+    /// The modes a chat was in before its present one, as far as it can be read now.
+    private func roomsBefore(_ conv: UUID) -> [String] {
+        (conv == conversation.id ? conversation.rooms : History.peek(conv)?.rooms) ?? []
     }
 
     /// The chat is still there: a result for a deleted one must not make its folder again.
@@ -944,6 +952,7 @@ final class Chat: ObservableObject {
     /// Deletes a saved conversation, here and on the computer. If it is the open one, the in-memory copy goes too (without
     /// saving), so the next New chat or send can't write the deleted chat back.
     func deleteConversation(_ id: UUID) {
+        let rooms = roomsBefore(id) + [roomOf(id)]             // read before it goes
         if scanLive?.conversation == id { stopScan() }         // 12-20: its scan has nowhere to put what it finds
         waiting.removeAll { $0.conversation == id }
         held.remove(id)
@@ -964,7 +973,7 @@ final class Chat: ObservableObject {
             rememberOpen()
         }
         History.delete(id)
-        Desktop.shared.forgetChat(id)
+        Desktop.shared.forgetChat(id, rooms: rooms)
     }
 
     func open(_ c: Conversation) {
@@ -1305,13 +1314,13 @@ final class Chat: ObservableObject {
     }
 
     /// The conversation so far (before the message just sent), for the PC brain.
-    /// The conversation so far, newest kept first, as much as fits the computer's model (its memory holds 16k tokens;
-    /// ~36k characters leaves room for the instructions and the reply). 11-17: it was the last 30 messages whatever
+    /// All of it for a computer that keeps the record; for an older one newest kept first, as much as fits its model (its
+    /// memory holds 16k tokens; ~36k characters leaves room for the instructions and the reply). 11-17: it was the last 30 messages whatever
     /// their size, error bubbles were sent as Fixer's words, and pictures without text were left out entirely.
     /// `skip`: on a retry, my message being sent again, wherever it is. Otherwise the last message is left out.
-    private func pcHistory(without skip: UUID? = nil) -> [(role: String, text: String)] {
-        var out: [(role: String, text: String)] = []
-        var budget = Int(RemoteConfig.string("history_chars") ?? "") ?? 36_000
+    private func pcHistory(without skip: UUID? = nil) -> [PastMessage] {
+        var out: [PastMessage] = []
+        var budget = Desktop.keepsRecords ? Int.max : Int(RemoteConfig.string("history_chars") ?? "") ?? 36_000
         let before = skip.map { id in conversation.messages.filter { $0.id != id } } ?? Array(conversation.messages.dropLast())
         for m in before.reversed() where m.error != true && m.take == nil {      // the computer tells of takes itself
             var t = m.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1328,7 +1337,7 @@ final class Chat: ObservableObject {
             if t.isEmpty { continue }
             if t.count > budget { break }
             budget -= t.count
-            out.append((role: m.role == .me ? "user" : "assistant", text: t))
+            out.append(PastMessage(id: m.id, role: m.role == .me ? "user" : "assistant", text: t))
         }
         return out.reversed()
     }
@@ -1805,6 +1814,7 @@ final class Chat: ObservableObject {
             var writer: String?
             var read: String?
             var ask: SkillAsk?
+            var needsAll = false          // the computer asked for the whole chat when nobody here was listening
             let carried = isCarry(id)
             do {
                 for try await f in Desktop.shared.jobStream("chat", [:], slot: nil, link: link, resume: (id: id, after: 0)) {
@@ -1813,6 +1823,7 @@ final class Chat: ObservableObject {
                     case "agent": isAgent = true
                     case "info":
                         if let v = f["model_name"] as? String { writer = v }
+                        if (f["record"] as? [String: Any])?["need"] as? String == "all" { needsAll = true }
                     case "text": full += f["v"] as? String ?? ""
                     case "read":
                         if let v = f["v"] as? String, !v.isEmpty { read = v }
@@ -1884,6 +1895,13 @@ final class Chat: ObservableObject {
                     c.messages.remove(at: i)
                     History.save(c)
                 }
+            }
+            if needsAll, full.isEmpty, let mine = messages.last(where: { $0.role == .me })?.text, !mine.isEmpty {
+                var m = Message(role: .fixer, text: "No answer came back.")
+                m.error = true
+                m.retry = mine
+                m.partial = replyPlace(id)
+                post(m, to: conv)
             }
             if !carried, !plan.actions.isEmpty || plan.videoScan != nil, let mine = messages.last(where: { $0.role == .me })?.text, !mine.isEmpty {
                 var m = Message(role: .fixer, text: "Not started.")
@@ -2026,7 +2044,8 @@ final class Chat: ObservableObject {
                 photoAdded = attachment != nil || painted
                 agentTurn = false
                 filesNow = files
-                defer { plainPrompt = nil; filesNow = [] }
+                messageNow = isRetry ? retryOf : msg.id
+                defer { plainPrompt = nil; filesNow = []; messageNow = nil }
                 var full = try await think(prompt, image: image, history: history, recap: recapText, pc: pc, into: replyID)
                 try Task.checkCancellation()        // Stop ends the stream quietly: don't parse the half reply or start work
                 if image != nil, !pc { photoUnseen = false }
@@ -2041,6 +2060,7 @@ final class Chat: ObservableObject {
                 }
                 plainPrompt = nil
                 filesNow = []
+                messageNow = nil
                 if !agent, plan.searchQuery != nil, !Plan.mayNeedWeb(text) {
                     busy = "Thinking…"
                     full = try await think("Answer my last message directly. Do not search the web.", image: nil,
@@ -2546,7 +2566,7 @@ final class Chat: ObservableObject {
 
     /// One turn, streamed into the reply message. Uses the computer when Fixer Desktop is on; if it can't be
     /// reached, answers on this iPhone instead. Returns the full raw reply.
-    private func think(_ prompt: String, image: CGImage?, history: [(role: String, text: String)], recap: String,
+    private func think(_ prompt: String, image: CGImage?, history: [PastMessage], recap: String,
                        pc: Bool, into replyID: UUID) async throws -> String {
         if pc {
             do {
@@ -2583,7 +2603,7 @@ final class Chat: ObservableObject {
         }, failed: { [weak self] line in self?.notice = line })
     }
 
-    private func streamTurn(_ prompt: String, image: CGImage?, history: [(role: String, text: String)], recap: String,
+    private func streamTurn(_ prompt: String, image: CGImage?, history: [PastMessage], recap: String,
                             pc: Bool, into replyID: UUID, carry: [String: Any]? = nil) async throws -> String {
         let stream: AsyncThrowingStream<String, Error>
         let carrying = carry != nil
@@ -2604,6 +2624,8 @@ final class Chat: ObservableObject {
             let running = JobIDBox()
             stream = try await Desktop.shared.chat(history: history, text: prompt, image: image,
                                              mode: { Modes.shared.mode(in: roomOf(conv)) },
+                                             rooms: { roomsBefore(conv) },
+                                             messageID: carry == nil ? messageNow : nil,
                                              slot: "chat:\(conversation.id.uuidString)",
                                              plain: carry == nil ? plainPrompt : nil, scanning: scanHere != nil,
                                              attached: photoAdded,

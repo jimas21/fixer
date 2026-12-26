@@ -146,6 +146,7 @@ final class Desktop: ObservableObject {
         if let report, report.left.isEmpty {
             forgetOwed = false
             UserDefaults.standard.removeObject(forKey: owedChatsKey)        // everything includes every deleted chat
+            SecretPrefs.set(nil, forKey: owedRoomsKey)
         } else {
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "pc.forgetTried")
         }
@@ -163,7 +164,13 @@ final class Desktop: ObservableObject {
         get { UserDefaults.standard.bool(forKey: "pc.modeUp") }
         set { UserDefaults.standard.set(newValue, forKey: "pc.modeUp") }
     }
+    /// The computer keeps the chats' record and takes a mode's key (info.config.record).
+    nonisolated static var keepsRecords: Bool {
+        get { UserDefaults.standard.bool(forKey: "pc.record") }
+        set { UserDefaults.standard.set(newValue, forKey: "pc.record") }
+    }
     nonisolated static func noteModes(_ config: [String: Any]) {
+        keepsRecords = (config["record"] as? NSNumber)?.intValue == 1
         knowsModes = (config["modes"] as? NSNumber)?.intValue == 1
         takesModeUp = !knowsModes || (config["mode_up"] as? NSNumber)?.intValue == 1
     }
@@ -175,6 +182,7 @@ final class Desktop: ObservableObject {
         Self.knowsModes = false                                     // until this computer says so
         Self.takesModeUp = false
         Voices.shared.heard(nil)
+        Self.keepsRecords = false
         brainReadyAt = nil
         Task {
             await Self.routeMemory.clear()             // the new addresses race fresh
@@ -186,6 +194,7 @@ final class Desktop: ObservableObject {
         Self.knowsModes = false
         Self.takesModeUp = false
         Voices.shared.heard(nil)
+        Self.keepsRecords = false
         try? FileManager.default.removeItem(at: Self.recipeFile)      // 11-19: that computer's recipe list
     }
 
@@ -362,9 +371,16 @@ final class Desktop: ObservableObject {
 
     // MARK: jobs
 
-    /// A chat turn on the PC's brain. The PC keeps no memory, so the conversation so far travels with it.
-    func chat(history: [(role: String, text: String)], text: String, image: CGImage?, mode home: () -> AppMode,
-              slot: String? = nil, plain: String? = nil, scanning: Bool = false, attached: Bool = false,
+    /// The first letters of a text's SHA-256: the phone's own mark of what a message said, and of a run of messages.
+    private nonisolated static func mark(_ text: String, _ count: Int) -> String {
+        String(SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined().prefix(count))
+    }
+
+    /// A chat turn on the PC's brain. A computer that keeps the chat's record gets only the end of the conversation and a
+    /// mark of the rest, and asks for all of it when the two don't agree; any other gets the conversation so far.
+    /// `rooms`: the modes the chat was in before. `messageID`: the message `text` is, nil when it is none of his.
+    func chat(history: [PastMessage], text: String, image: CGImage?, mode home: () -> AppMode,
+              rooms past: () -> [String] = { [] }, messageID: UUID? = nil, slot: String? = nil, plain: String? = nil, scanning: Bool = false, attached: Bool = false,
               files: [(name: String, data: Data)] = [], others: [CGImage] = [],
               carry: [String: Any]? = nil,
               hold: ReplyHold? = nil,
@@ -380,8 +396,19 @@ final class Desktop: ObservableObject {
               skill: @escaping ([String: Any]) -> Void = { _ in }) async throws -> AsyncThrowingStream<String, Error> {
         guard let link else { throw PCError.notPaired }
         let rules = Rules.shared
+        let keeps = Self.keepsRecords
         var messages: [[String: Any]] = history.map { ["role": $0.role, "text": $0.text] }
         var turn: [String: Any] = ["role": "user", "text": text]
+        var lines: [String] = []                    // each earlier message's id and mark
+        if keeps {
+            let marks = await Self.away { history.map { Self.mark($0.text, 16) } }
+            for i in history.indices {
+                messages[i]["id"] = history[i].id.uuidString
+                messages[i]["rev"] = marks[i]
+                lines.append(history[i].id.uuidString + " " + marks[i])
+            }
+            if let messageID { turn["id"] = messageID.uuidString }
+        }
         let side: CGFloat = others.isEmpty || !attached ? 1280 : 1024
         let extra: [CGImage] = attached ? Array(others.prefix(9)) : []
         let extraSide: CGFloat = others.count > 2 ? 768 : 1024
@@ -431,12 +458,28 @@ final class Desktop: ObservableObject {
         // 12-23: the reply is a job of its own on the computer: it finishes without this phone, and the part that was missed
         // comes when the phone is back. An older computer ignores this and streams as before.
         payload["background"] = true
+        let vault = keeps ? RoomKeys.vault(for: past() + [mode.room], making: true) : nil
+        if let vault { payload["vault"] = vault }
         let mine = JobIDBox()
-        let frames = jobStream("chat", payload, slot: slot, link: link, queued: { mine.id = $0; job($0) })
+        let queued: @Sendable (String) -> Void = { mine.id = $0; job($0) }
+        var frames: AsyncThrowingStream<[String: Any], Error>
+        let from = history.lastIndex { $0.role == "user" } ?? 0          // his message before this one
+        if vault != nil, carry == nil, messageID != nil, from > 0 {
+            let whole = Parcel(values: payload)
+            let check: [String: Any] = ["count": from, "hash": Self.mark(lines[..<from].joined(separator: "\n"), 32)]
+            payload["messages"] = Array(messages[from...])
+            payload["check"] = check
+            frames = jobStream("chat", payload, slot: slot, link: link, queued: queued)
+            frames = checked(frames, stop: { await self.stopReply(mine.id, slot: slot) },
+                             whole: { self.jobStream("chat", whole.values, slot: slot, link: link, queued: queued) })
+        } else {
+            frames = jobStream("chat", payload, slot: slot, link: link, queued: queued)
+        }
+        let answer = frames                                    // fixed from here on, for the task below
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    for try await f in frames {
+                    for try await f in answer {
                         if f["t"] as? String == "text", let v = f["v"] as? String { continuation.yield(v) }
                         if f["t"] as? String == "status", let v = f["v"] as? String { status(v) }
                         if f["t"] as? String == "thought", let v = f["v"] as? String { thought(v) }
@@ -470,6 +513,43 @@ final class Desktop: ObservableObject {
                 guard case .cancelled = reason, hold?.left != true else { return }
                 Task { @MainActor in await Desktop.shared.stopReply(mine.id, slot: slot) }
             }
+        }
+    }
+
+    /// The frames of a request that carried only the end of the chat. When the computer asks for all of it, the whole
+    /// request goes, once, and its frames follow on.
+    private nonisolated func checked(_ first: AsyncThrowingStream<[String: Any], Error>,
+                                     stop: @escaping @Sendable () async -> Void,
+                                     whole: @escaping @Sendable () -> AsyncThrowingStream<[String: Any], Error>)
+        -> AsyncThrowingStream<[String: Any], Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    var waiting = true           // the computer hasn't said yet whether it has the rest
+                    var again = false
+                    for try await f in first {
+                        let t = f["t"] as? String ?? ""
+                        if waiting, t == "info", let said = f["record"] as? [String: Any] {
+                            waiting = false
+                            again = said["need"] as? String == "all"
+                        }
+                        // It answers without a word about the record: an older version, which knows only this end of the chat.
+                        if waiting, ["text", "thought", "agent", "plan"].contains(t) {
+                            Self.keepsRecords = false
+                            await stop()
+                            again = true
+                            break
+                        }
+                        continuation.yield(f)
+                    }
+                    if again {
+                        try Task.checkCancellation()
+                        for try await f in whole() { continuation.yield(f) }
+                    }
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
         }
     }
 
@@ -801,10 +881,17 @@ final class Desktop: ObservableObject {
         get { UserDefaults.standard.stringArray(forKey: Self.owedChatsKey) ?? [] }
         set { UserDefaults.standard.set(newValue, forKey: Self.owedChatsKey) }
     }
+    /// The modes each of them was in. Not in the plain settings.
+    private nonisolated static let owedRoomsKey = "pc.forgetRooms"
+    private var owedRooms: [String: [String]] {
+        get { SecretPrefs.value(Self.owedRoomsKey) as? [String: [String]] ?? [:] }
+        set { SecretPrefs.set(newValue.isEmpty ? nil : newValue, forKey: Self.owedRoomsKey) }
+    }
     private var settling = false
 
-    func forgetChat(_ id: UUID) {
+    func forgetChat(_ id: UUID, rooms: [String]) {
         if !owedChats.contains(id.uuidString) { owedChats.append(id.uuidString) }
+        owedRooms[id.uuidString] = rooms
         settleChats()
     }
 
@@ -814,14 +901,21 @@ final class Desktop: ObservableObject {
         guard isOn, let link, !settling, !owedChats.isEmpty else { return }
         settling = true
         let ids = Array(owedChats.prefix(200))
+        var payload: [String: Any] = ["chats": ids]
+        let rooms = owedRooms
+        if Self.keepsRecords, let vault = RoomKeys.vault(for: ids.flatMap { rooms[$0] ?? [] }) { payload["vault"] = vault }
+        let frames = call("forget_chat", payload, link: link)
         Task {
             var gone: Set<String> = []
             do {
-                for try await f in call("forget_chat", ["chats": ids], link: link) {
+                for try await f in frames {
                     for id in f["forgot_chats"] as? [String] ?? [] { gone.insert(id.uppercased()) }
                 }
             } catch {}                                   // away, an older computer, or its model at work: still owed
-            if !gone.isEmpty { owedChats.removeAll { gone.contains($0.uppercased()) } }
+            if !gone.isEmpty {
+                owedChats.removeAll { gone.contains($0.uppercased()) }
+                owedRooms = owedRooms.filter { !gone.contains($0.key.uppercased()) }
+            }
             settling = false
             if !gone.isEmpty { settleChats() }           // deleted meanwhile, or more than one request holds
         }
@@ -1896,6 +1990,13 @@ final class ReplyHold: @unchecked Sendable {
     init(message: UUID) { self.message = message }
     var left: Bool { lock.withLock { gone } }
     func leave() { lock.withLock { gone = true } }
+}
+
+/// One earlier message of a chat, as the computer is sent it.
+struct PastMessage: Sendable {
+    let id: UUID
+    let role: String              // "user" or "assistant"
+    let text: String
 }
 
 final class JobIDBox: @unchecked Sendable {

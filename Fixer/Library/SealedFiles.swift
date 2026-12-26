@@ -155,6 +155,25 @@ enum SealedFiles {
         return true
     }
 
+    /// Seals a few bytes the way a file is sealed, for the keychain. Works while locked.
+    static func sealData(_ data: Data) -> Data? {
+        let master = lock.withLock { self.master }
+        let dek = SymmetricKey(size: .bits256)
+        let id = UUID()
+        guard let w = try? LibraryKeys.wrapNew(dek, id: id, master: master),
+              let body = try? LibraryKeys.seal(data, with: dek) else { return nil }
+        return try? join(Header(id: id, w: w), body)
+    }
+
+    /// Opens what `sealData` made. nil when it is damaged, or until the owner unlocks. Its key is not remembered.
+    static func openData(_ blob: Data) -> Data? {
+        guard let (header, body) = split(blob) else { return nil }
+        let (master, priv) = lock.withLock { (self.master, self.priv) }
+        let with = master ?? (header.w.w == "s" ? SymmetricKey(size: .bits256) : nil)
+        guard let with, let dek = LibraryKeys.unwrap(header.w, id: header.id, master: with, priv: priv) else { return nil }
+        return try? LibraryKeys.open(body, with: dek)
+    }
+
     /// Upgrades a file an older build wrote in the clear. The sealed copy replaces it in one atomic step, so the
     /// content is never missing. Returns true when the file is sealed afterwards. Unless `keepKey`, the key is not
     /// kept: after the upgrade the file opens like any other from before this run (after Face ID or the passcode).

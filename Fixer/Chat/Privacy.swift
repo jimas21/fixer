@@ -17,6 +17,7 @@ enum Privacy {
             PCLink.forget()
             LibraryKeys.forget()                    // the Library's keys outlive a deleted app too
             SecretPrefs.forget()                    // and so would these
+            RoomKeys.forget()
         }
         d.set(true, forKey: "app.installed")
     }

@@ -232,7 +232,10 @@ struct ClearEverythingView: View {
             wipeLeftovers()
             return "\(n)"
         }
-        await step("memory") { "\(MemoryStore.shared.deleteAll())" }
+        await step("memory") {
+            RoomKeys.forget()                              // what the computer still has can't be opened after this
+            return "\(MemoryStore.shared.deleteAll())"
+        }
         await step("brain") { Brain.shared.forget(); return nil }
 
         set("check", .working)

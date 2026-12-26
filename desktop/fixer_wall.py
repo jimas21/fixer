@@ -84,6 +84,10 @@ class Off(Exception):
     """Why it was not done, in plain words."""
 
 
+class Busy(Off):
+    """Not done this time, because of something that passes: never kept as the answer for the rest of a start (ready)."""
+
+
 class _Sid(ctypes.Structure):                            # SID_AND_ATTRIBUTES
     _fields_ = [("sid", P), ("attributes", D)]
 
@@ -320,7 +324,7 @@ def _book(cancel=None):
                 break
             except OSError:
                 if not left:
-                    raise Off("Fixer is still shutting a folder from an earlier command: nothing of this chat holds it and there is nothing to stop; try again in a minute") from None   # (said to the model: it must not go looking for a program of its own)
+                    raise Busy("Fixer is still shutting a folder from an earlier command: nothing of this chat holds it and there is nothing to stop; try again in a minute") from None   # (said to the model: it must not go looking for a program of its own)
                 time.sleep(0.1)
         _told("waited for the list of open folders", since)
         since, book = time.monotonic(), {}
@@ -835,6 +839,8 @@ def ready_above() -> str | None:
             bad = [k for k, v in got.items() if v and k != "works"]
             _PROVED_ABOVE.append("a connection's program would not be out of reach: another one could " + ", ".join(bad) if bad else
                                  None if got.get("works") else "a connection's program could not do its own work")
+        except Busy as e:
+            return str(e)                                # (asked again at the next run)
         except (Off, OSError) as e:
             _PROVED_ABOVE.append(str(e) if isinstance(e, Off) else f"the wall could not be made ({type(e).__name__})")
     return _PROVED_ABOVE[0]
@@ -846,7 +852,7 @@ def _made(d: Path) -> Path:
 
 
 def ready() -> str | None:
-    """None, or in plain words why nothing can be run. Tried once for each start."""
+    """None, or in plain words why nothing can be run. Tried once for each start; what only passes (Busy) is not kept."""
     if not _PROVED:
         try:
             sweep()
@@ -854,6 +860,8 @@ def ready() -> str | None:
             bad = [k for k, v in got.items() if v and k != "works"]
             _PROVED.append("the wall did not hold: from behind it a program could " + ", ".join(bad) if bad else
                            None if got.get("works") else "programs behind the wall could not do their own work")
+        except Busy as e:                                # 12-26: a busy list at the first look was kept, and nothing ran until the next start
+            return str(e)
         except (Off, OSError, ValueError) as e:
             _PROVED.append(str(e) if isinstance(e, Off) else f"the wall could not be made ({type(e).__name__})")
     return _PROVED[0]

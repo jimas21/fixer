@@ -136,7 +136,40 @@ def _beside(to: Path, src: Path | None, card: dict) -> Path:
     return at
 
 
+def _source(card: dict) -> str:
+    """What our project's model is, before it is converted: one sum over its files."""
+    rows = sorted([n, c["got"]] for n, c in _repo(card).items()) if card["url"] else card["got"]
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+
+def _not_twice(card: dict, env) -> None:
+    """Trouble when these same weights of our project were converted before and what came out is still there, as it was put. The new file
+    can't be compared with them, so it is written down what each was made from."""
+    if not card.get("made") or not _notes_file().exists():
+        return
+    done, me = sec.load_json_object(_notes_file()).get("converted") or {}, _source(card)
+    for name, x in done.items():
+        if x["from"] == me and _as_put(env.chat_folder() / name) == x["file"] and x.get("engine") in (None, env.engine_name()):
+            raise Trouble(f"it is in place already, as `{name}`")
+
+
+def _as_put(p: Path) -> list | None:
+    try:
+        return [p.stat().st_size, p.stat().st_mtime_ns]
+    except OSError:
+        return None
+
+
+def _made_from(card: dict, to: Path, **more) -> None:
+    """Written down for _not_twice. `engine`: its converter could not do it, so the file is in place as it was; another engine may try again."""
+    if card.get("made"):
+        row = {"from": _source(card), "file": _as_put(to), **more}
+        sec.update_json(_notes_file(), lambda d: d.update(converted={**{n: x for n, x in (d.get("converted") or {}).items() if to.with_name(n).exists()}, to.name: row}),
+                        indent=None)
+
+
 def _chat_model(src: Path, part: dict, env) -> tuple[str, dict]:
+    _not_twice(part["from"], env)
     kind = _weights(part["from"])
     if kind == "raw":
         return _converted(part["from"], part, env)
@@ -255,6 +288,8 @@ def _gguf(part: dict, env) -> tuple[str, dict]:
             for i in done:
                 os.replace(to[i], files[i])
             raise
+        if said:
+            _made_from(part["from"], to[0], engine=env.engine_name())
         for c in cards:
             ff.change(c["id"], state="placed")
         undo = {"moved": str(to[0]), **({"also": [[c["id"], str(p)] for c, p in zip(cards[1:], to[1:])], "item": cards[0]["id"]} if s else {})}
@@ -344,6 +379,7 @@ def _converted(card: dict, part: dict, env, files=None, names=None) -> tuple[str
         if ft.wall.left_open(out.parent):
             raise Trouble("the converted file could still be changed by other programs, so it is not put in place")
         _in(out, to)
+    _made_from(card, to)
     undo = {"moved": str(to), "made": True, "used": sorted({f.parent.name for f in files})}      # (their items: put lets go of them)
     return f"`{name}` is converted for Basalt and in the chat models." + ("" if env.knows(to) else " Its family is not known, so it runs on the default settings.") + \
         _used(part, to, env, undo), undo
@@ -363,6 +399,7 @@ def converts(card: dict, env) -> bool:
 def _early(card: dict, ctx) -> None:
     """Said before anything large is fetched or asked: nothing here could run it."""
     kind, env = _weights(card), ctx.env
+    _not_twice(card, env)
     if kind == "raw" and not env.converter():
         _raw(card, env)
     coming = [n["part"].get("as") for n in ctx.needs] + [(c.get("then") or {}).get("as") for c in ff.cards(ctx.slot) if c["state"] in ("going", "asked")]
@@ -547,11 +584,14 @@ def _find(kind: str, want: str, ctx, copies: list) -> tuple[dict | None, list | 
     """What `item` names: (an item of the holding place, None, ""), or for a folder of his (None, the project's own files, their path). The copy an earlier
     placing of a project file left never stands for that file: what goes in is the file as it is in the project now."""
     if kind not in (*LIBRARIES, "pc_folder") or not ctx.work:
-        return ff._mine(ctx, want), None, ""
+        card = ff._mine(ctx, want)
+        if kind == "project" and ctx.work and card.get("made", "").partition("/")[0] == ctx.work.turn.pid:
+            return _anew(kind, card, ctx, copies, want)
+        return card, None, ""
     here = [c for c in reversed(ff.cards(ctx.slot)) if want and (c["id"] == want or c["name"].casefold() == want.casefold())]
     card = next((c for c in here if c["id"] == want), None) or next((c for c in here if not c.get("made")), None)
     if card and card.get("made"):
-        return _anew(kind, card, ctx, copies)
+        return _anew(kind, card, ctx, copies, want)
     if card and (card["id"] == want or card["state"] != "placed" or ff.held_file(card).is_file()):
         return card, None, ""
     try:
@@ -560,17 +600,20 @@ def _find(kind: str, want: str, ctx, copies: list) -> tuple[dict | None, list | 
         if card:                                         # (fetched, and in place)
             return card, None, ""
         if made := next(iter(here), None):               # the name of a file in a folder of the project
-            return _anew(kind, made, ctx, copies)
+            return _anew(kind, made, ctx, copies, want)
         raise
     return (None, taken, want) if kind == "pc_folder" else (_from_project(kind, want, ctx, copies), None, "")
 
 
-def _anew(kind: str, card: dict, ctx, copies: list) -> tuple[dict | None, list | None, str]:
-    """The project's file that this item is a copy of, as it is now. Only when the project has it no more does the copy count."""
+def _anew(kind: str, card: dict, ctx, copies: list, want: str = "") -> tuple[dict | None, list | None, str]:
+    """The project's file that this item is a copy of, as it is now. Only when the project has it no more does the copy count. A file's
+    name (`want`) is that file, also when its whole folder was added; only a chat model is all of the folder."""
     pid, _, rel = card["made"].partition("/")
     if not ctx.work or ctx.work.turn.pid != pid:
         raise Trouble("that project is not open in this chat")
     rel = f"{ctx.work.turn.name}/{rel}"
+    if card["url"] and kind != "chat_model" and want != card["id"]:
+        rel += f"/{card['name']}"
     try:
         taken = ctx.work.take_out(rel)
     except fixer_work.Trouble:
@@ -598,9 +641,10 @@ def _from_project(kind: str, want: str, ctx, out: list) -> dict:
         raise Trouble(f"there is not enough room for it: it takes {ff.size_words(sum(sizes))}")
     rel = want.replace("\\", "/").strip("/")
     made = f"{ctx.pid}/{rel.removeprefix(ctx.work.turn.name + '/')}"
-    if any(c.get("made") == made and c["state"] == "going" for c in ff.cards(ctx.slot)):
+    mine = ff.cards(ctx.slot) if kind != "project" else []      # (a copy into the project leaves what waits for his yes alone)
+    if any(c.get("made") == made and c["state"] == "going" for c in mine):
         raise Trouble("an earlier version of it is still being converted: place it again when that is done")
-    for old in ff.cards(ctx.slot):                       # the copy of an earlier try
+    for old in mine:                                     # the copy of an earlier try
         if old.get("made") == made and old["state"] not in ("going", "placed"):
             ff.remove(old["id"])
     top = f"project/{os.urandom(6).hex()}/" if len(taken) > 1 else ""
@@ -777,6 +821,8 @@ def _then(card: dict, part: dict) -> None:
 def _do(part: dict, card, taken, ctx) -> str:
     if not card and not taken:
         raise Trouble("that project is not open in this chat")
+    if card and part["as"] == "chat_model":
+        _not_twice(card, ctx.env)
     if card and part["as"] == "chat_model" and converts(card, ctx.env):
         c = ff.change(card["id"], state="going", then=part, convert=True, job=os.urandom(3).hex(), why="", out=[])
         if not ctx.env.start(c):
@@ -902,6 +948,8 @@ def forget(slots: set[str] | None) -> bool:
         if _notes_file().exists():
             sec.update_json(_notes_file(), lambda d: d.update(placed=[x for x in d.get("placed") or [] if slots is not None and x["slot"].casefold() not in slots]),
                             indent=None)
+            if slots is None:
+                sec.update_json(_notes_file(), lambda d: bool(d.pop("converted", None)), indent=None)
         if slots is None:
             sec.show_names(fu.SELF / "undo")             # (what can't be listed can't be emptied)
             shutil.rmtree(fu.SELF / "undo", ignore_errors=True)

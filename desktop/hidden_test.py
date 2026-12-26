@@ -461,6 +461,142 @@ def case_made_anew():
         ff.remove(x["id"])
 
 
+def case_converted_once():
+    """A chat model that has to be converted: unchanged it is not converted or added again, trained again it goes in beside the earlier one.
+    The converter is a stand-in."""
+    c, ran, jobs = Chat("chat:v"), [], []
+    c.do("projects", action="new", name="conv")
+    top, models = fw._at(c.work.turn.pid), Env.chat_folder()
+    pack = lambda n: struct.pack("<8sIIQBB6s32s", b"BASALTMF", 1, 1, 0, 0, 0, b"", b"") + struct.pack("<64sQQ32sB15s", b"a", 0, 8, b"", 0, bytes([n]))  # noqa: E731
+    breaks: list = []
+
+    def convert(tool, source, out, *_):
+        ran.append(source)
+        if breaks:
+            raise place.fe.Bad("no")
+        out.write_bytes(pack(len(ran)))
+    there = lambda: sorted(p.name for p in models.glob("*") if p.name.startswith(("tuned", "small", "odd")))  # noqa: E731
+    left = lambda: [x["name"] for x in ff.cards("chat:v") if ff.held_file(x).exists()]  # noqa: E731
+
+    def raw(n):
+        st_file(top / "tuned" / "model.safetensors", {"model.layers.0.a": 0}, {"n": str(n)})
+        (top / "tuned" / "config.json").write_text('{"model_type": "x"}', encoding="utf-8")
+        (top / "tuned" / "tokenizer.json").write_text("{}", encoding="utf-8")
+        (top / "tuned" / "train.py").write_text("x", encoding="utf-8")
+
+    def job(self, card):
+        jobs.append(card["id"])
+        place.put(card, card["then"], self)
+        return True
+    names = ("converter", "start", "engine_for", "engine_name", "model_room")
+    was, real = {k: Env.__dict__[k] for k in names if k in Env.__dict__}, (place.fe.convert, place.fe.family, place.fe.gguf_fits, place._folder, place._courier)
+    Env.converter, Env.start, Env.engine_for = staticmethod(lambda: Path(PY)), job, staticmethod(lambda kind: False)
+    Env.engine_name, Env.model_room = staticmethod(lambda: "one"), staticmethod(lambda: 0)
+    place.fe.convert, place.fe.family, place.fe.gguf_fits = convert, lambda kind: "x", lambda files, names: {"general.architecture": "x"}
+    put = lambda item, **more: c.do("place", item=item, **{"as": "chat_model", **more})  # noqa: E731
+    try:
+        raw(1)
+        got = put("tuned")
+        check("being converted" in got and there() == ["tuned.basalt"] and len(ran) == 1, f"a folder of weights is converted: {got} {there()}")
+        for item in ("tuned", "conv/tuned", "model.safetensors", ff.cards("chat:v")[-1]["id"]):
+            got = put(item)
+            check("in place already" in got and "`tuned.basalt`" in got and len(ran) == len(jobs) == 1 and there() == ["tuned.basalt"] and not left(), f"unchanged, by {item}: said, and not again: {got} {there()} {left()}")
+        other = Chat("chat:w")
+        other.do("projects", action="open", name="conv")
+        got = other.do("place", item="tuned", **{"as": "chat_model"})
+        check("in place already" in got and len(ran) == 1, f"nor from another chat: {got}")
+        raw(2)
+        got = put("tuned")
+        check("being converted" in got and there() == ["tuned-2.basalt", "tuned.basalt"] and (models / "tuned-2.basalt").read_bytes() == pack(2), f"trained again it goes in as the newest: {got} {there()}")
+        check("`tuned-2.basalt`" in put("tuned") and len(ran) == 2, "and that one is not made twice either")
+        place.forget({"chat:v"})
+        check("in place already" in put("tuned"), "still known when the chat that made it is gone")
+
+        # his yes for what was added meanwhile
+        asks = fh.Hands.web_asks
+        raw(3)
+        fh.Hands.web_asks = lambda self: True
+        try:
+            check("Waits for my yes" in c.hands.call("place", {"item": "tuned", "as": "chat_model"}, True)[0], "after web reading he is asked")
+            part = c.hands.needs[0]["part"]
+            raw(2)
+            got = ""
+            try:
+                place.approved(part, c.hands)
+            except ff.Trouble as e:
+                got = str(e)
+            check("in place already" in got and len(ran) == 2 and not left(), f"his yes makes no second one: {got} {left()}")
+        finally:
+            fh.Hands.web_asks = asks
+            c.hands.needs.clear()
+
+        # a GGUF file, and taking back
+        (top / "small.gguf").write_bytes(b"GGUF" + b"1" * 40)
+        put("small.gguf")
+        check("small.basalt" in there() and len(ran) == 3, f"a GGUF file is converted: {there()}")
+        got = put("small.gguf")
+        check("in place already" in got and len(ran) == 3 and "small-2.basalt" not in there(), f"once: {got}")
+        c.do("place", **{"as": "undo"})
+        check("small.basalt" not in there() and "being converted" in put("small.gguf") and "small.basalt" in there() and len(ran) == 4, "taken back, it is made again")
+        (models / "small.basalt").write_bytes(pack(99) + b"x")
+        check("being converted" in put("small.gguf") and "small-2.basalt" in there(), "another file of that name does not stand for it")
+        (top / "small.gguf").write_bytes(b"GGUF" + b"2" * 40)
+        put("small.gguf")
+        check("small-3.basalt" in there() and len(ran) == 6, f"made anew it goes in: {there()}")
+
+        # one the converter can't do goes in as it is, once
+        breaks.append(1)
+        Env.engine_for = staticmethod(lambda kind: True)
+        (top / "odd.gguf").write_bytes(b"GGUF" + b"3" * 40)
+        put("odd.gguf")
+        check("odd.gguf" in there() and len(ran) == 7, f"it is there for the other engine: {there()}")
+        check("in place already" in put("odd.gguf") and len(ran) == 7 and "odd-2.gguf" not in there(), "and not tried again")
+        breaks.clear()
+        Env.engine_name = staticmethod(lambda: "two")
+        check("being converted" in put("odd.gguf") and "odd.basalt" in there(), "until the engine is another")
+
+        # one file of the folder, by its name, to a folder of his
+        his, out = Path(LAB) / "his2", []
+        his.mkdir()
+        place._folder = lambda said, env: his
+        place._courier = lambda job: [out.append(n) or [f, str(his / n), "", ""] for f, n, _ in job["files"]]
+        got = c.do("place", item="model.safetensors", to="desktop", **{"as": "pc_folder"})
+        if c.hands.needs:
+            got = place.approved(c.hands.needs[0]["part"], c.hands)
+        check(out == ["model.safetensors"], f"only that file: {out} {got}")
+        place.forget(None)
+        check(not sec.load_json_object(place._notes_file()).get("converted"), "erased with the rest")
+    finally:
+        place.fe.convert, place.fe.family, place.fe.gguf_fits, place._folder, place._courier = real
+        for k in names:
+            delattr(Env, k)
+            if k in was:
+                setattr(Env, k, was[k])
+        c.hands.needs.clear()
+
+
+def case_a_copy_into_the_project():
+    """Into the project goes the file as it is now, and what waits for his yes goes on waiting."""
+    c = Chat("chat:j")
+    c.do("projects", action="new", name="copies")
+    top, asks = fw._at(c.work.turn.pid), fh.Hands.web_asks
+    part = lambda n: st_file(top / "s.safetensors", {"decoder.a": 0, "quant_conv.b": 0}, {"n": str(n)})  # noqa: E731
+    part(1)
+    fh.Hands.web_asks = lambda self: True
+    try:
+        c.hands.call("place", {"item": "s.safetensors", "as": "picture_model"}, True)
+        one = c.hands.needs[0]["part"]
+        part(2)
+        got = c.do("place", item="s.safetensors", to="copy", **{"as": "project"})
+        check((top / "copy" / "s.safetensors").read_bytes() == (top / "s.safetensors").read_bytes(), f"the file as it is now: {got}")
+        check(len(c.hands.needs) == 1 and ff.load(one["item"]) is not None, "the question is still there")
+        check("picture models" in place.approved(one, c.hands), "and his yes still counts")
+        check(not any(ff.held_file(x).exists() for x in ff.cards("chat:j")), "no copy is left between")
+    finally:
+        fh.Hands.web_asks = asks
+        c.hands.needs.clear()
+
+
 def main() -> int:
     wall.open_places()
     for d in ("run", "self", "yes"):

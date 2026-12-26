@@ -5,12 +5,14 @@ struct Voice: Identifiable, Equatable {
     let id: String
     let name: String
     let made: Bool              // not one that comes with the speaker: it can be renamed and removed
+    let group: String           // the heading the computer files it under ("American Female"); "": none said
 
     init?(_ d: [String: Any]) {
         guard let id = d["id"] as? String, !id.isEmpty else { return nil }
         self.id = id
         name = d["name"] as? String ?? id
         made = d["from"] as? String != "stock"
+        group = d["group"] as? String ?? ""
     }
 }
 

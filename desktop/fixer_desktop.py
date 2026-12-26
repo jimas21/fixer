@@ -6385,8 +6385,14 @@ def _stock_name(id_: str) -> str:
     return id_.split("_", 1)[1].replace("_", " ").title()
 
 
+def _stock_group(id_: str) -> str:
+    """"af_heart" -> "American Female": the heading a stock voice is listed under."""
+    return {"a": "American", "b": "British"}.get(id_[:1], "Other") + " " + {"f": "Female", "m": "Male"}.get(id_[1:2], "Voices")
+
+
 def _voice_rows() -> list[dict]:
-    rows = [{"id": s, "name": _stock_name(s), "from": "stock"} for s in _stock_voices()]
+    rows = sorted(({"id": s, "name": _stock_name(s), "from": "stock", "group": _stock_group(s)} for s in _stock_voices()),
+                  key=lambda v: (v["group"], v["name"].casefold()))      # the phone shows them under these headings, in this order
     made = []
     with VOICE_LOCK:
         for f in VOICES.glob("*.voice"):

@@ -20,7 +20,9 @@ struct VoicesPage: View {
             }
             if voices.links || voices.maker || !voices.makerWhy.isEmpty { new }
             group("Created", voices.list.filter { $0.made })
-            group("Built-In", voices.list.filter { !$0.made })
+            ForEach(builtInGroups, id: \.self) { title in
+                group(title.isEmpty ? "Built-In" : title, voices.list.filter { !$0.made && $0.group == title })
+            }
         }
         .task { await voices.refresh() }
         .refreshable { await voices.refresh() }
@@ -42,6 +44,13 @@ struct VoicesPage: View {
         } message: {
             Text(notice ?? "")
         }
+    }
+
+    /// The headings of the built-in voices, in the computer's order.
+    private var builtInGroups: [String] {
+        var titles: [String] = []
+        for voice in voices.list where !voice.made && !titles.contains(voice.group) { titles.append(voice.group) }
+        return titles
     }
 
     private var new: some View {

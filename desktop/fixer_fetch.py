@@ -141,6 +141,8 @@ def save(card: dict) -> None:
         if card.get("gone") or (not d.is_dir() and card.get("kept")):      # dropped meanwhile: it does not come back
             return
         d.mkdir(parents=True, exist_ok=True)
+        sec.encrypt(d.parent)
+        sec.encrypt(d)
         card["kept"] = True
         sec.write_text(d / "card.json", json.dumps(card))
 
@@ -417,7 +419,7 @@ def probe(card: dict, env) -> None:
     if f["name"] and not card.get("listed"):
         card["named"] = True                             # by the site, not by the link
         card["name"] = clean_name(f["name"])
-    card.update(size=f["size"] or card["size"], final=urllib.parse.urlsplit(final).hostname or "")
+    card.update(size=f["size"] or card["size"], kind=f["kind"], final=urllib.parse.urlsplit(final).hostname or "")
     save(card)
 
 
@@ -478,7 +480,7 @@ def download(card: dict, env, cancel, tell=lambda have, size: None) -> None:
                 continue
             if not same:
                 have, sha = 0, hashlib.sha256()
-                card.update(etag=f["etag"], changed=f["changed"], size=f["size"] or card["size"])
+                card.update(etag=f["etag"], changed=f["changed"], size=f["size"] or card["size"], kind=f["kind"])
                 save(card)
                 room_for(card, env)
             cut = False
@@ -683,10 +685,10 @@ def _words(e: Exception) -> str:
     return str(e).rstrip(".") if isinstance(e, Trouble) or type(e).__name__ in ("UserFacing", "Trouble") else f"it failed ({type(e).__name__})"
 
 
-def unfinished() -> list[dict]:
+def unfinished(days: float = KEEP_DAYS) -> list[dict]:
     """At the start of the server: downloads that were going on, and reports the phone does not have yet. A part that no job goes on
     with goes at once, and so does all that is left of what was put in place (an installer needed its file while it ran). What
-    nobody put anywhere for a month goes."""
+    nobody put anywhere for `days` goes."""
     out = []
     for p in list(_top().iterdir()) if _top().is_dir() else []:
         if ID.fullmatch(p.name) and not (p / "card.json").exists():      # its card is gone: nobody can ask for it any more
@@ -698,33 +700,60 @@ def unfinished() -> list[dict]:
             let_go(c["id"], re.compile(r"part(?:-\d+)?"))
         if c["state"] == "going" or c["out"]:
             out.append(c)
-    age()
+    age(days=days)
     return out
 
 
-def age(media_s: float | None = None, busy=lambda slot: False) -> None:
-    """What nobody put anywhere goes after a month; with `media_s`, a picture, video or sound file that many seconds after its card last
-    changed. Never one that is coming in, waits for his yes, or is of a chat where `busy(slot)` says something is under way."""
-    def old(c: dict) -> bool:
-        if not c["out"] and time.time() - c["at"] > KEEP_DAYS * 86400:
-            return True
-        if media_s is None or c["state"] not in ("ready", "stopped", "failed") or Path(c["name"]).suffix.lower() not in MEDIA:
-            return False
-        return time.time() - (_dir(c["id"]) / "card.json").stat().st_mtime > media_s
+# how pictures, videos and sounds begin; what a site calls a file whose kind it doesn't know (and .ts code: "video/mp2t")
+_MEDIA_HEAD = re.compile(
+    rb"\xff\xd8\xff|\x89PNG\r\n\x1a\n|GIF8[79]a|BM.{4}\0\0\0\0|II[*+]\0|MM\0[*+]|\xff\x0a|\0\0\0\x0c(?:JXL |jP  )|RIFF.{4}(?:WEBP|WAVE|AVI )|.{4}(?:ftyp|moov|mdat|wide)|"
+    rb"\x1aE\xdf\xa3|OggS|fLaC|ID3|\xff[\xe2\xe3\xf2-\xf5\xfa-\xfd]|\xff[\xf1\xf9]|FORM.{4}AIF|caff|FLV\x01|\x30\x26\xb2\x75\x8e\x66\xcf\x11|"
+    rb"\0\0\x01[\xba\xb3]|G.{187}G|MThd|#!AMR|(?:\xef\xbb\xbf)?\s*(?:<\?xml[^>]*>\s*|<!--.*?-->\s*|<!DOCTYPE svg[^>]*>\s*)*<svg[\s>]", re.S)
+_NO_KIND = ("", "application/octet-stream", "binary/octet-stream", "application/x-download", "application/force-download", "text/plain", "video/mp2t")
+
+
+def is_media(card: dict) -> bool:
+    """Is it a picture, a video or a sound? Its first bytes say so, else what its site called it; its name only when neither does."""
+    for p in (held_file(card), _part(card)):
+        try:
+            with open(p, "rb") as f:
+                if _MEDIA_HEAD.match(f.read(4096)):
+                    return True
+        except OSError:
+            continue
+    kind = card.get("kind") or ""
+    return kind.startswith(("image/", "video/", "audio/")) if kind not in _NO_KIND else Path(card["name"]).suffix.lower() in MEDIA
+
+
+def age(media_s: float | None = None, busy=lambda slot: False, days: float = KEEP_DAYS) -> None:
+    """What nobody put anywhere goes after `days`, with a report the phone never fetched; with `media_s`, a picture, video or sound file
+    that many seconds after its card last changed (such a report stays). Never one that is coming in, waits for his yes, or is of a chat
+    where `busy(slot)` says something is under way."""
+    def held(c: dict) -> bool:
+        return any(_BYTES.fullmatch(p.name) for p in _dir(c["id"]).iterdir())
+
+    def old(c: dict) -> str:
+        if time.time() - c["at"] > days * 86400:
+            return "all"
+        if media_s is None or c["state"] not in ("ready", "stopped", "failed") or c["out"] and not held(c):      # (its file went already)
+            return ""
+        return "media" if time.time() - (_dir(c["id"]) / "card.json").stat().st_mtime > media_s and is_media(c) else ""
     waits = None
     for c in cards():
         with _LOCK:
             try:
-                if not (c := load(c["id"])) or not old(c) or c["state"] in GOING or c["id"] in LIVE or busy(c["slot"]):
+                if not (c := load(c["id"])) or not (why := old(c)) or c["state"] in GOING or c["id"] in LIVE or busy(c["slot"]):
                     continue
                 waits = {p.get("item") for a in fixer_yes.open_asks() for p in a["parts"]} if waits is None else waits
                 if c["id"] in waits:
                     continue
-                if c["out"] and c["state"] == "ready":   # the phone does not have its report yet: that stays, the file goes
-                    change(c["id"], state="stopped")
                 let_go(c["id"])
-                if not c["out"] and not any(_BYTES.fullmatch(p.name) for p in _dir(c["id"]).iterdir()):      # (else the next look has another try)
+                if held(c):                              # a program has it open: the next look has another try
+                    continue
+                if not c["out"] or why == "all":
                     remove(c["id"])
+                elif c["state"] == "ready":              # the phone does not have its report yet: that stays, the file is gone
+                    change(c["id"], state="stopped")
             except OSError:                              # it went meanwhile
                 continue
 

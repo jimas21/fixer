@@ -473,7 +473,7 @@ def case_converted_once():
     def convert(tool, source, out, *_):
         ran.append(source)
         if breaks:
-            raise place.fe.Bad("no")
+            raise breaks[0] if isinstance(breaks[0], Exception) else place.fe.Bad("no")
         out.write_bytes(pack(len(ran)))
     there = lambda: sorted(p.name for p in models.glob("*") if p.name.startswith(("tuned", "small", "odd")))  # noqa: E731
     left = lambda: [x["name"] for x in ff.cards("chat:v") if ff.held_file(x).exists()]  # noqa: E731
@@ -488,7 +488,7 @@ def case_converted_once():
         jobs.append(card["id"])
         place.put(card, card["then"], self)
         return True
-    names = ("converter", "start", "engine_for", "engine_name", "model_room")
+    names = ("converter", "start", "engine_for", "engine_name", "model_room", "free", "use_model", "model_back")
     was, real = {k: Env.__dict__[k] for k in names if k in Env.__dict__}, (place.fe.convert, place.fe.family, place.fe.gguf_fits, place._folder, place._courier)
     Env.converter, Env.start, Env.engine_for = staticmethod(lambda: Path(PY)), job, staticmethod(lambda kind: False)
     Env.engine_name, Env.model_room = staticmethod(lambda: "one"), staticmethod(lambda: 0)
@@ -554,6 +554,73 @@ def case_converted_once():
         breaks.clear()
         Env.engine_name = staticmethod(lambda: "two")
         check("being converted" in put("odd.gguf") and "odd.basalt" in there(), "until the engine is another")
+
+        # what passes is tried again when asked: only the file's own fault is written down
+        Env.free = staticmethod(lambda: 10 ** 12)
+        for n, why in enumerate((place.fe.Bad("the engine's converter does not start here"), place.fe.Bad("the engine's converter did not end in six hours"),
+                                 ff.Trouble("programs can't be run just now"), "no room")):
+            name = f"odd-pass{n}"
+            (top / f"{name}.gguf").write_bytes(b"GGUF" + bytes([65 + n]) * 40)
+            breaks[:], count = [why], len(ran)
+            Env.free = staticmethod(lambda: 10 ** 12)
+            if why == "no room":                         # it ran out while the converter wrote
+                breaks[:] = [place.fe.Bad("the engine's converter gave up")]
+                Env.free = staticmethod(lambda c=count: 10 ** 12 if len(ran) == c else 5)
+            put(f"{name}.gguf")
+            check(f"{name}.gguf" in there() and len(ran) == count + 1, f"{why}: it goes in as it is: {there()}")
+            Env.free = staticmethod(lambda: 10 ** 12)
+            got = put(f"{name}.gguf")
+            check(len(ran) == count + 2 and "It was not converted" in got and "in place already" in got and f"{name}-2.gguf" not in there(), f"{why}: tried again, and said why: {got}")
+            breaks.clear()
+            check("being converted" in put(f"{name}.gguf") and f"{name}.basalt" in there(), f"{why}: and done once it works")
+        (top / "odd-bad.gguf").write_bytes(b"GGUF" + b"9" * 40)
+        real_pack, pack = pack, lambda n: b"not a model"
+        put("odd-bad.gguf")
+        pack, count = real_pack, len(ran)
+        check("odd-bad.gguf" in there() and "in place already" in put("odd-bad.gguf") and len(ran) == count, "one that comes out broken is not made again")
+        for words in ("the engine's converter gave up", "the engine's converter does not say how it is used"):
+            check(not words.endswith(place.PASSES), f"final: {words}")
+        source = Path(place.fe.__file__).read_text(encoding="utf-8")
+        check(all(f"the engine's converter {x}" in source for x in place.PASSES), "the words are the converter's own")
+
+        # unchanged and with use: it is put in use, not made again
+        used, back = [], []
+        Env.use_model, Env.model_back = staticmethod(lambda slot, pack: used.append(pack.name) or ("Open", "before")), staticmethod(lambda slot, pack, before: back.append((slot, pack.name, before)))
+        count, whole = len(ran), there()
+        for item, name in (("odd.gguf", "odd.basalt"), ("tuned", "tuned-2.basalt")):
+            if item == "tuned":
+                raw(2)
+            got = put(item, use=True)
+            if c.hands.needs:
+                got = place.approved(c.hands.needs[0]["part"], c.hands)
+                c.hands.needs.clear()
+            check(used[-1:] == [name] and "uses it" in got and len(ran) == count and there() == whole and not left(), f"{item} is put in use: {got} {used} {left()}")
+            c.do("place", **{"as": "undo"})
+            check(back[-1:] == [("Open", name, "before")] and there() == whole, f"taken back, the model stays: {back} {there()}")
+        (top / "small-own.basalt").write_bytes(pack(120))
+        put("small-own.basalt")
+        put("small-own.basalt", use=True)
+        if c.hands.needs:
+            place.approved(c.hands.needs[0]["part"], c.hands)
+            c.hands.needs.clear()
+        check(used[-1] == "small-own.basalt" and "small-own-2.basalt" not in there(), f"a finished model of ours too: {used} {there()}")
+        c.do("place", **{"as": "undo"})
+        # one that was fetched: its card says placed, its file is in the models
+        card = ff.new_card("chat:v", c.hands.mode, c.hands.phone, name="small-web.basalt", url="https://f.example/small-web.basalt", state="ready")
+        ff.held_file(card).write_bytes(pack(121))
+        put(card["id"])
+        check("in place already" in put(card["id"]) and "small-web.basalt" in there(), "in place, and said")
+        got = put(card["id"], use=True)
+        check(used[-1] != "small-web.basalt" and c.hands.needs, f"his yes is asked, as for a new one: {got}")
+        if c.hands.needs:
+            got = place.approved(c.hands.needs[0]["part"], c.hands)
+            c.hands.needs.clear()
+        check(used[-1] == "small-web.basalt" and "uses it" in got, f"and it is in use: {got}")
+        c.do("place", **{"as": "undo"})
+        check(back[-1][1] == "small-web.basalt" and "small-web.basalt" in there() and ff.load(card["id"])["state"] == "placed", "taken back: only the use")
+        (models / "small-web.basalt").unlink()
+        check("in place already" in put(card["id"], use=True), "one that is gone can't be put in use")
+        c.hands.needs.clear()
 
         # one file of the folder, by its name, to a folder of his
         his, out = Path(LAB) / "his2", []

@@ -184,6 +184,8 @@ _TABLE = {
         Row("fetch_inline_bytes", "Download Inside an Answer", 52428800, I, 0, 10 ** 10, "bytes; a larger one goes on beside the chat"),
         Row("fetch_tries", "Download Tries", 30, I, 0, 1000),
         Row("fetch_wait", "Download Pause", 1, N, 0, 60, "times the usual pause between tries"),
+        Row("fetch_media_hours", "Hours Fetched Media Is Kept", 24, N, 1, 8760, "a picture, video or sound file that was put nowhere", deep="shorter erases downloads sooner"),
+        Row("fetch_keep_days", "Days Downloads Are Kept", 30, N, 1, 3650, "any other file that was put nowhere", deep="shorter erases downloads sooner"),
         Row("search_url", "Search Server", "", T, r"(?:https?://[A-Za-z0-9.\-\[\]:]{1,200}(?:/[A-Za-z0-9._~/-]{0,200})?)?", what="where searches go", when="restart", deep="every search is sent there"),
         Row("away_url", "Away Address", "", T, r"(?:https://[A-Za-z0-9.\-]{1,200}(?::[0-9]{1,5})?/?)?", what="where a phone paired from now on finds this computer away from home", deep="a wrong one locks new phones out"),
     ),

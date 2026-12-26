@@ -218,6 +218,14 @@ if left == [] and sec.is_encrypted(h):                          # (a Windows Hom
     inner = sec.at(h, "fetched")
     check(sec.is_encrypted(h / "fetched") and sec.is_encrypted(inner) and not seen(h / "fetched").strip(), "a hidden folder too, inside and out, and it stays hidden")
     check(not sec.is_encrypted(h / "models"), "the models are left alone")
+    for n in ("tools", "tools/old", "tools/old/1.0", "helpers"):             # as an install has them that is older than the marks
+        (h / n).mkdir(exist_ok=True)
+        subprocess.run(["cipher", "/d", str(h / n)], capture_output=True, creationflags=0x08000000)
+    check(sec.encrypt_folders(h) == [] and sec.is_encrypted(h / "tools") and sec.is_encrypted(h / "helpers") and not sec.is_encrypted(h / "tools" / "old"), "one inside an older folder is not reached that way")
+    sec.encrypt(h / "tools" / "old")
+    sec.encrypt(h / "tools" / "not there")
+    (h / "tools" / "old" / "2.0").mkdir()
+    check(sec.is_encrypted(h / "tools" / "old" / "2.0") and not sec.is_encrypted(h / "tools" / "old" / "1.0"), "it is marked when something comes into it")
     t = time.monotonic()
     check(sec.encrypt_folders(h) == [] and time.monotonic() - t < 0.5, "the next start only looks")
 else:

@@ -370,8 +370,7 @@ def _load(p: Path, default=None):
 
 def _save(p: Path, obj) -> None:
     """Those of fixer_secure.RECORDS sealed, once every version that may read them can open them. The others stay plain on purpose: the
-    start file, the tray and the recovery code read them before anything else works, and they hold no words of his but a manifest's
-    "ask", which is the request a change was made for."""
+    start file, the tray and the recovery code read them before anything else works, and they hold no words of his."""
     text = json.dumps(obj, indent=1, ensure_ascii=False)
     if p in (OUTCOME, SELF / "ask.json", SELF / "settings.json"):
         sec = _fx()._sec()
@@ -735,10 +734,28 @@ def snapshot(by: str, ask: str = "", parent: str | None = None, state: str = "go
         data = (source / rel).read_bytes()
         _write(GENS / gen / "files" / rel, data)
         files[rel] = hashlib.sha256(data).hexdigest()
-    _save(GENS / gen / "manifest.json", {"id": gen, "parent": parent, "at": time.time(), "by": by, "ask": ask[:2000],
+    _save(GENS / gen / "manifest.json", {"id": gen, "parent": parent, "at": time.time(), "by": by,
                                          "state": state, "files": files, "bundles": bundles, "services": services,
                                          "seal": sealed_as() if seal is None else seal, **more})
     return gen
+
+
+def drop_asks(wait: float = 900) -> bool:
+    """At the start of the server: the words of requests that versions before 12-26 left in plain text in these records go. True: none is
+    left. It waits for an update that is under way, which writes the same files."""
+    old = lambda: [p for p in (WORK / "meta.json", *CANDS.glob("*/checked.json"), *GENS.glob("*/manifest.json"))  # noqa: E731
+                   if isinstance(d := _load(p), dict) and "ask" in d]
+    if not old():
+        return True
+    lock = Lock("old records")
+    if not lock.take(wait):
+        return False
+    try:
+        for p in old():
+            _save(p, {k: v for k, v in _load(p).items() if k != "ask"})
+    finally:
+        lock.release()
+    return not old()
 
 
 def _mark(gen: str | None, state: str, why: str = "") -> None:
@@ -1514,8 +1531,7 @@ def work_write(rel: str, text: str, outside: bool = False, ask: str = "", by: st
     m["gone"] = [r for r in m.get("gone") or [] if r != rel]
     m["outside"] = bool(m.get("outside")) or bool(outside)
     m.setdefault("by", {})[rel] = by                     # which chat wrote it: another chat does not install it unasked
-    if ask:
-        m["ask"] = ask[:2000]
+    m.pop("ask", None)                                   # (the words of a request are not kept: versions before 12-26 did)
     _write(WORK / "files" / rel, text.encode("utf-8"))
     _save(WORK / "meta.json", m)
 
@@ -1972,7 +1988,7 @@ def _check(trials: Trials) -> dict:
             _save(cdir / "checked.json", {"digest": digest, "base": base, "changed": changed,
                                           "bundles": bundles, "base_bundles": base_bundles, "services": services,
                                           "new_services": [s.get("name") for s in added], "seal": seal, "talks": talks,
-                                          "packages": bundle_packages(fresh), "ask": str(meta.get("ask") or ""), "at": time.time()})
+                                          "packages": bundle_packages(fresh), "at": time.time()})
         else:
             shutil.rmtree(cdir, ignore_errors=True)
         _log(f"check {cand}: {'passed' if ok else 'failed ' + ', '.join(f['name'] for f in failed)} ({res['took']} s)")
@@ -2478,7 +2494,7 @@ def apply(cand: str) -> dict:
             return _outcome("not_installed", "the disk is almost full, and going back needs room")
         was = _was()
         prev = _save_current_state()
-        new = snapshot("fixer", ask=str(chk.get("ask") or ""), parent=prev, state="pending", source=cdir / "files",
+        new = snapshot("fixer", parent=prev, state="pending", source=cdir / "files",
                        bundles=list(chk.get("bundles") or []), services=list(chk.get("services") or []))
         if chk.get("seal"):                              # it seals another way: its converter back is kept apart, before anything is changed
             for rel in managed(GENS / new / "files"):

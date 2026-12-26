@@ -481,6 +481,23 @@ def clear() -> dict:
 
 other = fu.Lock("test")
 check(other.take(1), "the update lock")
+# 12-26: no record keeps the words of a request, and what older versions left goes at the next start (here on copies, so that Clear still has some)
+was = [f.read_bytes() for f in records]
+check(not fu.drop_asks(0) and [f.read_bytes() for f in records] == was, "while an update writes them they are left alone")
+other.release()
+check(fu.drop_asks(0) and all("ask" not in fu._load(f) and "files" in fu._load(f) for f in records) and not any(MARK.encode() in f.read_bytes() for f in records),
+      "the words go from old records, the rest stays")
+now = [f.stat().st_mtime_ns for f in records]
+check(fu.drop_asks(0) and [f.stat().st_mtime_ns for f in records] == now, "the next start writes nothing")
+fu.work_write("new_part.py", "x = 1", ask=MARK)
+gen = fu.snapshot("test", ask=MARK, source=fu.WORK / "files")
+check(MARK not in (fu.WORK / "meta.json").read_text("utf-8") + (fu.GENS / gen / "manifest.json").read_text("utf-8"), "new ones never hold them")
+import shutil  # noqa: E402
+shutil.rmtree(fu.GENS / gen)
+(fu.WORK / "files" / "new_part.py").unlink()
+for f, b in zip(records, was):
+    f.write_bytes(b)
+check(other.take(1), "the update lock again")
 got = clear()
 check("the request text in update records" in got["left"] and not any("request text" in x for x in got["erased"]),
       f"while an update holds the files it is not claimed: {got}")

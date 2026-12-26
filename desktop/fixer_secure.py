@@ -346,8 +346,11 @@ def knows_style(folder: str | os.PathLike, need: int = 2) -> bool:
 
 # -- Windows' own encryption (EFS)
 # 12-26: until then it was only taken for granted that the install is encrypted. The folder's mark is what counts: a new file in it is
-# encrypted. Left out are models, venv and comfyui (programs and weights, nothing of his). What is in a folder already stays as it is.
-ENCRYPTED = ("", "fetched", "Projects", "work", "run", "tmp", "self", "skills", ".fixer-private", "voice", "tools", "basalt", "browser")
+# encrypted. Left out are models, venv and comfyui (programs and weights, nothing of his). What is in a folder already stays as it is,
+# a folder in it too: so those inside that he or the web can put something in are named as well.
+ENCRYPTED = ("", "fetched", "Projects", "work", "run", "tmp", "self", "self/undo", "self/handover", "skills", ".fixer-private",
+             ".fixer-private/skill-store", "voice", "voice/voices", "tools", "basalt", "browser", "helpers")
+_MARKED: set[str] = set()                                  # the folders encrypt() has seen to in this run
 
 
 def is_encrypted(path: str | os.PathLike) -> bool:
@@ -374,6 +377,15 @@ def _encrypt(folder: Path) -> bool:
         return hidden and is_encrypted(folder)
     except Exception:                                      # noqa: BLE001
         return False
+
+
+def encrypt(folder: str | os.PathLike) -> None:
+    """Marks one folder that files are about to come into, once in a run: it can be older than the mark of the folder it is in."""
+    d = os.path.abspath(folder)
+    if _AVAILABLE and d not in _MARKED and os.path.isdir(d):
+        _MARKED.add(d)
+        if not is_encrypted(d):
+            _encrypt(Path(d))
 
 
 def encrypt_folders(root: str | os.PathLike) -> list[str]:
@@ -949,9 +961,52 @@ def sealed(text: str) -> bytes:
     return blob
 
 
+# 12-26: after an Erase Everything an answer from before it can still be stopping. What it saves in these folders names no chat, so it is
+# told by its answer's mark: how many erases had begun when the answer did. The server names the folders and gives each job its mark.
+NAMELESS: list[Path] = []
+_ERASES = [0]
+_MARK = threading.local()
+
+
+class Erased(RuntimeError):
+    """This work is from before an Erase Everything: it saves nothing any more."""
+
+
+def erase_begins() -> None:
+    """Whatever has begun by now is from before this erase."""
+    _ERASES[0] += 1
+
+
+def mark() -> int:
+    """The mark of the work this thread does; of work that begins now, when it has none."""
+    n = getattr(_MARK, "n", None)
+    return _ERASES[0] if n is None else n
+
+
+def marked(does, n: int | None = None):
+    """`does`, with this mark (this thread's, when none is given) in whatever thread it runs."""
+    n = mark() if n is None else n
+
+    def run(*args, **more):
+        was, _MARK.n = getattr(_MARK, "n", None), n
+        try:
+            return does(*args, **more)
+        finally:
+            _MARK.n = was
+    return run
+
+
+def before_erase() -> bool:
+    return mark() != _ERASES[0]
+
+
 def write_text(path: str | os.PathLike, text: str) -> None:
-    """Seal `text` and write it atomically. Verifies the round-trip first, so the file is never left unreadable."""
+    """Seal `text` and write it atomically. Verifies the round-trip first, so the file is never left unreadable. In a folder of
+    NAMELESS nothing of an answer from before an erase stays: Erased, also when the erase began while it was written."""
     p = Path(path)
+    own = p.parent in NAMELESS
+    if own and before_erase():
+        raise Erased("stopped")
     p.parent.mkdir(parents=True, exist_ok=True)
     blob = sealed(text)
     tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.seal.tmp")   # unique per process AND thread
@@ -961,6 +1016,9 @@ def write_text(path: str | os.PathLike, text: str) -> None:
             shut(tmp)                    # before anything is in it; the mark goes along
         tmp.write_bytes(blob)
         os.replace(tmp, p)
+        if own and before_erase():
+            p.unlink(missing_ok=True)
+            raise Erased("stopped")
     finally:
         try:
             tmp.unlink()                 # only still there when the write or replace failed

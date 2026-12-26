@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest import mock
 
 OWN = not os.environ.get("FIXER_HOME")                   # made here, so it goes at the end
 TMP = os.environ.get("FIXER_HOME") or tempfile.mkdtemp(prefix="fixer-fetch-test-")
@@ -985,6 +986,11 @@ def case_pictures_and_add_ons():
     use(h, "fetch", action="get", item=i)
     check(ff.held_file(ff.load(i)).is_file() and "is with the add-ons" in use(h, "place", item=i, to="qwen21", **{"as": "add_on"}), "and it can be fetched and added again")
     ff.forget(None)
+    h = chat("get https://p.example/short.safetensors", env=env)
+    i = got_in(h, site, "https://p.example/short.safetensors", weights("transformer_blocks.0.lora_A.weight", cut=2))
+    said, c = use(h, "place", item=i, to="qwen21", **{"as": "add_on"}), ff.load(i)
+    check("cut off" in said and c["state"] == "failed" and [p.name for p in ff._dir(i).iterdir()] == ["card.json"], f"one that is not even opened goes too: {said} {c['state']}")
+    ff.forget(None)
     i = got_in(chat("get https://p.example/w.safetensors", env=env), site, "https://p.example/w.safetensors", weights("blocks.0.w", cut=2))
     check("cut off" in use(h, "place", item=i, **{"as": "picture_model"}), "a cut-off file is not taken")
     check("Waits for my yes" in use(h, "place", item=i, **{"as": "engine"}) and "all your rights" in h.question(), "an engine asks (tools_test.py has the rest)")
@@ -1067,7 +1073,7 @@ def case_what_nobody_placed():
     import types
     day = 86400
     names = {"photo.PNG": "ready", "clip.mp4": "ready", "voice.mp3": "stopped", "half.webm": "failed", "in.jpg": "going", "ask.jpg": "asked",
-             "placed.jpg": "placed", "yes.jpg": "ready", "model.gguf": "ready", "setup.exe": "ready", "notes.pdf": "ready"}
+             "placed.jpg": "placed", "yes.jpg": "ready", "code.ts": "ready", "model.gguf": "ready", "setup.exe": "ready", "notes.pdf": "ready"}
 
     def item(name, state="ready", days=2.0, slot=CHAT, **more):
         i = _with(ff.new_card(slot, "default", "me", name=name, state=state, url="https://f.example/" + name, at=time.time() - days * day, **more), ("file", "part"))
@@ -1083,7 +1089,7 @@ def case_what_nobody_placed():
     young, tops = item("young.jpg", days=0.9), [ff._dir(ids[n]) for n in ("photo.PNG", "clip.mp4", "voice.mp3", "half.webm")]
     fy.ask(CHAT, [{"do": "place", "item": ids["yes.jpg"]}], "?", "it", [], [])
     left = look()
-    check(left == sorted(["young.jpg", "in.jpg", "ask.jpg", "placed.jpg", "yes.jpg", "model.gguf", "setup.exe", "notes.pdf"]), f"after a day: {left}")
+    check(left == sorted(["young.jpg", "in.jpg", "ask.jpg", "placed.jpg", "yes.jpg", "code.ts", "model.gguf", "setup.exe", "notes.pdf"]), f"after a day: {left}")
     check(not any(d.exists() for d in tops) and ff.held_file(ff.load(young)).is_file(), "with their bytes")
     os.utime(ff._dir(young) / "card.json", (time.time() - 2 * day,) * 2)
     fd._sweep()
@@ -1117,11 +1123,42 @@ def case_what_nobody_placed():
         check(look() == ["live.jpg"], "one that is coming in stays, whatever its card says")
     finally:
         ff.LIVE.clear()
-    # a report the phone does not have yet stays; the file does not
+    # by what it is, not by its name
+    svg, heic, webm = b'<?xml version="1.0"?>\n<!-- a -->\n<svg xmlns="x">', b"\0\0\0\x18ftypheic", b"\x1aE\xdf\xa3"
+    for name, kind, head, media in (
+            ("a.heic", "", heic, True), ("no-ending", "", b"\x89PNG\r\n\x1a\n", True), ("b.bin", "application/octet-stream", webm, True), ("c.svg", "text/plain", svg, True),
+            ("d", "image/avif", b"x", True), ("e", "audio/mpeg", b"x", True), ("f.jpg", "", b"x", True), ("g.jpg", "application/octet-stream", b"x", True),
+            ("h.png", "application/zip", b"PK\x03\x04", False), ("i.pdf", "application/pdf", b"%PDF-1.7", False), ("j.safetensors", "", b"\x40\0\0\0\0\0\0\0{", False),
+            ("k.gguf", "application/octet-stream", b"GGUF\x03\0\0\0", False), ("l.ts", "video/mp2t", b"export const a = 1", False), ("m.html", "text/html", b"<html><svg></svg>", False),
+            ("n.exe", "application/x-msdownload", b"MZ\x90\0\x03\0\0\0", False)):
+        fresh()
+        c = ff.load(item(name, kind=kind))
+        ff.held_file(c).write_bytes(head + b"\0" * 100)
+        ff._part(c).unlink()
+        check(ff.is_media(c) is media and look() == ([] if media else [name]), f"{name} ({kind or 'no kind'}): {'media' if media else 'none'}")
+    fresh()
+    c = ff.load(item("half-of-it", "stopped"))
+    ff.held_file(c).unlink()
+    ff._part(c).write_bytes(heic)
+    check(look() == [], "a part too")
+    # a report the phone does not have yet stays; the file does not, and what is left goes with the others of its age
     fresh()
     i = item("told.jpg", job="abc123", out=[{"t": "info", "n": 1}])
     check(look() == ["told.jpg"] and ff.load(i)["state"] == "stopped" and ff.load(i)["out"] and sorted(p.name for p in ff._dir(i).iterdir()) == ["card.json"],
           "the report waits for the phone, the picture is gone")
+    os.utime(ff._dir(i) / "card.json", (time.time() - 2 * day,) * 2)
+    was = (ff._dir(i) / "card.json").stat().st_mtime_ns
+    check(look() == ["told.jpg"] and (ff._dir(i) / "card.json").stat().st_mtime_ns == was, "it is done with: not tried again")
+    ff.change(i, at=time.time() - 31 * day)
+    check(look() == [], "a report nobody fetched goes with its card in the end")
+    item("never.zip", days=31, job="abc124", out=[{"t": "info", "n": 1}])
+    check(look() == [], "of another file too, with its bytes")
+    # his own times
+    item("x.jpg", days=0.2)
+    item("y.zip", days=3)
+    check(look() == ["x.jpg", "y.zip"], "both are young")
+    with mock.patch.object(fd, "_tune", lambda name, default: {"fetch_media_hours": 2, "fetch_keep_days": 2}.get(name, default)):
+        check(look() == [], "by the two settings")
     # one that a program holds: the next look has another try
     fresh()
     i = item("held.jpg")

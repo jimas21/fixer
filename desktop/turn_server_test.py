@@ -392,7 +392,7 @@ def chat_job(slot, script, cancel=None, messages=None, caps=("agent", "steps"), 
                          "messages": messages or [{"role": "user", "text": "hi"}], **payload}, frames.append, cancel)
         except Exception as e:                           # noqa: BLE001
             err = e
-    return types.SimpleNamespace(frames=frames, saw=saw, err=err, text=words(frames), turns=[x for x in lines if x.startswith("chat turn:")],
+    return types.SimpleNamespace(slot=slot, frames=frames, saw=saw, err=err, text=words(frames), turns=[x for x in lines if x.startswith("chat turn:")],
                                  closing=[f["v"] for f in frames if f.get("closing")])
 
 
@@ -463,6 +463,12 @@ def case_stopped_before_the_model():
             check([x.strip() for x in a.closing] == [says], f"{where}, {why}: {a.closing} {a.err!r}")
             check(len(a.turns) == 1 and f"ended={fd._ended(cancel)}" in a.turns[0], f"{where}, {why}: one line in the log: {a.turns}")
             check(where not in ("hand-over", "card") or not loaded, f"{where}: no model is loaded for it")
+            if where != "no tools":
+                b = chat_job(a.slot, lambda *_: "ok", messages=[{"role": "user", "text": "hi"}, {"role": "user", "text": "go on"}])
+                check(says in b.saw[0][-1]["content"] and fd.ENDED_EARLY not in json.dumps(b.saw[0]),
+                      f"{where}, {why}: the next answer knows it: {b.saw[0][-1]}")
+                c = chat_job(a.slot, lambda *_: "ok", messages=[{"role": "user", "text": "hi"}])
+                check(says not in json.dumps(c.saw[0]), f"{where}, {why}: the same message sent again starts clean")
     a = chat_job("chat:early-none", lambda *_: "ok")
     check(not a.closing and len(a.turns) == 1 and "ended=done" in a.turns[0], f"an ordinary one has no such line: {a.closing} {a.turns}")
     cancel = threading.Event()
@@ -471,6 +477,54 @@ def case_stopped_before_the_model():
     cancel = threading.Event()
     a = chat_job("chat:early-carry", lambda *_: "ok", cancel, more=((fd, "_older_ends", lambda *x: cancel.set()),), carry={"turn": "x"})
     check(not a.closing and not a.turns, "a turn that goes on by itself ends without a word")
+
+
+def case_an_early_end_is_noted_once():
+    """What was written down already stays: the calls of an answer the model began, and a newer message that is in the record."""
+    cancel, say = threading.Event(), lambda i, text: {"role": "user", "text": text, "id": f"m{i}", "rev": "1"}
+
+    def script(k, *_):
+        if k:
+            cancel.set()
+            return ""
+        return LOOK
+    a = chat_job("chat:noted-once", script, cancel, messages=[say(1, "first")])
+    rec = bm.RECORDS.chats["chat:noted-once"]
+    check(len(a.closing) == 1 and [x["tool"] for x in rec.work[1]] == ["web_search", fd.ENDED_EARLY], f"an end the model's own loop noted: {rec.work}")
+    chat_job("chat:noted-late", lambda *_: "ok", messages=[say(1, "first"), say(2, "second")])
+    rec, cancel = bm.RECORDS.chats["chat:noted-late"], threading.Event()
+    chat_job("chat:noted-late", lambda *_: "ok", cancel, messages=[say(1, "first")], more=((fd, "_older_ends", lambda *x: cancel.set()),))
+    check([m.get("id") for m in rec.msgs if m["role"] == "user"] == ["m1", "m2"], f"the newer message stays in the record: {rec.msgs}")
+    cancel = threading.Event()
+    chat_job("chat:noted-gone", lambda *_: "ok", cancel, more=((fd, "_older_ends", lambda *x: (bm.RECORDS.forget({"chat:noted-gone"}), cancel.set())),))
+    check("chat:noted-gone" not in bm.RECORDS.chats, "a chat that was deleted gets no record")
+
+
+def case_stop_while_his_yes_is_carried_out():
+    """Stop during what his yes started: one closing line, one line in the log, and the next answer knows of it."""
+    for why, says in (("cancelled", "Stopped."), ("replaced", "Stopped for a newer message.")):
+        cancel, slot, inside = threading.Event(), f"chat:his-yes-{why}", threading.Event()
+        fd.ENDINGS[cancel] = {"why": None, "after": []}
+
+        def approved(part, ctx, also=None):
+            inside.set()
+            time.sleep(1)
+            ctx.emit({"t": "text", "v": "too late"})
+            return "Exit code 0."
+
+        def stops():
+            inside.wait(10)
+            fd.ENDINGS[cancel]["why"] = why
+            cancel.set()
+        fd.fixer_yes.ask(slot, [{"do": "terminal", "path": "a", "args": {"command": "npm test"}}], "?", "it", [], [])
+        threading.Thread(target=stops, daemon=True).start()
+        asked = [{"role": "user", "text": "run it"}, {"role": "assistant", "text": "?"}, {"role": "user", "text": "yes"}]
+        a = chat_job(slot, lambda *_: "never", cancel, messages=asked, more=((fd.fixer_term, "approved", approved),))
+        check(inside.is_set() and not a.err and not a.saw, f"{why}: it was carried out and stopped, and no model is asked: {a.err!r} {a.saw}")
+        check([x.strip() for x in a.closing] == [says] and "too late" not in a.text, f"{why}: one closing line: {a.closing} {a.text!r}")
+        check(len(a.turns) == 1 and f"ended={fd._ended(cancel)}" in a.turns[0], f"{why}: one line in the log: {a.turns}")
+        b = chat_job(slot, lambda *_: "ok", messages=[*asked, {"role": "user", "text": "and now?"}])
+        check(b.saw and says in b.saw[0][-1]["content"], f"{why}: the next answer knows it: {b.saw and b.saw[0][-1]}")
 
 
 async def case_one_after_the_other():
@@ -591,6 +645,7 @@ def case_his_yes():
 async def main():
     for case in (case_refusals, case_pictures_wait_for_the_card, case_how_a_reply_ends, case_a_failed_round, case_cut_for_size, case_stopped,
                  case_only_asked, case_the_thinking_is_found_again, case_stopped_before_the_model,
+                 case_an_early_end_is_noted_once, case_stop_while_his_yes_is_carried_out,
                  case_his_yes, case_one_after_the_other):
         try:
             if asyncio.iscoroutinefunction(case):

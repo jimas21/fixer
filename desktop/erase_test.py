@@ -95,7 +95,7 @@ def answer(chat: str, does) -> tuple[threading.Event, dict, list]:
             came.append(f"{type(e).__name__}: {e}")
         finally:
             fd._answer_ends(chat, entry)
-    threading.Thread(target=run, daemon=True).start()
+    threading.Thread(target=fd.sec.marked(run), daemon=True).start()      # (as _run_side starts it)
     return cancel, entry, came
 
 
@@ -433,6 +433,73 @@ def case_an_answer_that_ends_late():
     check(over() and left_behind() == [], f"the next start takes it up: {left_behind()}")
 
 
+def case_what_a_late_answer_saves():
+    """A voice and a change hand-over name no chat: the answer's mark says that they are from before the erase."""
+    handed = fu.SELF / "handover"
+    saved = lambda: (sorted(json.loads(fd.sec.read_text(p))["name"] for p in fd.VOICES.glob("*.voice")), sorted(p.name for p in handed.glob("*")))  # noqa: E731
+
+    def saves(name, after):
+        def does(cancel):
+            time.sleep(after)
+            said = []
+            for do in (lambda: fd._new_voice(name, "", "", []), lambda: fd.sec.write_text(handed / f"{name}.sealed", "a change")):
+                try:
+                    do()
+                    said.append("saved")
+                except fd.sec.Erased:
+                    said.append("refused")
+            return said
+        return does
+    with swapped((fd, "_save_speech", lambda **k: None)):
+        _, entry, came = answer("chat:late", saves("early", 0))
+        check(until(entry["done"].is_set) and came == [["saved"] * 2] and saved() == (["early"], ["early.sealed"]), f"an answer saves them: {came} {saved()}")
+        _, late, came = answer("chat:late", saves("late", fd.ERASE_S + 1))
+        said, _ = forget()
+        check(saved() == ([], []) and not late["done"].is_set(), f"erased: {saved()}")
+        _, new, came_new = answer("chat:new", saves("new", 0))
+        check(until(new["done"].is_set) and came_new == [["saved"] * 2], f"what begins after it saves as ever: {came_new}")
+        check(over() and came == [["refused"] * 2] and saved() == (["new"], ["new.sealed"]), f"the late one leaves nothing, the new ones stay: {came} {saved()}")
+        # an erase that begins while the file is being written
+        real = os.replace
+
+        def cut(a, b):
+            real(a, b)
+            fd.sec.erase_begins()
+        with swapped((fd.sec.os, "replace", cut)):
+            check(fd.sec.marked(saves("between", 0))(None) == ["refused"] * 2, "it is taken away again")
+        check(saved() == (["new"], ["new.sealed"]), f"and nothing else is: {saved()}")
+        # everything else is still written: notes that all chats share
+        fd.sec.marked(fd.sec.write_text, -1)(ROOT / "shared.json", "{}")
+        check(fd.sec.read_text(ROOT / "shared.json") == "{}", "a late answer can still end properly")
+    # the mark is given by the server itself, before a job waits for a thread
+    import asyncio
+    seen, job = [], types.SimpleNamespace(op="mark-test", payload={}, cancel=threading.Event(), publish=lambda o: None, over=threading.Event())
+
+    async def run():
+        task = asyncio.ensure_future(fd._run_side(job))
+        await asyncio.sleep(0.2)
+        fd.sec.erase_begins()
+        await task
+    fd.JOBS["mark-test"] = lambda p, emit, cancel: (seen.append(fd.sec.before_erase()), time.sleep(0.5), seen.append(fd.sec.before_erase()))
+    try:
+        with swapped((fd.QUEUE, "_finished", lambda j, e: seen.append(e))):
+            asyncio.run(run())
+    finally:
+        del fd.JOBS["mark-test"]
+    check(seen == [False, True, None], f"a chat's job carries it: {seen}")
+
+
+def case_what_a_late_answer_replaced():
+    """A file of his that a late answer replaced is kept for taking back: of an erased chat that goes too."""
+    kept = [fd.fixer_place._kept() / n for n in ("a", "b")]
+    for p, slot in zip(kept, ("chat:late", "chat:new")):
+        p.write_text("x", encoding="utf-8")
+        fd.fixer_place._note(slot, "", "n", {"files": [[str(ROOT / "x"), 1, 1, str(p)]]})
+    check(fd.fixer_place.forget({"chat:late"}, kept=True) and [p.exists() for p in kept] == [False, True], "only that one")
+    check(fd.fixer_place.forget({"chat:new"}) and kept[1].exists(), "deleting a chat leaves his file for its month")
+    fd.fixer_place.forget(None)
+
+
 def case_work_that_ends_late():
     live = types.SimpleNamespace(cancel=threading.Event(), s={"slot": "chat:late", "state": "running", "job": "j", "id": "s1"})
     fw.LIVE["s1"] = live
@@ -546,6 +613,18 @@ def case_the_browser():
             check(b.proc is None and not fd.BROWSER_PRIVATE.exists(), "it does not start while everything is erased")
         finally:
             wall.ERASING.clear()
+        # an answer from before an erase, once the erase is over
+        late = fd.sec.marked(b.ensure)
+        fd.sec.erase_begins()
+        for what in ("nor does a late answer start it", "or use the one of a newer answer"):
+            try:
+                late()
+                check(False, what)
+            except fd.UserFacing:
+                pass
+            if b.proc is None:
+                b.ensure()
+        check(b.stop(), "stopped again")
         # a normal stop of the server
         b.ensure()
         check(until(there), "it runs again")

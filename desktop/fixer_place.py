@@ -47,6 +47,18 @@ PROGRAMS = frozenset(".exe .msi .msix .appx .msp .dll".split())
 PICTURE_FOLDERS = ("diffusion_models", "text_encoders", "vae", "checkpoints", "upscale_models")
 
 
+def _marked(why: str, **what) -> Trouble:
+    """A Trouble that says more to the code here. `at`: this same model is in place already, there; it can still be put in use. `final`: the
+    converter of this engine can't do this file, however often it is asked (every other failure passes, and is tried again)."""
+    e = Trouble(why)
+    e.__dict__.update(what)
+    return e
+
+
+def _at(e: Trouble) -> Path | None:
+    return getattr(e, "at", None)
+
+
 # ---------------------------------------------------------------- is it what it says it is
 
 def pack_fits(p: Path) -> None:
@@ -130,7 +142,7 @@ def _beside(to: Path, src: Path | None, card: dict) -> Path:
     at, n = to, 1
     while card.get("made") and at.exists():
         if src and filecmp.cmp(src, at, shallow=False):
-            raise Trouble("it is in place already")
+            raise _marked("it is in place already", at=at)
         n += 1
         at = to.with_name(f"{to.stem}-{n}{to.suffix}")
     return at
@@ -150,7 +162,16 @@ def _not_twice(card: dict, env) -> None:
     done, me = sec.load_json_object(_notes_file()).get("converted") or {}, _source(card)
     for name, x in done.items():
         if x["from"] == me and _as_put(env.chat_folder() / name) == x["file"] and x.get("engine") in (None, env.engine_name()):
-            raise Trouble(f"it is in place already, as `{name}`")
+            raise _marked(f"it is in place already, as `{name}`", at=env.chat_folder() / name)
+
+
+def _there(card: dict, env) -> Path | None:
+    """Where the model that this fetched item became is in use from: the note of its placing says so, as long as it is there."""
+    for x in reversed(_notes()):
+        if card["id"] in (x["item"], *(x.get("used") or []), *(i for i, _ in x.get("also") or [])) and (at := x.get("moved") or x.get("pack")):
+            if Path(at).parent == env.chat_folder() and Path(at).exists():
+                return Path(at)
+    return None
 
 
 def _as_put(p: Path) -> list | None:
@@ -169,6 +190,21 @@ def _made_from(card: dict, to: Path, **more) -> None:
 
 
 def _chat_model(src: Path, part: dict, env) -> tuple[str, dict]:
+    try:
+        return _new_model(src, part, env)
+    except Trouble as e:
+        if not _at(e) or not part.get("use"):
+            raise
+        return _again(part, _at(e), env)
+
+
+def _again(part: dict, at: Path, env) -> tuple[str, dict]:
+    """An unchanged model that is here is put in use, and nothing else. `pack`: taking this back leaves the model where it is."""
+    undo = {"pack": str(at)}
+    return f"`{at.name}` is in the chat models already." + _used(part, at, env, undo), undo
+
+
+def _new_model(src: Path, part: dict, env) -> tuple[str, dict]:
     _not_twice(part["from"], env)
     kind = _weights(part["from"])
     if kind == "raw":
@@ -198,6 +234,7 @@ def _used(part: dict, pack: Path, env, undo: dict) -> str:
 # ---- GGUF files and raw weights (12-26)
 
 _PLACING = threading.RLock()                             # the parts of one model can finish at the same moment
+PASSES = ("does not start here", "did not end in six hours")      # what fixer_engines.convert says when it was not the file
 TOKENS = ("tokenizer.json", "tokenizer.model", "tekken.json")
 NO_ENGINE = ("a GGUF model runs on a second chat engine, llama.cpp, which is not here: fetch get with item llama.cpp (no link) and place it as engine, "
              "then place this again")
@@ -258,13 +295,14 @@ def _gguf(part: dict, env) -> tuple[str, dict]:
             raise Trouble(str(e)) from None
         except OSError:
             raise Trouble("a part of it is not here any more; get it again") from None
-        said = ""
+        said, final = "", False
         if _family(part["from"], facts) and env.converter():
             try:
                 return _converted(part["from"], part, env, files, names)
             except Trouble as e:
                 if not env.engine_for(".gguf"):
                     raise
+                final = getattr(e, "final", False)
                 said = f"It was not converted for Basalt: {e}. "
         if not env.engine_for(".gguf"):
             raise Trouble(NO_ENGINE)
@@ -275,7 +313,10 @@ def _gguf(part: dict, env) -> tuple[str, dict]:
         stem = ff.clean_name((s[0][:50] if s else re.sub(r"(?i)\.gguf$", "", part["name"])) + ".gguf")[:-5]
         to = [env.chat_folder() / (f"{stem}-{i + 1:05d}-of-{len(files):05d}.gguf" if s else f"{stem}.gguf") for i in range(len(files))]
         if not s:
-            to = [_beside(to[0], files[0], part["from"])]
+            try:
+                to = [_beside(to[0], files[0], part["from"])]
+            except Trouble as e:                         # (tried again, and it could not be converted this time either)
+                raise _marked(said + str(e), at=_at(e)) from None
             stem = to[0].stem
         if there := next((p for p in to if p.exists()), None):
             raise Trouble(f"there is a {there.name} already; give another name")
@@ -288,7 +329,7 @@ def _gguf(part: dict, env) -> tuple[str, dict]:
             for i in done:
                 os.replace(to[i], files[i])
             raise
-        if said:
+        if final:
             _made_from(part["from"], to[0], engine=env.engine_name())
         for c in cards:
             ff.change(c["id"], state="placed")
@@ -373,9 +414,12 @@ def _converted(card: dict, part: dict, env, files=None, names=None) -> tuple[str
         out = room / "out" / name
         try:
             fe.convert(env.converter(), source if raw else source / names[0], out, room, ft.behind, look)
-            pack_fits(out)
-        except fe.Bad as e:
-            raise Trouble(str(e)) from None
+            try:
+                pack_fits(out)
+            except Trouble as e:
+                raise fe.Bad(str(e)) from None
+        except fe.Bad as e:                              # (a Trouble of what it runs behind is about this PC)
+            raise _marked(str(e), final=not (str(e).endswith(PASSES) or env.free() < ff.SPARE)) from None
         if ft.wall.left_open(out.parent):
             raise Trouble("the converted file could still be changed by other programs, so it is not put in place")
         _in(out, to)
@@ -396,10 +440,15 @@ def converts(card: dict, env) -> bool:
     return bool(_family(card, fe.facts(ff.held_file(_parts(card)[0]))))
 
 
-def _early(card: dict, ctx) -> None:
+def _early(card: dict, ctx, use: bool = False) -> None:
     """Said before anything large is fetched or asked: nothing here could run it."""
     kind, env = _weights(card), ctx.env
-    _not_twice(card, env)
+    try:
+        _not_twice(card, env)
+    except Trouble as e:
+        if not _at(e) or not use:
+            raise
+        return
     if kind == "raw" and not env.converter():
         _raw(card, env)
     coming = [n["part"].get("as") for n in ctx.needs] + [(c.get("then") or {}).get("as") for c in ff.cards(ctx.slot) if c["state"] in ("going", "asked")]
@@ -422,7 +471,12 @@ def _picture_model(src: Path, part: dict, env) -> tuple[str, dict]:
 
 
 def _add_on(src: Path, part: dict, env) -> tuple[str, dict]:
-    tensors(src)
+    try:
+        tensors(src)
+    except BaseException:                                # as in env.add_on: it stands there in the clear, its maker's notes in it
+        ff.let_go(part["from"]["id"])
+        ff.change(part["from"]["id"], state="failed", why="it could not be added, so the file was deleted")
+        raise
     return env.add_on(src, part), {}
 
 
@@ -453,6 +507,9 @@ def _tool(src: Path, part: dict, env) -> tuple[str, dict]:
             raise Trouble("it turned out to be an installer that needs administrator rights: place it again, then the question says so. " + ft.portable_words(card))
         return ft.open_installer(src, card), {}
     _unpacking(part, env)
+    top = ft._top() / ft.tool_name(part.get("tool") or "", card["name"])
+    for d in (top.parent, top):                          # (it can be older than the mark of the folder it is in)
+        sec.encrypt(d)
     said, back = ft.install(src, part, card, env.free())
     src.unlink(missing_ok=True)
     return said, back
@@ -693,18 +750,21 @@ def _place(args: dict, ctx, copies: list) -> tuple[str, bool]:
         kind = "engine"
     if card and card["state"] in ("failed", "stopped"):
         raise Trouble("it is not here yet: get it with its id first")
-    if card and card["state"] == "placed" and (kind != "pc_folder" or not ff.held_file(card).is_file()):
+    use = bool(args.get("use")) and kind == "chat_model"
+    there = _there(card, ctx.env) if use and card and card["state"] == "placed" and not ff.held_file(card).is_file() else None
+    if card and card["state"] == "placed" and not there and (kind != "pc_folder" or not ff.held_file(card).is_file()):
         raise Trouble("it is in place already" + ("; to put it somewhere else too, get it with its id first" if card.get("spent") else ""))
     title = ff.clean_name(str(args.get("name") or "") or (card.get("made", "").replace("\\", "/").rstrip("/") or card["name"] if card else want))
     if taken and len(taken) == 1 and args.get("name") and "/" not in taken[0][0]:
         taken = [(title, taken[0][1])]
     names = [title] if card else [n for n, _ in taken]
     his = bool(card and card["source"] == "him")
-    part = {"do": "place", "as": kind, "name": title, "to": to, "use": bool(args.get("use")) and kind == "chat_model",
+    part = {"do": "place", "as": kind, "name": title, "to": to, "use": use,
             **({"item": card["id"]} if card else {"path": want})}
     if kind == "chat_model":
         part["slot"] = ctx.env.slot_name()
-        _early(card, ctx)
+        if not there:
+            _early(card, ctx, use)
     known = ft.goes_ahead(card) if kind == "tool" else ""
     if kind in RUN:
         part["tool"] = str(args.get("name") or "")
@@ -828,9 +888,14 @@ def _then(card: dict, part: dict) -> None:
 def _do(part: dict, card, taken, ctx) -> str:
     if not card and not taken:
         raise Trouble("that project is not open in this chat")
+    here = False
     if card and part["as"] == "chat_model":
-        _not_twice(card, ctx.env)
-    if card and part["as"] == "chat_model" and converts(card, ctx.env):
+        try:
+            _not_twice(card, ctx.env)
+        except Trouble as e:
+            if not (here := bool(_at(e) and part.get("use"))):
+                raise
+    if card and part["as"] == "chat_model" and not here and converts(card, ctx.env):
         c = ff.change(card["id"], state="going", then=part, convert=True, job=os.urandom(3).hex(), why="", out=[])
         if not ctx.env.start(c):
             ff.change(card["id"], state="ready", convert=False)
@@ -852,6 +917,10 @@ def _do(part: dict, card, taken, ctx) -> str:
 def put(card: dict, part: dict, env, work=None) -> str:
     """One fetched item to its place; also the last step of a side job (then without the chat's project)."""
     src = ff.held_file(card)
+    if part["as"] == "chat_model" and part.get("use") and card["state"] == "placed" and not src.is_file() and (at := _there(card, env)):
+        said, back = _again(part, at, env)
+        _note(card["slot"], card["id"], part["name"], back)
+        return said
     if card["state"] != "ready" and not (card["state"] == "placed" and src.is_file()) and not card.get("convert"):
         raise Trouble("it is not here yet")
     if not src.is_file():
@@ -895,7 +964,7 @@ def undo(ctx, want: str = "") -> str:
         raise Trouble("nothing was put in place in this chat that can be taken back; add-ons are removed in their own list, a project has its own undo")
     x, said = mine[-1], ""
     if set_ := x.get("slot_set"):
-        ctx.env.model_back(set_[0], Path(x["moved"]), set_[1])
+        ctx.env.model_back(set_[0], Path(x.get("moved") or x["pack"]), set_[1])
     if x.get("tool"):
         said = ft.back(*x["tool"])
     if x.get("engine"):
@@ -922,7 +991,7 @@ def undo(ctx, want: str = "") -> str:
                     ff.remove(ident)
             else:
                 _in(p, to)
-    if x["item"] and (card := ff.load(x["item"])):
+    if x["item"] and not x.get("pack") and (card := ff.load(x["item"])):
         if ff.held_file(card).is_file():
             ff.change(x["item"], state="ready", then=None)
         else:                                            # it was unpacked, so there is nothing to put anywhere again
@@ -949,9 +1018,14 @@ def _files_back(x: dict) -> None:
         raise
 
 
-def forget(slots: set[str] | None) -> bool:
-    """Deleted chats: the notes of what they put where. The files stay: they are his now."""
+def forget(slots: set[str] | None, kept: bool = False) -> bool:
+    """Deleted chats: the notes of what they put where. The files stay: they are his now. `kept`: what was there before and was kept
+    for taking back goes too (a late answer of chats that an erase emptied)."""
     try:
+        for x in _notes() if kept else ():
+            for row in x.get("files") or [] if x["slot"].casefold() in slots else ():
+                if len(row) > 3 and row[3]:
+                    Path(row[3]).unlink(missing_ok=True)
         if _notes_file().exists():
             sec.update_json(_notes_file(), lambda d: d.update(placed=[x for x in d.get("placed") or [] if slots is not None and x["slot"].casefold() not in slots]),
                             indent=None)

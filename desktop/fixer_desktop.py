@@ -5121,6 +5121,36 @@ class _Shown:
         self.emit(f)
 
 
+def _note_end(p: dict, shown: _Shown, keys: dict) -> None:
+    """An answer that was stopped before the model was asked goes into the chat's record as every other that was ended early
+    (_agent_run), so the next one knows of it. A request that sent only the end of the chat has to fit the record first."""
+    slot = str(p.get("slot") or "")
+    chat, mode, check = _chat_of(slot).casefold(), _mode_of(p), p.get("check")
+    if shown.over or sec.before_erase() or isinstance(p.get("carry"), dict) or not chat.startswith("chat:") or slot.count(":") != 1 \
+            or "agent" not in (p.get("caps") or []) or _tune("chat_record", 1) < 1:
+        return
+    try:
+        with ROOM_LOCK:
+            was = _room_of(chat)
+        if was and was["mode"] != mode:
+            return
+        records = brain_memory.RECORDS
+        rec = records.enter(chat, mode, _phone_of(p), mode != brain_memory.DEFAULT, keys, opened=p.get("_opened") is True)
+        sent = [m for m in p.get("messages") or [] if isinstance(m, dict)]
+        if rec and isinstance(check, dict):
+            sent = records.whole(rec, check, sent) or []
+        sent = [m for m in sent if m.get("text") or m.get("image")]
+        at = next((i for i, m in enumerate(rec.msgs) if m.get("id") and m["id"] == sent[-1].get("id")), None) if rec and sent else None
+        if at is not None and any(m["role"] != "assistant" for m in rec.msgs[at + 1:]):
+            return                                       # the newer message that replaced it is in there already
+        if rec and sent and sent[-1].get("role") != "assistant":
+            n = records.sync(rec, sent)[-1]
+            records.retry(rec, n)
+            records.kept(rec, n, ENDED_EARLY, {}, shown.closing.strip() or _how_far(_ended(shown.cancel), []), False)
+    except Exception as e:                               # noqa: BLE001 - the answer has ended all the same
+        log.warning("an early end was not noted: %s", e.__class__.__name__)
+
+
 def job_chat(p: dict, emit, cancel):
     """One message of his. An answer that was stopped before the model was asked says so and is in the log, as any other is (a turn
     that goes on by itself ends without a word)."""
@@ -5131,6 +5161,7 @@ def job_chat(p: dict, emit, cancel):
         keys = _take_keys(p)                         # 12-25: first of all
         _older_ends(_chat_of(p.get("slot")).casefold(), emit, cancel)
         if cancel.is_set():
+            _note_end(p, shown, keys)
             return None                              # stopped or replaced before it began
         _enter_room(p, keys)                         # 12-25: before anything reads the chat
         if keys:                                     # what chats that are gone, or went up, left in a sealed mode's casebook
@@ -5144,6 +5175,8 @@ def job_chat(p: dict, emit, cancel):
                 return _chat_turn(p, emit, cancel)
             shown.over = True                        # the phone sends the whole chat now, which stops this one: no end of an answer
         finally:
+            if cancel.is_set():
+                _note_end(p, shown, keys)
             _keep_record(chat)                       # before it counts as ended: deleting the chat waits for that
             _answer_ends(chat, entry)
     finally:
@@ -6594,10 +6627,12 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         me.saw(url)                                      # named in the question before an install
         return text
 
+    begun = sec.mark()                                   # (tools run in threads of their own)
+
     def able(name, args):
         if name == "voices":
-            return _voices_tool(args, p, emit)
-        got = capabilities.handle(name, args, BROWSER)
+            return sec.marked(_voices_tool, begun)(args, p, emit)
+        got = sec.marked(capabilities.handle, begun)(name, args, BROWSER)
         me.saw(str(args.get("url") or ""))
         return got
 
@@ -7105,7 +7140,7 @@ def job_fetch(p: dict, emit, cancel):
 def _fetch_again() -> None:
     """At the start of the server (on the loop): downloads go on from where they were, and a report not collected waits again."""
     fixer_place.tidy()
-    for card in fixer_fetch.unfinished():
+    for card in fixer_fetch.unfinished(_tune("fetch_keep_days", 30)):
         if not card["job"]:                              # a small one, cut off inside its answer: get with its id goes on
             fixer_fetch.change(card["id"], state="stopped")
             continue
@@ -7401,6 +7436,8 @@ class Browser:
 
     def ensure(self) -> None:
         with self.lock:
+            if sec.before_erase():                         # an answer from before an erase, still stopping: it neither starts nor uses it
+                raise UserFacing("The browser on your computer was stopped.")
             if self.running():
                 return
             if not self.available():
@@ -7500,6 +7537,7 @@ BROWSER = Browser()
 # port, a command line, the log or the disk. Nothing spoken is kept; only voices are, sealed.
 VOICE_DIR = ROOT / "voice"
 VOICES = VOICE_DIR / "voices"                          # one sealed file per made voice: its numbers, its masters and their words
+sec.NAMELESS[:] = [VOICES, fixer_update.SELF / "handover"]      # what an answer saves there names no chat
 STOCK_VOICE = "af_heart"
 SPEECH_RATE = 24_000                                   # Kokoro's; 16-bit mono, 48,000 bytes a second
 SPEAK_AHEAD_S = 30                                     # how far the sound may run ahead of the listener
@@ -8369,6 +8407,8 @@ def job_voice(p: dict, emit, cancel):
             pack = SPEAKER.convert(base64.b64decode(got["wav"]))
             pcm = SPEAKER.say(SAMPLE, {"pack": pack})
             if cancel.is_set():
+                return
+            if sec.before_erase():
                 return
             takes[n] = {"pack": pack, "sound": got["wav"], "kind": "wav", "words": TAKE_WORDS}
             TAKES[chat] = {"at": time.time(), "what": what, "takes": takes, "saved": False}
@@ -15066,7 +15106,8 @@ def _erase_answers(now: dict, seconds: float) -> bool:
         return False
     if not (chats := {c: c for c in [*(c for c, _ in now["late"]), *now["owed"]]}):
         return True
-    fine = not _forget_chats(chats)
+    fine = fixer_place.forget(set(chats), kept=True)     # (before the notes go that name them)
+    fine = not _forget_chats(chats) and fine
     return not fixer_self.forget_records(now["at"]) and fine     # (the request text in update records names no chat)
 
 
@@ -15215,6 +15256,7 @@ def _erase_all(now: dict) -> None:
     """What the chat model holds, and the helper with the last photo's job: both are stopped. What was written to disk (sealed records of
     code work, marks, the log) goes too. Kill first, wait later: from here on no program, folder or state begins (fixer_wall.ERASING)."""
     until, names = now["until"] - 2.5, [n for n in ERASE_STEPS if n not in ERASE_LAST]
+    sec.erase_begins()                                   # what runs now saves no voice and no hand-over any more, however late it ends
     fixer_wall.ERASING.set()
     try:
         _erase_stop(now)
@@ -17346,11 +17388,12 @@ async def _run_side(job: Job) -> None:
     global CHATS_ACTIVE, LAST_CHAT
     loop, err = asyncio.get_running_loop(), None
     pieces = _Pieces(job.publish, loop)
+    does = sec.marked(JOBS[job.op])
     chat = job.op not in KEPT_OPS                        # work that goes on by itself is no chat: it waits for them
     CHATS_ACTIVE += chat                                 # keeps the chat model loaded, and the computer from freeing it
     LAST_CHAT = time.monotonic() if chat else LAST_CHAT
     try:
-        await loop.run_in_executor(SIDE_POOL if chat else FETCH_POOL if job.op == "fetch" else WORK_POOL, JOBS[job.op], job.payload,
+        await loop.run_in_executor(SIDE_POOL if chat else FETCH_POOL if job.op == "fetch" else WORK_POOL, does, job.payload,
                                    lambda obj: loop.call_soon_threadsafe(pieces.add, obj), job.cancel)
     except Exception as e:                               # noqa: BLE001
         log.warning("%s job failed: %s", job.op, e.__class__.__name__)
@@ -17792,7 +17835,7 @@ async def queue_runner(app):
                             _TL.rec = None
                             _TL.safe = False
                     try:
-                        await loop.run_in_executor(None, timed, payload, job.emit, job.cancel)
+                        await loop.run_in_executor(None, sec.marked(timed), payload, job.emit, job.cancel)
                     except Exception as e:                   # noqa: BLE001
                         log.warning("%s job failed: %s", job.op, e.__class__.__name__)   # never the content
                         err = e
@@ -18317,7 +18360,7 @@ def _sweep() -> None:
         fixer_self.tidy()
         if time.monotonic() - _FETCHED_LOOKED[0] > FETCHED_LOOK_S:
             _FETCHED_LOOKED[0] = time.monotonic()
-            fixer_fetch.age(KEEP_S, _chat_works)
+            fixer_fetch.age(_tune("fetch_media_hours", 24) * 3600, _chat_works, _tune("fetch_keep_days", 30))
     except Exception as e:                               # noqa: BLE001
         log.warning("sweep: %s", e.__class__.__name__)
 
@@ -18512,7 +18555,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
     async def run_streaming():
         """Chat, status, search, forget, config: never wait for the line; stream the job's frames as they come."""
         target = job_brain_warm if op == "warm" else JOBS[op]       # app-open warm-up: the chat model
-        fut = loop.run_in_executor(None, target, payload, emit, cancel)
+        fut = loop.run_in_executor(None, sec.marked(target), payload, emit, cancel)
         getter = asyncio.ensure_future(queue.get())
         sent = 0                                       # characters of the reply so far
         while True:
@@ -18967,6 +19010,7 @@ def main():
     sec.temp_inside(ROOT, folder=sec.run_folder(ROOT) / "tmp")   # before anything can write: temp files inside, and
     sec.confine(ROOT)                                  # nothing this server's code writes lands outside its folder
     fixer_self.begin()
+    threading.Thread(target=lambda: _quietly(fixer_update.drop_asks), daemon=True, name="old-requests").start()
     try:
         brain_skills.make_first(SKILLS_DIR)              # the first time only, with the two examples
     except Exception as e:                               # noqa: BLE001

@@ -294,11 +294,13 @@ def case_recipe_and_lineup():
     check(all(x in fd.CREATE_RECIPES for v in a.values() if isinstance(v, list) for x in v), "auto lists name only real recipes")
     check("qwen21" in a.get("picture_safe", []) and "qwen21" not in a["picture"] + a["picture_explicit"],
           "2.1 is an everyday (18+ off) picture model only")
-    cfg = json.loads((Path(__file__).resolve().parent / "phone_config.json").read_text(encoding="utf-8"))
-    am = cfg["auto_models"]
-    check(all(x in fd.CREATE_RECIPES for v in am.values() if isinstance(v, list) for x in v), "phone_config auto_models are real recipes")
-    check('"explicit"' in cfg["photo_tools"] and cfg["photo_tools"].count('"explicit": false') == 3
-          and 'never changes the words' in cfg["photo_tools"], "photo_tools describes the explicit flag on make, redraw, video")
+    wording = Path(__file__).resolve().parent / "phone_config.json"
+    if wording.is_file():                                # a self-update's checks run beside the code alone, without it
+        cfg = json.loads(wording.read_text(encoding="utf-8"))
+        am = cfg["auto_models"]
+        check(all(x in fd.CREATE_RECIPES for v in am.values() if isinstance(v, list) for x in v), "phone_config auto_models are real recipes")
+        check('"explicit"' in cfg["photo_tools"] and cfg["photo_tools"].count('"explicit": false') == 3
+              and 'never changes the words' in cfg["photo_tools"], "photo_tools describes the explicit flag on make, redraw, video")
     src = Path(fd.__file__).read_text(encoding="utf-8")
     live = [ln for ln in src.splitlines() if re.search(r"flux2|bigasp|flux-klein|FALLBACK_IMAGE|DEFAULT_IMAGE", ln)
             and not ln.lstrip().startswith("#")

@@ -604,10 +604,10 @@ class _KillWithMe:
         """A child started before own() (or if own() failed). Popen, or a multiprocessing Process (11-18)."""
         if not self.h:
             return
-        handle = getattr(proc, "_handle", None) or getattr(getattr(proc, "_popen", None), "_handle", None)
-        if handle:
+        theirs = getattr(proc, "_handle", None) or getattr(getattr(proc, "_popen", None), "_handle", None)
+        if theirs:
             try:
-                self._k32.AssignProcessToJobObject(self.h, int(handle))
+                self._k32.AssignProcessToJobObject(self.h, int(theirs))
             except Exception:                            # noqa: BLE001
                 pass
 

@@ -689,6 +689,9 @@ for f in [*HERE.glob("*"), *HERE.glob("searxng/*")]:
     if f.suffix in (".py", ".md", ".json", ".ps1", ".yml", ".sh") and f.name != "ENCRYPTION-AT-REST-HANDOFF.md":
         text = f.read_text("utf-8", "replace")
         check(not any(re.search(x, text) for x in BAD), f"a home address or account in {f.name}")
+if not (HERE / "searxng").is_dir():                      # a self-update's checks run beside the code alone, without this folder
+    print(f"{checks} checks, {failed} failed", flush=True)
+    sys.exit(1 if failed else 0)
 env = {k: v for k, v in os.environ.items() if k != "FIXER_NAS_SSH"}
 r = subprocess.run([sys.executable, str(HERE / "searxng" / "set_brave_key.py")], env={**env, "FIXER_HOME": HOME},
                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)

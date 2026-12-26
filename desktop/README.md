@@ -127,7 +127,9 @@ install, undo, history, discard, add packages or a service). `fixer_update.py` d
 itself in `self\kernels`.
 
 - **Check:** the change is put through gates: allowed files only, it parses, the protected parts are untouched, the
-  server boots in a scratch folder and the test suites pass.
+  server boots in a scratch folder and the test suites pass. What the checks start ends with them, anything they
+  leave changed outside their own folder stops the install, and they run on copies taken before any of the change ran. A suite named in `PINNED` always has to pass; another one that fails
+  on the running version too is only named.
 - **Install:** the current version is saved, the files are swapped, and a real sealed chat must be answered. If not,
   the previous version returns.
 - **Approval:** what the owner asked for in his own words installs without a question. After a chat has taken in outside

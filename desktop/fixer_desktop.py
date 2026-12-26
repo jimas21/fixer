@@ -164,6 +164,7 @@ import brain_files  # noqa: E402
 try:
     import video_scan  # noqa: E402  (standard library only until a video is read)
     video_scan.SETTING = lambda: _tune("gpu_video", 1) != 0   # 12-25: videos on the card; 0 = the processor everywhere
+    video_scan.PROOF = ROOT / "card_frames.json"             # written by `video_scan.py --prove-card`
 except Exception:                                            # noqa: BLE001  (without it: no scans, processor encoding)
     video_scan = None
 import brain_memory  # noqa: E402

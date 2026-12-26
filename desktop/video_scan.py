@@ -149,6 +149,317 @@ class Capture:
         return ok, frame
 
 
+# 12-25: with NVIDIA's PyNvVideoCodec installed a scan's survey never takes its frames off the card: decoded there,
+# measured there, handed to the finder there. Without it, or when it can't, Capture reads them as before.
+CARD_BATCH = 8                    # frames asked of the decoder at a time; they are good until the next time it is asked
+CARD_SPARE = 2 ** 30              # less card memory free than this: not tried (a full card makes Windows spill, see _room)
+
+
+# Decoding, layout, colours and the handover to the finder cannot be checked without the card, and a wrong frame or
+# colour would be silent: a scan takes this path only on a PC where card_prove() has passed, for these versions.
+CARD_CODE = 1                     # raise it when CardCapture, CardPic or nv12_rgb change: the proof is then asked again
+PROOF = None                      # the file card_prove() writes; the server hands it in. None (a tool, a test) = never
+PROVING = False                   # card_prove() itself is running
+
+
+class CardUnproved(Exception):
+    pass
+
+
+def card_key() -> dict:
+    """What a proof holds for."""
+    import importlib.metadata
+    import torch
+    return {"code": CARD_CODE, "library": importlib.metadata.version("PyNvVideoCodec"), "torch": torch.__version__}
+
+
+def card_proved() -> bool:
+    import json
+    try:
+        return PROVING or (PROOF is not None and json.loads(Path(PROOF).read_text("utf-8")) == card_key())
+    except (OSError, ValueError, ImportError):
+        return False
+
+
+def off_card(why: str) -> None:
+    """`why`: as in fell_back."""
+    log.info("video: a scan's frames can't stay in card memory (%s); they go through ordinary memory", why)
+
+
+def _card_queue():
+    """(torch's CUDA context, a torch stream of the decoder's own). Handing both to the decoder keeps its frames where
+    torch may read them; a stream of its own, so that waiting for a frame never waits for the finder's work."""
+    import ctypes
+    import torch
+    stream = torch.cuda.Stream()
+    if torch.cuda.mem_get_info()[0] < CARD_SPARE:
+        raise MemoryError
+    ctx = ctypes.c_void_p()
+    if ctypes.WinDLL("nvcuda.dll").cuDevicePrimaryCtxRetain(ctypes.byref(ctx), 0) or not ctx.value:
+        raise OSError
+    return ctx.value, stream
+
+
+def _on(stream):
+    """Card work on `stream`; without one (the tests, on the processor) nothing of the card is touched."""
+    import contextlib
+    import torch
+    return torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
+
+
+def nv12_rgb(nv, h: int, kr: float, kb: float, full: bool):
+    """A decoder's own picture (all the brightness rows, then the colour rows at half size) as 3 x h x w RGB."""
+    import torch
+    y, uv = nv[:h].float(), nv[h:].reshape(h // 2, -1, 2).permute(2, 0, 1).float() - 128
+    u, v = uv.repeat_interleave(2, 1).repeat_interleave(2, 2)
+    if not full:
+        y, u, v = (y - 16) * (255 / 219), u * (255 / 224), v * (255 / 224)
+    r, b = y + 2 * (1 - kr) * v, y + 2 * (1 - kb) * u
+    g = (y - kr * r - kb * b) / (1 - kr - kb)
+    return torch.stack([r, g, b]).round_().clamp_(0, 255).to(torch.uint8)
+
+
+class CardPic:
+    """A picture in card memory (`t`: 3 x height x width, RGB bytes) with the parts of a PIL picture the finder's code
+    uses. crop() and resize() stay on the card; convert() brings it to ordinary memory as a PIL picture."""
+
+    def __init__(self, t, stream=None):
+        self.t, self.stream = t, stream
+        self.height, self.width = t.shape[1:]
+        self.size = (self.width, self.height)
+
+    def crop(self, box):
+        x0, y0, x1, y1 = (int(v) for v in box)
+        return CardPic(self.t[:, y0:y1, x0:x1])
+
+    def resize(self, size):
+        import torch
+        import torch.nn.functional as F
+        t = F.interpolate(self.t[None].float(), (size[1], size[0]), mode="bicubic", antialias=True)
+        return CardPic(t[0].round_().clamp_(0, 255).to(torch.uint8))
+
+    def convert(self, _mode="RGB"):
+        import numpy as np
+        from PIL import Image
+        return Image.fromarray(np.ascontiguousarray(self.t.permute(1, 2, 0).cpu().numpy()))
+
+    def small(self, grey: bool):
+        """_small() on the card: the same steps, with OpenCV's scales (hue 0..180) and rounding."""
+        import torch
+        import torch.nn.functional as F
+        h, w = self.t.shape[1:]
+        with _on(self.stream):
+            r, g, b = F.interpolate(self.t[None].float(), (max(1, int(192 * h / w)), 192), mode="area")[0].round_()
+            v = torch.maximum(torch.maximum(r, g), b)
+            d = v - torch.minimum(torch.minimum(r, g), b)
+            k = 30 / d.clamp(min=1)
+            hue = torch.where(v == r, (g - b) * k, torch.where(v == g, 60 + (b - r) * k, 120 + (r - g) * k))
+            hsv = torch.stack([torch.where(hue < 0, hue + 180, hue), d * 255 / v.clamp(min=1), v], -1).round_().short()
+            if not grey:
+                return hsv, None
+            one = torch.tensor([0.25, 0.5, 0.25], device=r.device)
+            y = F.pad((0.299 * r + 0.587 * g + 0.114 * b).round_()[None, None], (1, 1, 1, 1), mode="reflect")
+            return hsv, (F.conv2d(y, (one[:, None] * one)[None, None])[0, 0] + 0.5).floor_().short()
+
+
+class CardCapture:
+    """Read from the first frame to the last like a Capture, but retrieve() gives a CardPic. Raises when the card can't
+    take this video; when it stops part way it becomes a Capture at the same frame. No seeking: read_windows has that."""
+
+    def __init__(self, path):
+        import av
+        import cv2
+        import PyNvVideoCodec as nvc
+        if not card_proved():
+            raise CardUnproved
+        self.path, self.pos, self.nv, self.ready, self.now, self.file = str(path), 0, None, [], None, None
+        self.c = cv2.VideoCapture(self.path)                # the frame rate and count, as everywhere else
+        try:
+            with av.open(self.path) as f:
+                st = f.streams.video[0]
+                cc, self.total = st.codec_context, st.frames
+                self.w, self.h, pix, space = cc.width, cc.height, cc.pix_fmt, int(cc.colorspace)
+            self.full = pix == "yuvj420p"
+            if (pix not in ("yuv420p", "yuvj420p") or space not in (1, 2, 5, 6) or self.total <= 0
+                    or self.w % 2 or self.h % 2 or not self.c.isOpened() or self.c.get(cv2.CAP_PROP_ORIENTATION_META)):
+                raise ValueError                            # 10-bit, turned on its side, no frame count: Capture knows how
+            self.k = (0.2126, 0.0722) if space == 1 else (0.299, 0.114)          # as OpenCV picks them
+            ctx, self.stream = _card_queue()
+            self.file = open(self.path, "rb")               # ours to close: the video is deleted right after the scan
+            self.nv = nvc.SimpleDecoder(self.file, gpu_id=0, cuda_context=ctx, use_device_memory=True,
+                                        cuda_stream=self.stream.cuda_stream if self.stream else 0)
+        except Exception:
+            self.release()
+            raise
+
+    def isOpened(self) -> bool:
+        return self.c.isOpened()
+
+    def get(self, prop):
+        return self.c.get(prop)
+
+    def _let_go(self) -> None:
+        self.nv, self.ready, self.now = None, [], None
+        if self.file is not None:
+            self.file.close()
+
+    def release(self) -> None:
+        self._let_go()
+        self.c.release()
+
+    def _leave(self, why: str) -> None:
+        import contextlib
+        off_card(why)
+        if self.stream is not None:
+            with contextlib.suppress(Exception):            # the last small copies are complete before anyone reads them
+                self.stream.synchronize()
+        self.release()
+        self.c = Capture(self.path)
+        for _ in range(self.pos):
+            if not self.c.grab():
+                break
+
+    def grab(self) -> bool:
+        if self.nv is not None:
+            if not self.ready:
+                try:
+                    self.ready = list(self.nv.get_batch_frames(CARD_BATCH))
+                except Exception as e:                      # noqa: BLE001
+                    self._leave(type(e).__name__)
+            if self.ready:
+                self.now = self.ready.pop(0)
+                self.pos += 1
+                return True
+            if self.nv is not None:                         # no more frames: the end, or did it stop early?
+                if self.pos >= self.total - 2:
+                    return False
+                self._leave("stopped part way")
+        ok = self.c.grab()
+        self.pos += bool(ok)
+        return ok
+
+    def retrieve(self):
+        if self.nv is None:
+            return self.c.retrieve()
+        try:
+            return True, self._picture(self.now)
+        except Exception as e:                              # noqa: BLE001
+            self.pos -= 1
+            self._leave(type(e).__name__)
+        return self.c.retrieve() if self.grab() else (False, None)
+
+    def _picture(self, frame):
+        import torch
+        with _on(self.stream):
+            nv = torch.from_dlpack(frame)
+            if nv.dtype != torch.uint8:
+                raise TypeError
+            t = nv12_rgb(nv.reshape(self.h * 3 // 2, self.w), self.h, *self.k, self.full)
+            if self.stream is not None:
+                self.stream.synchronize()                   # the decoder uses that memory again for its next frames
+                t.record_stream(torch.cuda.default_stream())        # the finder reads it from there
+        return CardPic(t, self.stream)
+
+
+def survey_capture(path):
+    if gpu_on():
+        try:
+            return CardCapture(path)
+        except Exception as e:                              # noqa: BLE001
+            off_card("not installed" if isinstance(e, ImportError)
+                     else "not checked on this card yet" if isinstance(e, CardUnproved) else type(e).__name__)
+    return Capture(path)
+
+
+def _same_hits(a: list, b: list) -> bool:
+    """Every clear find (0.4 up) on one side is there on the other, at the same place."""
+    def held(x, ys):
+        return any(y["phrase"] == x["phrase"] and max(abs(p - q) for p, q in zip(x["box"], y["box"])) < 0.05 for y in ys)
+    return all(held(x, b) for x in a if x["score"] >= 0.4) and all(held(y, a) for y in b if y["score"] >= 0.4)
+
+
+def card_prove(videos, det, find=("person",), need_height: int = 1080, say=print) -> bool:
+    """The check that turns the card path on (it USES the card): each video is read on the processor and with its
+    frames kept on the card, and the finder `det` is run on both. PROOF is written only when nothing differs."""
+    global PROVING, SETTING
+    import json
+    import threading
+    import cv2
+    import numpy as np
+    Path(PROOF).unlink(missing_ok=True)                     # a failed or interrupted check leaves the path off
+    kept, good, tallest = SETTING, bool(videos), 0
+
+    def read(path, on, every_frame):
+        global SETTING
+        SETTING = lambda: on
+        pics: list = []
+        out = survey_pass(path, threading.Event(), 1.0, pics.extend, every_frame=every_frame)
+        return out, pics
+
+    def rgb(p):
+        return np.asarray(p.convert("RGB")).astype(int)
+    PROVING = True
+    try:
+        for path in map(Path, videos):
+            c = cv2.VideoCapture(str(path))
+            tallest = max(tallest, int(c.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+            c.release()
+            for every_frame in (False, True):
+                a, pa = read(path, False, every_frame)
+                b, pb = read(path, True, every_frame)
+                checks = {
+                    "kept on the card": bool(pb) and all(isinstance(p, CardPic) for _, p in pb),
+                    "same times and shots": a[:3] == b[:3] and a[4] == b[4] and [t for t, _ in pa] == [t for t, _ in pb],
+                    "same motion": len(a[3]) == len(b[3]) and all(abs(x - y) < 0.002 for x, y in zip(a[3], b[3])),
+                    "same pictures": all(rgb(x).shape == rgb(y).shape and np.abs(rgb(x) - rgb(y)).mean() < 3
+                                         for (_, x), (_, y) in zip(pa, pb)),
+                }
+                if not every_frame and checks["kept on the card"]:
+                    hits = [[h for k in range(0, len(ps), 8) for h in det.detect([p for _, p in ps[k:k + 8]], list(find))]
+                            for ps in (pa, pb)]
+                    checks["same finds"] = len(hits[0]) == len(hits[1]) and all(map(_same_hits, *hits))
+                failed = [k for k, ok in checks.items() if not ok]
+                good = good and not failed
+                say(f"video {path.name}, every frame {every_frame}: " + ("FAILED: " + ", ".join(failed) if failed else "ok"))
+            try:
+                path.rename(path)                           # Windows refuses while anything still holds it
+            except OSError:
+                good = False
+                say(f"video {path.name}: FAILED: still held after reading")
+    finally:
+        PROVING, SETTING = False, kept
+    if tallest < need_height:
+        good = False
+        say(f"FAILED: none of the videos is {need_height} high")
+    if good:
+        Path(PROOF).write_text(json.dumps(card_key()), "utf-8")
+    say("passed: scans keep their frames on the card" if good else "not passed: scans stay in ordinary memory")
+    return good
+
+
+def _small(fr, grey: bool):
+    """(a 192-wide copy as HSV, a slightly blurred grey one or None): what the survey compares from frame to frame."""
+    if isinstance(fr, CardPic):
+        return fr.small(grey)
+    import cv2
+    import numpy as np
+    h, w = fr.shape[:2]
+    small = cv2.resize(fr, (192, max(1, int(192 * h / w))), interpolation=cv2.INTER_AREA)
+    g = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (3, 3), 0).astype(np.int16) if grey else None
+    return cv2.cvtColor(small, cv2.COLOR_BGR2HSV).astype(np.int16), g
+
+
+def _change(a, b, fr) -> float:
+    """The mean difference of two _small() copies; `fr`: the frame `a` was made from."""
+    import numpy as np
+    if isinstance(a, np.ndarray) != isinstance(b, np.ndarray):      # the card stopped between these two frames
+        a, b = (x if isinstance(x, np.ndarray) else x.cpu().numpy() for x in (a, b))
+    if isinstance(a, np.ndarray):
+        return float(np.mean(np.abs(a - b)))
+    with _on(fr.stream):
+        return float((a - b).abs().float().mean())
+
+
 INTERVALS = {"low": 1.0, "medium": 0.3, "high": 0.1}
 STEP = 0.1                                   # motion is measured on this grid (the finest sampling interval)
 
@@ -685,7 +996,7 @@ def survey_pass(path: Path, cancel, every: float, on_batch, batch: int = 8, cut_
                 prog=None, stop=lambda: False, grid_s: float = STEP, min_gap: float = 1.0, every_frame: bool = False):
     """One decode of the whole video: motion on the 0.1 s grid (small grey copy), shot cuts (mean HSV change of a
     small copy, at least `min_gap` s apart) and a survey frame every `every` s plus the first frame of every shot, handed
-    to `on_batch([(t, PIL)])` `batch` at a time (the detector runs on the card while this decodes the next ones).
+    to `on_batch([(t, PIL or CardPic)])` `batch` at a time (the detector runs while this decodes the next ones).
     `grid_s`: how often a frame is taken out for motion and cuts. 0.1 s is needed only for the close looks of a moment;
     measured 12-21 on a 19-minute video it was most of the survey's 71 s, so a plain find passes its look spacing.
     `on_batch` None: shots and motion only, no frames are handed on.
@@ -693,8 +1004,7 @@ def survey_pass(path: Path, cancel, every: float, on_batch, batch: int = 8, cut_
     does); its time is that of the next grid frame, which shows the new shot.
     Returns (fps, duration, times, scores, cut times)."""
     import cv2
-    import numpy as np
-    cap = Capture(path)
+    cap = survey_capture(path)
     if not cap.isOpened():
         raise ScanError("The fetched video couldn't be opened.")
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -717,17 +1027,14 @@ def survey_pass(path: Path, cancel, every: float, on_batch, batch: int = 8, cut_
             ok, fr = cap.retrieve()
             if not ok:
                 continue
-            h, w = fr.shape[:2]
-            small = cv2.resize(fr, (192, max(1, int(192 * h / w))), interpolation=cv2.INTER_AREA)
-            hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV).astype(np.int16)
+            hsv, g = _small(fr, on_grid)
             if (prev_h is not None and t - last_cut >= min_gap - 1e-6
-                    and float(np.mean(np.abs(hsv - prev_h))) > cut_threshold):
+                    and _change(hsv, prev_h, fr) > cut_threshold):
                 new_shot = last_cut = t
             prev_h = hsv
             if not on_grid:
                 continue
-            g = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (3, 3), 0)
-            scores.append(0.0 if prev_g is None else float(np.mean(cv2.absdiff(g, prev_g))) / 255.0)
+            scores.append(0.0 if prev_g is None else _change(g, prev_g, fr) / 255.0)
             cut, new_shot = new_shot is not None, None
             if cut:
                 cuts.append(round(t, 2))
@@ -934,12 +1241,13 @@ class GroundingDino(Detector):
         for chunk in self._calls(images, px):
             text = [words] * len(chunk)
             try:
-                inputs = self.proc(images=chunk, text=text, return_tensors="pt", size=size, **self.prep)
+                inputs = self.proc(images=[im.t if isinstance(im, CardPic) else im for im in chunk], text=text,
+                                   return_tensors="pt", size=size, **self.prep)
             except (TypeError, ValueError):
                 if not self.prep:
                     raise
                 self.prep = {}                              # this processor prepares pictures on the CPU only
-                inputs = self.proc(images=chunk, text=text, return_tensors="pt", size=size)
+                inputs = self.proc(images=[im.convert("RGB") for im in chunk], text=text, return_tensors="pt", size=size)
             inputs = inputs.to(self.device)
             if "pixel_values" in inputs and self.device == "cuda":
                 inputs["pixel_values"] = inputs["pixel_values"].half()
@@ -1515,6 +1823,8 @@ def verify_crop(im, box, pad: float = 1.5):
 
 # ------------------------------------------------------------------------------------------------------- pictures
 def to_pil(bgr):
+    if isinstance(bgr, CardPic):                            # it stays on the card
+        return bgr
     from PIL import Image
     return Image.fromarray(bgr[:, :, ::-1].copy())
 
@@ -2131,7 +2441,7 @@ def _find_path(path, video, find, avoid, where, det, ask_image, tune, prog, canc
     2. Focus: only around what the survey found (scan_focus_s either side), frames are sampled by motion (0.3 s
        busy, 0.1 s on a spike) plus every 0.1 s within 1 s of a find, read by jumping to those parts.
     A video where the survey finds nothing is done after the survey. The finder runs on its own thread, so the
-    next frames decode on the processor while the card works on the last ones."""
+    next frames are decoded while it works on the last ones."""
     import queue
     import threading
     grid = int(tune("scan_tiles", 2))
@@ -2821,3 +3131,24 @@ def summary_text(report: dict, max_chars: int = 6000) -> str:
     if len(text) > max_chars:
         text = text[:max_chars].rsplit("\n", 1)[0] + "\n(more in the report)"
     return text
+
+
+def _prove_here(videos) -> int:
+    """`python video_scan.py --prove-card VIDEO [VIDEO...]`, in the install: card_prove() with the installed finder."""
+    global PROOF
+    import fixer_secure
+    home = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
+    os.environ.update(HF_HOME=str(fixer_secure.at(home, "models")), HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    from huggingface_hub import snapshot_download
+    finder = os.environ.get("FIXER_SCAN_FINDER") or snapshot_download("IDEA-Research/grounding-dino-base",
+                                                                      local_files_only=True)
+    PROOF = home / "card_frames.json"
+    return 0 if card_prove(videos, GroundingDino(finder, 0.30, 0.25, "cuda")) else 1
+
+
+if __name__ == "__main__":
+    import sys
+    if sys.argv[1:2] != ["--prove-card"] or not sys.argv[2:]:
+        sys.exit("usage: video_scan.py --prove-card VIDEO [VIDEO...]")
+    logging.basicConfig(level=logging.INFO)
+    sys.exit(_prove_here(sys.argv[2:]))

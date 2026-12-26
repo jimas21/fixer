@@ -2,7 +2,7 @@
 The card is only ever a FAKE here: no hardware decoder or encoder is opened. The processor paths are real (OpenCV and
 PyAV on small clips made here).
 
-    python desktop\\gpu_video_test.py        (the install's venv: needs numpy, opencv, av, Pillow)
+    python desktop\\gpu_video_test.py        (the install's venv: needs numpy, opencv, av, Pillow, torch, transformers)
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import contextlib
 import io
 import logging
 import os
+import json
 import shutil
 import struct
 import sys
@@ -26,10 +27,12 @@ os.environ["FIXER_HOME"] = TMP
 os.environ["FIXER_COMFY"] = "0"
 os.environ["FIXER_GPU_VIDEO"] = "0"                    # tests never open the card; the cases below use fakes
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.modules["PyNvVideoCodec"] = None                   # where it is installed too: a test never opens a hardware session
 import av  # noqa: E402
 import av.codec.hwaccel  # noqa: E402,F401
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
+import torch  # noqa: E402
 from aiohttp import web  # noqa: E402
 from PIL import Image  # noqa: E402
 
@@ -685,8 +688,293 @@ def case_frames_node_file():
         shutil.rmtree(fd.COMFY_DIR, ignore_errors=True)
 
 
+# ------------------------------------------------------------------------------------- frames kept in card memory
+class FakeDecoder:
+    """Stands in for PyNvVideoCodec.SimpleDecoder: PyAV's own frames as NV12 in ordinary memory. Every batch is handed
+    out in the SAME memory, as the real one does, so a frame that wasn't copied shows up as a wrong picture."""
+    made: list = []
+    how: dict = {}
+
+    def __init__(self, file, **kw):
+        if self.how.get("wont_open"):
+            raise RuntimeError(MARK)
+        self.kw, self.file, self.n, self.asked = kw, file, 0, 0
+        self.c = REAL_OPEN(file)
+        self.frames = self.c.decode(video=0)
+        self.pool: list = []
+        FakeDecoder.made.append(self)
+
+    def get_batch_frames(self, size):
+        out = []
+        for k in range(size):
+            if self.n == self.how.get("raises_at"):
+                raise RuntimeError(MARK)
+            fr = None if self.n == self.how.get("ends_at") else next(self.frames, None)
+            if fr is None:
+                break
+            nv = fr.reformat(format="nv12").to_ndarray()
+            if len(self.pool) <= k:
+                self.pool.append(nv.copy())
+            self.pool[k][:] = nv
+            bad = self.n == self.how.get("bad_at")
+            out.append(torch.from_numpy(self.pool[k][:-2] if bad else self.pool[k]))
+            self.n += 1
+        return out
+
+
+@contextlib.contextmanager
+def card_memory(installed=True, **how):
+    """The survey with the card's decoder faked. OpenCV reads on the processor whatever it is asked."""
+    FakeDecoder.made, FakeDecoder.how = [], how
+    kept = sys.modules["PyNvVideoCodec"], vs._card_queue, vs.PROOF, vs.card_key
+    vs.card_key = lambda: {"code": vs.CARD_CODE, "library": "fake", "torch": "fake"}
+    vs.PROOF = Path(TMP) / "card_frames.json"
+    vs.PROOF.write_text(json.dumps(vs.card_key()), "utf-8")
+    sys.modules["PyNvVideoCodec"] = types.SimpleNamespace(SimpleDecoder=FakeDecoder) if installed else None
+    vs._card_queue = lambda: (7, None)
+    cv2.VideoCapture = lambda path, *a: REAL_CAPTURE(path)
+    card(True)
+    try:
+        yield
+    finally:
+        card(False)
+        cv2.VideoCapture = REAL_CAPTURE
+        vs._card_queue = kept[1]
+        sys.modules["PyNvVideoCodec"] = kept[0]
+        vs.PROOF, vs.card_key = kept[2], kept[3]
+
+
+def survey(path, every=1.0, **kw):
+    pics: list = []
+    out = vs.survey_pass(path, threading.Event(), every, pics.extend, batch=3, **kw)
+    return out, pics
+
+
+def picture_gap(a, b) -> float:
+    a, b = (np.asarray(x.convert("RGB")).astype(int) for x in (a, b))
+    return float(np.abs(a - b).mean()) if a.shape == b.shape else 999.0
+
+
+def same(got, want, what: str, kinds=None):
+    (fps, dur, times, scores, cuts), pics = got
+    (fps0, dur0, times0, scores0, cuts0), pics0 = want
+    check(fps == fps0 and dur == dur0 and times == times0 and cuts == cuts0, f"{what}: the same times and shots {cuts} {cuts0}")
+    gap = max(abs(a - b) for a, b in zip(scores, scores0))
+    check(gap < 0.002, f"{what}: the same motion ({gap:.4f})")
+    check([t for t, _ in pics] == [t for t, _ in pics0], f"{what}: the same looks")
+    gaps = [picture_gap(a, b) for (_, a), (_, b) in zip(pics, pics0)]
+    check(max(gaps) < 3, f"{what}: every look shows its own frame {max(gaps):.2f}")
+    if kinds is not None:
+        check({isinstance(p, vs.CardPic) for _, p in pics} == kinds, f"{what}: where the looks are kept")
+
+
+def make_scene(path: Path, w=640, h=360, space=1, n=150):
+    """Three shots of blurry colour patches, the camera moving; tagged BT.709 (space 1) like most online video."""
+    rng = np.random.default_rng(5)
+    with REAL_OPEN(str(path), "w") as out:
+        st = out.add_stream("libx264", rate=30, options={"preset": "veryfast"})
+        st.width, st.height, st.pix_fmt = w, h, "yuv420p"
+        st.codec_context.colorspace = space
+        for shot in range(3):
+            wide = cv2.resize(rng.integers(0, 256, (9, 32, 3), np.uint8), (w * 2, h), interpolation=cv2.INTER_CUBIC)
+            for k in range(n // 3):
+                fr = av.VideoFrame.from_ndarray(np.ascontiguousarray(wide[:, k * shot * 2:][:, :w]), format="rgb24")
+                fr.colorspace = space
+                for p in st.encode(fr):
+                    out.mux(p)
+        for p in st.encode():
+            out.mux(p)
+
+
+def case_card_survey():
+    LINES.clear()
+    path = Path(TMP) / f"{MARK}-scene.mp4"
+    for space in (1, 5):
+        make_scene(path, space=space)
+        for every_frame in (False, True):
+            card(False)
+            want = survey(path, every_frame=every_frame)
+            with card_memory():
+                got = survey(path, every_frame=every_frame)
+            same(got, want, f"kept on the card, colours {space}, every frame {every_frame}", {True})
+            dec = FakeDecoder.made[0]
+            check(len(FakeDecoder.made) == 1 and dec.kw["cuda_context"] == 7 and dec.kw["use_device_memory"],
+                  "one decoder, in torch's context")
+            check(dec.file.closed, "the file is let go of: it is deleted next")
+            check(logged() == [], "the real end is no fallback, no line")
+    check(len(want[0][4]) == 3, f"three shots {want[0][4]}")
+    for what, how, kinds in (("stops part way", {"ends_at": 70}, {True, False}), ("fails part way", {"raises_at": 72}, {True, False}),
+                             ("a frame of another size", {"bad_at": 70}, {True, False}),
+                             ("won't open", {"wont_open": True}, {False}), ("not installed", {"installed": False}, {False})):
+        with card_memory(**how):
+            got = survey(path, every_frame=True)
+        same(got, want, what, kinds)
+        lines = logged()
+        check(sum("card memory" in x for x in lines) == 1, f"{what}: one line {lines}")
+        check(all(d.file.closed for d in FakeDecoder.made), f"{what}: the file is let go of")
+    card(False)
+    with card_memory():
+        os.environ["FIXER_GPU_VIDEO"] = "0"
+        survey(path)
+        check(FakeDecoder.made == [] and logged() == [], "gpu_video off: not tried, no line")
+    path.unlink()                                          # nothing holds it
+
+
+def case_card_scan():
+    """A whole search for a thing: the finder is handed the survey's own frames, and the report comes out the same."""
+    path = Path(TMP) / "scan.mp4"
+    make_scene(path)
+
+    class Finder:
+        name = "fake"
+
+        def __init__(self):
+            self.kinds = set()
+
+        def detect(self, images, phrases):
+            self.kinds |= {type(im) for im in images}
+            return [[{"phrase": "thing", "score": 0.9, "box": [0.2, 0.2, 0.5, 0.6]}] for _ in images]
+    results = []
+    for kept in (False, True):
+        card(False)
+        finder = Finder()
+        with (card_memory() if kept else contextlib.nullcontext()):
+            result, pictures = vs.scan_one(
+                path, {"id": "v"}, find=["thing"], event="", labels=[], question="", det=finder,
+                ask_image=lambda *a: '{"is_it": true, "confidence": 0.9}', tune=lambda k, d: d,
+                prog=vs.Progress(lambda s: None, lambda v: None), cancel=threading.Event())
+        results.append((finder.kinds, [(f["t"], f["hits"]) for f in result["frames"]], sorted(pictures["thumbs"])))
+        LINES.clear()                                      # (jumping back to a find is still Capture's)
+    (k0, *plain), (k1, *kept) = results
+    check(k0 == {Image.Image} and k1 == {vs.CardPic}, f"the finder gets the survey's frames where they are {k0} {k1}")
+    check(plain == kept and plain[0] and plain[1], "the same finds and thumbnails")
+
+
+def case_card_declines():
+    """What the card path leaves to Capture: a video turned on its side, 10-bit, no room on the card."""
+    path = Path(TMP) / "plain.mp4"
+    make_scene(path, n=30)
+    real = vs._card_queue
+
+    def full():
+        raise MemoryError(MARK)
+    with card_memory():
+        vs._card_queue = full
+        c = vs.survey_capture(path)
+        check(isinstance(c, vs.Capture) and FakeDecoder.made == [], "a full card is not tried")
+        c.release()
+
+        class Turned:
+            def __init__(self, p, *a):
+                self.c = REAL_CAPTURE(p)
+
+            def get(self, prop):
+                return 90.0 if prop == cv2.CAP_PROP_ORIENTATION_META else self.c.get(prop)
+
+            def __getattr__(self, name):
+                return getattr(self.c, name)
+        vs._card_queue = lambda: (7, None)
+        cv2.VideoCapture = Turned
+        c = vs.survey_capture(path)
+        check(isinstance(c, vs.Capture) and FakeDecoder.made == [], "a turned video: Capture turns it upright")
+        c.release()
+    check(vs._card_queue is real, "put back")
+    logged()
+
+
+def case_card_unproved():
+    """The card path stays off until card_prove() has passed here, and a difference keeps it off."""
+    path = Path(TMP) / "prove.mp4"
+    make_scene(path, n=60)
+
+    class Finder:
+        def __init__(self, off=False):
+            self.off, self.kinds = off, set()
+
+        def detect(self, images, phrases):
+            self.kinds |= {type(im) for im in images}
+            at = 0.6 if self.off and isinstance(images[0], vs.CardPic) else 0.2
+            return [[{"phrase": "person", "score": 0.9, "box": [at, 0.2, 0.7, 0.6]}] for _ in images]
+    LINES.clear()
+    with card_memory():
+        def tried():
+            FakeDecoder.made.clear()
+            survey(path)
+            return bool(FakeDecoder.made)
+
+        def prove(det, **kw):
+            return vs.card_prove([path], det, say=said.append, **{"need_height": 360, **kw})
+        said: list = []
+        vs.PROOF.unlink()
+        check(not tried() and any("not checked" in x for x in logged()), "no proof: not tried, one line")
+        finder = Finder()
+        check(prove(finder) and vs.PROOF.is_file() and finder.kinds == {Image.Image, vs.CardPic},
+              f"a passed check, finder included, writes the proof {said}")
+        check(tried(), "proved: the card path is taken")
+        key = vs.card_key()
+        vs.card_key = lambda: dict(key, library="newer")
+        check(not tried(), "another version: checked again first")
+        vs.card_key = lambda: key
+        for what, det, kw, how in (("finds differ", Finder(off=True), {}, {}), ("not 1080", Finder(), {"need_height": 1080}, {}),
+                                   ("frames lost to the processor", Finder(), {}, {"ends_at": 20})):
+            said.clear()
+            vs.PROOF.write_text(json.dumps(key), "utf-8")
+            FakeDecoder.how = how
+            check(not prove(det, **kw) and not vs.PROOF.exists() and any("FAILED" in x for x in said),
+                  f"{what}: no proof left {said}")
+            FakeDecoder.how = {}
+        real = vs.nv12_rgb
+        vs.nv12_rgb = lambda *a: real(*a).flip(0)
+        check(not prove(Finder()) and not vs.PROOF.exists(), "wrong colours: no proof")
+        vs.nv12_rgb = real
+        check(vs.PROVING is False and vs.gpu_on(), "put back")
+    check(vs.PROOF == fd.ROOT / "card_frames.json", "the server's own place put back")
+    logged()
+
+
+def case_card_picture():
+    """The finder's own cuts and enlargements, on a CardPic and on the same picture in ordinary memory."""
+    rng = np.random.default_rng(2)
+    a = cv2.resize(rng.integers(0, 256, (12, 20, 3), np.uint8), (640, 360), interpolation=cv2.INTER_CUBIC)
+    pil, pic = Image.fromarray(a), vs.CardPic(torch.from_numpy(a.copy()).permute(2, 0, 1))
+    check(pic.size == pil.size and picture_gap(pic, pil) == 0, "the same picture")
+    for box in ([0.1, 0.1, 0.2, 0.3], [0.9, 0.8, 1.0, 1.0], [0.4, 0.4, 0.41, 0.41]):
+        (c1, z1), (c2, z2) = vs._thing_crop(pic, box), vs._thing_crop(pil, box)
+        check(isinstance(c1, vs.CardPic) and z1 == z2 and c1.size == c2.size and picture_gap(c1, c2) < 1, f"enlarged {box}")
+    pairs = list(zip(vs.tiles(pic, 2), vs.tiles(pil, 2)))
+    check(all(w1 == w2 and picture_gap(c1, c2) == 0 for (c1, w1), (c2, w2) in pairs), "tiles")
+    hit = [{"phrase": "x", "score": 0.5, "box": [0.2, 0.2, 0.5, 0.6]}]
+    check(picture_gap(vs.draw_boxes(pic, hit), vs.draw_boxes(pil, hit)) == 0
+          and picture_gap(vs.verify_crop(pic, hit[0]["box"]), vs.verify_crop(pil, hit[0]["box"])) == 0, "thumbnails")
+    check(vs.to_pil(pic) is pic, "it stays where it is")
+
+    from transformers import GroundingDinoImageProcessor
+    prepare, seen = GroundingDinoImageProcessor(), []
+
+    class Proc:
+        """The real picture part of the finder's processor; the words and the model are not needed here."""
+        def __call__(self, images, text, return_tensors, size, **kw):
+            if refuse and kw:
+                raise TypeError
+            seen.append(prepare(images=images, return_tensors="pt", size=size)["pixel_values"])
+            raise EOFError
+    for refuse in (False, True):                            # the second: a processor that takes no device
+        seen.clear()
+        for im in (pic, pil):
+            det = vs.GroundingDino.__new__(vs.GroundingDino)
+            det.proc, det.device, det.th, det.tth, det.px, det.call_mpx = Proc(), "cpu", 0.3, 0.25, 800, 6.0
+            det.prep = {"device": "cpu"}
+            try:
+                det.detect([im, im], ["thing"], px=640)
+            except EOFError:
+                pass
+        check(len(seen) == 2 and torch.equal(*seen), f"the finder gets exactly the same numbers either way ({refuse})")
+    check(not torch.cuda.is_initialized(), "nothing in these tests opened the card")
+
+
 def main():
     check(vs.SETTING is not None and fd.video_scan is vs, "the server hands the knob to the video code")
+    check(vs.PROOF == fd.ROOT / "card_frames.json", "and where the card's proof is")
     for name, case in list(globals().items()):
         if name.startswith("case_"):
             case()

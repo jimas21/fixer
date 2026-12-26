@@ -24,6 +24,7 @@ sentencepiece==0.2.3       # T5 tokenizer (Chroma)
 protobuf==7.36.2            # needed by the T5 tokenizer conversion
 yt-dlp==2026.12.12           # 11-20: song references from a link (the owner's own recordings on YouTube etc.)
 opencv-python==5.1.0.95          # 12-20: video scans (motion, frames); scenedetect requires this one by name
+PyNvVideoCodec==3.0.0            # 12-25: a scan's frames stay in card memory; optional, without it they don't
 scenedetect==0.7.4               # 12-20: video scans (shot splitting)
 openpyxl==3.1.5                  # 12-23: chat reads and writes Excel, Word and PDF files (brain_files.py)
 python-docx==1.2.0

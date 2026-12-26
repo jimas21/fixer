@@ -24,6 +24,7 @@ $Ref = if ($env:FIXER_REF) { $env:FIXER_REF } else { "main" }
 $Raw = "https://raw.githubusercontent.com/jimas21/fixer/$Ref/desktop"
 $UvVersion = "0.13.5"
 $PlaywrightVersion = "1.66.1"
+$NvCodecVersion = "3.0.0"                                 # the same in requirements.txt
 # The chat engine. SHA-256 as GitHub publishes it for the release file (2026-12-25).
 $BasaltVersion = "0.11.0"
 $BasaltName = "basalt-v$BasaltVersion-windows-x64"
@@ -126,6 +127,12 @@ if ($LASTEXITCODE) { throw "torch install failed" }
 & $uv pip install --python $py -r (Join-Path $HomeDir "requirements-lock.txt")
 if ($LASTEXITCODE) { throw "library install failed" }
 Done "venv ready"
+
+# Optional: NVIDIA's decoder, for scans that keep their frames in card memory. NON-FATAL: without it they go through
+# ordinary memory. Not in requirements-lock.txt, whose failure would stop the install.
+Step "Card decoder (optional)"
+& $uv pip install --python $py "PyNvVideoCodec==$NvCodecVersion"
+if ($LASTEXITCODE) { Write-Warning "The optional card decoder didn't install. Fixer works without it." } else { Done "PyNvVideoCodec ready" }
 
 if ($env:FIXER_NO_BROWSER -ne "1") {
     # Optional: stock headless Chromium (Playwright) for the browser capability -- pages that only fill in with JavaScript.

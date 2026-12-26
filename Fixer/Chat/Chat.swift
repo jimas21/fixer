@@ -68,7 +68,7 @@ struct Message: Identifiable, Codable, Equatable {
     var steps: [WorkStep]? = nil        // what the turn did, from the computer's status lines
     var workSeconds: Double? = nil      // from sending to the end of the answer, plus its picture's time
     var stopped: Bool? = nil            // Stop was pressed
-    var onPhone: Bool? = nil            // this iPhone's own model wrote the answer
+    var onPhone: Bool? = nil            // an older answer, written by the model Fixer once had on this iPhone
     var aspect: Double? = nil           // width over height of `image`, so its place is right before it is read
     var take: VoiceTake? = nil          // `file` is a voice to listen to
     var read: String? = nil             // the computer's own line: what was read for this answer. Never part of `text`
@@ -682,7 +682,6 @@ final class Chat: ObservableObject {
     @Published private(set) var sendCount = 0
 
     private(set) var mask: CGImage?
-    private var photoUnseen = false        // the brain hasn't been shown the current photo yet
     private var photoLibraryID: UUID?      // the Library copy of the photo being worked on (the parent of what comes next)
     private var task: Task<Void, Never>?
     private var computerReply: ReplyHold?  // the reply being heard from the computer now
@@ -907,7 +906,6 @@ final class Chat: ObservableObject {
         photoLibraryID = nil
         undoStack = []
         clearMask()
-        Brain.shared.resetChat()
     }
 
     /// Which thread to come back to in this mode: the open one when it has something in it, none after New Chat.
@@ -993,8 +991,6 @@ final class Chat: ObservableObject {
             undoStack = []
             clearMask()
             pendingPlan = nil
-            photoUnseen = false
-            Brain.shared.resetChat()
             rememberOpen()
         }
         History.delete(id)
@@ -1032,9 +1028,7 @@ final class Chat: ObservableObject {
                 self.photoFile = file
             }
         }
-        photoUnseen = photo != nil
         photoLibraryID = c.messages.last(where: { $0.image != nil })?.libraryID
-        Brain.shared.resetChat()
         rememberOpen()
     }
 
@@ -1055,7 +1049,6 @@ final class Chat: ObservableObject {
         undoStack = []
         clearMask()
         pendingPlan = nil
-        photoUnseen = false
         notice = nil
         for t in jobTasks.values { t.cancel() }          // the computer's side is erased by "forget" in Clear everything
         scanTask?.cancel()                               // 12-20: a running video scan goes the same way
@@ -1331,13 +1324,6 @@ final class Chat: ObservableObject {
         for i in messages.indices where messages[i].partial == place { messages[i].partial = nil }
     }
 
-    /// Short text recap, used when the brain's memory had to be rebuilt mid-conversation.
-    private func recap() -> String {
-        conversation.messages.suffix(10).filter { !$0.text.isEmpty }
-            .map { ($0.role == .me ? "User: " : "Fixer: ") + String($0.text.prefix(400)) }
-            .joined(separator: "\n")
-    }
-
     /// The conversation so far (before the message just sent), for the PC brain.
     /// All of it for a computer that keeps the record; for an older one newest kept first, as much as fits its model (its
     /// memory holds 16k tokens; ~36k characters leaves room for the instructions and the reply). 11-17: it was the last 30 messages whatever
@@ -1408,7 +1394,6 @@ final class Chat: ObservableObject {
         let ui = UIImage(cgImage: cg)
         photo = ui
         clearMask()
-        photoUnseen = true
         var m = Message(role: .fixer, text: caption, image: History.store(ui, in: conversation.id))
         photoFile = m.image
         m.enhanced = made?.enhanced
@@ -1508,7 +1493,6 @@ final class Chat: ObservableObject {
         photoExact = file != nil && exact
         photoLibraryID = nil
         clearMask()
-        photoUnseen = true
         var note = Message(role: .fixer, text: "Went back to the previous version.", image: kept)
         note.did = "undo"
         if let kept, let first = conversation.messages.first(where: { $0.image == kept }) {     // it first came with this one
@@ -1548,7 +1532,6 @@ final class Chat: ObservableObject {
         otherPhotos = []
         photoLibraryID = m.libraryID
         clearMask()
-        photoUnseen = true
         return true
     }
 
@@ -1701,8 +1684,8 @@ final class Chat: ObservableObject {
     }
 
     /// Sends the finished picture back to the computer's model and writes what it says next as a new message under it.
-    /// Never for a chat that isn't open, or after I've written, undone, painted or started something else. It never
-    /// answers on this iPhone, and whatever goes wrong ends without a word: I asked for nothing just now.
+    /// Never for a chat that isn't open, or after I've written, undone, painted or started something else. Whatever
+    /// goes wrong ends without a word: I asked for nothing just now.
     private func carryOn(_ turn: String, _ ended: Carried, conv: UUID, sent: Int, job: Int) async {
         carryPending += 1
         defer { carryPending -= 1; scheduleNext() }
@@ -1737,7 +1720,7 @@ final class Chat: ObservableObject {
         let gen = sendGen
         task = Task {
             do {
-                let full = try await streamTurn("", image: nil, history: [], recap: "", pc: true, into: id, carry: carry)
+                let full = try await streamTurn("", image: nil, history: [], into: id, carry: carry)
                 try Task.checkCancellation()
                 try await finishCarry(full, into: id)
             } catch {
@@ -1755,8 +1738,7 @@ final class Chat: ObservableObject {
 
     private func finishCarry(_ full: String, into id: UUID) async throws {
         if !full.isEmpty {
-            Desktop.shared.noteBrain(ready: true)
-            Brain.shared.resetChat()
+            Desktop.shared.noteAnswered()
         }
         var plan = Plan.parseAgent(full)
         let control = plan.actions.filter { $0.isQueueControl }
@@ -1788,14 +1770,14 @@ final class Chat: ObservableObject {
         guard canSend, Desktop.shared.isOn, let i = conversation.messages.firstIndex(where: { $0.id == id }),
               conversation.messages[i].skill != nil, maySend() else { return }
         conversation.messages[i].skill?.answered = yes
-        send(yes ? "yes" : "no", attachments: [], toComputer: true)
+        send(yes ? "yes" : "no", attachments: [])
     }
 
     /// My tap on a question of work that goes on by itself: the computer's own words for yes or no, sent as my message.
     func answerWork(_ id: UUID, yes: Bool) {
         guard canSend, Desktop.shared.isOn, let ask = conversation.messages.first(where: { $0.id == id })?.work?.ask,
               let words = yes ? ask.yes : ask.no, maySend() else { return }
-        send(words, attachments: [], toComputer: true)
+        send(words, attachments: [])
     }
 
     func pauseWork(_ id: UUID, _ paused: Bool) {
@@ -2032,8 +2014,8 @@ final class Chat: ObservableObject {
         }
     }
 
-    /// The phone's own drawing (the computer can't be reached): waits until the chat has finished thinking, and keeps
-    /// the chat from starting the phone brain meanwhile.
+    /// The phone's own drawing (the computer can't be reached): waits until the chat has finished thinking, and
+    /// holds the next message meanwhile.
     func onPhone<T>(_ work: () async throws -> T) async throws -> T {
         while busy != nil { try await Task.sleep(nanoseconds: 300_000_000) }
         phoneWork = true
@@ -2089,10 +2071,9 @@ final class Chat: ObservableObject {
 
     /// `attachments`: up to ten photos. The first is the one an edit changes; it can take things from the others.
     /// `files`: anything else, for the computer to read.
-    /// `toComputer`: only the computer can act on this one (my yes or no to something it asked).
     /// `fromLine`: it waited its turn, so the answer before it is still read to its end.
     func send(_ raw: String, attachments: [UIImage], files: [FileToSend] = [], isRetry: Bool = false,
-              retryOf: UUID? = nil, toComputer: Bool = false, fromLine: Bool = false) {
+              retryOf: UUID? = nil, fromLine: Bool = false) {
         let attachment = attachments.first
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty, !files.isEmpty { text = files.count == 1 ? "Have a look at this file." : "Have a look at these files." }
@@ -2106,7 +2087,6 @@ final class Chat: ObservableObject {
             keepForUndo()
             photo = up
             clearMask()
-            photoUnseen = true
             msg.image = History.store(up, in: conversation.id)
             photoFile = msg.image
             // A photo the owner adds is kept in the Library too, so it can be found and used again.
@@ -2127,25 +2107,15 @@ final class Chat: ObservableObject {
         if ["undo", "undo that", "undo it", "go back"].contains(text.lowercased()) { undo(); return }
 
         let painted = mask != nil
-        let pcOn = Desktop.shared.isOn
-        // 11-19: the computer THINKS only when its chat model is already up. Otherwise this iPhone answers at once
-        // (no 20-60 s wait for the computer's cold start) and the computer warms up meanwhile, taking the next turn.
-        // An iPhone with no model of its own yet waits for the computer, as before. Work (pictures, edits, videos)
-        // still goes to the computer whenever it's on: `pcOn` below.
-        // With a photo open the computer's model always takes it, however long it needs to start.
-        let pc = pcOn && (toComputer || photo != nil || Desktop.shared.pcBrainReady || !Brain.shared.hasLocalModel
-                          || !files.isEmpty)
-        if pcOn, !pc { Desktop.shared.warmUp() }      // at most once a minute: wakes it if the last try found it off
         let ownOpen = ownPhotoOpen
         // A Retry of a message whose photo is still the open one is that same message: its photo came with it.
         let again = isRetry && photoFile != nil
             && conversation.messages.first(where: { $0.id == retryOf })?.image == photoFile
         // The PC keeps nothing between turns, so it gets the conversation and the current photo every time.
-        let image = pc ? cgImage : (photoUnseen ? cgImage : nil)
-        let history = pc ? pcHistory(without: isRetry ? retryOf : msg.id) : []
-        let recapText = recap()
+        let image = cgImage
+        let history = pcHistory(without: isRetry ? retryOf : msg.id)
         let firstReplyID = append(Message(role: .fixer, text: ""))
-        busy = pc ? "Thinking…" : "Thinking…"
+        busy = "Thinking…"
         beginWork(firstReplyID)
         sendGen += 1
         let gen = sendGen
@@ -2155,24 +2125,22 @@ final class Chat: ObservableObject {
             let replyID = firstReplyID
             var answered = false            // the reply's words are complete: a later failure leaves them alone
             do {
-                if pc { await MemoryStore.shared.ready() }
+                await MemoryStore.shared.ready()
                 try Task.checkCancellation()
-                if !files.isEmpty, !pcOn { throw PCError.server("Reading files needs your computer. Turn on Use my computer in Settings.") }
                 // A normal assistant by default; the photo tools ride along only on photo messages.
                 let photoTurn = attachment != nil || painted || Plan.asksForPicture(text)
                     || Plan.asksForAnother(text, after: conversation.messages)
-                    || (image != nil && !pc)     // the computer's model looks at an open picture by itself when it matters
                 thinkingLabel = photoTurn ? "Writing the prompt…" : "Thinking…"
-                busy = pcOn && !pc ? "Answering on this iPhone while your computer starts…" : thinkingLabel
+                busy = thinkingLabel
                 var words = (photoTurn ? Brain.photoTools + "\n\nMy message: " : "") + text
                 if painted { words += "\n(I painted an area of the photo.)" }
-                if pc && image != nil { words += "\n(This is the current photo.)" }
+                if image != nil { words += "\n(This is the current photo.)" }
                 if let note = scanNote() { words += "\n\n" + note }     // 12-20: a scan is running: the brain may steer it
                 let prompt = words
                 // 12-23: for the computer's agent, my words without the tool text above. It has real tools and chooses.
                 var own = text
                 if painted { own += "\n(I painted an area of the photo.)" }
-                if pc && image != nil { own += "\n(This is the current photo.)" }
+                if image != nil { own += "\n(This is the current photo.)" }
                 if let note = scanNote() { own += "\n\n" + note }
                 plainPrompt = own
                 photoAdded = attachment != nil || painted || again
@@ -2181,13 +2149,12 @@ final class Chat: ObservableObject {
                 filesNow = files
                 messageNow = isRetry ? retryOf : msg.id
                 defer { plainPrompt = nil; filesNow = []; messageNow = nil }
-                var full = try await think(prompt, image: image, history: history, recap: recapText, pc: pc, into: replyID)
+                var full = try await think(prompt, image: image, history: history, into: replyID)
                 try Task.checkCancellation()        // Stop ends the stream quietly: don't parse the half reply or start work
-                if image != nil, !pc { photoUnseen = false }
                 var plan = agentTurn ? Plan.parseAgent(full) : Plan.parse(full)
                 // A search nobody needed ("Test" went to the web, 11-17): answer directly instead.
-                // 12-23: every "it overreached, ask again" check below is for the iPhone's small model and older computers.
-                // The agent's choice stands.
+                // 12-23: every "it overreached, ask again" check below is for older computers. The agent's choice
+                // stands.
                 let agent = agentTurn
                 // Several photos came with this very message and the one edit didn't say which it needs: the first two.
                 if plan.photos.count == 1, plan.photos[0].isEmpty, attachments.count > 1 {
@@ -2199,7 +2166,7 @@ final class Chat: ObservableObject {
                 if !agent, plan.searchQuery != nil, !Plan.mayNeedWeb(text) {
                     busy = "Thinking…"
                     full = try await think("Answer my last message directly. Do not search the web.", image: nil,
-                                           history: pc ? pcHistory() : [], recap: "", pc: pc, into: replyID)
+                                           history: pcHistory(), into: replyID)
                     try Task.checkCancellation()
                     plan = Plan.parse(full)
                     plan.actions.removeAll { if case .search = $0 { return true } else { return false } }
@@ -2214,9 +2181,9 @@ final class Chat: ObservableObject {
                     noteStatus("Searching: \(query)", into: replyID)
                     let results = try await WebSearch.run(query)
                     closeStep()
-                    busy = pc ? "Thinking…" : "Thinking…"
+                    busy = "Thinking…"
                     let followUp = "Web results for \"\(query)\":\n\(results)\n\nUse these to answer my last message. Mention the sources you used."
-                    full = try await think(followUp, image: nil, history: pc ? pcHistory() : [], recap: "", pc: pc, into: replyID)
+                    full = try await think(followUp, image: nil, history: pcHistory(), into: replyID)
                     try Task.checkCancellation()
                     plan = Plan.parse(full)
                 }
@@ -2225,7 +2192,7 @@ final class Chat: ObservableObject {
                 if !agent, plan.videoScan != nil, !Plan.mayWatch(text) {
                     busy = "Thinking…"
                     full = try await think("Answer my last message directly. Do not watch any videos.", image: nil,
-                                           history: pc ? pcHistory() : [], recap: "", pc: pc, into: replyID)
+                                           history: pcHistory(), into: replyID)
                     try Task.checkCancellation()
                     plan = Plan.parse(full)
                     plan.videoScan = nil
@@ -2237,7 +2204,7 @@ final class Chat: ObservableObject {
                     if !agent, scanLive != nil, !Plan.mayControlScan(text) {
                         busy = "Thinking…"
                         full = try await think("Answer my last message directly. Do not change or stop the video scan.",
-                                               image: nil, history: pc ? pcHistory() : [], recap: "", pc: pc, into: replyID)
+                                               image: nil, history: pcHistory(), into: replyID)
                         try Task.checkCancellation()
                         plan = Plan.parse(full)
                         plan.scanControl = nil
@@ -2270,9 +2237,9 @@ final class Chat: ObservableObject {
                 let worked = plan.actions.filter { !$0.isQueueControl }
                 let makesOnly = !worked.isEmpty && worked.allSatisfy { if case .make = $0 { return true } else { return false } }
                 if !agent, makesOnly, !Plan.asksForPicture(text), !Plan.asksForAnother(text, after: conversation.messages) {
-                    busy = pc ? "Thinking…" : "Thinking…"
+                    busy = "Thinking…"
                     let retry = "Answer my last message in plain text. Do not make an image."
-                    full = try await think(retry, image: nil, history: pc ? pcHistory() : [], recap: "", pc: pc, into: replyID)
+                    full = try await think(retry, image: nil, history: pcHistory(), into: replyID)
                     try Task.checkCancellation()
                     plan = Plan.parse(full)
                     plan.actions.removeAll { if case .make = $0 { return true } else { return false } }
@@ -2297,16 +2264,13 @@ final class Chat: ObservableObject {
                 // 12-25: the computer ended the turn with nothing (seen when its chat model was swapped under the
                 // request). That was drawn as a bare "…" for ever; now it is an error with Retry, and waiting
                 // messages hold. Replies that are only a file, a memory, a skill question or a hunt are not empty.
-                if pc, plan.say.isEmpty, plan.actions.isEmpty, !plan.original, conversation.messages.last?.id == replyID,
+                if plan.say.isEmpty, plan.actions.isEmpty, !plan.original, conversation.messages.last?.id == replyID,
                    conversation.messages.last?.skill == nil, !jobs.contains(where: { $0.conversation == conversation.id }) {
                     throw PCError.server("No answer came back.")
                 }
                 let nothing = plan.actions.isEmpty && !plan.original
                 update(replyID, text: plan.say.isEmpty ? (nothing ? "…" : "On it.") : plan.say)
                 answered = true
-                if conversation.messages.first(where: { $0.id == replyID })?.onPhone == true {
-                    readReply(replyID, ["text": plan.say], in: conversation.id)     // no reply on the computer to read
-                }
                 // 11-17: managing the computer's line (stop, move, free memory) runs at once, before any picture work.
                 let control = plan.actions.filter { $0.isQueueControl }
                 var work = plan
@@ -2320,10 +2284,8 @@ final class Chat: ObservableObject {
                         pendingPlanChat = conversation.id
                         pendingPlanAnswer = replyID
                         pendingPlan = work
-                    } else if pcOn {
-                        startJob(work, answer: replyID)     // the computer works, the chat stays free
                     } else {
-                        try await Agent.run(work, chat: self)   // on the phone: one thing at a time, as before
+                        startJob(work, answer: replyID)     // the computer works, the chat stays free
                     }
                 }
             } catch is CancellationError {
@@ -2480,13 +2442,12 @@ final class Chat: ObservableObject {
             doneCount += 1
             return
         }
-        let pc = Desktop.shared.isOn && (Desktop.shared.pcBrainReady || !Brain.shared.hasLocalModel)
         thinkingLabel = "Thinking…"
         busy = "Thinking…"
         sendGen += 1
         let gen = sendGen
         task = Task {
-            await answerScan(findings, asked: asked, pc: pc, conv: conv)
+            await answerScan(findings, asked: asked, conv: conv)
             if gen == sendGen {
                 busy = nil
                 progress = nil
@@ -2498,7 +2459,7 @@ final class Chat: ObservableObject {
     /// The brain's answer to a scan, in its own bubble, in WORDS ONLY: titles and on-screen text come from other
     /// people's videos, so nothing in the reply may start a tool. A reply that is only JSON shows the findings; so
     /// does an answer that failed or was stopped before a word came (the findings took minutes to get).
-    private func answerScan(_ findings: String, asked: String, pc: Bool, conv: UUID) async {
+    private func answerScan(_ findings: String, asked: String, conv: UUID) async {
         let id = append(Message(role: .fixer, text: ""))
         beginWork(id)
         defer { finishWork(id) }
@@ -2508,7 +2469,7 @@ final class Chat: ObservableObject {
             + "times as they are written, each with its link. Say plainly when something was not found. Answer in "
             + "plain words only."
         do {
-            let full = try await think(followUp, image: nil, history: pc ? pcHistory() : [], recap: "", pc: pc, into: id)
+            let full = try await think(followUp, image: nil, history: pcHistory(), into: id)
             try Task.checkCancellation()
             let say = Plan.parse(full).say.trimmingCharacters(in: .whitespacesAndNewlines)
             update(id, text: (say.isEmpty || say.hasPrefix("{")) ? plain : say)
@@ -2700,36 +2661,31 @@ final class Chat: ObservableObject {
         }
     }
 
-    /// One turn, streamed into the reply message. Uses the computer when Fixer Desktop is on; if it can't be
-    /// reached, answers on this iPhone instead. Returns the full raw reply.
-    private func think(_ prompt: String, image: CGImage?, history: [PastMessage], recap: String,
-                       pc: Bool, into replyID: UUID) async throws -> String {
-        if pc {
+    /// One turn, streamed into the reply message; the full raw reply. The computer alone answers: while it can't be
+    /// reached the message waits, up to two minutes, and goes by itself once it can.
+    private func think(_ prompt: String, image: CGImage?, history: [PastMessage], into replyID: UUID) async throws -> String {
+        guard Desktop.shared.isOn else { throw PCError.notPaired }
+        var end: Date?
+        while true {
             do {
-                let full = try await streamTurn(prompt, image: image, history: history, recap: recap, pc: true, into: replyID)
-                try Task.checkCancellation()           // a stopped turn says nothing about the model being up
-                Desktop.shared.noteBrain(ready: true)  // 11-19: it answered, so its model is up: keep using it
-                Brain.shared.resetChat()               // 11-19: the iPhone's session lacks this turn: rebuild from the recap
+                let full = try await streamTurn(prompt, image: image, history: history, into: replyID)
+                try Task.checkCancellation()           // a stopped turn says nothing about the computer
+                Desktop.shared.noteAnswered()
                 return full
-            }
-            catch let e as PCError where e.isUnreachable {
-                try Task.checkCancellation()           // stopped (new chat / clear everything): no phone fallback
-                Desktop.shared.noteBrain(ready: false)
-                if image != nil { throw e }            // about an open photo: only the computer's model takes it
-                busy = "Your computer isn't reachable. Answering on this iPhone…"
-            }
-            catch PCError.paused where Brain.shared.hasLocalModel && image == nil {
-                // 11-19: the computer paused its chat for a video: answer here rather than failing the turn
+            } catch let e as PCError where e.isUnreachable {
                 try Task.checkCancellation()
-                Desktop.shared.noteBrain(ready: false)
-                busy = "Your computer is busy with a video. Answering on this iPhone…"
+                Desktop.shared.noteLink(false)
+                let until = end ?? Date().addingTimeInterval(120)
+                end = until
+                if Date() >= until { throw PCError.notPaired }
+                busy = "Connecting…"
+                noteStatus("Connecting…", into: replyID)
+                try await Desktop.shared.waitForLink(until: until)
+                Desktop.shared.noteLink(true)
+                busy = thinkingLabel
+                noteStatus(thinkingLabel, into: replyID)
             }
         }
-        setWriter(replyID, nil)                        // and no model on the computer wrote it
-        setRead(replyID, nil)
-        if let i = conversation.messages.firstIndex(where: { $0.id == replyID }) { conversation.messages[i].onPhone = true }
-        agentTurn = false                              // the iPhone's own model answers now: the old rules apply to it
-        return try await streamTurn(prompt, image: image, history: history, recap: recap, pc: false, into: replyID)
     }
 
     /// Speak Replies: the computer reads this answer, from the moment it starts writing it.
@@ -2740,9 +2696,8 @@ final class Chat: ObservableObject {
         }, failed: { [weak self] line in self?.notice = line })
     }
 
-    private func streamTurn(_ prompt: String, image: CGImage?, history: [PastMessage], recap: String,
-                            pc: Bool, into replyID: UUID, carry: [String: Any]? = nil) async throws -> String {
-        let stream: AsyncThrowingStream<String, Error>
+    private func streamTurn(_ prompt: String, image: CGImage?, history: [PastMessage],
+                            into replyID: UUID, carry: [String: Any]? = nil) async throws -> String {
         let carrying = carry != nil
         let started = Date()
         let thinking = PacedText { [weak self] t in
@@ -2753,69 +2708,65 @@ final class Chat: ObservableObject {
             self.update(replyID, text: Self.visible(t, agent: self.agentTurn))
         }
         defer { thinking.finish(); answer.finish() }
-        let hold: ReplyHold? = pc ? ReplyHold(message: replyID) : nil
+        let hold = ReplyHold(message: replyID)
         computerReply = hold
         defer { if computerReply === hold { computerReply = nil } }
-        if pc {
-            let conv = conversation.id
-            let running = JobIDBox()
-            var original: (name: String, chat: UUID)?      // my own photo, when what is open is something else
-            if image != nil, !photoOwn, let name = myPhoto?.image { original = (name: name, chat: conv) }
-            stream = try await Desktop.shared.chat(history: history, text: prompt, image: image,
-                                             mode: { Modes.shared.mode(in: roomOf(conv)) },
-                                             rooms: { roomsBefore(conv) },
-                                             messageID: carry == nil ? messageNow : nil,
-                                             slot: "chat:\(conversation.id.uuidString)",
-                                             plain: carry == nil ? plainPrompt : nil, scanning: scanHere != nil,
-                                             attached: photoAdded,
-                                             files: filesNow.map { (name: $0.name, data: $0.data) },
-                                             others: image == nil ? [] : otherPhotos.compactMap { ImageKit.cgImage($0) },
-                                             own: image == nil ? nil : photoOwn, original: original,
-                                             carry: carry,
-                                             hold: hold,
-                                             status: { [weak self] s in
-                                                 self?.busy = s
-                                                 self?.noteStatus(s, into: replyID)
-                                             },
-                                             thought: { [weak self] t in
-                                                 thinking.add(t)
-                                                 // the "Loading model…" line would otherwise stay while it thinks
-                                                 if let self, self.live?.step == nil, self.busy != self.thinkingLabel {
-                                                     self.busy = self.thinkingLabel
-                                                     self.noteStatus(self.thinkingLabel, into: replyID)
-                                                 }
-                                             },
-                                             agent: { [weak self] in self?.agentTurn = true },
-                                             wrote: { [weak self] name in self?.setWriter(replyID, name) },
-                                             proof: { [weak self] line in self?.setRead(replyID, line) },
-                                             job: { [weak self] id in
-                                                 Task { @MainActor in
-                                                     running.id = id
-                                                     hold?.queued = true
-                                                     self?.setReplyPlace(id, replyID)
-                                                     if carrying { self?.markCarry(id) }
-                                                     self?.readReply(replyID, ["job": id, "slot": "chat:\(conv.uuidString)"], in: conv)
-                                                 }
-                                             },
-                                             started: { [weak self] id, kind, label in
-                                                 self?.followHunt(id, kind: kind, label: label, in: conv)
-                                             },
-                                             memory: { [weak self] f in
-                                                 self?.remember(f, in: conv)
-                                                 if let id = running.id { Got.set(id, (f["n"] as? NSNumber)?.intValue ?? 0) }
-                                             },
-                                             file: { [weak self] handed in
-                                                 self?.receive(handed, in: conv)
-                                                 if carrying {          // a picture it fetched itself is not my change
-                                                     self?.carryScene?.photo = self?.photo
-                                                     self?.carryScene?.mask = self?.mask
-                                                 }
-                                                 if let id = running.id { Got.set(id, handed.n) }
-                                             },
-                                             skill: { [weak self] f in self?.setSkill(replyID, f) })
-        } else {
-            stream = try await Brain.shared.stream(prompt, image: image, photo: cgImage, recap: recap)
-        }
+        let conv = conversation.id
+        let running = JobIDBox()
+        var original: (name: String, chat: UUID)?      // my own photo, when what is open is something else
+        if image != nil, !photoOwn, let name = myPhoto?.image { original = (name: name, chat: conv) }
+        let stream = try await Desktop.shared.chat(history: history, text: prompt, image: image,
+                                         mode: { Modes.shared.mode(in: roomOf(conv)) },
+                                         rooms: { roomsBefore(conv) },
+                                         messageID: carry == nil ? messageNow : nil,
+                                         slot: "chat:\(conversation.id.uuidString)",
+                                         plain: carry == nil ? plainPrompt : nil, scanning: scanHere != nil,
+                                         attached: photoAdded,
+                                         files: filesNow.map { (name: $0.name, data: $0.data) },
+                                         others: image == nil ? [] : otherPhotos.compactMap { ImageKit.cgImage($0) },
+                                         own: image == nil ? nil : photoOwn, original: original,
+                                         carry: carry,
+                                         hold: hold,
+                                         status: { [weak self] s in
+                                             self?.busy = s
+                                             self?.noteStatus(s, into: replyID)
+                                         },
+                                         thought: { [weak self] t in
+                                             thinking.add(t)
+                                             // the "Loading model…" line would otherwise stay while it thinks
+                                             if let self, self.live?.step == nil, self.busy != self.thinkingLabel {
+                                                 self.busy = self.thinkingLabel
+                                                 self.noteStatus(self.thinkingLabel, into: replyID)
+                                             }
+                                         },
+                                         agent: { [weak self] in self?.agentTurn = true },
+                                         wrote: { [weak self] name in self?.setWriter(replyID, name) },
+                                         proof: { [weak self] line in self?.setRead(replyID, line) },
+                                         job: { [weak self] id in
+                                             Task { @MainActor in
+                                                 running.id = id
+                                                 hold.queued = true
+                                                 self?.setReplyPlace(id, replyID)
+                                                 if carrying { self?.markCarry(id) }
+                                                 self?.readReply(replyID, ["job": id, "slot": "chat:\(conv.uuidString)"], in: conv)
+                                             }
+                                         },
+                                         started: { [weak self] id, kind, label in
+                                             self?.followHunt(id, kind: kind, label: label, in: conv)
+                                         },
+                                         memory: { [weak self] f in
+                                             self?.remember(f, in: conv)
+                                             if let id = running.id { Got.set(id, (f["n"] as? NSNumber)?.intValue ?? 0) }
+                                         },
+                                         file: { [weak self] handed in
+                                             self?.receive(handed, in: conv)
+                                             if carrying {          // a picture it fetched itself is not my change
+                                                 self?.carryScene?.photo = self?.photo
+                                                 self?.carryScene?.mask = self?.mask
+                                             }
+                                             if let id = running.id { Got.set(id, handed.n) }
+                                         },
+                                         skill: { [weak self] f in self?.setSkill(replyID, f) })
         for try await chunk in stream {
             // the agent's "Searching…" line stays until its next words arrive
             if busy != thinkingLabel, !agentTurn || !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2890,7 +2841,6 @@ final class Chat: ObservableObject {
                 otherPhotos = []
                 photoLibraryID = nil
                 clearMask()
-                photoUnseen = true
             }
             return
         }
@@ -2916,7 +2866,6 @@ final class Chat: ObservableObject {
                 otherPhotos = []
                 photoLibraryID = nil
                 clearMask()
-                photoUnseen = true
             }
             return
         }

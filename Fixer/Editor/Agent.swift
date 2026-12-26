@@ -80,8 +80,8 @@ enum Agent {
                       slot: job.slot, conversation: job.conversation)
     }
 
-    /// Work done on the iPhone itself. Inside a background job it waits for the chat's thinking to finish and keeps
-    /// the chat from starting the phone brain meanwhile (the phone can't do both at once).
+    /// Work done on the iPhone itself. Inside a background job it waits for the chat's thinking to finish and
+    /// holds the next message meanwhile.
     private static func phone<T>(_ chat: Chat, _ job: JobContext?, _ work: () async throws -> T) async throws -> T {
         if job == nil { return try await work() }
         return try await chat.onPhone(work)

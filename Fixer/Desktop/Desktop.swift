@@ -191,7 +191,7 @@ final class Desktop: ObservableObject {
         Voices.shared.heard(nil)
         Self.keepsRecords = false
         Self.keepsCasebook = false
-        brainReadyAt = nil
+        unreached = false
         Task {
             await Self.routeMemory.clear()             // the new addresses race fresh
             warmUp(force: true)
@@ -264,7 +264,7 @@ final class Desktop: ObservableObject {
     private nonisolated static let routeMemory = RouteMemory()
 
     /// 11-19: when NO address answers the knock, the computer is off or out of reach: return none, so the caller fails
-    /// in seconds (and chat answers on the iPhone) instead of trying each address in turn with a 90 s timeout.
+    /// in seconds (and a chat waits, see `waitForLink`) instead of trying each address in turn with a 90 s timeout.
     nonisolated static func routes(_ link: PCLink) async -> [String] {
         let all = [link.home, link.away].compactMap { $0 }
         guard !all.isEmpty else { return all }
@@ -294,7 +294,7 @@ final class Desktop: ObservableObject {
     }
 
     /// 11-19: HTTP codes that mean "the computer isn't there" (Cloudflare's own 52x pages, gateway errors), handled
-    /// like a failed connection: try the other address, then the iPhone answers. Fixer itself never sends these.
+    /// like a failed connection: try the other address, then the computer is unreachable. Fixer itself never sends these.
     private nonisolated static func meansUnreachable(_ code: Int) -> Bool { (502...504).contains(code) || (520...530).contains(code) }
 
     private nonisolated static func exchange(base: String, op: String, body: Data, key: SymmetricKey, link: PCLink,
@@ -1579,24 +1579,18 @@ final class Desktop: ObservableObject {
     func warmUp(force: Bool = false) {
         guard isOn, let link, force || leaveSent || (lastWarmUp.map { Date().timeIntervalSince($0) > 60 } ?? true)
         else { return }
-        // 11-19: away longer than the "free after" time: the computer has given its chat model back by now.
-        if let left = leftAt, freeAfterMinutes > 0, Date().timeIntervalSince(left) > Double(freeAfterMinutes * 60) - 30 {
-            brainReadyAt = nil
-        }
-        leftAt = nil
         lastWarmUp = Date()
         leaveSent = false                   // 11-18: coming back always tells the computer, cancelling a pending free
         Task { await ChatModels.shared.refresh() }   // beside the warm-up: the slots don't wait for the model to start
         let frames = call("warm", ["for": "chat", "brain": ChatModels.shared.jobModel, "pick": true,
                                    "free_after_min": freeAfterMinutes], link: link)
         Task.detached(priority: .userInitiated) {
-            // 11-19: the first frame says at once whether the chat model is up; the last one comes when it is.
-            // Until "ready" the phone answers on itself, so its own model loads now (only if it is already here).
-            // 11-19: app open is one request: that first frame also carries the config (was its own "config" call)
+            // 11-19: app open is one request: the first frame also carries the config (was its own "config" call)
             // and how many finished results the computer holds for this phone (the inbox asks only when > 0).
             var gotConfig = false, held: Int? = nil
             do {
                 for try await f in frames {
+                    await MainActor.run { Desktop.shared.noteLink(true) }
                     if let c = f["config"] as? [String: Any] {
                         gotConfig = true
                         await MainActor.run {
@@ -1607,14 +1601,9 @@ final class Desktop: ObservableObject {
                         }
                     }
                     if let n = f["held"] as? Int { held = n }
-                    if let s = f["brain_state"] as? String {
-                        await MainActor.run { Desktop.shared.noteBrain(ready: s == "ready") }
-                    } else if f["warm"] as? Bool == true {        // a computer from before 11-19: up after the warm
-                        await MainActor.run { Desktop.shared.noteBrain(ready: true) }
-                    }
                 }
             } catch {
-                await MainActor.run { Desktop.shared.noteBrain(ready: false) }
+                if (error as? PCError)?.isUnreachable == true { await MainActor.run { Desktop.shared.noteLink(false) } }
                 return
             }
             if !gotConfig { await Desktop.shared.refreshConfig() }      // a computer from before 11-19
@@ -1624,33 +1613,34 @@ final class Desktop: ObservableObject {
     }
 
     private var leaveSent = false
-    private var leftAt: Date?
 
-    /// 11-19: when the computer last said its chat model is up (or last answered a chat). Chat goes to the computer
-    /// only while this is fresh; otherwise this iPhone answers at once and the computer takes over when it's ready.
-    @Published private var brainReadyAt: Date?      // published: the chat screen's "where it answers" light
+    /// The last try didn't reach the computer (published: the dot in the header).
+    @Published private(set) var unreached = false
 
-    /// True when a chat sent now should go to the computer: its model was up within the last 15 minutes (it unloads
-    /// after 20 idle). False -> answer on this iPhone (see `Chat.think`), unless the iPhone has no model of its own.
-    var pcBrainReady: Bool { brainReadyAt.map { Date().timeIntervalSince($0) < 15 * 60 } ?? false }
+    /// How things stand with the computer: `away` = in use, but the last try didn't reach it.
+    enum LinkState { case on, away, off }
+    var linkState: LinkState { !isOn ? .off : unreached ? .away : .on }
 
-    /// 11-19: where the NEXT chat answer comes from — the same rule `Chat.send` uses, so the light never disagrees.
-    enum AnswerSource { case computer, iPhoneWarming, iPhone }
-    /// `photo`: a picture is open in the chat.
-    func answerSource(photo: Bool) -> AnswerSource {
-        guard isOn else { return .iPhone }
-        if photo || pcBrainReady || !Brain.shared.hasLocalModel { return .computer }
-        return .iPhoneWarming
+    func noteLink(_ up: Bool) {
+        if unreached == up { unreached = !up }
     }
 
-    /// Records what the computer said about its chat model. Not ready: the iPhone's own model loads in the
-    /// background (only one already downloaded and loaded before, never a download), so the first answer is quick.
-    func noteBrain(ready: Bool) {
-        brainReadyAt = ready ? Date() : nil
-        if ready { settleChats() }                    // a deletion still owed goes after an answer
-        // Only while Fixer is on screen: a load during the background window after leaving could get it killed.
-        if !ready, Brain.shared.hasLocalModel, UIApplication.shared.applicationState == .active {
-            Task { try? await Brain.shared.load() }
+    /// The computer answered a chat: a deletion still owed goes now.
+    func noteAnswered() {
+        noteLink(true)
+        settleChats()
+    }
+
+    /// Waits until the computer answers again, looking every few seconds. It ends as not connected when that hasn't
+    /// happened by `end`.
+    func waitForLink(until end: Date) async throws {
+        while true {
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            guard isOn, let link else { throw PCError.notPaired }
+            let found = await Self.routes(link)
+            try Task.checkCancellation()
+            if !found.isEmpty { return }
+            if Date() >= end { throw PCError.notPaired }
         }
     }
 
@@ -1674,7 +1664,6 @@ final class Desktop: ObservableObject {
     func leave() {
         guard isOn, let link else { return }
         leaveSent = true
-        leftAt = Date()
         let app = UIApplication.shared
         let box = BackgroundTaskBox()
         box.id = app.beginBackgroundTask(withName: "fixer.leave") { Task { @MainActor in box.end() } }

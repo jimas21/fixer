@@ -278,7 +278,7 @@ struct Plan {
     /// 12-24: the computer is waiting to see what this plan makes; sent back with the finished picture (`Chat.carryOn`).
     var back: String? = nil
 
-    /// "Use my words for pictures" for the iPhone's own model, which can't follow the switch itself. The computer's agent is
+    /// "Use my words for pictures" for an older computer, which can't follow the switch itself. The computer's agent is
     /// told about the switch ("exact_words") and builds the description from the whole conversation, so its prompts stand.
     func withPrompts(userText: String, useMyWords: Bool, agent: Bool) -> Plan {
         let mine = userText.trimmingCharacters(in: .whitespacesAndNewlines)

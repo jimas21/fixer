@@ -276,15 +276,12 @@ struct ChatScreen: View {
 
     private var subtitle: String {
         let title = hidden ? "Chat" : chat.conversation.title
-        switch desktop.answerSource(photo: chat.photo != nil) {
-        case .computer: return title
-        case .iPhoneWarming, .iPhone: return title + " · On iPhone"
-        }
+        return desktop.linkState == .on ? title : title + " · Not Connected"
     }
 
     private var header: some View {
         let switched = modes.switched
-        return ModeHeader(subtitle: subtitle, menuOpen: $modeOpen, photo: chat.photo != nil) {
+        return ModeHeader(subtitle: subtitle, menuOpen: $modeOpen) {
             FxCircleButton("clock.arrow.circlepath", label: "History") { typing = false; showHistory = true }
             FxCircleButton("square.and.pencil", label: "New Chat") { chat.newChat() }
             FxCircleButton("ellipsis", label: "Options", changed: ChatOptions.anyChanged) { typing = false; showOptions = true }

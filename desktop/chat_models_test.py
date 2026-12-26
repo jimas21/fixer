@@ -96,6 +96,7 @@ class Cache:
 L = fd.LLAMA
 stops: list = []
 L.stop = lambda: stops.append(1)
+L._ask = lambda path, timeout: 501                       # an engine that can't sleep: the official one
 fd.COMFY.unload_card = lambda: None
 e, k = Path("e"), Path("k")
 
@@ -171,6 +172,86 @@ newest = engine("0.11.0")
 check(sorted(fd._chat_packs()) == sorted(ALL), "every file is a model, whatever it is called")
 check(all(fd._basalt_files(i) == (newest, fd._chat_packs()[i]) for i in ALL), "the newest engine runs every one")
 same(fd._basalt_args(*fd._basalt_files(QWEN), 1, k), qwen_flags(newest, None), "Qwen4's flags don't change with the engine")
+
+# 12-25: an engine built on this computer, beside the official one of the same version
+here = engine("0.11.0-sleep")
+mark = here.parent.parent / fd.LOCAL_BUILD
+before = {i: fd._start_rows(fd._chat_packs()[i], {}) for i in ALL}
+mark.write_text(json.dumps({"families": ["museglimmer"], "flags": ["--keep-sleep-ram"]}), encoding="utf-8")
+check([fd._basalt_files(i)[0] for i in (UNBOUND, OPEN, QWEN, MISTRAL, NEW)] == [here, here, newest, newest, newest],
+      "a local build runs the models it was built for, the release the others")
+check(fd._engine() == newest and {i: fd._start_rows(fd._chat_packs()[i], {}) for i in ALL} == before, "nothing else changes")
+os.environ["FIXER_LOCAL_ENGINE"] = "0"
+check(fd._basalt_files(UNBOUND)[0] == newest, "local_engine 0: the release")
+del os.environ["FIXER_LOCAL_ENGINE"]
+for bad in ("not json", "[]", '{"families": "museglimmer"}'):
+    mark.write_text(bad, encoding="utf-8")
+    check(fd._basalt_files(UNBOUND)[0] == newest, f"a mark that says nothing usable: the release ({bad})")
+mark.write_text('{"families": ["museglimmer"]}', encoding="utf-8")
+later = engine("0.11.1")
+check(fd._basalt_files(UNBOUND)[0] == later, "a newer release goes before an older local build")
+later.unlink()
+
+# it does not start: the official one, at once and for an hour, with one line in the log; "room" is not its fault
+tried: list = []
+
+
+def fails(how):
+    def once(repo, *a):
+        exe = fd._basalt_files(repo)[0]
+        tried.append((exe.parents[1].name, L.tight))
+        if exe == here or how == "room" and len(tried) < 2:
+            gone = fd.UserFacing("no")
+            gone.engine = exe
+            if how != "too long":
+                gone.ended_early = how
+            raise gone
+        return 7
+    return once
+
+
+real_wait, fd.time.sleep = fd.time.sleep, lambda s: None
+for how in ("other", "too long"):
+    tried.clear()
+    L._start_once = fails(how)
+    with Warned() as lines:
+        port = L._start(UNBOUND, None, lambda s: None)
+    check(port == 7 and tried == [("basalt-v0.11.0-sleep", False), ("basalt-v0.11.0", False)] and len(lines) == 1
+          and "basalt-v0.11.0-sleep" in lines[0], f"{how}: {tried} {lines}")
+    check(fd._basalt_files(UNBOUND)[0] == newest, "and the release for the next hour")
+    fd.ENGINE_OFF.clear()
+tried.clear()
+L._start_once = fails("room")
+try:
+    L._start(UNBOUND, None, lambda s: None)
+except fd.UserFacing:
+    pass
+check(tried == [("basalt-v0.11.0-sleep", False), ("basalt-v0.11.0-sleep", True)] and not fd.ENGINE_OFF, f"room: {tried}")
+newest.unlink()
+older = HOME / "basalt" / "engine"
+hidden = [f for f in older.glob("*/bin/basalt.exe") if f != here]
+for f in hidden:
+    f.unlink()
+check(not fd._local_build_failed(here, g) and fd._basalt_files(UNBOUND)[0] == here, "the only engine there is stays in use")
+for f in (newest, *hidden):
+    f.write_bytes(b"")
+del L._start_once
+fd.time.sleep, L.tight = real_wait, False
+mark.unlink()
+here.unlink()
+
+# what a deploy ends: Fixer's engines, not one under test beside them
+import fixerctl as fx  # noqa: E402
+
+R = r"C:\FixerDesktop"
+ours = R + r"\basalt\engine\basalt-v0.11.0-sleep"
+test = R + r"\basalt\build\basalt-sleep"
+for exe, cmd, want in ((ours + r"\bin\basalt.exe", ours + r"\bin\basalt.exe serve", True),
+                       (ours + r"\.venv\Scripts\python.exe", rf"python -m serve.server --engine-bin {ours}\bin\basalt.exe", True),
+                       (test + r"\bin\basalt.exe", test + r"\bin\basalt.exe serve", False),
+                       # its .venv is a link into the official folder, so its python's own path is there
+                       (ours + r"\.venv\Scripts\python.exe", rf"python -m serve.server --engine-bin {test}\bin\basalt.exe", False)):
+    check(fx.is_leftover(5000, exe, cmd, 1, R, set()) == want, f"a deploy ends it: {want}: {exe} {cmd}")
 
 # which model answers what the phone asks for
 slots(action="set", slots=[{"name": "SFW", "model": QWEN}, {"name": "Uncensored", "model": OPEN},

@@ -1424,25 +1424,24 @@ def case_history_says_what_happened():
 
 def case_redrawn_is_told():
     edit = [("edit_photo", {"change": "lower angle", "come_back": True})]
-    for caption, line in (("New picture.", "a new picture was drawn from words"), ("Redrawn.", "drew over it"), (None, "")):
+    for how, line in (("fresh", "a new picture was drawn from words"), ("redraw", "drew over it"), ("edit", "")):
         with engine():
             fd.MADE.clear()
             _, back = first([edit], "lower angle", last={"image": OWN}, attached=True, slot="chat:r")
             job = types.SimpleNamespace(op="comfy_run", slot="chat:r", words="lower angle")
             out = []
-            fd._say_how(job, out.append)({"t": "image", "v": "x", "how": "edit", **({"caption": caption} if caption else {})})
-            check(out[0].get("caption") == caption, "the phone's line goes through as it is")
+            fd._say_how(job, out.append)({"t": "image", "v": "x", "how": how})
+            check("caption" not in out[0], "the phone gets no caption")
             _, saw = carry(back, ("Done.",), slot="chat:r")
-            check((line in results(saw)) if line else ("not edited" not in results(saw)), f"{caption}: the model is told: {results(saw)}")
+            check((line in results(saw)) if line else ("not edited" not in results(saw)), f"{how}: the model is told: {results(saw)}")
+        pic = {**it("(a picture) Edited the photo."), "did": "edit", "change": "lower angle"}
+        for kept in (False, True):                       # later on: by the record of the call; after a restart by what the phone kept
+            if kept:
+                fd.MADE.clear()
+                pic["origin"] = {"fresh": "made", "redraw": "redrawn", "edit": "edited"}[how]
+            told = json.dumps(seen_past([me("lower angle"), it("On it."), pic], slot="chat:r"))
+            check((line in told and "Edited the photo" not in told) if line else "not edited" not in told, f"{how}, {kept}: {told[-300:]}")
     fd.MADE.clear()
-    talk([[("make_image", {"prompt": "a dog"})]], "a dog", last={"image": OWN}, attached=True, slot="chat:n")
-    job, out = types.SimpleNamespace(op="image", slot="chat:n", words="a dog"), []
-    fd._say_how(job, out.append)({"t": "image", "v": "x"})
-    check(out[0].get("caption") == "New picture.", "a new picture beside an open photo says so")
-    fd.MADE.clear()
-    talk([[("make_image", {"prompt": "a dog"})]], "a dog", slot="chat:n")
-    fd._say_how(job, out.append)({"t": "image", "v": "x"})
-    check("caption" not in out[-1], "with no photo open there is nothing to say")
 
 
 def case_back_to_the_original():

@@ -75,6 +75,8 @@ struct Message: Identifiable, Codable, Equatable {
     var did: String? = nil              // how this picture or clip came about: make, edit, more, remove, undo, original…
     var change: String? = nil           // the words of that change, as the plan gave them
     var maker: String? = nil            // the recipe that drew the picture this one began as (nil: my photo, or unknown)
+    var origin: String? = nil           // made, redrawn or edited: the computer's word, kept as it came
+    var tool: String? = nil             // what did it, by the computer's name for it
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -1354,7 +1356,8 @@ final class Chat: ObservableObject {
             budget -= t.count
             let shown = m.role == .fixer && media != nil
             out.append(PastMessage(id: m.id, role: m.role == .me ? "user" : "assistant", text: t,
-                                did: shown ? m.did : nil, change: shown && m.did != nil ? m.change : nil))
+                                did: shown ? m.did : nil, change: shown && m.did != nil ? m.change : nil,
+                                origin: shown ? m.origin : nil))
         }
         return out.reversed()
     }
@@ -1381,6 +1384,8 @@ final class Chat: ObservableObject {
             m.did = made?.did
             m.change = made?.change
             m.maker = made?.maker
+            m.origin = made?.origin
+            m.tool = made?.tool
             if let made {
                 m.libraryID = LibraryStore.shared.add(picture: ui, meta: made.meta(kind: .picture, conversation: conv,
                                                                                    mode: mode ?? roomOf(conv)))
@@ -1403,6 +1408,8 @@ final class Chat: ObservableObject {
         m.did = made?.did
         m.change = made?.change
         m.maker = made?.maker
+        m.origin = made?.origin
+        m.tool = made?.tool
         if let made {
             var info = made
             info.parent = info.parent ?? photoLibraryID
@@ -1496,6 +1503,10 @@ final class Chat: ObservableObject {
         photoUnseen = true
         var note = Message(role: .fixer, text: "Went back to the previous version.", image: kept)
         note.did = "undo"
+        if let kept, let first = conversation.messages.first(where: { $0.image == kept }) {     // it first came with this one
+            note.origin = first.origin
+            note.tool = first.tool
+        }
         append(note)
         save()
     }
@@ -1991,12 +2002,14 @@ final class Chat: ObservableObject {
                 let how = f["how"] as? String ?? ""
                 var made = Made(action: action, words: note)
                 made.did = how == "more" ? "more" : action
+                made.origin = f["origin"] as? String
+                made.tool = f["tool"] as? String
                 if action == "make" || how == "fresh", let drawn = f["words"] as? String, !drawn.isEmpty {
                     made.enhanced = drawn
                     made.fromPhoto = false
                     made.maker = f["recipe"] as? String
                 }
-                commit(cg, caption: f["caption"] as? String ?? "", made: made, into: conv, mode: mine)
+                commit(cg, caption: "", made: made, into: conv, mode: mine)
             case "video":
                 if await ContentGate.blocksVideo(data, filter) { continue }
                 commitVideo(data, made: Made(action: "video", words: note), into: conv, mode: mine)

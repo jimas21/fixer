@@ -962,7 +962,7 @@ class Records:
                     m = {"n": rec.next_n, "role": role}
                     rec.next_n += 1
                 out.append({"n": m["n"], "role": role, "text": text, "sent": True,
-                            **{k: sent[i][k] for k in ("id", "rev", "did", "change") if isinstance(sent[i].get(k), str)}})
+                            **{k: sent[i][k] for k in ("id", "rev", "did", "change", "origin") if isinstance(sent[i].get(k), str)}})
                 numbers.append(m["n"])
             rec.msgs = kept_before + out
             have = {m["n"] for m in rec.msgs}
@@ -993,7 +993,7 @@ class Records:
             before = rec.msgs[:n] if type(n) is int and n > 0 and self._ours(rec) else []
             if not before or len(before) != n or not all(m.get("id") for m in before) or check_of(before) != check.get("hash"):
                 return None
-            return [{k: m[k] for k in ("role", "text", "id", "rev", "did", "change") if k in m} for m in before] + sent
+            return [{k: m[k] for k in ("role", "text", "id", "rev", "did", "change", "origin") if k in m} for m in before] + sent
 
     def _unline(self, rec: ChatRecord, went: set) -> None:
         """Messages the phone no longer has: their lines go, and what those had replaced stands again."""

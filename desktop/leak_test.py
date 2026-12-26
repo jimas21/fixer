@@ -358,6 +358,8 @@ class Engine:
     def running(self):
         return False
 
+    alive = running
+
 
 A, B = "A" * 8 + "-0000-0000-0000-" + "0" * 12, "B" * 8 + "-0000-0000-0000-" + "0" * 12
 

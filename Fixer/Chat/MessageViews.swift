@@ -122,24 +122,6 @@ private struct ChatTake: View {
     }
 }
 
-/// Under a picture or clip that was found: what it is, and the page it came from.
-private struct FoundNote: View {
-    let title: String
-    let link: String?
-
-    var body: some View {
-        if let link, let url = URL(string: link) {
-            Link(destination: url) {
-                Text("\(title) · \(url.host() ?? link)").lineLimit(2).multilineTextAlignment(.leading)
-            }
-            .font(FxFont.small)
-            .tint(Fx.accentText)
-        } else if !title.isEmpty {
-            Text(title).font(FxFont.small).foregroundStyle(Fx.text3).lineLimit(2)
-        }
-    }
-}
-
 private struct ChatVideo: View {
     let name: String
     let conversation: UUID
@@ -442,6 +424,7 @@ struct MessageView: View {
         VStack(alignment: .leading, spacing: Space.tight) {
             workLine
             media
+            originLine
             reply
             if let read = message.read { ReadLine(text: read) }
             files
@@ -509,6 +492,21 @@ struct MessageView: View {
         }
     }
 
+    /// Under a picture: what made or edited it, or the page it was found on.
+    @ViewBuilder private var originLine: some View {
+        if message.found == true {
+            if let link = message.link, let url = URL(string: link), let site = url.host() {
+                Link(destination: url) {
+                    Text(verbatim: "Source: " + site).lineLimit(1).contentShape(FxTallShape(by: 8))
+                }
+                .font(FxFont.tiny)
+                .tint(Fx.accentText)
+            }
+        } else if message.image != nil, let line = Made.line(message.origin, message.tool) {
+            Text(verbatim: line).font(FxFont.tiny).foregroundStyle(Fx.text4).lineLimit(1)
+        }
+    }
+
     @ViewBuilder private var others: some View {
         if let others = message.others, !others.isEmpty {
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(80), spacing: 6), count: 3), spacing: 6) {   // the rest, numbered
@@ -536,7 +534,6 @@ struct MessageView: View {
     @ViewBuilder private var notes: some View {
         if message.image != nil, let enhanced = message.enhanced, !enhanced.isEmpty { EnhancedPromptNote(text: enhanced) }
         if let memo = message.memo { MemoryNote(id: memo, action: message.memoAction ?? "add") }
-        if message.found == true { FoundNote(title: message.source ?? "", link: message.link) }
     }
 }
 

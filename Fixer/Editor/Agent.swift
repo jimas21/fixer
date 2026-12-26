@@ -109,6 +109,8 @@ enum Agent {
             // The picture's running description: what the computer says it was drawn from, else what it wrote.
             m.enhanced = (got.words?.isEmpty == false) ? got.words : got.enhanced
             m.model = got.recipe ?? rules.pcImageID
+            m.origin = got.origin
+            m.tool = got.tool
         } else if action == "make" || action == "edit" {
             m.model = rules.generatorID
         }
@@ -207,8 +209,7 @@ enum Agent {
                 removed.fromPhoto = infoNow.fromPhoto
                 removed.maker = infoNow.maker
                 let said = "Removed \(names(targets) ?? "the selected area")."
-                chat.commit(done, caption: got.info?.caption ?? said, made: removed,
-                            into: job?.conversation)
+                chat.commit(done, caption: said, made: removed, into: job?.conversation)
                 shown.pictures.append((image: done, fresh: false))
                 photoNow = done
 
@@ -217,12 +218,15 @@ enum Agent {
                 r.status("Cutting out…")
                 let boxes = targets.compactMap(\.box)
                 var picked: CGImage?
+                var by: (origin: String?, tool: String?) = (nil, nil)
                 // A painted area is used as painted; otherwise the computer's cut-out model does the edges.
                 if pc, paintedNow == nil || !boxes.isEmpty {
                     do {
-                        picked = try await Desktop.shared.cutoutMask(photo, boxes: boxes, labels: targets.map(\.label),
-                                                                     mode: homeNow(), slot: r.slot, queued: r.queued,
-                                                                     status: { msg in Task { @MainActor in r.status(msg) } })
+                        let got = try await Desktop.shared.cutoutMask(photo, boxes: boxes, labels: targets.map(\.label),
+                                                                      mode: homeNow(), slot: r.slot, queued: r.queued,
+                                                                      status: { msg in Task { @MainActor in r.status(msg) } })
+                        picked = got.mask
+                        by = (got.origin, got.tool)
                     } catch let e as PCError where e.isUnreachable {
                         r.status("Your computer isn't reachable. Using this iPhone…")
                     }
@@ -237,6 +241,8 @@ enum Agent {
                 cut.enhanced = infoNow.words.isEmpty ? nil : infoNow.words
                 cut.fromPhoto = infoNow.fromPhoto
                 cut.maker = infoNow.maker
+                cut.origin = by.origin
+                cut.tool = by.tool
                 chat.commit(out, caption: "Cut out \(names(targets) ?? "the subject").", made: cut, into: job?.conversation)
                 shown.pictures.append((image: out, fresh: false))
                 photoNow = out
@@ -245,6 +251,7 @@ enum Agent {
                 guard let photo = photoNow else { throw noPhoto() }
                 var out: CGImage?
                 var note = ""
+                var by: (origin: String?, tool: String?) = (nil, nil)
                 if pc {
                     r.status("Upscaling…")
                     do {
@@ -253,6 +260,7 @@ enum Agent {
                                                                progress: r.progress)
                         out = got.image
                         note = got.note
+                        by = (got.origin, got.tool)
                     } catch let e as PCError where e.isUnreachable {
                         r.status("Your computer isn't reachable. Using this iPhone…")
                     }
@@ -268,6 +276,8 @@ enum Agent {
                 bigger.enhanced = infoNow.words.isEmpty ? nil : infoNow.words
                 bigger.fromPhoto = infoNow.fromPhoto
                 bigger.maker = infoNow.maker
+                bigger.origin = by.origin
+                bigger.tool = by.tool
                 chat.commit(done, caption: "Upscaled to \(done.width)×\(done.height)." + (note.isEmpty ? "" : " " + note),
                             made: bigger, into: job?.conversation)
                 shown.pictures.append((image: done, fresh: false))
@@ -314,8 +324,9 @@ enum Agent {
                 edited.did = more == nil ? "edit" : "more"
                 edited.change = more == nil && !prompt.isEmpty ? prompt : nil
                 let place = names(targets) ?? (m == nil ? "the photo" : "the selected area")
+                let anew = got.info?.anew ?? false                 // drawn, not edited: the line under it says so
                 let said = more == nil ? "Edited \(place)." : "More like it."
-                chat.commit(out, caption: got.info?.caption ?? said, made: edited, into: job?.conversation)
+                chat.commit(out, caption: anew ? "" : said, made: edited, into: job?.conversation)
                 shown.pictures.append((image: out, fresh: false))
                 infoNow = PCChange(words: edited.enhanced ?? "", fromPhoto: edited.fromPhoto ?? true, maker: edited.maker)
                 photoNow = out
@@ -337,7 +348,7 @@ enum Agent {
                 if drawn.enhanced?.isEmpty != false { drawn.enhanced = prompt }
                 drawn.fromPhoto = false
                 drawn.maker = got.info?.recipe
-                chat.commit(out, caption: got.info?.caption ?? "", made: drawn, into: job?.conversation)
+                chat.commit(out, caption: "", made: drawn, into: job?.conversation)
                 shown.pictures.append((image: out, fresh: true))
                 infoNow = PCChange(words: drawn.enhanced ?? prompt, fromPhoto: false, maker: drawn.maker)
                 photoNow = out

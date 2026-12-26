@@ -40,6 +40,8 @@ struct LibraryMeta: Codable, Equatable {
     var height: Int?
     var thumbnail: Data?
     var mode: String?              // the key of the mode it was made in; nil = older than that: Default's
+    var origin: String?            // made, redrawn or edited: the computer's word
+    var tool: String?              // what did it, by the computer's name for it
 
     init(kind: LibraryKind, source: LibrarySource, action: String? = nil) {
         id = UUID()
@@ -63,6 +65,8 @@ struct Made {
     var explicitVideo: String?
     var enhanced: String?
     var parent: UUID?
+    var origin: String? = nil
+    var tool: String? = nil
     // For the chat's message only, not kept in the Library: see `Message`.
     var did: String? = nil
     var change: String? = nil
@@ -80,7 +84,19 @@ struct Made {
         m.parent = parent
         m.conversation = conversation
         m.mode = mode
+        m.origin = origin
+        m.tool = tool
         return m
+    }
+
+    /// The line under a picture. The tool's name is shown as the computer sent it; nil when it sent none.
+    static func line(_ origin: String?, _ tool: String?) -> String? {
+        guard let tool, !tool.isEmpty else { return nil }
+        switch origin {
+        case "made", "redrawn": return "Made with " + tool
+        case "edited": return "Edited with " + tool
+        default: return nil
+        }
     }
 }
 

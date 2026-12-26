@@ -100,7 +100,9 @@ def is_leftover(pid, exe, cmdline, ppid, root, protect=()) -> bool:
             if "multiprocessing.spawn" in c and "spawn_main" in c:        # the server's spawned helper names no path
                 return True
             return bool(named.search(c)) and "fixer_desktop.py" in c      # the venv launcher of the server
-        return _under(e, r + "\\llama") or _under(e, r + "\\basalt") or _under(e, r + "\\comfyui") or _under(e, r + "\\comfy-private") \
+        # 12-25: Fixer's engines are in basalt\\engine; one under test in basalt\\build (its python names it) is not Fixer's
+        engine = _under(e, r + "\\basalt\\engine") and r + "\\basalt\\build\\" not in c
+        return _under(e, r + "\\llama") or engine or _under(e, r + "\\comfyui") or _under(e, r + "\\comfy-private") \
             or bool(named.search(c))
     # exe outside root (the base-python child of a launcher): only a python may match by command line, so an editor or
     # viewer that merely has root's files in its arguments is never swept

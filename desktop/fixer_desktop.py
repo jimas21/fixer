@@ -21,6 +21,7 @@ Protocol (version "fixer1"):
                   AAD = "<request AAD>|<frame number>", each a JSON object:
                   {"t":"text","v":...} {"t":"progress","v":0..1} {"t":"status","v":...}
                   {"t":"image","v":<base64 PNG>} {"t":"info",...} {"t":"error","v":...} {"t":"done"}
+                  (12-25: an image or mask says "origin": made | redrawn | edited, and "tool": the model that ran)
   11-17 additions (all additive, protocol string unchanged):
   queued          pictures, edits and videos line up. Requests carry "slot" (the place they come from: a new one
                   replaces that place's unfinished job), "label" and "ack"; the first reply frame is
@@ -623,7 +624,8 @@ _JOB = _KillWithMe()
 # The owner: "We're not going back." Basalt replaced llama.cpp for the chat model. Measured on the 5080 the same day,
 # same questions: 286-300 tokens a second with the whole card against 45-47, a 10,000-token prompt read in 1.5 s against
 # 14. It lends most of the card to picture work between messages and takes it back from RAM (0.2 s and 0.5 s), and keeps
-# answering meanwhile (82-138 tokens a second). Its own "sleep" needs a driver feature Windows does not have.
+# answering meanwhile (82-138 tokens a second). Its own "sleep" needs a driver feature Windows does not have; a build made
+# here has one that doesn't, for Muse Glimmer only (12-25: LOCAL_BUILD, LlamaBrain._sleep).
 # Files: ROOT/basalt/engine/<release>/bin/basalt.exe (with its .venv beside bin) and ROOT/basalt/model/*.basalt.
 BASALT_DIR = ROOT / "basalt"
 BASALT_PRIVATE = sec.run_folder(ROOT, "chat")    # its log and temp photos: wiped at every start and stop
@@ -639,14 +641,53 @@ MAX_SLOTS = 8
 _SLOT_WARNED: set = set()                       # said once in the log, not on every message
 
 
-def _engine() -> Path | None:
+# 12-25: an engine built on this computer sits beside the official ones, in a folder of its own that is complete in itself.
+# This file in it makes it one, and says which model families the program was built for and which flags it has on top of
+# the release's: {"families": ["museglimmer"], "flags": ["--keep-sleep-ram"]}. No such folder: nothing changes.
+LOCAL_BUILD = "local-build.json"
+ENGINE_OFF: dict[Path, float] = {}               # a local build that did not start -> not used before this time
+
+
+def _local_build(exe: Path) -> dict | None:
+    """What a local build says of itself; None for a release as it was downloaded. Unreadable: it runs no model."""
+    try:
+        said = json.loads((exe.parent.parent / LOCAL_BUILD).read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        said = {}
+    said = said if isinstance(said, dict) else {}
+    return {k: said[k] if isinstance(said.get(k), list) else [] for k in ("families", "flags")}
+
+
+def _engine(pack: Path | None = None) -> Path | None:
     """12-24 (the owner: "the engine should be the engine"): the newest engine there runs every chat model. Compared as
-    version numbers: 0.10 is after 0.9."""
+    version numbers: 0.10 is after 0.9. 12-25: of one version, a local build goes before the release, for the models it was
+    built for ("local_engine" 0: never)."""
+    def runs(exe: Path) -> bool:
+        built = _local_build(exe)
+        return built is None or (pack is not None and _tune("local_engine", 1) >= 1
+                                 and time.monotonic() >= ENGINE_OFF.get(exe, 0.0) and _family(pack) in built["families"])
+
     def version(exe: Path):
         folder = exe.parents[1].name
         m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", folder)
-        return (tuple(int(x or 0) for x in m.groups()) if m else (0, 0, 0)), folder
-    return max(BASALT_DIR.glob("engine/*/bin/basalt.exe"), key=version, default=None)
+        return (tuple(int(x or 0) for x in m.groups()) if m else (0, 0, 0)), _local_build(exe) is not None, folder
+    return max(filter(runs, BASALT_DIR.glob("engine/*/bin/basalt.exe")), key=version, default=None)
+
+
+def _local_build_failed(exe: Path | None, pack: Path) -> bool:
+    """A local build did not start: the official engine is used for the next hour. False when there is no other."""
+    if exe is None or _local_build(exe) is None:
+        return False
+    ENGINE_OFF[exe] = time.monotonic() + 3600
+    other = _engine(pack)
+    if other is None:
+        del ENGINE_OFF[exe]
+        return False
+    log.warning("the chat engine built here (%s) did not start; %s is used for the next hour", exe.parents[1].name,
+                other.parents[1].name)
+    return True
 
 
 def _pack_name(pack: Path) -> str:
@@ -1039,7 +1080,7 @@ def _start_said(key: str, v) -> str:
 def _start_rows(pack: Path, recommended: dict) -> list[dict]:
     """What the engine is started with, read off its real command line, beside what the maker recommends (left out where
     nothing is stated). A flag that isn't given is the engine's own choice."""
-    args = _basalt_args(_engine() or Path("basalt.exe"), pack, 0, Path("key"))
+    args = _basalt_args(_engine(pack) or Path("basalt.exe"), pack, 0, Path("key"))
     given = {a: args[i + 1] for i, a in enumerate(args[:-1]) if a.startswith("--")}
     rows = []
     for key, flag, label in START_ROWS:
@@ -1132,7 +1173,7 @@ def job_model_settings(p: dict, emit, cancel):
             raise UserFacing("Nothing to change was sent.")
         before = _model_settings(pack=pack)["start"]["context"]
         _change_settings(pack, values if action == "set" else None)
-        if _model_settings(pack=pack)["start"]["context"] != before and LLAMA.running() and packs.get(_loaded()) == pack:
+        if _model_settings(pack=pack)["start"]["context"] != before and LLAMA.alive() and packs.get(_loaded()) == pack:
             end = time.monotonic() + 90                  # only a start flag needs a restart: not under an answer
             while CHATS_ACTIVE > 1 and time.monotonic() < end:     # 1 = this request, counted like a chat
                 time.sleep(0.5)
@@ -1354,7 +1395,8 @@ def job_skills_options(p: dict, emit, cancel):
 
 def _basalt_files(repo: str | None = None) -> tuple[Path, Path] | None:
     """(basalt.exe, the model pack) for this chat model, or None when either is missing."""
-    exe, pack = _engine(), _pack(repo)
+    pack = _pack(repo)
+    exe = _engine(pack)
     return (exe, pack) if exe and pack else None
 
 
@@ -1390,10 +1432,15 @@ def _from_memory(repo: str | None = None, pack: Path | None = None) -> bool:
     return bool(start.get("from_memory") and start.get("whole_card"))
 
 
+def _parked(repo: str | None) -> bool:
+    """This model is back on the card in seconds: asleep, or run from memory."""
+    return (LLAMA.asleep and LLAMA.repo == repo) or _from_memory(repo)
+
+
 def _card_busy(repo: str | None) -> bool:
-    """Is the card taken, so that this whole-card model can't go on it now? A from-memory model may still load while a
-    job only waits for the words that model is writing for it."""
-    return _card_taken() if _from_memory(repo) else QUEUE.busy()
+    """Is the card taken, so that this whole-card model can't go on it now? One that is back in seconds may still come
+    while a job only waits for the words that model is writing for it."""
+    return _card_taken() if _parked(repo) else QUEUE.busy()
 
 
 def _card_taken() -> bool:
@@ -1805,17 +1852,30 @@ class LlamaBrain:
         self.drafter = False                 # ...with its drafter
         self.linux_off = 0.0                 # no Ubuntu before this time (it failed)
         self.room_off = 0.0                  # no drafter before this time (there was no room for it)
+        self._asleep = False                 # 12-25: off the card with all it holds kept in RAM (_sleep, _wake)
+        self.can_sleep: bool | None = None   # what this start's engine answered to that; None = not asked yet
 
     def key_state(self) -> bool | None:
         """11-18: for /local/state: True = the running server refuses keyless requests (proven at start), False =
         started without a key (llama_key 0), None = not running."""
         return self.keyed if self.running() else None
 
-    def running(self) -> bool:
+    def alive(self) -> bool:
+        """Its engine is there, awake or asleep: it holds RAM, the model's file and the conversations."""
         return self.proc is not None and self.proc.poll() is None
 
+    @property
+    def asleep(self) -> bool:
+        return self._asleep and self.alive()
+
+    def running(self) -> bool:
+        """It can answer now. Asleep it can't: `ensure` wakes it."""
+        return self.alive() and not self._asleep
+
     def quick(self, repo: str | None) -> bool:
-        """This model can be back on the card in seconds: its file is in memory."""
+        """This model can be back on the card in seconds: it has slept in this start, or its file is in memory."""
+        if self.can_sleep and self.repo == repo and self.alive():
+            return True
         return _from_memory(repo) and time.monotonic() >= self.linux_off and MEMORY.holds(_pack(repo))
 
     def ensure(self, repo: str, choice, status, epoch: int | None = None) -> int:
@@ -1847,6 +1907,9 @@ class LlamaBrain:
                                      f"again when it's done{way}.")
                 gen = self.gen
                 switching = self.running() and self.repo != repo
+                wake = self.asleep and self.repo == repo
+            if wake and (port := self._wake(repo, gen, status)):
+                return port
             if switching:
                 self._let_answers_finish(status)
             return self._start(repo, choice, status, gpu, gen)
@@ -1887,6 +1950,9 @@ class LlamaBrain:
             try:
                 return self._start_once(repo, choice, status, gpu, gen), None
             except UserFacing as e:
+                # 12-25: an engine built here that doesn't start gives way to the official one ("room" is not its fault)
+                if getattr(e, "ended_early", "") != "room" and _local_build_failed(getattr(e, "engine", None), _pack(repo)):
+                    return once()
                 if not getattr(e, "ended_early", False):
                     raise
                 return None, e
@@ -1982,6 +2048,11 @@ class LlamaBrain:
                 hold = bool(start.get("elastic")) and _tune("basalt_hold", 0) >= 1   # the pictures' share already given
                 reserve = int(_tune("basalt_lend_mib", 8192)) if drawing or hold else None
                 args = _basalt_args(exe, pack, port, key_file, reserve, self.tight)
+                # Measured 12-25: with it a sleep takes 0.8 s instead of 3 s, and about 14 GB of RAM stay taken all the
+                # time, awake too, which a video needs. So off unless asked for.
+                if (not linux and _tune("engine_sleep_keep_ram", 0) >= 1
+                        and "--keep-sleep-ram" in (_local_build(exe) or {}).get("flags", [])):
+                    args.append("--keep-sleep-ram")
                 try:
                     before = _gpu_info()[1] if gpu else 0.0
                 except Exception:                            # noqa: BLE001
@@ -2015,7 +2086,7 @@ class LlamaBrain:
                                 " | ".join(x for x in "".join(said)[-1800:].replace("\r", "\n").splitlines() if x.strip())[-1500:])
                     gone = UserFacing("The chat model couldn't start on your computer.")
                     gone.ended_early = "room" if "MiB available" in "".join(said) else "other"   # _start tries once more
-                    gone.in_ubuntu, gone.drafted = linux, drafted
+                    gone.in_ubuntu, gone.drafted, gone.engine = linux, drafted, None if linux else exe
                     if linux and gone.ended_early == "room":
                         self.room_off = time.monotonic() + 600   # one refused try, not one after every picture
                     raise gone
@@ -2026,6 +2097,7 @@ class LlamaBrain:
             else:
                 self._stop_if(proc)
                 gone = UserFacing("The model took too long to start.")
+                gone.engine = None if linux else exe
                 if linux:
                     self._cancelled(gen)
                     log.warning("the chat engine in Ubuntu did not load in time. Its last words: %s",
@@ -2044,6 +2116,7 @@ class LlamaBrain:
                     log.warning("chat model key check failed (%s); chat model stopped", proof)
                     self._stop_if(proc)
                     gone = UserFacing("The chat model couldn't start on your computer.")
+                    gone.engine = None if linux else exe
                     if linux:
                         gone.ended_early, gone.in_ubuntu, gone.drafted = "other", True, drafted
                     raise gone
@@ -2111,6 +2184,7 @@ class LlamaBrain:
         _wipe_basalt_private()
         self.proc = None
         self.linux = self.drafter = False
+        self._asleep, self.can_sleep = False, None
         self.lent, self.short, self.rest = 0, False, 0
         self.port = self.repo = None
         self.key = self.keyed = None
@@ -2163,6 +2237,7 @@ class LlamaBrain:
             if not video and _shares_card():
                 return                                       # 12-23: chat and pictures both stay live
             if _dense():
+                need = _tune("video_ram_gb", 42) if video and ram else 0.0
                 # 12-25: a model run from memory that is still loading leaves too, and comes back. Others as before.
                 loading = self.wanted if self.wanted and _from_memory(self.wanted) else None
                 if self.running() or (self.starting and loading):
@@ -2170,7 +2245,14 @@ class LlamaBrain:
                     while (CHATS_ACTIVE or ANSWERING) and time.monotonic() < end:
                         time.sleep(0.5)
                     self.stepped_aside = self.repo or loading
-                    self._leave_card()
+                    self._leave_card(need)
+                elif self.asleep:                            # since the job before this one
+                    if job := QUEUE.running():
+                        job.on_card = True                   # a chat that comes now waits (_wake)
+                    if 0 < _ram()[0] < need:
+                        log.info("the sleeping chat model is unloaded: a video needs its memory")
+                        self.stepped_aside = self.repo
+                        self.stop()
                 if video and ram:
                     MEMORY.empty("video")                    # a video needs that RAM
                 return
@@ -2183,12 +2265,94 @@ class LlamaBrain:
                     self.lent = want if want != self.rest else 0
                     log.info("the chat model left %d MiB of the card free in %.1f s", want, time.monotonic() - began)
 
-    def _leave_card(self) -> None:
-        """stop(), and for the engine in Ubuntu the wait until the card really is free: it lets go a moment after it
-        ends. 12-25: one still loading there counts too (self.linux is only set once it is in)."""
+    def _ask(self, path: str, timeout: float) -> int:
+        """The engine's answer to /sleep or /wake: the status alone, 0 = none. For everything it holds ({}): asleep like
+        that it wakes for /wake only, so no stray request can put it back on the card under a picture."""
+        import http.client
+        if not (port := self.port):
+            return 0
+        try:
+            conn, r = _llama_request(port, "POST", path, b"{}", {"Content-Type": "application/json"}, timeout=timeout)
+            try:
+                r.read()
+                return r.status
+            finally:
+                conn.close()
+        except (OSError, http.client.HTTPException):
+            return 0
+
+    @staticmethod
+    def _card_used() -> float:
+        _, free, total = _gpu_info()
+        return total - free
+
+    def _sleep(self, need_gb: float = 0.0) -> bool:
+        """12-25: the model goes to RAM and leaves the card, in about 3 s, and is back in about 1 s (_wake) with every
+        conversation it held, against 30 s for a load. Whether the engine can is its own answer (501: no), never a guess
+        from a name. `need_gb`: RAM the coming job needs free. False = not asleep: the caller ends the engine, as before."""
+        with self.lock:
+            proc, gen = self.proc, self.gen
+            if (_tune("engine_sleep", 1) < 1 or self.can_sleep is False or not self.running() or self.starting or not self.port
+                    or isinstance(proc, _InUbuntu)):
+                return False
+        free, used, began = _ram()[0], self._card_used(), time.monotonic()
+        if need_gb and 0 < free < need_gb + self.card_gb:
+            log.info("the chat model is unloaded, not put to sleep: %.1f GB of memory free, a video needs %.0f beside it",
+                     free, need_gb)
+            return False
+        while (code := self._ask("/sleep", 60)) == 409 and self.proc is proc and time.monotonic() - began < 10:
+            time.sleep(0.25)                                 # a request is still ending
+        if code in (404, 501):
+            self.can_sleep = False                           # the official engine: not asked again in this start
+            return False
+        if code != 200:
+            log.info("the chat model did not go to sleep (%s, %.1f GB of memory free); it is unloaded", code or "no answer", free)
+            return False
+        with self.lock:
+            if self.proc is not proc or self.gen != gen:     # stopped meanwhile
+                return False
+            self._asleep = self.can_sleep = True
+        log.info("the chat model went to sleep in %.1f s; card in use %.1f -> %.1f GB", time.monotonic() - began, used,
+                 self._card_used())
+        return True
+
+    def _wake(self, repo: str, gen: int, status) -> int | None:
+        """Under start_lock. The port once it is back on the card; None = it has to be loaded again."""
+        proc, used, began, told = self.proc, self._card_used(), time.monotonic(), False
+        while True:
+            with self.lend_lock:                             # a job taking the card comes before this or after it
+                if _card_taken():
+                    self.stepped_aside = repo
+                    raise UserFacing(f"{_pack_name(_pack(repo))} can't load while a picture or video is being made. Try "
+                                     f"again when it's done.")
+                COMFY.unload_card()                          # picture models go to RAM first
+                code = self._ask("/wake", 90)                # (the engine itself waits 15 s for the card)
+                with self.lock:
+                    self._cancelled(gen)
+                    if code == 200 and self.proc is proc and self.alive():
+                        self._asleep, self.stepped_aside = False, None
+                        port = self.port
+                        break
+            if code not in (409, 503) or time.monotonic() - began >= _tune("basalt_back_s", 120):
+                log.warning("the chat model did not wake (%s) in %.0f s; it is loaded again", code or "no answer",
+                            time.monotonic() - began)
+                return None
+            if not told:
+                status("Waiting for the computer to be free…")
+                told = True
+            time.sleep(0.5)
+        log.info("the chat model woke in %.1f s; card in use %.1f -> %.1f GB", time.monotonic() - began, used, self._card_used())
+        return port
+
+    def _leave_card(self, need_gb: float = 0.0) -> None:
+        """Asleep when the engine can (_sleep), else stop(), and for the engine in Ubuntu the wait until the card really is
+        free: it lets go a moment after it ends. 12-25: one still loading there counts too (self.linux is only set once
+        it is in)."""
         began = time.monotonic()
         if job := (QUEUE.running() if "QUEUE" in globals() else None):
             job.on_card = True                               # from here a new start of this model waits (_card_taken)
+        if self._sleep(need_gb):
+            return
         with self.lock:
             linux = isinstance(self.proc, _InUbuntu)
             before = _gpu_info()[1] if linux else 0.0
@@ -2301,7 +2465,9 @@ class LlamaBrain:
             self._stop()
 
     def state(self) -> str:
-        return "paused" if self.paused_for else "loading" if self.starting else "ready" if self.running() else "off"
+        """Asleep is "ready" while the card is free (a second to wake), and "off" while a job has it, like a model that left."""
+        return ("paused" if self.paused_for else "loading" if self.starting
+                else "ready" if self.running() or (self.asleep and not _card_taken()) else "off")
 
 
 def _llama_env(key: str | None) -> dict | None:
@@ -2913,7 +3079,8 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
         if cancel.is_set():
             return "", []                               # the cancel ended the read: not an error
         if not LLAMA.running():
-            LLAMA.stop()
+            if not LLAMA.asleep:
+                LLAMA.stop()
             raise UserFacing("The model stopped unexpectedly. Try again.")
         if LLAMA.port != port:                          # another model was loaded under this answer
             raise UserFacing("The chat model was switched while it was answering. Send it again.")
@@ -3213,6 +3380,7 @@ class _RemoteLlama:
     """Inside the helper: what the jobs need to know about the chat model, which lives in the server process.
     stop() asks the server to stop it (to free graphics memory) and waits until it has."""
 
+    asleep = False
     repo = None
     vision = False
 
@@ -3524,7 +3692,7 @@ def _installed_models() -> list[dict]:
     for brain, pack in _chat_packs().items():             # 12-23: every file in the basalt model folder
         cfg = _model_settings(pack=pack)
         out.append({"id": brain, "name": brain.split("/", 1)[1].replace("-", " "), "kind": "chat", "repos": [],
-                    "size": pack.stat().st_size, "in_use": LLAMA.running() and LLAMA.repo == brain,
+                    "size": pack.stat().st_size, "in_use": LLAMA.alive() and LLAMA.repo == brain,
                     "stock": cfg["stock"], "efforts": cfg["efforts"], "effort": cfg["effort"],
                     "slots": [s["name"] for s in slots if s["model"] == brain]})
     return out
@@ -3544,7 +3712,7 @@ def _remove_chat_pack(entry: dict, emit) -> None:
     and the owner's changes stay: putting the file back is all it takes."""
     from huggingface_hub import scan_cache_dir
     pack = _chat_packs()[entry["id"]]
-    if LLAMA.running() and _loaded() == entry["id"]:
+    if LLAMA.alive() and _loaded() == entry["id"]:
         LLAMA.stop()
     if MEMORY.key and MEMORY.key[0] == str(pack):
         MEMORY.empty("stopped")
@@ -3939,7 +4107,7 @@ def _held_facts() -> list[str]:
         return ", ".join(bits)
 
     L = []
-    if LLAMA.running():
+    if LLAMA.alive():
         sh = share(LLAMA.proc.pid if LLAMA.proc else None)
         L.append(f"- the chat brain holds: {sh or ('about %.1f GB on the card' % LLAMA.card_gb if LLAMA.card_gb else 'figures not available')}")
     if COMFY.running() and COMFY.proc:
@@ -3952,7 +4120,7 @@ def _held_facts() -> list[str]:
 def _models_facts(slot: str = "") -> str:
     L: list[str] = []
     # chat brain
-    repo = LLAMA.repo if LLAMA.running() else None
+    repo = LLAMA.repo if LLAMA.alive() else None
     L.append("CHAT BRAIN")
     L.append(f"- model: {_brain_name()}, made by {_brain_maker()}; it runs entirely on this computer. It is not "
              "Claude, ChatGPT or any online service")
@@ -3965,7 +4133,7 @@ def _models_facts(slot: str = "") -> str:
     L.append(f"- context window: {_chat_ctx()} tokens")
     if repo:
         L.append(f"- state: {LLAMA.state()}; sees photos: {'yes' if LLAMA.vision else 'no'}; "
-                 f"{'running on the processor only' if not LLAMA.on_gpu else 'dense, whole model on the card' if _dense() else 'mixture of experts, expert weights kept in system memory, the rest on the card'}"
+                 f"{'asleep in memory, off the card until the next message' if LLAMA.asleep else 'running on the processor only' if not LLAMA.on_gpu else 'dense, whole model on the card' if _dense() else 'mixture of experts, expert weights kept in system memory, the rest on the card'}"
                  + (f"; run from memory in Ubuntu, drafter {'on' if LLAMA.drafter else 'off: no room on the card'}"
                     if getattr(LLAMA, "linux", False) else ""))
     else:
@@ -4057,7 +4225,7 @@ def _computer_facts() -> str:
         pass
     L.append(f"- ComfyUI (picture and video engine): {cv or 'version not available'}; Python {platform.python_version()}")
     run = []
-    if LLAMA.running():
+    if LLAMA.alive():
         run.append("chat brain")
     if COMFY.running():
         run.append("ComfyUI")
@@ -4597,8 +4765,9 @@ PAST_TOOLS = {"make": "make_image", "edit": "edit_photo", "more": "another_take"
 PAST_CAPTIONS = ((r"Edited ", "edit_photo"), (r"More like it\.", "another_take"), (r"Removed ", "remove_from_photo"),
                  (r"Cut out ", "cut_out"), (r"Upscaled to \d", "upscale_photo"))
 UNDONE = "(Added automatically: I went back to the version before that change. That one is the open picture now.)"
-NEW_PICTURE, REDRAWN = "New picture.", "Redrawn."        # the caption of a picture that was not edited, said by the computer
-HOW_CAPTIONS = {"fresh": NEW_PICTURE, "redraw": REDRAWN, "more": REDRAWN}
+NEW_PICTURE, REDRAWN = "New picture.", "Redrawn."        # what the model reads of a change that was not edited
+ORIGINS = {"fresh": "made", "redraw": "redrawn", "more": "redrawn"}      # how a change was done: how its picture came about
+DRAWN_ANEW = {"made": NEW_PICTURE, "redrawn": REDRAWN}
 
 
 def _went_back(m: dict, rest: str) -> str:
@@ -4630,6 +4799,12 @@ def _past_args(tool: str, change: str, hit: dict | None) -> dict:
     return {"change": change or NOT_RECORDED} if tool == "edit_photo" else {}
 
 
+def _drawn_anew(m: dict, hit: dict | None) -> str:
+    """The words for a change in the history that was drawn anew: by what the phone kept, else by the call on record."""
+    came = m.get("origin")
+    return DRAWN_ANEW.get(came, "") if isinstance(came, str) and came else (hit or {}).get("became") or ""
+
+
 def _became(tool: str, caption: str) -> str:
     """For the model: a change that did not come back as an edit ("" = it did, or none was asked for)."""
     if tool in ("make_image", "make_video", "another_take"):
@@ -4646,17 +4821,24 @@ def _call_behind(slot, words: str = "", tool: str = "") -> dict | None:
                  and ((words and e.get("prompt") == words) or (tool and e.get("tool") == tool))), None)
 
 
+def _ran() -> str:
+    """The name of the model that ran last in this job, as its timing record has it ("" = not noted)."""
+    name = (getattr(_TL, "rec", None) or {}).get("model") or ""
+    return _clean_model_name(name) if "/" in name else name
+
+
 def _say_how(job, emit):
-    """12-25: a picture that was drawn anew instead of edited says so, on the phone (its caption) and to the model (on the
-    record of the call)."""
+    """12-25: every picture that leaves a job says how it came about ("origin": made, redrawn or edited) and with what
+    ("tool"), for the line under it. One that was drawn anew instead of edited is also noted on the record of the call,
+    for the model."""
     def out(f):
-        if f.get("t") == "image" and job.op in ("image", "comfy_run"):
-            e = _call_behind(job.slot, job.words, "another_take" if f.get("how") == "more" else "")
-            caption = f.get("caption") or (NEW_PICTURE if e and e.get("beside") and e.get("tool") == "make_image" else "")
-            if caption:
-                f = {**f, "caption": caption}
-                if e:
-                    e["became"] = caption
+        if f.get("t") in ("image", "mask") and job.op in ("image", "comfy_run", "cutout", "upscale"):
+            how, p = f.get("how"), getattr(job, "payload", None) or {}
+            photo = p.get("image") or (p.get("values") or {}).get("image")
+            f = {**f, "origin": f.get("origin") or ORIGINS.get(how) or ("edited" if photo else "made"),
+                 "tool": f.get("tool") or _ran()}
+            if how in ORIGINS and (e := _call_behind(job.slot, job.words, "another_take" if how == "more" else "")):
+                e["became"] = DRAWN_ANEW[ORIGINS[how]]
         emit(f)
     return out
 
@@ -5085,6 +5267,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
             hit = next((e for e in reversed(entries) if e["asked"] == asked and _fits(e, by)), None)
             tool = tool or (hit or {}).get("tool") or "make_image"
             changed = tool not in ("make_image", "make_video")
+            if changed and (anew := _drawn_anew(m, hit)):
+                rest = anew                              # not the phone's own words for it ("Edited the photo.")
             # A picture can finish after I have said something else: it must not become the call of that later answer.
             # With nothing recorded (a restart since), it is the call of the words right before it, unless one is owed.
             follows = before_it in ("user", "on_it", "belonged") or (before_it == "reply" and not owed)
@@ -5436,8 +5620,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                     MADE.append({"slot": slot, "asked": now, "tool": tool, "prompt": words,
                                  "args": {**({"change" if tool == "edit_photo" else "prompt": words} if words else {}),
                                           **({"targets": a["targets"]} if a.get("targets") else {})},
-                                 "exact": p.get("exact_words") is True, "at": time.time(), "beside": bool(ctx["has_photo"]),
-                                 "area": _area_words(area)})
+                                 "exact": p.get("exact_words") is True, "at": time.time(), "area": _area_words(area)})
                     ctx["made"].append(MADE[-1])
         elif frame.get("t") == "text" and brain_agent.DRAFT in frame["v"]:
             replies.append(frame["v"])                   # a shown prompt counts as reply in the log line
@@ -6653,7 +6836,7 @@ def job_image(p: dict, emit, cancel):
         return
     buf = io.BytesIO()
     out.save(buf, format="PNG")
-    emit({"t": "image", "v": base64.b64encode(buf.getvalue()).decode(), "seed": seed})
+    emit({"t": "image", "v": base64.b64encode(buf.getvalue()).decode(), "seed": seed, "tool": _clean_model_name(repo)})
 
 
 # Fast decoder for Wan 2.2 5B videos: the official decoder spends ~26 of a 42 s clip turning the result into frames.
@@ -6984,7 +7167,8 @@ def job_cutout(p: dict, emit, cancel):
     img = _image_in(p["image"])
     labels = " ".join(p.get("labels") or []).lower()
     soft = not labels or any(w in labels.split() for w in SOFT_WORDS)
-    model, torch = _birefnet(CUT_SOFT if soft else CUT_GENERAL, status)
+    repo = CUT_SOFT if soft else CUT_GENERAL
+    model, torch = _birefnet(repo, status)
     status("Cutting out…")
     W, H = img.size
     boxes = [b for b in (p.get("boxes") or []) if isinstance(b, list) and len(b) == 4]
@@ -7006,7 +7190,7 @@ def job_cutout(p: dict, emit, cancel):
             mask.paste(Image.fromarray(np.maximum(np.asarray(region), np.asarray(m))), (l, t))
     buf = io.BytesIO()
     mask.save(buf, format="PNG")
-    emit({"t": "mask", "v": base64.b64encode(buf.getvalue()).decode()})
+    emit({"t": "mask", "v": base64.b64encode(buf.getvalue()).decode(), "tool": _clean_model_name(repo)})
 
 
 def _upscale_plan(w: int, h: int, scale: int, longest: int, input_mp: float) -> tuple[tuple[int, int], tuple[int, int], str]:
@@ -8837,7 +9021,7 @@ def _prepare_pictures(target, p: dict | None, emit, cancel) -> None:
 def _start_words(job, loop) -> None:
     """Right after the job is lined up: has the words written while it waits. 12-25: not for a model run from memory,
     which is off the card while a job holds it (the words were lost): that job asks at its own start (_words_first)."""
-    if _from_memory(LLAMA.repo or LAST_BRAIN):
+    if _parked(LLAMA.repo or LAST_BRAIN):
         job.words_later = True
     else:
         loop.run_in_executor(None, _enhance_job, job)
@@ -12215,6 +12399,9 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
             wf = _recipe_workflow(r, v, w, h, s_i, loras)
             _timing(model=r["name"], recipe=recipe_id, explicit=_has_addon(wf) or own_explicit, mp=w * h / 1e6,
                     steps=v.get("steps"), count=count)
+        # (a reference is a new picture that borrows from the photo, whatever draws it)
+        came = "redrawn" if photo_name and not editing else "edited" if editing and mode == "edit" else "made"
+        drew = _ran()
         part = lambda obj, i=i: emit({**obj, "v": round((i + obj["v"]) / count, 3)} if obj.get("t") == "progress"
                                      else obj)  # noqa: E731
         png = asyncio.run(_comfy_run(wf, part, cancel, previews=True))
@@ -12230,7 +12417,7 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
             emit({"t": "image", "v": base64.b64encode(shot).decode(), "seed": s_i, "index": i,
                   "recipe": recipe_id,                   # so a picture the phone adopts later can still be changed
                   "words": v.get("words") or "", "how": how, "note": note,
-                  **({"caption": HOW_CAPTIONS[how]} if how in HOW_CAPTIONS else {})})
+                  **({"origin": "edited", "tool": _ran()} if how == "checked" else {"origin": came, "tool": drew})})
     emit({"t": "progress", "v": 1.0})
 
 
@@ -12425,7 +12612,7 @@ def job_comfy_image(p: dict, emit, cancel):
             return
     emit({"t": "progress", "v": 1.0})
     emit({"t": "image", "v": base64.b64encode(png).decode(), "seed": seed, "recipe": rid, "explicit": on,
-          "words": v["words"], "how": ""})
+          "words": v["words"], "how": "", "tool": r["name"]})
 
 
 def job_comfy_edit(p: dict, emit, cancel):
@@ -12547,7 +12734,7 @@ def _warm_ups_aside(limit: float = 20) -> None:
 def _wait_for_the_card(repo: str, status, cancel) -> None:
     """12-23: a chat on a whole-card model that is not loaded, while a picture is being made: it can't load beside a picture under
     way, so the chat waits those few seconds instead of being refused. Never for a video (minutes): that is said."""
-    memory = _from_memory(repo)                          # 12-25: it is back in seconds, so it is worth the wait too
+    memory = _parked(repo)                               # 12-25: it is back in seconds, so it is worth the wait too
     if not ((_shares_card(repo) or memory) and _card_busy(repo)) or (LLAMA.running() and LLAMA.repo == repo):
         return
     if memory and VIDEO_BUSY.is_set():
@@ -12732,7 +12919,7 @@ def job_forget(p: dict, emit, cancel):
         left.append("code projects of your other modes")
     elif projects_stay:                                  # (not "left": he deletes a project by name)
         erased.append(f"code projects of your other modes ({projects_stay} in Default stay)")
-    if LLAMA.running():
+    if LLAMA.alive():
         left.append("the chat model is still running")
     if _worker_alive():
         left.append("the picture helper is still running")
@@ -14882,14 +15069,16 @@ def _chat_change(op: str, p):
     except Exception:                                    # noqa: BLE001
         return op, p
     base = str(p.get("base_prompt") or "").strip()
-    # 12-25: on Auto the editor goes by what is being changed: my own photo, or the maker the app says drew the picture.
-    # None: a maker I chose myself, or an app that doesn't say who drew it.
+    # 12-25: the editor goes by what is being changed: my own photo, also when I picked a maker myself, or (on Auto) the
+    # maker the app says drew the picture. None: a drawn picture with a maker I picked, or an app that doesn't say.
     being, by = None, p.get("made_with")
     if p.get("model_choice") in (None, "", "auto"):
         known = isinstance(by, str) and by in CREATE_RECIPES and p.get("from_photo") is not True
         being = by if known else "photo" if p.get("from_photo") is not False else None
         if being == "qwen21" and not _qwen21_ready():
             being = "photo"
+    elif p.get("from_photo") is True:
+        being = "photo"
     editor = ("qwen21" if p.get("model_choice") == "qwen21" else
               "moss" if (being or rid) in ("moss", "kromoss") and _moss_edit_ready() else "auto")
     if editor == "auto" and p.get("explicit") is True and _qwen_edit_ready(True):
@@ -15008,7 +15197,7 @@ def _after_job(kind: str, next_kind: str | None) -> None:
 def _ram_back() -> None:
     """ComfyUI gives a video's memory back a moment after it answers; the chat model sizes itself from what is free."""
     end = time.monotonic() + 15
-    while COMFY.running() and 0 < _ram()[0] < BASALT_RAM_GB + 2 and time.monotonic() < end:
+    while COMFY.running() and not LLAMA.asleep and 0 < _ram()[0] < BASALT_RAM_GB + 2 and time.monotonic() < end:
         time.sleep(0.25)
 
 
@@ -15036,7 +15225,7 @@ def _card_back(ended: float) -> None:
     global CARD_WANTED
     CARD_WANTED = ended
     back = LLAMA.stepped_aside
-    if back and _from_memory(back) and time.monotonic() >= LLAMA.linux_off:
+    if back and (LLAMA.asleep or (_from_memory(back) and time.monotonic() >= LLAMA.linux_off)):
         time.sleep(max(1.0, _tune("memory_back_s", 1)))      # 12-25: seconds to come back, so no reason to hold off
     else:
         end = time.monotonic() + max(1.0, _tune("basalt_back_s", 120))
@@ -15224,7 +15413,7 @@ async def _op_queue(payload: dict, send, phone: str) -> bool:
     if action == "list":
         figs = await loop.run_in_executor(None, _figures)
         brain = {"state": LLAMA.state(), "why": LLAMA.paused_for, "model": _brain_name(LLAMA.repo or LAST_BRAIN),
-                 "card_gb": round(LLAMA.card_gb, 1)}
+                 "card_gb": 0.0 if LLAMA.asleep else round(LLAMA.card_gb, 1)}
         said = brain_memory.mode_key(payload["mode"]) if _says_mode(payload) else None
         await send({"t": "info", "queue": {"jobs": QUEUE.snapshot(phone, said), **figs, "brain": brain,
                                            "keep_minutes": int(_tune("keep_minutes", 30)),
@@ -15568,7 +15757,7 @@ def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | 
         repo = LLAMA.repo
         if not in_use:
             LLAMA.stop()
-        if in_use or LLAMA.running():
+        if in_use or LLAMA.alive():
             for c in read:
                 left.setdefault(chats[c], []).append("the chat model's memory")
         elif repo and LEFT_AT is None:                   # he is still here: the model comes back by itself
@@ -15596,7 +15785,7 @@ def _sweep() -> None:
         SHELF.prune()
         brain_memory.RECORDS.prune(KEEP_S)
         with ANSWERS_LOCK:                               # 12-25: sealed chats and their keys leave with the chat engine
-            if not ANSWERS and not LLAMA.running() and not LLAMA.starting:
+            if not ANSWERS and not LLAMA.alive() and not LLAMA.starting:
                 brain_memory.RECORDS.close({_chat_of(s).casefold() for s in list(CARRY)})
         brain_memory.RECORDS.disk.age(_tune("record_days", 30))
         fixer_self.tidy()
@@ -15657,7 +15846,7 @@ async def idle_unloader(app):
                 async with GPU:
                     await asyncio.get_running_loop().run_in_executor(None, ENGINE.unload)
             # The chat model too: its prompt cache holds the last conversation, so it never outlives the idle time.
-            if LLAMA.running() and not GPU.locked() and CHATS_ACTIVE == 0 and idle > limit:
+            if LLAMA.alive() and not GPU.locked() and CHATS_ACTIVE == 0 and idle > limit:
                 await asyncio.get_running_loop().run_in_executor(None, LLAMA.stop)
             # A model file kept in memory (after a picture, or after "leave") goes by the same rule.
             if (MEMORY.proc is not None and not LLAMA.running() and not LLAMA.starting and not GPU.locked()
@@ -15977,6 +16166,7 @@ async def local_state(request: web.Request) -> web.Response:
     return web.json_response({"loaded": ENGINE.repo, "busy": QUEUE.busy(), "waiting": len(QUEUE.waiting()),
                               "idle_s": int(time.monotonic() - LAST_USE),
                               "pid": os.getpid(), "comfy": COMFY.running(), "llama": LLAMA.running(),   # 11-18
+                              "llama_asleep": LLAMA.asleep,
                               "pictures_ram_gb": round(COMFY.ram_gb, 1),
                               # 12-23: for the updater (fixer_update.py); held = finished, not collected by the phone yet
                               "gen": _code_gen(), "chatting": CHATS_ACTIVE, "held": len(QUEUE.held()),

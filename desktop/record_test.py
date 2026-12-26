@@ -889,7 +889,7 @@ c.say("three", short=True)
 check(c.told() == [{"sealed": True}] and all(x in c.read() for x in ("one", "found it", "two", "three")), "a short request: the model has the whole chat")
 kept = bm.Records()
 rec = kept.enter("pictures", bm.DEFAULT)
-sent = [{"id": "p", "rev": "a", "role": "assistant", "text": "(a picture)", "did": "edit", "change": "a red hat"},
+sent = [{"id": "p", "rev": "a", "role": "assistant", "text": "(a picture)", "did": "edit", "change": "a red hat", "origin": "redrawn"},
         {"id": "q", "rev": "b", "role": "user", "text": "bigger"}]
 kept.sync(rec, sent)
 check(kept.whole(rec, {"count": 1, "hash": bm.check_of(sent[:1])}, sent[1:]) == sent, "a short request keeps how a picture came about")

@@ -474,12 +474,16 @@ def _chat():
         fd.job_comfy_edit({"image": b64, "prompt": "make it night", "model_choice": "qwen21", "explicit": True},
                           out.append, threading.Event())
         check("5" in run.graphs[-1], "chat edit with 2.1 and explicit true: the add-on")
-        for how, line in (("more", "Redrawn."), ("fresh", "New picture."), ("edit", None)):
-            v = {**r21["defaults"], "prompt": "a cat", "count": 1, "how": how,
-                 **({"image": b64, "image_mode": "start", "strength": 0.6} if how == "more" else {})}
+        fd._qwen_edit_ready = lambda explicit=False: not explicit
+        for how, mode, line in (("more", "start", ("redrawn", fd.QWEN21_NAME)), ("fresh", "", ("made", fd.QWEN21_NAME)),
+                                ("", "start", ("redrawn", fd.QWEN21_NAME)), ("", "", ("made", fd.QWEN21_NAME)),
+                                ("edit", "edit", ("edited", "Qwen Edit 2511")), ("", "reference", ("made", "Qwen Edit 2511"))):
+            v = {**r21["defaults"], "prompt": "a cat", "count": 1, "how": how, "editor": "qwen",
+                 **({"image": b64, "image_mode": mode, "strength": 0.6} if mode else {})}
             fd.job_comfy_run({"recipe": "qwen21", "values": v}, out.append, threading.Event())
             img = [f for f in out if f.get("t") == "image"][-1]
-            check(img.get("caption") == line, f"the finished picture says how it was made ({how}): {img.get('caption')}")
+            check((img.get("origin"), img.get("tool")) == line and "caption" not in img,
+                  f"the finished picture says how it came about ({how}, {mode}): {img.get('origin')}, {img.get('tool')}")
         fd._qwen_edit_ready = lambda explicit=False: False
         msg = raises_user_facing(fd.job_comfy_edit, {"image": b64, "prompt": "x"}, out.append, threading.Event())
         check(msg and "photo editor model" in msg, "no editor: plain words (the FLUX fallback is gone)")
@@ -1484,6 +1488,22 @@ def case_photo_goes_to_a_photo_editor():
         check("edit_of" not in v, "nonsense is not a maker")
         rid, v = go(vary=0.6, base_prompt="a woman")
         check(v.get("how") == "more", "More like it is marked as drawn anew")
+        fd._qwen21_ready = lambda: True
+        for picked in ("kromoss", "moss"):               # a maker I picked by hand is for new pictures
+            for explicit in (True, False):
+                rid, v = go(model_choice=picked, from_photo=True, explicit=explicit)
+                check(fd._pick_editor(v, rid, "x") == ("qwen", explicit), f"{picked} picked, my own photo: a photo editor ({explicit})")
+            rid, v = go(model_choice=picked, from_photo=True, mask=_spot((832, 1216), (100, 100, 300, 300)))
+            check(fd._paint_editor(v, rid) == ("qwen", True), f"{picked} picked: a spot painted in my photo too")
+            rid, v = go(model_choice=picked, from_photo=False, made_with="kromoss")
+            check(fd._pick_editor(v, rid, "x")[0] == "moss", f"{picked} picked: a drawn picture still goes by its maker")
+            rid, v = go(model_choice=picked)
+            check("edit_of" not in v and fd._pick_editor(v, rid, "x")[0] == "moss", f"{picked} picked, an app that doesn't say: as before")
+        rid, v = go(model_choice="qwen21", from_photo=True, explicit=False)
+        check(fd._pick_editor(v, rid, "x")[0] == "qwen21", "2.1 picked is a photo editor itself: it stays")
+        make = {"recipe": "kromoss", "values": {"image": b64, "image_mode": "edit", "editor": "moss", "from_photo": True}}
+        check(fd._chat_change("comfy_run", make) == ("comfy_run", make)
+              and fd._pick_editor({**make["values"], "edit_of": "photo"}, "kromoss", "x")[0] == "moss", "the Editor menu still wins")
     finally:
         fd.COMFY.available = saved[0]
         for n, x in zip(names, saved[1]):
@@ -1503,11 +1523,71 @@ def case_drawn_anew_says_so():
                 "merged": True, "camera": "low", "also": ""}
         v = fd._apply_plan({"recipe": "krea2", "values": {"image": "x", "prompt": "from below", "editor": "auto", "from_photo": False}},
                            plan)["values"]
-        check(v["how"] == "fresh" and fd.HOW_CAPTIONS[v["how"]] == "New picture.", "the frame carries the line")
-        check(fd.HOW_CAPTIONS.get("redraw") == "Redrawn." and "edit" not in fd.HOW_CAPTIONS, "a real edit has none")
+        check(v["how"] == "fresh" and fd.ORIGINS[v["how"]] == "made", "it is a picture that was made")
+        check(fd.ORIGINS.get("redraw") == "redrawn" and "edit" not in fd.ORIGINS, "a real edit is not")
     finally:
         for n, x in zip(names, saved):
             setattr(fd, n, x)
+
+
+def case_every_picture_says_what_made_it():
+    """12-25: the line under a picture. Whatever the job was, the frame that leaves it says how it came about and what ran."""
+    def leaves(op, frame, payload, ran=None):
+        out = []
+        fd._TL.rec = {**fd._new_timing_record("picture"), "model": ran}
+        fd._say_how(types.SimpleNamespace(op=op, slot="s", words="", payload=payload), out.append)(frame)
+        return out[0].get("origin"), out[0].get("tool")
+    try:
+        pic, photo = {"t": "image", "v": "x"}, {"image": "B64"}
+        check(leaves("image", pic, {"prompt": "a cat"}, "Kromoss") == ("made", "Kromoss"), "drawn from words")
+        check(leaves("image", pic, photo, "Qwen Edit 2511") == ("edited", "Qwen Edit 2511"), "a whole edit or a removal")
+        for how in ("paint", "camera", "edit"):
+            check(leaves("comfy_run", {**pic, "how": how}, {"values": photo}, "Qwen Rapid-AIO") == ("edited", "Qwen Rapid-AIO"), how)
+        for how, came in (("fresh", "made"), ("redraw", "redrawn"), ("more", "redrawn")):      # asked as a change of a photo
+            check(leaves("comfy_run", {**pic, "how": how}, {"values": photo}, "Kromoss") == (came, "Kromoss"), how)
+        check(leaves("upscale", pic, photo, fd.UPSCALER[0]) == ("edited", "UltraSharpV2"), "an upscale, its repository named readably")
+        check(leaves("cutout", {"t": "mask", "v": "x", "tool": "BiRefNet HR matting"}, photo, fd.CUT_GENERAL)
+              == ("edited", "BiRefNet HR matting"), "a cut-out names the one of the two that ran")
+        check(leaves("image", pic, {}) == ("made", ""), "not noted: no name is made up")
+        check(leaves("image", {"t": "preview", "v": "x"}, {}) == (None, None) and leaves("video_scan", pic, {}) == (None, None),
+              "a preview and a scan's sheets are left as they are")
+    finally:
+        fd._TL.rec = None
+
+
+def case_checked_pictures_say_what_made_them():
+    """12-25: Check on: the picture as drawn and the one an editor fixed each name what made them."""
+    from PIL import Image
+    install_21()
+    names = ("_comfy_run", "_qwen_edit_ready", "look_at_picture", "_room_for_pictures", "_worker_alive", "_picture_recipe",
+             "_moss_edit_ready")
+    saved = [getattr(fd, n) for n in names], fd.COMFY.ensure_current
+    png = base64.b64decode(_b64_png(Image.new("RGB", (64, 64))))
+
+    async def run(wf, emit, cancel, previews=False, frames=False, label="x"):
+        return png
+    fd._comfy_run = run
+    fd._qwen_edit_ready = lambda explicit=False: not explicit
+    fd._moss_edit_ready = fd._worker_alive = lambda: False
+    fd.look_at_picture = lambda *a: {"faces": [], "missing": "the dog", "fix": "Add a dog."}
+    fd._room_for_pictures = lambda: None
+    fd._picture_recipe = lambda p: fd.CREATE_RECIPES["krea2"]
+    fd.COMFY.ensure_current = lambda *a, **kw: None
+    fd._TL.rec = fd._new_timing_record("picture")
+    try:
+        out = []
+        fd.job_comfy_run({"recipe": "krea2", "values": {"prompt": "a woman", "count": 1, "check": True}}, out.append, threading.Event())
+        got = [(f.get("origin"), f.get("tool")) for f in out if f["t"] == "image"]
+        check(got == [("made", "Krea 2 Turbo"), ("edited", "Qwen Edit 2511")], f"Make: both, each its own: {got}")
+        out = []
+        fd.job_comfy_image({"prompt": "a woman", "check": True}, out.append, threading.Event())
+        got = [f.get("tool") for f in out if f["t"] == "image"]
+        check(got == ["Krea 2 Turbo"], f"the chat's one new picture: what drew it: {got}")
+    finally:
+        for n, x in zip(names, saved[0]):
+            setattr(fd, n, x)
+        fd.COMFY.ensure_current = saved[1]
+        fd._TL.rec = None
 
 
 def case_area_reaches_the_editor():

@@ -689,7 +689,7 @@ struct ChatMediaViewer: View {
         return chat.messages.compactMap { m -> MediaItem? in
             if let file = m.image {
                 return MediaItem(id: m.id, kind: .picture, source: .chat(conv: conv, file: file), libraryID: m.libraryID,
-                                 enhanced: m.enhanced)
+                                 note: Made.line(m.origin, m.tool), enhanced: m.enhanced)
             }
             if let video = m.video {
                 // The viewer makes the playable copy itself when the page appears (and again after the app was away).

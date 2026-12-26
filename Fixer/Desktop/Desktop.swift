@@ -413,6 +413,7 @@ final class Desktop: ObservableObject {
             var one: [String: Any] = ["role": m.role, "text": m.text]
             if let did = m.did { one["did"] = did }
             if let change = m.change { one["change"] = change }
+            if let origin = m.origin { one["origin"] = origin }
             messages.append(one)
         }
         var turn: [String: Any] = ["role": "user", "text": text]
@@ -705,7 +706,7 @@ final class Desktop: ObservableObject {
                 lastImageRecipe = f["recipe"] as? String
                 produced(PCImageInfo(seed: lastImageSeed, recipe: lastImageRecipe, enhanced: enhancedHere,
                                      words: f["words"] as? String, how: f["how"] as? String,
-                                     caption: f["caption"] as? String))
+                                     origin: f["origin"] as? String, tool: f["tool"] as? String))
                 return cg
             default: break
             }
@@ -815,7 +816,7 @@ final class Desktop: ObservableObject {
     /// the main subject. The computer picks a hair-and-fur model for people and animals, a crisp one otherwise.
     func cutoutMask(_ photo: CGImage, boxes: [CGRect], labels: [String], mode: AppMode, slot: String? = nil,
                     queued: @escaping @Sendable (String) -> Void = { _ in },
-                    status: @escaping @Sendable (String) -> Void) async throws -> CGImage {
+                    status: @escaping @Sendable (String) -> Void) async throws -> (mask: CGImage, origin: String?, tool: String?) {
         guard let link else { throw PCError.notPaired }
         guard let jpeg = await Self.away({ Desktop.jpeg(photo, longest: 2560) }) else { throw PCError.bad }
         try Task.checkCancellation()
@@ -829,7 +830,7 @@ final class Desktop: ObservableObject {
                       let m = UIImage(data: data)?.cgImage,
                       let full = ImageKit.resized(m, to: CGSize(width: photo.width, height: photo.height))
                 else { throw PCError.bad }
-                return full
+                return (mask: full, origin: f["origin"] as? String, tool: f["tool"] as? String)
             default: break
             }
         }
@@ -840,7 +841,8 @@ final class Desktop: ObservableObject {
     func upscale(_ photo: CGImage, mode: AppMode, slot: String? = nil,
                  queued: @escaping @Sendable (String) -> Void = { _ in },
                  status: @escaping @Sendable (String) -> Void,
-                 progress: @escaping @Sendable (Double) -> Void) async throws -> (image: CGImage, note: String) {
+                 progress: @escaping @Sendable (Double) -> Void) async throws
+        -> (image: CGImage, note: String, origin: String?, tool: String?) {
         guard let link else { throw PCError.notPaired }
         let side = CGFloat(max(photo.width, photo.height))
         guard let jpeg = await Self.away({ Desktop.jpeg(photo, longest: side, quality: 0.95) }) else { throw PCError.bad }
@@ -851,7 +853,7 @@ final class Desktop: ObservableObject {
             case "status": status(f["v"] as? String ?? "")
             case "image":
                 guard let b64 = f["v"] as? String, let cg = await Self.away({ Desktop.picture(b64) }) else { throw PCError.bad }
-                return (image: cg, note: f["note"] as? String ?? "")
+                return (image: cg, note: f["note"] as? String ?? "", origin: f["origin"] as? String, tool: f["tool"] as? String)
             default: break
             }
         }
@@ -2034,6 +2036,7 @@ struct PastMessage: Sendable {
     let text: String
     var did: String? = nil        // how a picture or clip of Fixer's came about
     var change: String? = nil     // the words of that change
+    var origin: String? = nil     // the computer's own word for it, as it sent it
 }
 
 final class JobIDBox: @unchecked Sendable {
@@ -2072,7 +2075,14 @@ struct PCImageInfo: Sendable {
     var enhanced: String?
     var words: String? = nil        // 12-17: exactly what it was drawn from (the picture's running description)
     var how: String? = nil          // how a change was made: edit, camera, redraw or fresh
-    var caption: String? = nil      // the line for its message, in place of the app's own
+    var origin: String? = nil       // made, redrawn or edited
+    var tool: String? = nil         // the name of what did it, ready to show
+
+    /// It was not edited, so the app's own "Edited …" would be wrong. An older computer says it only with `how`.
+    var anew: Bool {
+        if let origin { return origin == "made" || origin == "redrawn" }
+        return how == "fresh" || how == "redraw"
+    }
 }
 
 /// 12-17: a change to the picture in the chat. The computer merges the change into `words` (the picture's description)

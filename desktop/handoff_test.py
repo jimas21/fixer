@@ -107,6 +107,8 @@ fd.WORKER.run = lambda op, *a: calls.append("run " + op)
 L = fd.LLAMA
 real_resize, real_lend, real_take_back = L._resize, L.lend, L.take_back
 L._resize = lambda mib: calls.append(("resize", mib)) or True
+real_ask = L._ask
+L._ask = lambda path, timeout: 501                       # an engine that can't sleep: the official one
 logs: list = []
 
 
@@ -845,6 +847,250 @@ async def warm_in_line() -> None:
 
 
 asyncio.run(warm_in_line())
+
+# ---- 12-25: an engine that can sleep leaves the card without being ended
+said_: list = []
+
+
+class Lines(fd.logging.Handler):
+    def emit(self, record):
+        said_.append(record.getMessage())
+
+
+fd.log.addHandler(Lines())
+SLEEP, WAKE = [200], [200]                               # what it answers, in order; the last one stays
+
+
+def ask(path, timeout):
+    calls.append(path)
+    todo = SLEEP if path == "/sleep" else WAKE
+    code = todo.pop(0) if len(todo) > 1 else todo[0]
+    if code == 200:
+        CARD[0] = 14.5 if path == "/sleep" else 2.5
+    return code
+
+
+def sleeper(sleep=(200,), wake=(200,), repo=BIG) -> tuple:
+    """A model loaded, with an engine that answers like this. Gives its process, key and port."""
+    reset()
+    for name in ("engine_sleep", "engine_sleep_keep_ram", "video_ram_gb", "memory_back_s"):
+        knob(name)
+    SLEEP[:], WAKE[:], RAM[0], CARD[0], L._ask = list(sleep), list(wake), 60.0, 2.5, ask
+    load(repo)
+    L.card_gb = 12.0
+    fd.LAST_BRAIN = repo
+    for x in (calls, engine_args, said_):
+        x.clear()
+    return L.proc, L.key, L.port
+
+
+def same_engine(was) -> bool:
+    return (L.proc, L.key, L.port) == was and not engine_args and L.alive()
+
+
+was = sleeper()
+j = job()
+running(j)
+L.lend()
+check(L.asleep and not L.running() and same_engine(was) and L.repo == BIG and L.stepped_aside == BIG and j.on_card
+      and calls == ["/sleep"], f"a picture: asleep, not ended: {calls}")
+check(sum("went to sleep" in x and "13.4 -> 1.4 GB" in x for x in said_) == 1, f"one line, seconds and card: {said_}")
+check(L.state() == "off" and fd._parked(BIG) and fd._card_busy(BIG), "a job has the card: off, as before")
+fd.QUEUE.jobs = []
+check(L.state() == "ready" and not L.starting, "the card is free: ready, never loading")
+L.lend()
+check(calls == ["/sleep"] and L.asleep, "a second picture finds it asleep")
+said_.clear()
+L.take_back(lambda: True)
+check(L.running() and same_engine(was) and L.stepped_aside is None and calls[1:] == ["unload", "unload", "/wake"]
+      and sum("woke in" in x for x in said_) == 1, f"back without a load, picture models off the card first: {calls} {said_}")
+check(L.quick(BIG), "from now on it counts as one that is back in seconds")
+
+# a chat wakes it; its own record of the conversation is the same engine's
+was = sleeper()
+fd.EFFORT_READ["c1"] = {"engine": L.key, "level": "high", "tokens": 1}
+L.lend()
+port = L.ensure(BIG, None, lambda s: None)
+check(port == was[2] and same_engine(was) and L.running() and L.stepped_aside is None
+      and fd.EFFORT_READ["c1"]["engine"] == L.key, "a message wakes it with what it held")
+fd.EFFORT_READ.clear()
+
+# a chat while the picture is drawn: waits for it, never wakes under it
+was = sleeper()
+j = job()
+running(j)
+L.lend()
+try:
+    L.ensure(BIG, None, lambda s: None)
+    check(False, "refused while a picture is drawn")
+except fd.UserFacing as err:
+    check("while a picture" in str(err) and "/wake" not in calls and L.asleep, "refused while a picture is drawn")
+said = []
+t = bg(fd._wait_for_the_card, BIG, said.append, threading.Event())
+time.sleep(0.5)
+check(t.is_alive() and said == ["Finishing a picture first…"], "a chat waits those seconds")
+fd.QUEUE.jobs = []
+t.join(3)
+check(not t.is_alive(), "until it is done")
+# ...and one that came between the check and the wake
+running(j)
+real_busy, fd._card_busy = fd._card_busy, lambda repo: False
+try:
+    L.ensure(BIG, None, lambda s: None)
+    check(False, "a picture took the card first")
+except fd.UserFacing:
+    check(L.asleep and L.stepped_aside == BIG and "/wake" not in calls, "a picture that took the card first keeps it")
+fd._card_busy = real_busy
+
+# the words of the next picture are asked for at its own start, when it can wake for them
+j2 = job()
+fd._start_words(j2, None)
+check(j2.words_later, "words wait for the job's own start")
+
+# every refusal: today's way
+for codes, tries, what in (((501,), 1, "can't"), ((404,), 1, "doesn't know the request"), ((503,), 1, "no memory for it"),
+                           ((0,), 1, "no answer")):
+    sleeper(sleep=codes)
+    L.lend()
+    check(not L.alive() and L.stepped_aside == BIG and calls.count("/sleep") == tries, f"{what}: unloaded as before: {calls}")
+    L.take_back(lambda: True)
+    check(L.running() and len(engine_args) == 1 and "/wake" not in calls, f"{what}: and loaded again")
+was = sleeper(sleep=(409, 409, 200))
+L.lend()
+check(L.asleep and calls.count("/sleep") == 3 and same_engine(was), "a request still ending: asked again")
+sleeper(sleep=(409,))
+clock, real_mono, real_sleep = [1000.0], time.monotonic, time.sleep
+time.monotonic, time.sleep = lambda: clock[0], lambda s: clock.__setitem__(0, clock[0] + s)
+try:
+    L.lend()
+finally:
+    time.monotonic, time.sleep = real_mono, real_sleep
+check(not L.alive() and 10 <= clock[0] - 1000 < 12, f"one that doesn't end: ten seconds, then unloaded: {clock[0] - 1000}")
+sleeper(sleep=(501,))
+check(not L._sleep() and not L._sleep() and calls == ["/sleep"] and L.can_sleep is False and not said_,
+      f"one that can't is asked once in a start: {calls}")
+sleeper()
+knob("engine_sleep", 0)
+L.lend()
+check(not L.alive() and "/sleep" not in calls, "engine_sleep 0: as before")
+sleeper()
+real_proc = L.proc
+L._ask = lambda path, timeout: (L.stop(), 200)[1]
+check(not L._sleep() and not L.asleep and L.proc is None, "stopped while it went to sleep: it stays stopped")
+
+# waking: a full card is tried again, then a load
+was = sleeper(wake=(503, 503, 200))
+L.lend()
+said = []
+L.ensure(BIG, None, said.append)
+check(L.running() and same_engine(was) and calls.count("/wake") == 3 and calls.count("unload") == 3
+      and said == ["Waiting for the computer to be free…"], f"a full card: tried again: {calls} {said}")
+for codes, what in (((503,), "a card that stays full"), ((0,), "no answer"), ((500,), "a fault")):
+    was = sleeper(wake=codes)
+    knob("basalt_back_s", 1)
+    L.lend()
+    began = time.monotonic()
+    L.ensure(BIG, None, lambda s: None)
+    check(L.running() and L.proc is not was[0] and L.key != was[1] and len(engine_args) == 1 and not L.asleep
+          and time.monotonic() - began < 4 and any("did not wake" in x for x in said_), f"{what}: loaded again: {calls} {said_}")
+sleeper()
+L.lend()
+L.proc.gone = True
+check(not L.asleep and L.state() == "off", "an engine that died asleep")
+L.ensure(BIG, None, lambda s: None)
+check(L.running() and len(engine_args) == 1 and "/wake" not in calls, "is loaded again")
+sleeper()
+L.lend()
+L._ask = lambda path, timeout: (L.stop_for_good(), 0)[1]
+try:
+    L.ensure(BIG, None, lambda s: None)
+    check(False, "a leave during a wake")
+except fd.UserFacing:
+    check(not L.alive() and not engine_args, "a leave during a wake: gone, and nothing is loaded")
+
+# a video needs the RAM a sleeping model holds
+sleeper()
+RAM[0] = 50.0
+L.lend(9216)
+check(not L.alive() and "/sleep" not in calls and L.stepped_aside == BIG, "a video, too little memory: unloaded as before")
+sleeper()
+L.lend(9216)
+check(L.asleep, "a video, memory enough: asleep")
+sleeper()
+L.lend()
+RAM[0] = 41.0
+L.lend(9216)
+check(not L.alive() and L.stepped_aside == BIG, "asleep since a picture, then a video without the memory: unloaded")
+sleeper()
+RAM[0] = 30.0
+L.lend(9216, ram=False)
+check(L.asleep, "making a voice takes only the card")
+
+# the come-back after the last job is quick, and nothing holds an idle one for ever
+sleeper()
+L.lend()
+began = time.monotonic()
+fd._card_back(time.monotonic())
+check(L.running() and time.monotonic() - began < 3, "back a second after the last picture, not after two minutes")
+sleeper()
+L.lend()
+L.ensure(QWEN, None, lambda s: None)
+check(L.repo == QWEN and L.running() and len(engine_args) == 1 and "/wake" not in calls, "another model: the sleeping one ends")
+sleeper()
+L.lend()
+check(L.alive() and [m["in_use"] for m in fd._installed_models() if m["id"] == BIG] == [True], "asleep is in use")
+fd._leave_free()
+check(not L.alive() and not L.asleep, "he left: everything goes")
+
+# the elastic model is never asked
+sleeper(repo=QWEN)
+L.lend()
+check(resizes() == [8192] and "/sleep" not in calls, f"Qwen4 lends as before: {calls}")
+
+# --keep-sleep-ram: only when asked for, and only to a build that has it
+mark = exe.parent.parent / fd.LOCAL_BUILD
+mark.write_text('{"families": ["museglimmer"], "flags": ["--keep-sleep-ram"]}', encoding="utf-8")
+reset()
+load(BIG)
+check("--keep-sleep-ram" not in engine_args[-1], "off by default")
+reset()
+knob("engine_sleep_keep_ram", 1)
+load(BIG)
+check(engine_args[-1][-1] == "--keep-sleep-ram", "on when asked for")
+mark.unlink()
+reset()
+load(BIG)
+check("--keep-sleep-ram" not in engine_args[-1], "never to the official engine")
+knob("engine_sleep_keep_ram")
+
+# the request itself, against a small server
+import http.server  # noqa: E402
+
+heard: list = []
+
+
+class Engine(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        heard.append((self.path, self.headers.get("Authorization"), self.headers.get("Content-Type"),
+                      self.rfile.read(int(self.headers.get("Content-Length") or 0))))
+        self.send_response(503)
+        self.end_headers()
+        self.wfile.write(b'{"status": "no ram"}')
+
+    def log_message(self, *a):
+        pass
+
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Engine)
+bg(server.serve_forever)
+sleeper()
+L.port = server.server_address[1]
+check(real_ask("/sleep", 5) == 503 and heard == [("/sleep", f"Bearer {L.key}", "application/json", b"{}")], f"{heard}")
+server.shutdown()
+server.server_close()
+check(real_ask("/wake", 5) == 0, "nobody there: no answer")
+L.port = None
+check(real_ask("/wake", 5) == 0, "stopped: no answer")
 
 print(f"{checks} checks, {failed} failed")
 L.stop_for_good()

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Settings > Voices: the voices on the computer. New ones are made by asking in the chat.
+/// Settings > Voices: the voices on the computer. New ones come from a link, or are made from a description.
 struct VoicesPage: View {
     @ObservedObject private var voices = Voices.shared
     @ObservedObject private var speaker = Speaker.shared
@@ -18,6 +18,7 @@ struct VoicesPage: View {
             } else if !voices.loaded {
                 FxLoading().padding(.top, Space.gap)
             }
+            if voices.links || voices.maker || !voices.makerWhy.isEmpty { new }
             group("Created", voices.list.filter { $0.made })
             group("Built-In", voices.list.filter { !$0.made })
         }
@@ -40,6 +41,25 @@ struct VoicesPage: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(notice ?? "")
+        }
+    }
+
+    private var new: some View {
+        FxGroup {
+            if voices.links {
+                FxLinkRow("Add Voice") { AddVoicePage() }
+            }
+            if voices.maker {
+                FxLinkRow("Make Voice") { MakeVoicePage() }
+            } else if !voices.makerWhy.isEmpty {
+                FxRow("Make Voice", tint: Fx.text3) {
+                    Text(voices.makerWhy)
+                        .font(FxFont.sub)
+                        .foregroundStyle(Fx.text3)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 
@@ -83,6 +103,192 @@ struct VoicesPage: View {
     private func run(_ work: @escaping @MainActor () async throws -> Void) {
         Task {
             do { try await work() } catch { notice = error.localizedDescription }
+        }
+    }
+}
+
+/// A voice file from a link. The computer looks at the link, fetches the file and checks it.
+private struct AddVoicePage: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var link = ""
+    @State private var found: [VoiceFound] = []
+    @State private var picked: String?
+    @State private var finding = false
+    @State private var adding = false
+    @State private var status = ""
+    @State private var failed: String?
+    @State private var shown = false            // left meanwhile: there is nothing to go back from
+
+    private var typed: String { link.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var chosen: VoiceFound? { found.count == 1 ? found.first : found.first { $0.id == picked } }
+
+    var body: some View {
+        FxPage("Add Voice") {
+            FxGroup {
+                FxFieldRow("Link", text: $link, onSubmit: { find() })
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .disabled(adding)
+                FxButtonRow("Find", working: finding) { find() }
+                    .disabled(typed.isEmpty || adding)
+            }
+            if let failed { FxErrorRow(failed).padding(.top, Space.gap) }
+            if found.count > 1 {
+                FxGroup("Voices") {
+                    ForEach(found) { voice in
+                        FxPickRow(voice.name, on: voice.id == picked) { picked = voice.id }
+                    }
+                }
+                .disabled(adding)
+            }
+            if let chosen {
+                FxGroup("Found") {
+                    FxRow("Name", value: chosen.name)
+                    if !chosen.from.isEmpty { FxRow("From", value: chosen.from) }
+                    if chosen.size > 0 {
+                        FxRow("Size", value: ByteCountFormatter.string(fromByteCount: chosen.size, countStyle: .file))
+                    }
+                    FxButtonRow("Add", working: adding) { add(chosen) }
+                }
+            }
+            if adding { FxLoading(status.isEmpty ? "Adding" : status).padding(.top, Space.gap) }
+        }
+        .onChange(of: link) { _, _ in
+            found = []
+            picked = nil
+            failed = nil
+        }
+        .onAppear { shown = true }
+        .onDisappear { shown = false }
+    }
+
+    private func find() {
+        let asked = typed
+        guard !asked.isEmpty, !finding, !adding else { return }
+        finding = true
+        found = []
+        picked = nil
+        failed = nil
+        Task {
+            do {
+                let answer = try await Voices.shared.find(asked)
+                if asked == typed { found = answer }
+            } catch {
+                if asked == typed { failed = error.localizedDescription }
+            }
+            finding = false
+        }
+    }
+
+    private func add(_ voice: VoiceFound) {
+        guard !adding, !finding else { return }
+        adding = true
+        status = ""
+        failed = nil
+        Task {
+            do {
+                try await Voices.shared.add(voice) { status = $0 }
+                if shown { dismiss() }
+            } catch {
+                failed = error.localizedDescription
+            }
+            adding = false
+        }
+    }
+}
+
+/// A voice from a description: the takes as they come, one of them kept under a name.
+private struct MakeVoicePage: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var maker = VoiceMaker.shared
+    @ObservedObject private var modes = Modes.shared
+    @ObservedObject private var speaker = Speaker.shared
+    @State private var picked: UUID?
+    @State private var name = ""
+    @State private var saving = false
+    @State private var notice: String?
+    @State private var shown = false            // left meanwhile: there is nothing to go back from
+
+    private var chosen: VoiceMaker.Take? { maker.takes.first { $0.id == picked } }
+    private var typed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        FxPage("Make Voice") {
+            FxGroup {
+                FxFieldRow("Description", text: $maker.words, lines: 2...8)
+                if maker.working {
+                    FxButtonRow("Stop", tint: Fx.danger) { maker.stop() }
+                } else {
+                    FxButtonRow("Make") { maker.make() }
+                        .disabled(maker.words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || saving)
+                }
+            }
+            if maker.working {
+                VStack(alignment: .leading, spacing: Space.tight) {
+                    FxLoading(maker.status)
+                    if maker.progress > 0 { FxProgressBar(maker.progress) }
+                }
+                .padding(.top, Space.gap)
+            }
+            if let failed = maker.failed { FxErrorRow(failed).padding(.top, Space.gap) }
+            if !maker.takes.isEmpty {
+                FxGroup("Takes") {
+                    ForEach(maker.takes) { take in row(take) }
+                }
+            }
+            if let chosen {
+                FxGroup {
+                    FxFieldRow("Name", text: $name, onSubmit: { save(chosen) })
+                    FxButtonRow("Save", working: saving) { save(chosen) }
+                        .disabled(typed.isEmpty)
+                }
+            }
+        }
+        .task(id: modes.room) { await maker.open() }
+        .onAppear { shown = true }
+        .onDisappear {
+            shown = false
+            speaker.stop()
+        }
+        .alert("Voices", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(notice ?? "")
+        }
+    }
+
+    private func row(_ take: VoiceMaker.Take) -> some View {
+        let playing = speaker.now == .take(take.id)
+        return HStack(spacing: Space.tight) {
+            FxPickRow("Take \(take.number)", on: take.id == picked) { picked = take.id }
+            Text(Duration.seconds(take.seconds).formatted(.time(pattern: .minuteSecond)))
+                .font(FxFont.sub)
+                .monospacedDigit()
+                .foregroundStyle(Fx.text3)
+            FxRoundButton(playing ? "stop.fill" : "play.fill", playing ? .stop : .play, size: Size.step,
+                          label: playing ? "Stop" : "Play Take \(take.number)") {
+                if playing {
+                    speaker.stop()
+                } else {
+                    speaker.play(take.id, sound: take.sound, rate: take.rate) { notice = $0 }
+                }
+            }
+        }
+    }
+
+    private func save(_ take: VoiceMaker.Take) {
+        let wanted = typed
+        guard !wanted.isEmpty, !saving else { return }
+        saving = true
+        Task {
+            do {
+                try await maker.save(take, as: wanted)
+                if shown { dismiss() }
+            } catch {
+                notice = error.localizedDescription
+            }
+            saving = false
         }
     }
 }

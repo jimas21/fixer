@@ -86,18 +86,35 @@ final class Speaker: ObservableObject {
             }.value
             guard mine == round else { return }
             request = nil
-            guard let sound, rate >= 8000, let mono = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1) else {
-                stop()
-                return
-            }
-            format = mono
-            let second = Int(rate) * 2
-            for start in stride(from: 0, to: sound.count, by: second) {
-                guard mine == round else { return }
-                add(Data(sound.dropFirst(start).prefix(second)))
-            }
-            next()
+            guard let sound else { stop(); return }
+            pour(sound, rate)
         }
+    }
+
+    /// A take that is in no chat, from memory.
+    func play(_ take: UUID, sound: Data, rate: Double, failed: @escaping @MainActor (String) -> Void) {
+        stop()
+        guard !Dictation.isOpen else { failed("Stop dictation first."); return }
+        now = .take(take)
+        tapped = true
+        tell = failed
+        pour(sound, rate)
+    }
+
+    /// A whole sound at once, laid a second at a time.
+    private func pour(_ sound: Data, _ rate: Double) {
+        guard rate >= 8000, let mono = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1) else {
+            stop()
+            return
+        }
+        let mine = round
+        format = mono
+        let second = Int(rate) * 2
+        for start in stride(from: 0, to: sound.count, by: second) {
+            guard mine == round else { return }
+            add(Data(sound.dropFirst(start).prefix(second)))
+        }
+        next()
     }
 
     /// Silent at once. The request is closed too, so the computer stops speaking.

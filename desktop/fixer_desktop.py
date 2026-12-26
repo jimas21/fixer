@@ -6354,6 +6354,17 @@ class _HandsEnv:
         return ", ".join(f"`{_pack_name(f)}`" for i, f in packs.items() if i in used and _kind(f) in kinds)
 
     @staticmethod
+    def engine_name() -> str:
+        exe = _engine()
+        return exe.parents[1].name if exe else "none"
+
+    @staticmethod
+    def converter() -> Path | None:
+        """Basalt's own converter of raw weights and GGUF files, when the engine here holds it."""
+        exe = _engine()
+        return fe.converter(exe.parents[1]) if exe else None
+
+    @staticmethod
     def model_room() -> int:
         """The largest chat model this PC can hold, card and RAM together, in bytes; 0 = not known."""
         card, ram = _gpu_info()[2], _ram()[1]

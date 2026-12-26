@@ -563,6 +563,8 @@ def frame_card(card: dict, kind: str) -> dict:
     """What the phone's work card shows."""
     live, state = LIVE.get(card["id"]), card["state"]
     at = "paused" if live and live.paused else {"going": "running", "ready": "finished", "placed": "finished", "stopped": "stopped"}.get(state, "failed")
+    if card.get("convert"):
+        return _convert_card(card, kind, live)
     whole = state in ("ready", "placed")
     steps = [{"n": 1, "title": "Download", "state": "done" if whole else "now" if state == "going" else "failed", "proven": True, "note": ""},
              {"n": 2, "title": "Check", "state": "done" if whole else "open" if state == "going" else "left", "proven": bool(card["sha"]),
@@ -571,6 +573,32 @@ def frame_card(card: dict, kind: str) -> dict:
         steps.append({"n": 3, "title": "Put in Place", "state": "done" if state == "placed" else "open" if state == "going" else "left", "proven": True, "note": ""})
     return {"id": card["job"], "kind": kind, "title": card["name"], "state": at, "minutes": round((time.monotonic() - live.since) / 60) if live else 0,
             "steps": steps, "changes": [], "cut": 0}
+
+
+def _convert_card(card: dict, kind: str, live) -> dict:
+    """The same for weights that are being made into Basalt's own format."""
+    state = "running" if card["state"] == "going" else "failed" if card["why"] else "finished" if card["state"] == "placed" else "stopped"
+    done = {"running": ("now", "open", "open"), "finished": ("done",) * 3, "failed": ("failed", "left", "left"), "stopped": ("left",) * 3}[state]
+    return {"id": card["job"], "kind": kind, "title": card["name"], "state": state, "minutes": round((time.time() - card["began"]) / 60) if card.get("began") else 0,
+            "steps": [{"n": i + 1, "title": t, "state": s, "proven": True, "note": ""} for i, (t, s) in enumerate(zip(("Convert", "Check", "Put in Place"), done))],
+            "changes": [], "cut": 0}
+
+
+def _convert(card: dict, env, emit, cancel) -> str:
+    """Weights that are here, through the converter and into place (fixer_place._converted): the report, "" = stopped."""
+    env.emit, env.cancel = emit, cancel
+    card.update(change(card["id"], state="going", convert=True, began=time.time(), why="") or {})
+    emit({"t": "status", "v": "Converting"})
+    emit({"t": "work", "v": frame_card(card, "now")})
+    try:
+        said = env.put(card, card["then"])
+        return ("" if said.startswith("It was not") else "**Converted:** ") + said
+    except Stopped:
+        change(card["id"], state="ready", convert=False)
+        return ""
+    except Exception as e:                               # noqa: BLE001 - what was fetched stays
+        change(card["id"], state="ready", why=_words(e))
+        return f"**Not converted:** `{card['name']}`. {_words(e)[:1].upper()}{_words(e)[1:]}."
 
 
 def go(ident: str, env, emit, cancel) -> None:
@@ -588,21 +616,41 @@ def go(ident: str, env, emit, cancel) -> None:
                 emit({"t": "progress", "v": round(min(0.99, have / size), 4)})
             emit({"t": "status", "v": f"{size_words(have)} of {size_words(size)}" if size else size_words(have)})
     emit({"t": "status", "v": "Starting…"})
-    emit({"t": "work", "v": frame_card(card, "now")})
+    if not card.get("convert"):
+        emit({"t": "work", "v": frame_card(card, "now")})
     try:
+        if card.get("convert"):
+            if not (text := _convert(card, env, emit, cancel)):
+                return
+            return _report(ident, card, text, emit)
         bring(card, env, cancel, tell)
         text = f"**Downloaded:** `{card['name']}`, {size_words(card['size'])}, from {card['site']}. " + \
             ("The checksum matches." if card["sha"] else "No checksum was published.")
         if card.get("then"):
             emit({"t": "status", "v": "Putting it in place"})
             try:
-                text += "\n\n" + env.put(card, card["then"])
+                if _turns(card, env):
+                    if not (more := _convert(card, env, emit, cancel)):
+                        return
+                    text += "\n\n" + more
+                else:
+                    text += "\n\n" + env.put(card, card["then"])
             except Exception as e:                       # noqa: BLE001 - fetched all the same
                 text += f"\n\nNot put in place: {_words(e)}."
     except Stopped:
         return
     except Trouble as e:
         text = f"**Not downloaded:** `{card['name']}`. {str(e)[:1].upper()}{str(e)[1:]}."
+    _report(ident, card, text, emit)
+
+
+def _turns(card: dict, env) -> bool:
+    """Does putting it in place mean converting it first?"""
+    import fixer_place                                   # it leans on this module: so not at the top
+    return card["then"].get("as") == "chat_model" and fixer_place.converts(card, env)
+
+
+def _report(ident: str, card: dict, text: str, emit) -> None:
     card = load(ident) or card
     if card.get("gone"):
         return
@@ -675,6 +723,8 @@ def _mine(ctx, ident: str) -> dict:
 
 def _state(c: dict) -> str:
     live = LIVE.get(c["id"])
+    if c["state"] == "going" and c.get("convert"):
+        return "being converted"
     return {"going": f"coming in, {size_words(live.have)} so far" if live else "coming in", "ready": "here", "asked": "waits for my yes",
             "placed": "in place", "stopped": "stopped", "failed": f"failed: {c['why']}"}[c["state"]]
 

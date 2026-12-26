@@ -415,3 +415,60 @@ def lacks(said: dict) -> str:
     if 0 < (most := context_most(said)) < 16384:
         out += f" A chat with it holds only {most} tokens."
     return out + " It leaves the graphics card while a picture is made and loads again after it."
+
+
+# ---------------------------------------------------------------- Basalt's converter
+
+# Seen in the engine's source tree (12-25): tools/convert/convert.py, from GGUF or a Hugging Face folder, for these families.
+# Whether a release holds it, and how it is called, is looked at when it is needed: nothing is assumed (`_how`).
+SCRIPT = "tools/convert/convert.py"
+FAMILIES = ("qwen35", "qwen4", "mistral5", "museglimmer", "gemma4", "ernie55", "inkling2", "deepseek41", "hy4flash")
+
+
+def family(kind: str) -> str:
+    """The converter's family for what a file calls its kind ("gemma4_text", "qwen4exp"), "" = none it knows."""
+    kind = re.sub(r"[^a-z0-9]", "", str(kind or "").lower())
+    return next((f for f in FAMILIES if kind.startswith(f)), "")
+
+
+def converter(folder: Path | None) -> Path | None:
+    """The converter of this Basalt engine, when it has one and the Python to run it."""
+    if folder is None or not (folder / SCRIPT).is_file() or not (folder / ".venv" / "Scripts" / "python.exe").is_file():
+        return None
+    return folder / SCRIPT
+
+
+def _how(words: str, source: Path, out: Path) -> list[str]:
+    """Its arguments, by its own help text: named ones where it has them, else the two in order. Bad when neither fits."""
+    first = lambda names: next((n for n in names if re.search(rf"(?<![\w-]){n}(?![\w-])", words)), "")  # noqa: E731
+    if "usage" not in words.lower():
+        raise Bad("the engine's converter does not say how it is used")
+    into, src = first(("--output", "--out", "--outfile", "-o")), first(("--input", "--source", "--src", "--model"))
+    use = re.search(r"usage:(.*?)(?:\n\s*\n|\Z)", words, re.S | re.I)[1]
+    plain = [x for x in re.findall(r"[^\s\[\]]+", re.sub(r"\[[^\[\]]*\]|-{1,2}[\w-]+[ =]+[A-Z_{][\w,}-]*", " ", use)) if not x.startswith("-")][1:]
+    if into and src and not plain:
+        return [src, str(source), into, str(out)]
+    if into and len(plain) == 1:
+        return [str(source), into, str(out)]
+    if not into and len(plain) == 2:
+        return [str(source), str(out)]
+    raise Bad("the engine's converter is used in another way than is known here")
+
+
+def convert(script: Path, source: Path, out: Path, room: Path, run, look=None) -> None:
+    """`source` (a GGUF file or a folder of raw weights) into `out`. `run` is fixer_tools.behind: behind the wall, able to write only in
+    `room`. The graphics card is hidden from it, so it never takes it from a chat."""
+    folder = script.parent.parent.parent
+    argv = [str(folder / ".venv" / "Scripts" / "python.exe"), "-B", str(script)]
+    env = {"CUDA_VISIBLE_DEVICES": "-1", "HF_HUB_OFFLINE": "1", "PYTHONPATH": str(folder), "PYTHONUTF8": "1", "TEMP": str(room), "TMP": str(room)}
+    code, words = run([*argv, "--help"], room, grant=room, seconds=120, look=look, **env)
+    if code != 0:
+        raise Bad("the engine's converter does not start here")
+    if look:
+        look()
+    code, words = run([*argv, *_how(words, source, out)], room, grant=room, seconds=6 * 3600, look=look, **env)
+    if code != 0 or not out.is_file():
+        log.warning("the converter ended with %s. Its last words: %s", code, " | ".join(x.strip() for x in words.splitlines()[-6:] if x.strip())[:900])
+        raise Bad("the engine's converter gave up" if code is not None else "the engine's converter did not end in six hours")
+    if look:                                             # (one that ended at once was never asked about)
+        look()

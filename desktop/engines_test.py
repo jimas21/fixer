@@ -1,5 +1,5 @@
 """Checks of the kinds of chat engine (fixer_engines.py): Basalt's command line stays what it was, engine.json, GGUF models and the second
-engine, one engine at a time. Made-up engines and files, a made-up site, no network, no model, no card.
+engine, one engine at a time, and Basalt's converter. Made-up engines and files, a made-up site, no network, no model, no card.
 
     python desktop/run_tests.py engines"""
 from __future__ import annotations
@@ -469,16 +469,139 @@ def case_get_llama_cpp():
     check("doesn't look as expected" in use(chat("again", env=env), "fetch", action="get", item="llama.cpp"), "without its libraries it is of no use")
 
 
-def case_raw_weights():
+# ---------------------------------------------------------------- the converter
+
+CONVERT = '''
+import argparse, os, sys
+a = argparse.ArgumentParser(prog="convert.py")
+@ARGS@
+a.add_argument("--kind", default="auto", choices=["auto", "x"])
+a = a.parse_args()
+if os.environ.get("CUDA_VISIBLE_DEVICES") != "-1": sys.exit("the card is not hidden")
+src = a.source
+files = sorted(os.listdir(src)) if os.path.isdir(src) else [os.path.basename(src)]
+for f in ([os.path.join(src, f) for f in files] if os.path.isdir(src) else [src]):
+    try:
+        open(f, "ab").write(b"!")
+        sys.exit("the fetched file could be changed")
+    except OSError: pass
+if "bad" in " ".join(files): sys.exit("no")
+open(a.out, "wb").write(bytes.fromhex("@PACK@"))
+print("done", files)
+'''
+WAYS = ('a.add_argument("source"); a.add_argument("out")', 'a.add_argument("source"); a.add_argument("-o", "--output", dest="out", required=True)',
+        'a.add_argument("--input", dest="source", required=True); a.add_argument("--out", required=True, metavar="FILE")')
+
+
+def with_converter(d, way=0):
+    f = d / fe.SCRIPT
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(CONVERT.replace("@ARGS@", WAYS[way]).replace("@PACK@", t.pack().hex()), encoding="utf-8")
+    shutil.copyfile(sys.executable, d / ".venv" / "Scripts" / "python.exe")
+    shutil.copyfile(Path(sys.prefix) / "pyvenv.cfg", d / ".venv" / "pyvenv.cfg")
+
+
+def raw(site, repo, kind="gemma4_text", drop=()):
+    top = f"https://huggingface.co/lab/{repo}/resolve/main/"
+    files = {"model-00001-of-00002.safetensors": t.weights("model.layers.0.w"), "model-00002-of-00002.safetensors": t.weights("model.layers.1.w"),
+             "config.json": json.dumps({"model_type": kind}).encode(), "tokenizer.json": b"{}", "code.py": b"evil"}
+    site.put(f"https://huggingface.co/api/models/lab/{repo}/tree/main", json.dumps([{"type": "file", "path": n, "size": len(d)} for n, d in files.items()]).encode())
+    for n, d in files.items():
+        site.put(top + n, d)
+    return {n: top + n for n in files if n not in drop}
+
+
+def fetched(h, links):
+    for x in links.values():
+        use(h, "fetch", action="get", link=x)
+    return next(c["id"] for c in ff.cards(CHAT) if c["name"].endswith(".safetensors"))
+
+
+def case_no_converter():
     site, env = fresh()
-    link = "https://m.example/w.safetensors"
-    site.put(link, t.weights("model.layers.0.w"))
-    h = chat(f"get {link}", env=env)
-    use(h, "fetch", action="get", link=link)
-    said = place(h, ff.cards(CHAT)[-1]["id"], "chat_model")
-    check("have to be converted" in said and "GGUF version" in said, f"raw weights: told: {said}")
+    d = tt.engine("0.11.0")
+    put("Old-1.basalt", t.pack())
+    links = raw(site, "Gem")
+    h = chat("get " + " ".join(links.values()), env=env)
+    i = fetched(h, links)
+    said = place(h, i, "chat_model")
+    check("does not have its converter" in said and d.name in said and "GGUF version" in said and len(list(MODELS.iterdir())) == 1, f"told, with the other way: {said}")
+    second()
+    link = "https://m.example/gem.gguf"
+    j = t.got_in2(h, site, link, gguf("gemma4"))
+    check("second chat engine" in place(h, j, "chat_model"), "a GGUF of a family it knows runs on the second engine then")
+
+
+def case_converted():
+    for way in range(3):
+        site, env = fresh()
+        d = tt.engine("0.11.0")
+        put("Old-1.basalt", t.pack())
+        with_converter(d, way)
+        links = raw(site, "Gem")
+        h = chat("get " + " ".join(links.values()) + " and use it", env=env)
+        i = fetched(h, links)
+        jobs = []
+        env.start = lambda card: jobs.append(card["id"]) or True
+        said = place(h, i, "chat_model", use=True)
+        check("being converted" in said and jobs == [i] and not list(MODELS.glob("Gem*")), f"a side job: {said}")
+        frames = []
+        ff.go(i, env, frames.append, threading.Event())
+        works = [f["work"] if "work" in f else f["v"] for f in frames if "work" in f or f.get("t") == "work"]
+        check([s["title"] for s in works[0]["steps"]] == ["Convert", "Check", "Put in Place"] and works[0]["steps"][0]["state"] == "now", f"its card: {works[0]}")
+        check("**Converted:** `Gem.basalt` is converted" in frames[-1]["hunt"] and "uses it from the next message" in frames[-1]["hunt"] and [s["state"] for s in works[-1]["steps"]] == ["done"] * 3, f"way {way}: {frames[-1]}")
+        check((MODELS / "Gem.basalt").read_bytes() == t.pack() and not ft.wall.left_open(MODELS), "whole, and closed to programs behind the wall")
+        check(all(ff.held_file(c).read_bytes()[-1:] != b"!" for c in ff.cards(CHAT)), "what was fetched is untouched")
+    check("taken back" in place(h, "", "undo") and not (MODELS / "Gem.basalt").exists() and ff.held_file(ff.load(i)).is_file(), "undo: the new file goes, what was fetched stays")
+    # a GGUF of a family it knows
+    j = t.got_in2(h, site, "https://m.example/mini.gguf", gguf("qwen35moe"))
+    check("being converted" in place(h, j, "chat_model"), "a GGUF it knows goes the same way")
+    ff.go(j, env, frames.append, threading.Event())
+    check((MODELS / "mini.basalt").is_file(), f"and is a .basalt then: {frames[-1]}")
+    # it gives up
+    k = t.got_in2(h, site, "https://m.example/bad.gguf", gguf("qwen35"))
+    place(h, k, "chat_model")
+    ff.go(k, env, frames.append, threading.Event())
+    check("**Not converted:**" in frames[-1]["hunt"] and "gave up" in frames[-1]["hunt"] and frames[-1]["work"]["state"] == "failed" and ff.load(k)["state"] == "ready", f"told, and what was fetched stays: {frames[-1]}")
+    second()
+    env.model_room = staticmethod(lambda: 0)
+    place(h, k, "chat_model")
+    ff.go(k, env, frames.append, threading.Event())
+    check("was not converted" in frames[-1]["hunt"] and "second chat engine" in frames[-1]["hunt"] and (MODELS / "bad.gguf").is_file(), f"with the second engine here it runs there: {frames[-1]}")
+    # stopped
+    stop = threading.Event()
+    stop.set()
+    m = t.got_in2(h, site, "https://m.example/stop.gguf", gguf("qwen35"))
+    place(h, m, "chat_model")
+    ff.go(m, env, frames.append, stop)
+    check(ff.load(m)["state"] == "ready" and not (MODELS / "stop.basalt").exists(), "stopped: nothing is put in place")
+
+
+def case_raw_weights_that_lack_something():
+    site, env = fresh()
+    with_converter(tt.engine("0.11.0"))
+    for drop, kind, word in ((("config.json",), "gemma4", "config.json"), (("model-00002-of-00002.safetensors",), "gemma4", "00002-of-00002.safetensors is missing"),
+                             (("tokenizer.json",), "gemma4", "tokenizer"), ((), "llama", "does not know that kind")):
+        ff.forget(None)
+        links = raw(site, "Gem", kind, drop)
+        h = chat("get " + " ".join(links.values()), env=env)
+        said = place(h, fetched(h, links), "chat_model")
+        check(word in said and not list(MODELS.iterdir()), f"without {drop} as {kind}: {said}")
+    check(fe.family("gemma4_text") == "gemma4" and fe.family("qwen4exp") == "qwen4" and fe.family("DeepSeek_41") == "deepseek41" and fe.family("llama") == "" and fe.family(None) == "", "families")
+    check("another way" in why(lambda: fe._how("usage: convert.py [-h] a b c", Path("s"), Path("o"))) and "does not say" in why(lambda: fe._how("hello", Path("s"), Path("o"))), "a converter used otherwise is not guessed at")
+
     import fixer_update as fu
     check("fixer_engines.py" in fu.PROTECTED and "engines_test.py" in fu.PINNED, "a deep file, with its suite")
+
+
+def got_in2(h, site, link, data):
+    site.put(link, data)
+    h.links.add(link, "him")
+    use(h, "fetch", action="get", link=link)
+    return next(c["id"] for c in ff.cards(CHAT) if c["url"] == link)
+
+
+t.got_in2 = got_in2
 
 
 def main() -> int:

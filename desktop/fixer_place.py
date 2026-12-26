@@ -1,7 +1,8 @@
 """Putting a file where it belongs (12-25: one place for every kind, not a tool per kind).
 
 `TABLE` has one row per kind: what is checked before, where it goes, how it is taken back. A new kind is a new row. Tools and chat
-engines are unpacked and tried by fixer_tools.py. A chat model is a .basalt file or a GGUF file (all its parts; the second engine runs it). The file goes by one rename on the same disk, so a half-copied model is never listed.
+engines are unpacked and tried by fixer_tools.py. A chat model is a .basalt file, a GGUF file (all its parts; the second engine runs it) or
+weights that Basalt's own converter makes into a .basalt file, as a side job. The file goes by one rename on the same disk, so a half-copied model is never listed.
 
 What asks him first (fixer_hands puts the question together, fixer_yes keeps his answer):
   - anything but the chat's own project, when this chat read outside things and the file is not from his own link: once a job
@@ -122,6 +123,8 @@ def _in(src: Path, to: Path) -> None:
 
 def _chat_model(src: Path, part: dict, env) -> tuple[str, dict]:
     kind = _weights(part["from"])
+    if kind == "raw":
+        return _converted(part["from"], part, env)
     if kind == "gguf":
         return _gguf(part, env)
     pack_fits(src)
@@ -144,7 +147,7 @@ def _used(part: dict, pack: Path, env, undo: dict) -> str:
     return f" **{slot}** uses it from the next message."
 
 
-# ---- GGUF files (12-26)
+# ---- GGUF files and raw weights (12-26)
 
 _PLACING = threading.RLock()                             # the parts of one model can finish at the same moment
 TOKENS = ("tokenizer.json", "tokenizer.model", "tekken.json")
@@ -207,6 +210,14 @@ def _gguf(part: dict, env) -> tuple[str, dict]:
             raise Trouble(str(e)) from None
         except OSError:
             raise Trouble("a part of it is not here any more; get it again") from None
+        said = ""
+        if _family(part["from"], facts) and env.converter():
+            try:
+                return _converted(part["from"], part, env, files, names)
+            except Trouble as e:
+                if not env.engine_for(".gguf"):
+                    raise
+                said = f"It was not converted for Basalt: {e}. "
         if not env.engine_for(".gguf"):
             raise Trouble(NO_ENGINE)
         need, most = sum(f.stat().st_size for f in files), env.model_room()
@@ -229,18 +240,114 @@ def _gguf(part: dict, env) -> tuple[str, dict]:
         for c in cards:
             ff.change(c["id"], state="placed")
         undo = {"moved": str(to[0]), **({"also": [[c["id"], str(p)] for c, p in zip(cards[1:], to[1:])], "item": cards[0]["id"]} if s else {})}
-        said = f"`{stem}` is in the chat models. It runs on the second chat engine, llama.cpp. {fe.lacks(facts)}"
+        said += f"`{stem}` is in the chat models. It runs on the second chat engine, llama.cpp. {fe.lacks(facts)}"
         return said + _used(part, to[0], env, undo), undo
+
+
+def _repo(card: dict) -> dict[str, dict]:
+    """What this chat has fetched of the folder a file with raw weights is from: {name: item}."""
+    top = card["url"].rpartition("/")[0]
+    return {c["url"].rpartition("/")[2]: c for c in ff.cards(card["slot"]) if top and c["url"].rpartition("/")[0] == top and ff.held_file(c).is_file()}
+
+
+def _family(card: dict, facts: dict | None = None) -> str:
+    """The converter's family for these weights, "" = none."""
+    if facts is not None:
+        return fe.family(facts.get("general.architecture"))
+    try:
+        said = json.loads(ff.held_file(_repo(card)["config.json"]).read_text(encoding="utf-8")[:2 ** 20])
+        return fe.family(said.get("model_type"))
+    except (KeyError, OSError, ValueError, AttributeError):
+        return ""
+
+
+def _raw(card: dict, env) -> tuple[list[Path], list[str]]:
+    """The whole folder of raw weights, looked through; Trouble says what it lacks."""
+    if not env.converter():
+        raise Trouble(f"raw weights have to be converted for Basalt first, and the engine here ({env.engine_name()}) does not have its converter. "
+                      "A GGUF version of the same model can run on the second chat engine, llama.cpp")
+    have = _repo(card)
+    if "config.json" not in have:
+        raise Trouble("raw weights need the files beside them too: get config.json, the tokenizer files and every .safetensors file from the same place, then place it again")
+    if not _family(card):
+        raise Trouble("Basalt's converter does not know that kind of model. A GGUF version of it can run on the second chat engine, llama.cpp")
+    want = set()
+    for n in have:
+        if m := re.fullmatch(r"(.+)-\d{5}-of-(\d{5})\.safetensors", n):
+            want |= {f"{m[1]}-{i:05d}-of-{m[2]}.safetensors" for i in range(1, min(int(m[2]), 999) + 1)}
+    if gone := sorted(want - set(have)):
+        raise Trouble(f"{', '.join(gone[:3])}{f' and {len(gone) - 3} more' if len(gone) > 3 else ''} {'is' if len(gone) == 1 else 'are'} missing: get {'it' if len(gone) == 1 else 'them'} from the same place, then place it again")
+    if not any(n in have for n in TOKENS):
+        raise Trouble("its tokenizer is missing: get tokenizer.json from the same place, then place it again")
+    for n, c in have.items():
+        if n.endswith(".safetensors"):
+            tensors(ff.held_file(c))
+    use = {n: c for n, c in have.items() if n.endswith((".safetensors", ".json", ".model", ".jinja", ".txt"))}      # (no code of theirs: it is never run)
+    return [ff.held_file(c) for c in use.values()], list(use)
+
+
+def _converted(card: dict, part: dict, env, files=None, names=None) -> tuple[str, dict]:
+    """Weights made into a .basalt file by the engine's own converter, behind the wall and without the graphics card, and put in place."""
+    raw = files is None
+    if raw:
+        files, names = _raw(card, env)
+    if (need := sum(f.stat().st_size for f in files)) + ff.SPARE > env.free():      # (the source stays until it is done)
+        raise Trouble(f"there is not enough room to convert it: that takes up to {ff.size_words(need)} more")
+    if emit := getattr(env, "emit", None):
+        emit({"t": "status", "v": "Converting"})
+    cancel = getattr(env, "cancel", None)
+
+    def look() -> None:
+        if cancel is not None and cancel.is_set():
+            raise ff.Stopped
+    stem = re.sub(r"(?i)\.(?:gguf|safetensors|basalt)$", "", part["name"])
+    if raw and re.fullmatch(r"model(?:-\d{5}-of-\d{5})?", stem):      # "model" says nothing: the repository's name does
+        stem = next(iter(re.findall(r"huggingface\.co/[^/]+/([^/]+)/", card["url"])), stem)
+    elif s := fe.split(names[0]):
+        stem = s[0]
+    name = ff.clean_name(stem[:70] + ".basalt")
+    to = env.chat_folder() / name
+    if to.exists():
+        raise Trouble(f"there is a {name} already; give another name")
+    with ft._room() as source, ft._room() as room:       # only the second is open to it: the fetched files can't be changed
+        for f, n in zip(files, names):
+            try:
+                os.link(f, source / n)
+            except OSError:
+                shutil.copyfile(f, source / n)
+        (room / "out").mkdir()
+        out = room / "out" / name
+        try:
+            fe.convert(env.converter(), source if raw else source / names[0], out, room, ft.behind, look)
+            pack_fits(out)
+        except fe.Bad as e:
+            raise Trouble(str(e)) from None
+        if ft.wall.left_open(out.parent):
+            raise Trouble("the converted file could still be changed by other programs, so it is not put in place")
+        _in(out, to)
+    undo = {"moved": str(to), "made": True}
+    return f"`{name}` is converted for Basalt and in the chat models." + ("" if env.knows(to) else " Its family is not known, so it runs on the default settings.") + \
+        _used(part, to, env, undo), undo
+
+
+def converts(card: dict, env) -> bool:
+    """Will putting this item in place run the converter? Then it is a side job."""
+    kind = _weights(card)
+    if not kind or not ff.held_file(card).is_file() or not env.converter():
+        return False
+    if kind == "raw":
+        _raw(card, env)
+        return True
+    return bool(_family(card, fe.facts(ff.held_file(_parts(card)[0]))))
 
 
 def _early(card: dict, ctx) -> None:
     """Said before anything large is fetched or asked: nothing here could run it."""
     kind, env = _weights(card), ctx.env
-    if kind == "raw":
-        raise Trouble("raw weights have to be converted for Basalt first, and that is not possible here yet. A GGUF version of the same model can run "
-                      "on the second chat engine, llama.cpp")
+    if kind == "raw" and not env.converter():
+        _raw(card, env)
     coming = [n["part"].get("as") for n in ctx.needs] + [(c.get("then") or {}).get("as") for c in ff.cards(ctx.slot) if c["state"] in ("going", "asked")]
-    if kind == "gguf" and not env.engine_for(".gguf") and "engine" not in coming:
+    if kind == "gguf" and not env.engine_for(".gguf") and not env.converter() and "engine" not in coming:
         raise Trouble(NO_ENGINE)
 
 
@@ -500,6 +607,13 @@ def _then(card: dict, part: dict) -> None:
 def _do(part: dict, card, taken, ctx) -> str:
     if not card and not taken:
         raise Trouble("that project is not open in this chat")
+    if card and part["as"] == "chat_model" and converts(card, ctx.env):
+        c = ff.change(card["id"], state="going", then=part, convert=True, job=os.urandom(3).hex(), why="", out=[])
+        if not ctx.env.start(c):
+            ff.change(card["id"], state="ready", convert=False)
+            raise Trouble("converting it takes a while, so it needs a chat of the app with its work card")
+        return (f"{card['name']} is being converted for Basalt by itself, with a card in the chat; its report comes there too. It can take long, and the "
+                "chat goes on meanwhile. Tell me in a sentence, and stop.")
     if card:
         said = put(card, part, ctx.env, ctx.work)
         if part["as"] == "chat_model" and (at := said.find(" It can't ")) > 0 and hasattr(ctx, "lines"):
@@ -515,7 +629,7 @@ def _do(part: dict, card, taken, ctx) -> str:
 def put(card: dict, part: dict, env, work=None) -> str:
     """One fetched item to its place; also the last step of a side job (then without the chat's project)."""
     src = ff.held_file(card)
-    if card["state"] != "ready" and not (card["state"] == "placed" and src.is_file()):
+    if card["state"] != "ready" and not (card["state"] == "placed" and src.is_file()) and not card.get("convert"):
         raise Trouble("it is not here yet")
     if not src.is_file():
         raise Trouble("it is in place already")
@@ -563,7 +677,7 @@ def undo(ctx, want: str = "") -> str:
         if p.exists():
             if why := ctx.env.in_use(p):
                 raise Trouble(why)
-            card = ff.load(x["item"])
+            card = ff.load(x["item"]) if not x.get("made") else None
             to = ff.held_file(card) if card else fu.SELF / "undo" / os.urandom(8).hex()
             if x.get("pictures"):
                 ctx.env.pictures_changed()               # it may hold the file
@@ -572,7 +686,10 @@ def undo(ctx, want: str = "") -> str:
                 _in(Path(part), ff.held_file(c) if c else to.with_name(to.name + "-" + Path(part).name))
                 if c:
                     ff.change(item, state="ready", then=None)
-            _in(p, to)
+            if x.get("made"):                            # what it was made from is still where it was
+                p.unlink()
+            else:
+                _in(p, to)
     if x["item"] and (card := ff.load(x["item"])):
         if ff.held_file(card).is_file():
             ff.change(x["item"], state="ready", then=None)

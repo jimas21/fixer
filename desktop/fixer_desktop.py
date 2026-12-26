@@ -4709,7 +4709,7 @@ def _chat_carry(p: dict, emit, cancel) -> None:
     ctx.update(p=new, msgs=msgs, tools=tools, open_photo=None, several=0, legs=legs,
                # room to still do something: a turn that looked a lot up would otherwise get only a closing round
                room=max(ctx["room"], spent + 8000),
-               # a picture is not my words: this answer installs nothing
+               # a picture is not my words: this answer asks before it installs
                me=(me := fixer_self.Turn(new.get("slot"), ctx["me"].ask, timed, outside=True, approved=False)),
                work_on=_work_on(new, me, timed, cancel))
     resume = {**state, "spent": spent, "known": state["known"] + result, "closed": final,
@@ -5486,8 +5486,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         log.info("record: %d messages, %d results, %d characters", len(chatrec.msgs),
                  sum(map(len, chatrec.work.values())), chatrec.size())
     skills.room = min(brain_skills.SHARE, room // 2)                  # what is opened leaves room for the looking up
-    # 12-23: its own code (fixer_self.py). A conversation that carries pictures, files or found things is not one whose
-    # changes are installed: only the owner's words become code.
+    # 12-23: its own code (fixer_self.py). In a conversation that carries pictures, files or found things a
+    # change is made all the same, and installed on his yes to the question the computer shows him.
     sent = [m for m in p.get("messages") or [] if isinstance(m, dict)]
     me = fixer_self.Turn(p.get("slot"), next((m.get("text") or "" for m in reversed(sent) if m.get("role") != "assistant"), ""), emit,
                          outside=bool(p.get("scan")) or any(
@@ -5674,6 +5674,18 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             replies.append(frame["v"])                   # a shown prompt counts as reply in the log line
         emit(frame)
 
+    def read(url):
+        text = _read_page(url, cancel)
+        me.saw(url)                                      # named in the question before an install
+        return text
+
+    def able(name, args):
+        if name == "voices":
+            return _voices_tool(args, p, emit)
+        got = capabilities.handle(name, args, BROWSER)
+        me.saw(str(args.get("url") or ""))
+        return got
+
     def search(query):
         return "\n\n".join(f"{i}. {r['title']}\n{r['url']}\n{r['content']}" for i, r in enumerate(_web_results(query, 8), 1))
 
@@ -5681,11 +5693,10 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         # 12-25: big code, small memory: the answer goes on in fresh parts until the work is done or a cap is reached
         me.limits(int(_tune("code_parts", 16)), _tune("code_minutes", 45))
         while True:
-            more = brain_agent.run(msgs, tools, turn, search, lambda u: _read_page(u, cancel),
+            more = brain_agent.run(msgs, tools, turn, search, read,
                                    lambda what: LOOKED + lookup_facts(_lookup_topics(what), p), told, cancel, room,
                                    open_photo, me.tool, several, desk,
-                                   caps=lambda name, args: (_voices_tool(args, p, emit) if name == "voices"
-                                                            else capabilities.handle(name, args, BROWSER)),
+                                   caps=able,
                                    cap_names=frozenset(capabilities.tool_names(cap_on) | {"voices"}),
                                    cap_web=frozenset(capabilities.web_names(cap_on)),
                                    # (making a voice brings no words in; a project from outside marks the chat itself)

@@ -154,8 +154,8 @@ itself in `self\kernels`.
 - **Install:** the current version is saved, the files are swapped, and a real sealed chat must be answered. If not,
   the previous version returns.
 - **Approval:** what the owner asked for in his own words installs without a question. After a chat has taken in outside
-  material (web, file, photo, video, browser), installing waits for his plain yes in that same chat; this mark stays on
-  the chat. Packages and services always wait for his yes. His no, or 30 minutes, drops the request.
+  material (web, file, photo, video, browser), the change is still made; the computer shows him what would go in and what
+  the chat read, and his plain yes in that same chat installs it. This mark stays on the chat. Packages and services always wait for his yes. His no, or 30 minutes, drops the request.
 - **Undo:** say "undo the last update", use the tray, or `fixerctl.py undo`. `fixerctl.py self off` (or the tray) stops
   Fixer installing by itself. `fixerctl.py own` and `history` show the state.
 

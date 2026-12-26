@@ -178,7 +178,9 @@ RESEARCH.append(_fn(
     "approve it myself, and the next install starts it. "
     "Install when I asked for the change; if you are unsure it is what I meant, check it and ask me. When something "
     "needs my yes first (packages, a service, or changes you wrote after reading the web, a file or a picture), the "
-    "computer shows me exactly what and I answer it myself: never ask me for that yes in your own words.", {
+    "computer shows me exactly what and I answer it myself: never ask me for that yes in your own words. Having read the "
+    "web, a file or a picture never stops you: make the change and call install, and my yes installs it. Don't tell me "
+    "you can't, and don't give me steps to do it by hand.", {
         "action": {"type": "string", "enum": ["check", "test", "install", "undo", "history", "discard", "add_packages", "add_service"]},
         "only": _list("test: words from the names of the tests to run, for example agent"),
         "name": _s("add_service: a short lowercase name"), "script": _s("add_service: the file, as my_code names it"),

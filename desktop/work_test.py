@@ -391,7 +391,7 @@ def case_own_tests():
         return fs.Turn(slot, "", frames.append, **k)
 
     def line(t):
-        t.touched and setattr(t, "_hand_over", lambda: None)
+        t.touched and setattr(t, "_hand_over", lambda **k: None)
         t.finish()
         return next((f["v"] for f in frames if f["t"] == "read"), "")
     t = chat()

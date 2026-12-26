@@ -280,6 +280,47 @@ def case_his_yes_is_good():
     fresh()
 
 
+def case_asks_instead_of_refusing():
+    """A chat that has read the web prepares the change, he is asked by the computer, and his yes installs it."""
+    fs.set_install(True)
+    fresh()
+    frames, got, _ = talk([[("web_search", {"query": "how"})], [("read_page", {"url": "https://good.example/a"})],
+                           [("my_code", {"action": "list"})], [EDIT], [("update_myself", {"action": "check"})],
+                           [("update_myself", {"action": "test"})], [INSTALL], "Asked."], text="find it and install it", slot="chat:ask")
+    shown = words(frames)
+    check(got.count("does not stop a change the owner asked for") == 1, "the model is told once an answer that it goes on")
+    check("Changed in the copy. When it is ready, call update_myself install" in got, "a change says what comes next")
+    check(got.count("Call update_myself install now") == 2, "check and test lead on to the question")
+    check("never say you can't install it" in got, "and the install itself")
+    check("Install this into myself?" in shown and "Read in this chat: a web search, good.example." in shown and "**approve**" in shown,
+          f"he is asked, with where it came from: {shown}")
+    check("Not installed" not in shown and "Files ready" not in shown and any(f["t"] == "file" for f in frames),
+          "the changes to read come along without sounding like a no")
+    check(fu.waiting() and not spawned, "and nothing is installed")
+    frames, _, _ = talk([[("web_search", {"query": "yes"})], [("read_page", {"url": "https://good.example/a"})], "yes"],
+                        text="what is it?", slot="chat:ask")
+    check(fu.waiting() and not spawned, "a page's yes, or the model's, installs nothing")
+    _, got, _ = talk([[("change_code", {"path": ME, "find": "ONLY_IN_THE_INSTALL = 42", "replace": "ONLY_IN_THE_INSTALL = 43"})],
+                      [INSTALL], "Asked."], text="make it 43", slot="chat:ask")
+    check("call update_myself install again" in got and fu.waiting() and not spawned, "changed since he was asked: he is asked about it as it is now")
+    check(say("Yes, install it.")[0] is True and len(spawned) == 1 and spawned[0][0] == "apply", "his yes, typed with a comma, installs it")
+    fresh()
+    _, got, _ = talk([[("my_code", {"action": "list"})], [EDIT], "ok"], slot="chat:ask-clean")
+    check("read things from outside" not in got and "call update_myself install" not in got, "a chat with only his words hears none of it")
+    check(fs._plain("Don\u2019t") in fs.NO_WORDS and fs._plain("yes, but not now") not in fs.YES_WORDS, "the iPhone's apostrophe; a yes with more is none")
+    t = fs.Turn("chat:from", "", lambda f: None)
+    for link in ("https://github.com/a/b/blob/x?k=secret", "https://www.x.example:8443/private/path", "https://u:p@evil.example/", "javascript:x"):
+        t.saw(link)
+    check(t._read_line() == "\n\nRead in this chat: github.com/a/b, x.example.", f"only the site, never the whole link: {t._read_line()}")
+    check(fs.forget_chats({"chat:from"}) and not t._read_line(), "a deleted chat's list goes with it")
+    fs.set_install(False)
+    talk([[("web_search", {"query": "x"})], "ok"], slot="chat:ask-off")
+    _, got, _ = talk([[("my_code", {"action": "list"})], "ok"], slot="chat:ask-off")
+    check("his yes installs it" not in got, "with installing switched off nothing is promised")
+    fs.set_install(True)
+    fresh()
+
+
 def case_the_owners_files_and_parts():
     fs.set_install(True)
     fresh()
@@ -955,6 +996,7 @@ def case_approval_across_parts():
 
 
 for case in (case_stays_inside, case_reads_what_runs, case_change_is_a_copy, case_install_when_clean, case_his_yes_is_good,
+             case_asks_instead_of_refusing,
              case_the_owners_files_and_parts, case_undo, case_discard, case_kernel_word_and_exit_code, case_packages, case_services, case_what_became_of_it,
              case_outline, case_read_by_name, case_search_shows_around, case_record, case_notes, case_job,
              case_approval_across_parts):

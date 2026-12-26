@@ -13,8 +13,9 @@ detail off this computer is stopped unless the owner's own words in the chat hol
 Every note carries the mode it was saved in (12-25). Default is the ordinary mode; every other one is a sealed room: a chat is
 shown the notes of its own mode and no other.
 
-The chat record (12-25, RECORDS) is this computer's copy of a chat: what the phone sent, and what look-ups returned. In memory
-only: nothing of it is ever written or logged. A memory's words are never in it.
+The chat record (12-25, RECORDS) is this computer's copy of a chat: what the phone sent, and what look-ups returned. Without a
+key from the phone it is in memory only. With one it is also on disk (Disk), sealed under that key, which this computer never
+stores. Nothing of it is ever logged. A memory's words are never put in it.
 """
 from __future__ import annotations
 
@@ -23,12 +24,17 @@ import copy
 import datetime
 import difflib
 import hashlib
+import hmac
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import urllib.parse
+from pathlib import Path
+
+import fixer_secure as sec
 
 MOST = 24_000                   # characters of notes in one prompt
 FRESH = 22_000                  # of those, when a chat's list is placed: new notes have room after it
@@ -347,8 +353,8 @@ class Notes:
 
 # ---------------------------------------------------------------- the chat record (12-25)
 # This computer's copy of a chat: the messages the phone sent (its words win) and what the look-ups of each answer returned,
-# so that nothing looked up is lost between messages and older words can be read again (look_back). In memory only. It never
-# holds pictures or a memory's words, and nothing here writes or logs.
+# so that nothing looked up is lost between messages and older words can be read again (look_back). In memory, and on disk only
+# under the phone's key (Disk). It never holds pictures or a memory's words, and nothing here logs.
 SENT_CHARS = 36_000             # what every app version had room to send: a message missing that would have fitted was deleted
 ARG_CHARS = 300                 # of one argument of a call
 PAGE = 6000                     # of the record per look_back
@@ -364,10 +370,11 @@ LEFT_NOTE = ("The first {count} messages of this chat are not in front of you. l
              "what they say.")
 LEFT_LINE = "**Left out:** the oldest {what}. This chat is longer than the model can hold."
 GONE_LINE = "**Gone:** what earlier look-ups in this chat returned."
+LOCKED_LINE = "**Locked:** earlier look-ups in this chat."
 SUMMED_LINE = "**Summarized:** the oldest {what}."
 UNSUMMED_LINE = "**Not summarized:** {what}."
 _ADDED = re.compile(r"\s*\*\*Still waiting for your yes:\*\*.*?Reply \*\*approve\*\*, or \*\*no\*\* to drop it\.", re.S)
-_LINES = re.compile(r"\s*^\*\*(?:(?:Left out|Gone):\*\* |Summarized:\*\* the oldest |Not summarized:\*\* \d+ message)[^\n]*", re.M)
+_LINES = re.compile(r"\s*^\*\*(?:(?:Left out|Gone):\*\* |Locked:\*\* earlier look-ups in this chat|Summarized:\*\* the oldest |Not summarized:\*\* \d+ message)[^\n]*", re.M)
 _UNDER = re.compile(r"\n\s*\((?:I painted|This is the current photo|With files:|Added automatically|"
                     r"A video scan is running on my computer)")           # the app's scanNote (Chat.swift)
 _LINK = re.compile(r"https?://|www\.", re.I)
@@ -494,6 +501,191 @@ def _row(x: dict) -> str:
     return f'{x["n"]} {"me" if x["me"] else "you"}{", outside" if x["out"] else ""}, {x["kind"]}: {x["text"]}'
 
 
+# ---- 12-25: the record on disk, under a key only the phone keeps: one key and one folder for each mode. The key comes with a
+# request, stays with the record in memory and goes with it; it is never written. A file is found by the chat's id, so deleting
+# needs no key. A file that can't be opened is never written over, emptied or renamed.
+class Disk:
+    MARK = b"FXPK1\n"
+
+    def __init__(self, folder=None):
+        self.folder = Path(folder) if folder else None   # None: nothing is ever written
+
+    @staticmethod
+    def room(key: bytes) -> str:
+        """The folder of a key. It names no mode."""
+        return hmac.new(key, b"fixer-room-id", "sha256").hexdigest()[:16]
+
+    def _file(self, chat: str, room: str) -> Path:
+        return self.folder / room / f"c-{hashlib.sha256(f'{chat}|{room}'.encode()).hexdigest()[:32]}.fxm"
+
+    @staticmethod
+    def _box(key: bytes):
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        return AESGCM(hmac.new(key, b"fixer-chat-file", "sha256").digest())
+
+    def _files(self, chat: str) -> list[Path]:
+        """This chat's files, in whichever folder."""
+        if not self.folder or not self.folder.is_dir():
+            return []
+        return [f for d in self.folder.iterdir() if d.is_dir() for f in [self._file(chat, d.name)] if f.exists()]
+
+    @staticmethod
+    def _erase(f: Path) -> bool:
+        for x in (f, f.with_suffix(".tmp")):
+            try:
+                x.unlink(missing_ok=True)
+            except OSError:
+                return False
+        return True
+
+    def _open(self, chat: str, key: bytes) -> dict:
+        room, n = self.room(key), len(self.MARK)
+        f = self._file(chat, room)
+        raw = f.read_bytes()
+        if not raw.startswith(self.MARK):
+            raise ValueError("not a sealed record")
+        return json.loads(self._box(key).decrypt(raw[n:n + 12], raw[n + 12:], f"{room}|{f.name}".encode()))
+
+    def holds(self, chat: str) -> bool:
+        try:
+            return bool(self._files(chat))
+        except OSError:
+            return True
+
+    def load(self, chat: str, key: bytes, keys) -> tuple[dict | None, str]:
+        """(the record's content, ""), or (None, why): "" there is none; "damaged" it is there and can't be opened; "gone" it is
+        still in a mode the chat has left, and that mode's key did not come; "other" it is under a key this phone doesn't have.
+        `keys`: every key that came, for a chat that has just gone up."""
+        if not self.folder:
+            return None, ""
+        try:
+            if self._file(chat, self.room(key)).exists():
+                return self._open(chat, key), ""
+        except Exception:                                # noqa: BLE001
+            return None, "damaged"
+        left = self.entry(chat).get("left") or []
+        for k in keys:
+            if self.room(k) in left:
+                try:
+                    return self._open(chat, k), ""
+                except Exception:                        # noqa: BLE001
+                    pass
+        if any(self._file(chat, r).exists() for r in left):
+            return None, "gone"
+        return None, "other" if self.holds(chat) else ""
+
+    def save(self, chat: str, key: bytes, data: dict) -> None:
+        if not self.folder:
+            return
+        room = self.room(key)
+        f = self._file(chat, room)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        nonce, tmp = os.urandom(12), f.with_suffix(".tmp")
+        blob = self.MARK + nonce + self._box(key).encrypt(nonce, json.dumps(data, ensure_ascii=False).encode("utf-8", "replace"),
+                                                          f"{room}|{f.name}".encode())
+        try:
+            with open(tmp, "wb") as out:
+                out.write(blob)
+                out.flush()
+                os.fsync(out.fileno())
+            for wait in (0.05, 0.1, 0.2, 0):             # a virus scanner may hold the old one for a moment
+                try:
+                    os.replace(tmp, f)
+                    break
+                except PermissionError:
+                    if not wait:
+                        raise
+                    time.sleep(wait)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        left = self.entry(chat).get("left")              # only now: what the chat left behind in the modes it came from
+        if left:
+            stay = [r for r in left if r != room and not self._erase(self._file(chat, r))]
+
+            def put(d):
+                d["chats"][chat]["left"] = stay
+            sec.update_json(self._list(), put, indent=None)
+
+    # ---- which chat belongs to which mode, for after a restart (sealed by Windows alone: it must be readable without the key)
+
+    def _list(self) -> Path:
+        return self.folder / "rooms.fxr"
+
+    def entry(self, chat: str) -> dict:
+        """{"phone", "mode", "level", "id": its folder, "left": folders it may still have a file in}, or {}."""
+        try:
+            got = (sec.load_json_object(self._list()).get("chats") or {}).get(chat) if self.folder else None
+            return got if isinstance(got, dict) else {}
+        except Exception:                                # noqa: BLE001 - unreadable: known only as long as it is in memory
+            return {}
+
+    def note(self, chat: str, phone: str, mode: str, level: int, key: bytes | None) -> None:
+        """The chat is in this mode. Without a key only a chat that is in the list already is noted."""
+        if not self.folder or not (key or self._list().exists()):
+            return
+
+        def put(d):
+            chats = d.setdefault("chats", {})
+            was = chats.get(chat)
+            if was is None and not key:
+                return False
+            now = {"left": [], "id": "", **(was or {}), "phone": phone, "mode": mode, "level": level}
+            if was and was["mode"] != mode:              # what it leaves there goes once it is safe in the new mode
+                now["left"], now["id"] = sorted({was["id"], *was["left"]} - {""}), ""
+            if key:
+                now["id"] = self.room(key)
+            if now == was:
+                return False
+            chats[chat] = now
+        sec.update_json(self._list(), put, indent=None)
+
+    # ---- deleting
+
+    def forget(self, chats) -> set[str]:
+        """Deleted chats: their files and their places in the list. Returns those of which something is still there."""
+        if not self.folder or not self.folder.exists():
+            return set()
+        still = set()
+        for c in chats:
+            try:
+                if not all([self._erase(self._file(c, d.name)) for d in self.folder.iterdir() if d.is_dir()]):
+                    still.add(c)
+            except OSError:
+                still.add(c)
+
+        def put(d):
+            hit = [c for c in chats if c not in still and c in (d.get("chats") or {})]
+            for c in hit:
+                del d["chats"][c]
+            return bool(hit)
+        try:
+            if self._list().exists():
+                sec.update_json(self._list(), put, indent=None)
+        except Exception:                                # noqa: BLE001
+            return set(chats)
+        return still
+
+    def forget_all(self) -> bool:
+        """Clear everything. True when the folder is gone."""
+        if not self.folder:
+            return True
+        shutil.rmtree(self.folder, ignore_errors=True)
+        return not self.folder.exists()
+
+    def age(self, days: float) -> None:
+        """Files unused that long go (their place in the list stays: which mode a chat is in is never forgotten)."""
+        if not self.folder or not self.folder.is_dir():
+            return
+        now = time.time()
+        for f in [f for d in self.folder.iterdir() if d.is_dir() for f in d.glob("c-*.*")]:
+            try:
+                if now - f.stat().st_mtime > (3600 if f.suffix == ".tmp" else max(1.0, days) * 86400):
+                    f.unlink()
+            except OSError:
+                pass
+
+
 class ChatRecord:
     def __init__(self, chat: str, room: str, phone: str):
         self.chat, self.room, self.phone = chat, room, phone
@@ -509,6 +701,26 @@ class ChatRecord:
         self.part: dict[int, int] = {}      # a very long message: how many of its characters are done
         self.cut: dict | None = None        # {"n": the first message still sent whole, "text": what stands before it}
         self.next_l, self.tired = 1, 0      # tired: the writer failed; not tried again before my next message
+        self.key: bytes | None = None       # the phone's key for its mode: it is on disk too
+        self.shut = False                   # it was opened or made under a key: only a request that brings one gets it
+        self.locked = False                 # there is a sealed one that can't be opened: this one is never written
+        self.told = self.say_locked = False
+        self.reading: dict | None = None    # the working notes on Fixer's own code (fixer_self), when they are kept here
+
+    def pack(self) -> dict:
+        """What goes to disk. Not the copies of earlier exchanges (made again) nor the front (the engine has let go of it)."""
+        return {"v": 1, **{k: getattr(self, k) for k in _PACKED}, "work": {str(n): w for n, w in self.work.items()},
+                "part": {str(n): x for n, x in self.part.items()}, "filed": sorted(self.filed), "said": self.front.get("said", 0)}
+
+    def unpack(self, d: dict) -> None:
+        if d.get("v") != 1:
+            raise ValueError("a newer record")
+        for k in _PACKED:
+            setattr(self, k, d[k])
+        self.work = {int(n): w for n, w in d["work"].items()}
+        self.part = {int(n): x for n, x in d["part"].items()}
+        self.filed = set(d["filed"])
+        self.front = {"said": d["said"], "engine": ""}   # known, and no engine has it: a long one may be cut now
 
     def size(self) -> int:
         return (sum(len(m["text"]) for m in self.msgs)
@@ -516,10 +728,19 @@ class ChatRecord:
                 + sum(size for _, _, size in self.frozen.values()) + sum(len(x["text"]) for x in self.lines))
 
 
+_PACKED = ("msgs", "since", "next_n", "next_r", "next_l", "outside", "lines", "cut", "reading")
+
+
+def check_of(rows) -> str:
+    """The phone's check: over the ids and marks of messages, in order. Never over words."""
+    return hashlib.sha256("\n".join(f"{m.get('id')} {m.get('rev')}" for m in rows).encode("utf-8", "replace")).hexdigest()[:32]
+
+
 class Records:
     """Every chat record. One lock; a record that was deleted takes nothing."""
 
     def __init__(self):
+        self.disk = Disk()                  # the server names the folder
         self.lock = threading.RLock()
         self.chats: collections.OrderedDict[str, ChatRecord] = collections.OrderedDict()   # unused longest first
         self.lost: set[str] = set()         # chats whose record a cap dropped: said once
@@ -537,20 +758,47 @@ class Records:
         with self.lock:
             return time.monotonic() - self.gone_at.get(chat, -KILLED_S * 10) < KILLED_S
 
-    def enter(self, chat: str, room: str, phone: str = "", sealed: bool = False) -> ChatRecord | None:
+    def enter(self, chat: str, room: str, phone: str = "", sealed: bool = False, keys: dict | None = None,
+              opened: bool = False) -> ChatRecord | None:
         """This chat's record, made when there is none. None: deleted just now, or it belongs to another room (or, in a
-        sealed room, to another phone)."""
+        sealed room, to another phone). `keys`: {room: key} as the phone sent them; `opened`: this request has brought the key
+        already. Without it a record that is kept under one is not given out: the chat gets a new one, in memory only."""
         with self.lock:
             if self.deleted(chat):
                 return None
-            rec = self.chats.get(chat)
+            rec, key, got, why = self.chats.get(chat), (keys or {}).get(room), None, ""
+            if rec and (rec.room != room or (sealed and rec.phone and phone and rec.phone != phone)):
+                return None
+            if rec and rec.shut and not opened and (not key or (rec.key and rec.key != key)):
+                self.chats.pop(chat).dead = True         # (it is on disk)
+                rec = None
+            if key and not (rec and rec.shut):           # the sealed one comes first; what the phone has is matched to it after
+                got, why = self.disk.load(chat, key, keys.values())
+            elif rec is None and self.disk.holds(chat):
+                why = "locked"
+            if got is not None:
+                opened_one = ChatRecord(chat, room, phone)
+                try:
+                    opened_one.unpack(got)
+                except Exception:                        # noqa: BLE001
+                    why = "damaged"
+                else:
+                    if rec:
+                        rec.dead = True
+                    rec = self.chats[chat] = opened_one
+                    self.lost.discard(chat)
             if rec is None:
                 rec = self.chats[chat] = ChatRecord(chat, room, phone)
                 if chat in self.lost:
                     self.lost.discard(chat)
                     rec.say_gone = True
-            if rec.room != room or (sealed and rec.phone and phone and rec.phone != phone):
-                return None
+            if key and why != "damaged":
+                rec.key, rec.shut, rec.locked = key, True, False
+            elif why:
+                rec.locked = True
+            if why and not rec.told:
+                rec.told = True
+                rec.say_gone, rec.say_locked = rec.say_gone or why == "gone", why != "gone"
             rec.phone = rec.phone or phone
             rec.at = time.time()
             self.chats.move_to_end(chat)
@@ -564,17 +812,23 @@ class Records:
             if not self._ours(rec):
                 return list(range(1, len(now) + 1))
             old = rec.msgs
-            match = difflib.SequenceMatcher(None, [_key(m["role"], m["text"]) for m in old],
-                                            [_key(r, t) for r, t in now], autojunk=False)
+            ids = [m.get("id") for m in sent]
+            named = all(isinstance(x, str) and x for x in ids) and len(set(ids)) == len(ids)
             same = {}                                    # place in `sent` -> the record's message
-            for a, b, size in match.get_matching_blocks():
-                for k in range(size):
-                    same[b + k] = old[a + k]
+            if named and all(m.get("id") for m in old):
+                at, last = {m["id"]: m for m in old}, 0
+                for i, x in enumerate(ids):              # by id, never by its words; one that moved is a new one
+                    if (m := at.get(x)) and m["n"] > last:
+                        same[i], last = m, m["n"]
+            else:
+                same = self._alike(old, now)
+            changed = {m["n"] for i, m in same.items() if m.get("rev") and sent[i].get("rev") and m["rev"] != sent[i]["rev"]}
             fresh = not old
             first = min((old.index(m) for m in same.values()), default=len(old)) if same else len(old)
             # Older than the first one sent: deleted if the phone had room for it, else "not sent" and kept.
+            # A phone that names its messages sends all it has: then nothing else is kept.
             kept_before, room = [], SENT_CHARS - sum(len(t) for _, t in now)
-            for i in range(first - 1, -1, -1):
+            for i in range(first - 1, -1, -1) if not named else ():
                 if len(old[i]["text"]) <= room:
                     room -= len(old[i]["text"])
                     continue
@@ -586,12 +840,15 @@ class Records:
                 if m is None:
                     m = {"n": rec.next_n, "role": role}
                     rec.next_n += 1
-                out.append({"n": m["n"], "role": role, "text": text, "sent": True})
+                out.append({"n": m["n"], "role": role, "text": text, "sent": True,
+                            **{k: sent[i][k] for k in ("id", "rev") if isinstance(sent[i].get(k), str)}})
                 numbers.append(m["n"])
             rec.msgs = kept_before + out
             have = {m["n"] for m in rec.msgs}
-            if went := {m["n"] for m in old} - have:
+            if went := ({m["n"] for m in old} - have) | changed:
                 self._unline(rec, went)
+                for n in changed:
+                    rec.frozen.pop(n, None)
             for d in (rec.work, rec.frozen):
                 for n in [n for n in d if n not in have]:
                     del d[n]
@@ -599,6 +856,23 @@ class Records:
                 rec.since = numbers[-1]
             self._fit(rec)
             return numbers
+
+    @staticmethod
+    def _alike(old: list, now: list) -> dict:
+        """The same for an app that doesn't name its messages: by who said what."""
+        match = difflib.SequenceMatcher(None, [_key(m["role"], m["text"]) for m in old],
+                                        [_key(r, t) for r, t in now], autojunk=False)
+        return {b + k: old[a + k] for a, b, size in match.get_matching_blocks() for k in range(size)}
+
+    def whole(self, rec: ChatRecord, check: dict, sent: list) -> list | None:
+        """The short request: the phone sent only the end of the chat, and a check over the messages before it. Those come from
+        this record when it agrees. None: it doesn't, and the phone has to send them all."""
+        with self.lock:
+            n = check.get("count")
+            before = rec.msgs[:n] if type(n) is int and n > 0 and self._ours(rec) else []
+            if not before or len(before) != n or not all(m.get("id") for m in before) or check_of(before) != check.get("hash"):
+                return None
+            return [{k: m[k] for k in ("role", "text", "id", "rev") if k in m} for m in before] + sent
 
     def _unline(self, rec: ChatRecord, went: set) -> None:
         """Messages the phone no longer has: their lines go, and what those had replaced stands again."""
@@ -621,7 +895,38 @@ class Records:
         with self.lock:
             rec = self.chats.get(chat)
             if self._ours(rec):
-                rec.room, rec.phone, rec.front = room, "", {}
+                rec.room, rec.phone, rec.front, rec.key = room, "", {}, None      # the new mode's key comes with a request
+
+    def save(self, rec: ChatRecord) -> None:
+        """To disk, when there is a key for it. Under the lock: a chat deleted meanwhile is not written."""
+        with self.lock:
+            if self._ours(rec) and rec.key and rec.msgs:
+                self.disk.save(rec.chat, rec.key, rec.pack())
+
+    def close(self, keep: set) -> None:
+        """What is kept under a key leaves memory, and its key with it (no answer is running). `keep`: chats still waited for."""
+        with self.lock:
+            for chat, rec in list(self.chats.items()):
+                if rec.key and chat not in keep:
+                    try:
+                        self.save(rec)
+                    except Exception:                    # noqa: BLE001 - not on disk: tried again the next time
+                        continue
+                    self.chats.pop(chat).dead = True
+
+    def book(self, slot) -> dict | None:
+        """A chat's working notes on Fixer's own code, when they belong in its record. None: they are where they always were."""
+        with self.lock:
+            rec = self.chats.get(str(slot).casefold())
+            return copy.deepcopy(rec.reading) if rec and rec.reading is not None else None
+
+    def keep_book(self, slot, book: dict) -> bool:
+        with self.lock:
+            rec = self.chats.get(str(slot).casefold())
+            if not rec or not (rec.shut or rec.locked):
+                return False
+            rec.reading = copy.deepcopy(book)
+            return True
 
     def due(self, rec: ChatRecord, before: int = 0) -> list[dict]:
         """The messages before message `before` without lines. Not said: before my newest one, since the phone sends an answer
@@ -913,8 +1218,10 @@ class Records:
         while len(self.chats) > 1 and (len(self.chats) > self.most_chats
                                        or sum(c.size() for c in self.chats.values()) > self.total_chars):
             oldest = next(k for k, c in self.chats.items() if c is not rec)
-            self.chats.pop(oldest).dead = True
-            self.lost.add(oldest)
+            gone = self.chats.pop(oldest)
+            gone.dead = True
+            if not gone.key:                             # (one with a key is on disk)
+                self.lost.add(oldest)
 
     def kill(self, chat: str) -> None:
         """A deleted chat: its record is gone, and none is made for it for a minute."""

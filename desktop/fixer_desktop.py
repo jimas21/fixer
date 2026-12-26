@@ -172,6 +172,8 @@ import brain_skills  # noqa: E402
 import skill_store  # noqa: E402
 import capabilities  # noqa: E402
 import fixer_self  # noqa: E402
+brain_memory.RECORDS.disk = brain_memory.Disk(ROOT / "self" / "memory")   # 12-25: chats, sealed under the phone's key
+fixer_self.BOOKS = brain_memory.RECORDS
 import fixer_update  # noqa: E402
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: E402
 
@@ -4208,16 +4210,62 @@ def _stop_answers(chats=None, phone: str = "") -> list[tuple[str, dict]]:
     return out
 
 
+def _take_keys(p: dict) -> dict[str, bytes]:
+    """The phone's keys, out of the request before anything copies or keeps it: {mode: 32 bytes}. Never stored, never logged."""
+    p.pop("_opened", None)                               # ours alone
+    said, out = p.pop("vault", None), {}
+    for room, key in list(said.items())[:20] if isinstance(said, dict) and _tune("chat_record", 1) >= 1 else ():
+        try:
+            raw = base64.b64decode(key + "=" * (-len(key) % 4), altchars=b"-_", validate=True)
+        except (TypeError, ValueError):
+            continue
+        if len(raw) == 32:
+            out[brain_memory.mode_key(room)] = raw
+    return out
+
+
+def _from_record(p: dict, chat: str, keys: dict, emit) -> bool:
+    """Opens the chat's record with the phone's key, and puts back the messages a short request left out. False: the record
+    can't stand for them, and the phone is asked for the whole chat."""
+    check = p.pop("check", None)
+    if isinstance(p.get("carry"), dict) or not (keys or isinstance(check, dict)):
+        return True                                      # (a turn that goes on has its record already)
+    rec = None
+    if _tune("chat_record", 1) >= 1 and str(p.get("slot")).count(":") == 1:
+        rec = brain_memory.RECORDS.enter(chat, _mode_of(p), _phone_of(p), _mode_of(p) != brain_memory.DEFAULT, keys)
+    if isinstance(check, dict):
+        all_of_it = brain_memory.RECORDS.whole(rec, check, p.get("messages") or []) if rec else None
+        log.info("short request: %s", "agrees" if all_of_it else "the whole chat is asked for")
+        if all_of_it is None:
+            emit({"t": "info", "record": {"need": "all"}})
+            return False
+        p["messages"] = all_of_it
+    p["_opened"] = bool(rec and rec.key)
+    emit({"t": "info", "record": {"sealed": p["_opened"]}})
+    return True
+
+
+def _keep_record(chat: str) -> None:
+    rec = brain_memory.RECORDS.chats.get(chat)
+    try:
+        if rec:
+            brain_memory.RECORDS.save(rec)
+    except Exception as e:                               # noqa: BLE001 - it is still in memory
+        log.warning("a chat's record was not written: %s", e.__class__.__name__)
+
+
 def job_chat(p: dict, emit, cancel):
     _filing_stop()
-    _enter_room(p)                                       # 12-25: before anything reads the chat
+    keys = _take_keys(p)                                 # 12-25: first of all
+    _enter_room(p, keys)                                 # 12-25: before anything reads the chat
     chat = _chat_of(p.get("slot")).casefold()
     if not chat.startswith("chat:"):
         return _chat_turn(p, emit, cancel)
     entry = _answer_begins(chat, cancel, _phone_of(p))
     try:
-        return _chat_turn(p, emit, cancel)
+        return _chat_turn(p, emit, cancel) if _from_record(p, chat, keys, emit) else None
     finally:
+        _keep_record(chat)                               # before it counts as ended: deleting the chat waits for that
         _answer_ends(chat, entry)
 
 
@@ -4647,6 +4695,8 @@ def _filing_tick(now: float | None = None) -> bool:
         finally:
             if more is False and not mine["cancel"].is_set():
                 rec.tired = rec.next_n                   # not again before his next message
+            if pieces:
+                _keep_record(rec.chat)
             if entry:
                 _answer_ends(rec.chat, entry)
             log.info("lines: %d pieces written, %d lines in the chat%s", pieces, len(rec.lines),
@@ -4745,7 +4795,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     chatrec, numbers, numbered = None, [], slot.startswith("chat:") and slot.count(":") == 1
     if numbered and _tune("chat_record", 1) >= 1:
         brain_memory.RECORDS.limits(_tune("record_chats", 40), _tune("record_mb", 4), _tune("record_total_mb", 60))
-        chatrec = brain_memory.RECORDS.enter(slot.casefold(), _mode_of(p), _phone_of(p), _mode_of(p) != brain_memory.DEFAULT)
+        chatrec = brain_memory.RECORDS.enter(slot.casefold(), _mode_of(p), _phone_of(p), _mode_of(p) != brain_memory.DEFAULT,
+                                             opened=p.get("_opened") is True)
     elif numbered:
         brain_memory.RECORDS.drop(slot.casefold())
         history = brain_memory.newest(history)
@@ -5140,6 +5191,9 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         if record and record.say_gone:
             out.append(brain_memory.GONE_LINE)
             record.say_gone = False
+        if record and record.say_locked:
+            out.append(brain_memory.LOCKED_LINE)
+            record.say_locked = False
         return "\n\n".join(out)
 
     def rest(name: str) -> str:
@@ -8314,6 +8368,22 @@ def _above(phone: str, mode: str, other_phone: str, other: str) -> bool:
     return a is not None and b is not None and a > b
 
 
+def _room_of(chat: str) -> dict | None:
+    """The room a chat is known to be in; after a restart from the list on disk. (ROOM_LOCK is held.)"""
+    if chat not in ROOMS and (e := brain_memory.RECORDS.disk.entry(chat)):
+        ROOMS[chat] = {"phone": e["phone"], "mode": e["mode"], "at": time.time()}
+        if e["level"]:                                   # what the phone says from now on counts more
+            MODE_LEVELS.setdefault((e["phone"], e["mode"]), e["level"])
+    return ROOMS.get(chat)
+
+
+def _note_room(chat: str, phone: str, mode: str, key: bytes | None = None) -> None:
+    try:
+        brain_memory.RECORDS.disk.note(chat, phone, mode, MODE_LEVELS.get((phone, mode), 0), key)
+    except Exception as e:                               # noqa: BLE001
+        log.warning("a chat's mode was not written down: %s", e.__class__.__name__)
+
+
 def _move_up(chat: str, mode: str) -> None:
     """The chat belongs to `mode` from here on (ROOM_LOCK is held). What is kept by the chat's id goes with it by itself; its
     jobs, its jobs' timings and its record carry the mode they were made in, so those are rewritten."""
@@ -8335,19 +8405,20 @@ def _job_mode(p, phone: str) -> str:
     if not chat.startswith("chat:") or not _says_mode(p):
         return mode
     with ROOM_LOCK:
-        told, was = _hear_level(p, phone, mode), ROOMS.get(chat)
+        told, was = _hear_level(p, phone, mode), _room_of(chat)
         if not was or was["mode"] == mode:
             return mode
         mine = was["mode"] == brain_memory.DEFAULT or was["phone"] == phone or KEYSTORE.get(was["phone"]) is None
         if told and mine and _above(phone, mode, was["phone"], was["mode"]):
             _move_up(chat, mode)
             was.update(phone=phone, mode=mode, at=time.time())
+            _note_room(chat, phone, mode)
         elif _above(was["phone"], was["mode"], phone, mode):
             return was["mode"]
     return mode
 
 
-def _enter_room(p: dict) -> None:
+def _enter_room(p: dict, keys: dict | None = None) -> None:
     """First thing in every chat request: its mode is settled, and a chat only ever goes up in sensitivity, never down or
     sideways. A sealed room also stays with its phone for as long as that pairing exists; pairing again gives the phone a new
     id."""
@@ -8359,7 +8430,7 @@ def _enter_room(p: dict) -> None:
     here = {"phone": _phone_of(p), "mode": p["_room"]}
     with ROOM_LOCK:
         told = _hear_level(p, here["phone"], here["mode"])
-        was = ROOMS.setdefault(chat, {**here, "at": time.time()})
+        was = _room_of(chat) or ROOMS.setdefault(chat, {**here, "at": time.time()})
         if was["mode"] != here["mode"] and not (told and _above(here["phone"], here["mode"], was["phone"], was["mode"])):
             raise UserFacing("This chat belongs to another mode.")
         if was["phone"] != here["phone"] and was["mode"] != brain_memory.DEFAULT and KEYSTORE.get(was["phone"]) is not None:
@@ -8367,6 +8438,7 @@ def _enter_room(p: dict) -> None:
         if was["mode"] != here["mode"]:
             _move_up(chat, here["mode"])
         was.update(here, at=time.time())
+        _note_room(chat, here["phone"], here["mode"], (keys or {}).get(here["mode"]))
 
 
 def _served(slot) -> None:
@@ -11160,6 +11232,8 @@ def _phone_config_for_send() -> dict:
     cfg["mode_up"] = 1                                   # 12-25: a chat may go on in a more sensitive mode
     if own := [g for g in PICK_PRIORITY if g not in PICKS]:
         cfg["make_explicit_groups"] = own                # 12-25: Make's Explicit section: the owner's own groups
+    if _tune("chat_record", 1) >= 1:
+        cfg["record"] = 1                                # 12-25: takes the phone's keys and the short request
     return cfg
 
 
@@ -12384,6 +12458,7 @@ def job_forget(p: dict, emit, cancel):
     EFFORT_READ.clear()
     SERVED.clear()
     DREW.clear()
+    sealed_gone = brain_memory.RECORDS.disk.forget_all()   # and what is on disk of them, under the phone's key
     voices_gone = _forget_voices()                     # made voices, their masters and recordings, takes that wait
     unread_kept = not fixer_self.forget_reading()      # 12-25: what chats read of its own code, and their notes
     records = fixer_self.forget_records()             # 12-25: hand-over files, request text, marks, approval requests
@@ -12409,6 +12484,9 @@ def job_forget(p: dict, emit, cancel):
     left = ([reading] if unread_kept else []) + records
     if any(not e["done"].is_set() for _, e in answers):
         left.append("an answer that is still stopping")
+    if not sealed_gone:
+        erased.remove("the computer's record of your chats")
+        left.append("the computer's record of your chats")
     (erased if voices_gone else left).append("voices you made, with their recordings")
     if LLAMA.running():
         left.append("the chat model is still running")
@@ -15199,6 +15277,8 @@ def _forget_chats(chats: dict[str, str]) -> dict[str, list[str]]:
     if not fixer_self.forget_chats(set(chats)):
         for i in chats.values():
             left.setdefault(i, []).append("the record of the code it read")
+    for k in brain_memory.RECORDS.disk.forget(set(chats)):
+        left.setdefault(chats[k], []).append("the computer's record of it")
     in_use = CHATS_ACTIVE > 0 or QUEUE.busy() or getattr(LLAMA, "starting", False)
     drew = [c for c in chats if c in DREW]
     if drew:                                             # its last pictures and prompts, in the picture engine's memory
@@ -15241,6 +15321,10 @@ def _sweep() -> None:
             TAKES.pop(k, None)
         SHELF.prune()
         brain_memory.RECORDS.prune(KEEP_S)
+        with ANSWERS_LOCK:                               # 12-25: sealed chats and their keys leave with the chat engine
+            if not ANSWERS and not LLAMA.running() and not LLAMA.starting:
+                brain_memory.RECORDS.close({_chat_of(s).casefold() for s in list(CARRY)})
+        brain_memory.RECORDS.disk.age(_tune("record_days", 30))
         fixer_self.tidy()
     except Exception as e:                               # noqa: BLE001
         log.warning("sweep: %s", e.__class__.__name__)

@@ -774,5 +774,278 @@ fd.GPU = real_card
 left = [f for f in Path(HOME).rglob("*") if f.is_file() and MARK.encode() in f.read_bytes()]
 check(not left and not any(MARK in x for x in logged), f"nothing of a chat is written or logged: {left}")
 
+
+# ---------------------------------------------------------------- 9. the phone's key and the disk (12-25)
+import base64  # noqa: E402
+import hashlib  # noqa: E402
+
+DISK, MEM = bm.RECORDS.disk, Path(HOME) / "self" / "memory"
+KEY = {r: hashlib.sha256(("key of " + r).encode()).digest() for r in ("default", "open", "private", "stranger")}
+WIRE = {r: base64.urlsafe_b64encode(k).decode().rstrip("=") for r, k in KEY.items()}
+check(DISK.folder == MEM and not MEM.exists(), "until a key arrives there is no folder at all")
+check(fd._phone_config_for_send().get("record") == 1, "the app is told that keys are taken")
+TUNE["chat_record"] = 0
+check("record" not in fd._phone_config_for_send() and fd._take_keys({"vault": {"default": WIRE["default"]}}) == {}, "not without records")
+TUNE.clear()
+got = fd._take_keys(p := {"_opened": True, "vault": {"Default": WIRE["default"], "open": "short", "x": 5, "y": WIRE["open"] + "!"}})
+check(got == {"default": KEY["default"]} and not p, "keys are taken out of the request; what is no key is left")
+for bad in (None, "x", [1], {"default": None}):
+    check(fd._take_keys({"vault": bad}) == {}, f"no key: {bad!r}")
+
+
+class Phone:
+    """An app that names its messages, over the way a real request takes (job_chat)."""
+    n = 0
+
+    def __init__(self, room="default", level=0):
+        Phone.n += 1
+        self.id = f"aaaaaaaa-0000-0000-0000-{Phone.n:012d}"
+        self.slot, self.room, self.level, self.been = "chat:" + self.id, room, level, [room]
+        self.history, self.k = [], 0
+
+    @property
+    def chat(self):
+        return self.slot.casefold()
+
+    def item(self, role, text, id_=None):
+        self.k += 1
+        return {"role": role, "text": text, "id": id_ or f"{self.id}-{self.k}", "rev": hashlib.sha256(text.encode()).hexdigest()[:16]}
+
+    def short(self):
+        """What the wire says: the count and the hash of what comes before his previous message."""
+        mine = [i for i, m in enumerate(self.history) if m["role"] == "user"]
+        n = mine[-1] if mine else 0
+        rows = "\n".join(f"{m['id']} {m['rev']}" for m in self.history[:n])
+        return n, hashlib.sha256(rows.encode()).hexdigest()[:32]
+
+    def say(self, text, steps=("ok",), key=True, short=False, vault=None, keep=True, **more):
+        frames, saw = [], []
+
+        def model(p, emit, cancel, port):
+            saw.append(json.loads(json.dumps(p["_raw"])))
+            step = steps[min(len(saw), len(steps)) - 1]
+            if isinstance(step, str):
+                emit({"t": "text", "v": step})
+                return step, []
+            return "", [{"id": f"c{len(saw)}{i}", "name": n, "arguments": json.dumps(a)} for i, (n, a) in enumerate(step)]
+        new = self.item("user", text)
+        sent = {k: v for k, v in new.items() if k != "rev"}
+        p = {"instructions": "me", "personality": "me", "slot": self.slot, "caps": ["agent"], "agent_text": text, "mode": self.room,
+             "mode_level": self.level, "_phone": "p1", "_loop": 1, "messages": [*map(dict, self.history), sent], **more}
+        if key:
+            p["vault"] = vault or {r: WIRE[r] for r in self.been}
+        if short:
+            n, h = self.short()
+            p.update(messages=[*map(dict, self.history[n:]), sent], check={"count": n, "hash": h})
+        real = fd._chat_llama_once, fd._chat_model, fd.gguf_choice, fd.LLAMA.ensure
+        fd._chat_llama_once, fd._chat_model, fd.gguf_choice, fd.LLAMA.ensure = model, lambda said="": "m/m", lambda r: "f", lambda *a, **k: 1
+        try:
+            fd.job_chat(p, frames.append, threading.Event())
+        finally:
+            fd._chat_llama_once, fd._chat_model, fd.gguf_choice, fd.LLAMA.ensure = real
+        self.payload, self.frames, self.saw = p, frames, saw
+        self.answer = "".join(f.get("v") or "" for f in frames if f["t"] == "text")
+        if keep and saw:
+            self.history += [new, self.item("assistant", self.answer)]
+        return self.answer
+
+    def record(self):
+        return bm.RECORDS.chats.get(self.chat)
+
+    def told(self):
+        return [f["record"] for f in self.frames if f["t"] == "info" and "record" in f]
+
+    def read(self):
+        """Every word the model was given in the last round."""
+        return "\n".join(str(m.get("content")) for m in self.saw[-1])
+
+    def file(self, room=None):
+        return DISK._file(self.chat, DISK.room(KEY[room or self.room]))
+
+
+def restart():
+    """The server ends and starts: only what is on disk is left."""
+    bm.RECORDS.chats.clear()
+    bm.RECORDS.lost.clear()
+    fd.ROOMS.clear()
+    fd.MODE_LEVELS.clear()
+
+
+SEARCH = ([("web_search", {"query": "q"})], "found it")
+ASK = ([("look_back", {"result": 1})], "there")
+
+# ---- today's app and a phone without its key: as before, and nothing on disk
+c = Phone()
+c.say("one", SEARCH, key=False)
+check(not c.told() and not MEM.exists() and c.record().key is None and c.record().work, "without a key: in memory only, no new frame, no folder")
+c.say("two", short=True)
+check(c.told() == [{"need": "all"}] and not c.saw and c.frames[-1]["t"] == "info", "a first short request the record can't check: nothing is run")
+c.say("two", ASK)
+check(c.told() == [{"sealed": True}] and c.file().is_file() and MARK in c.read(), "the key arrives: what was in memory joins its file")
+check("vault" not in c.payload and "check" not in c.payload, "no key is left in the request")
+
+# ---- the short request: the record is what the model is given
+c.say("three", short=True)
+check(c.told() == [{"sealed": True}] and all(x in c.read() for x in ("one", "found it", "two", "three")), "a short request: the model has the whole chat")
+c.say("four", short=True)
+check(len(c.payload["messages"]) == len(c.history) - 1 and [m["n"] for m in c.record().msgs] == sorted(m["n"] for m in c.record().msgs), "and the record follows")
+was = c.record().msgs
+c.history[1]["rev"] = "changed"
+c.say("five", short=True)
+check(c.told() == [{"need": "all"}] and not c.saw and c.record().msgs == was, "one message changed on the phone: the whole chat is asked for")
+c.history[1].update(text="found it, with a picture", rev="changed")
+c.say("five")
+check("with a picture" in c.read() and c.record().work, "the phone's words win; what was looked up stays")
+gone = c.history.pop(2)
+c.say("six", short=True)
+check(c.told() == [{"need": "all"}], "a message deleted on the phone")
+c.say("six")
+check(gone["text"] not in [m["text"] for m in c.record().msgs], "is gone from the record")
+c.history = c.history[2:]
+c.say("seven")
+check(len(c.record().msgs) == len(c.history) - 1 and not any(m["text"] == "one" for m in c.record().msgs), "the oldest ones too: never brought back")
+for bad in ({}, {"count": True, "hash": "x"}, {"count": -1, "hash": "x"}, {"count": 999, "hash": "x"}, {"count": "2", "hash": 4}):
+    check(bm.RECORDS.whole(c.record(), bad, []) is None, f"no match: {bad}")
+check(bm.check_of([{"id": "11111111-2222-3333-4444-555555555555", "rev": "a1"}, {"id": "66666666-7777-8888-9999-000000000000", "rev": "b2"}])
+      == "9a717bc51b5d1a7e39451c793a3087e4", "the check of the wire")
+
+# ---- it survives a restart, for the right key only
+c = Phone("private", 2)
+c.say("first " + MARK, SEARCH)
+c.say("second")
+rec = c.record()
+bm.RECORDS.file(rec, bm.RECORDS.piece(rec, 9000, 9000), "1 | rule | first zanzibar-ferret | -\n2 | done | found it | -")
+rec.reading = {"notes": [{"n": 1, "text": "note " + MARK}], "files": {}}
+bm.RECORDS.cut(rec, rec.msgs[-1]["n"], 9000, 4000)
+bm.RECORDS.save(rec)
+kept = rec.pack()
+blob = c.file().read_bytes()
+restart()
+c.say("third", ASK, short=True)
+new = c.record()
+check(c.told() == [{"sealed": True}] and new is not rec and MARK in c.read() and "Locked" not in c.answer, "after a restart: opened, checked, and its look-ups are there")
+check(new.lines == kept["lines"] and new.reading == kept["reading"] and new.outside, "with its lines and working notes")
+check(fd.fixer_self._book(c.slot)["notes"] and not (Path(HOME) / "self" / "reading.json").exists(), "the notes are read from there")
+fd.fixer_self._keep_book(c.slot, {"notes": [], "files": {}, "job": None})
+check(new.reading["notes"] == [] and not (Path(HOME) / "self" / "reading.json").exists(), "and kept there")
+restart()
+c.say("fourth", ASK, key=False)
+check(c.record().key is None and MARK not in "\n".join(m["content"] for m in c.saw[-1] if m["role"] == "tool") and bm.LOCKED_LINE in c.answer and not c.told(),
+      "without the key: the whole chat as sent, nothing of the sealed one, and he is told")
+now = c.file().read_bytes()
+c.say("fifth", key=False)
+check(bm.LOCKED_LINE not in c.answer and c.file().read_bytes() == now and "Locked" not in bm.bare("x\n\n" + bm.LOCKED_LINE), "told once; the file is not touched")
+fd.fixer_self._keep_book(c.slot, {"notes": [{"n": 1, "text": MARK}], "files": {}, "job": None})
+check(not (Path(HOME) / "self" / "reading.json").exists(), "nor are notes written beside it in another form")
+c.say("sixth", ASK)
+check(MARK in c.read() and c.record().key == KEY["private"], "the key again: the sealed one is opened first, then matched to the phone's chat")
+before = c.file().read_bytes()
+c.say("seventh", vault={"private": WIRE["stranger"]})
+check(c.file().read_bytes() == before and bm.LOCKED_LINE in c.answer and c.file("stranger") != c.file(), "another key: a file of its own, the first is not touched")
+c.file("stranger").unlink()
+bm.RECORDS.chats.clear()
+c.file().write_bytes(before[:-1] + bytes([before[-1] ^ 1]))
+hurt = c.file().read_bytes()
+c.say("eighth")
+check(c.told() == [{"sealed": False}] and c.file().read_bytes() == hurt and c.record().key is None, "a damaged file: answered from memory, never written over")
+c.file().write_bytes(before)
+d = Phone("private", 2)
+d.file().write_bytes(before)
+d.say("x")
+check(d.told() == [{"sealed": False}], "a file put in another chat's place does not open")
+d.file().unlink()
+check(before != blob and all(x not in before for x in (MARK.encode(), MARK.encode("utf-16-le"), KEY["private"])), "sealed: neither words nor key in it")
+
+# ---- the wall, after a restart too, and going up
+restart()
+for room, level in (("default", 0), ("open", 1)):
+    try:
+        fd._enter_room({"slot": c.slot, "mode": room, "mode_level": level, "_loop": 1, "_phone": "p1"})
+        held = False
+    except fd.UserFacing as e:
+        held = "another mode" in str(e)
+    check(held, f"after a restart a private chat is not opened in {room}")
+u = Phone("default", 0)
+u.say("plain " + MARK, SEARCH)
+low = u.file()
+restart()
+u.room, u.level = "private", 2
+u.been.append("private")
+u.say("up", ASK)
+check(MARK in u.read() and u.file().is_file() and not low.exists() and u.record().room == "private", "a chat that goes up after a restart: opened with the old key, sealed with the new, gone below")
+check(DISK.entry(u.chat)["left"] == [] and DISK.entry(u.chat)["mode"] == "private", "nothing of it is owed")
+u = Phone("default", 0)
+u.say("plain " + MARK, SEARCH)
+low = u.file()
+restart()
+check(fd._job_mode({"slot": u.slot + ":make", "mode": "private", "mode_level": 2}, "p1") == "private" and low.is_file(), "a picture takes a chat up: no key, so its file waits")
+u.room, u.level = "private", 2
+u.say("up", vault={"private": WIRE["private"]})
+check(not low.exists() and u.file().is_file() and bm.GONE_LINE in u.answer, "it goes with the next message; without the old key what it held is gone, and he is told")
+u.been.append("private")
+
+# ---- out of memory with the chat engine
+fd._sweep()
+check(not any(r.key for r in bm.RECORDS.chats.values()) and u.file().is_file(), "with the engine stopped the sealed chats and their keys leave memory")
+u.say("back", short=True)
+check(u.told() == [{"sealed": True}], "and are opened again")
+fd.CARRY[u.slot] = {"at": time.monotonic(), "turn": "t"}
+fd._sweep()
+check(u.record() is not None, "not while a turn waits for its picture")
+fd.CARRY.clear()
+real, DISK.save = DISK.save, lambda *a: (_ for _ in ()).throw(OSError("full"))
+u.say("no room", short=True)
+check(u.answer == "ok" and any("not written: OSError" in x for x in logged), "a disk that takes nothing costs no answer")
+fd._sweep()
+check(u.record() is not None, "and what could not be written stays in memory")
+del DISK.save
+
+# ---- old files, deleting, Clear Everything
+DISK.age(30)
+check(u.file().is_file(), "a file in use stays")
+os.utime(u.file(), (time.time() - 31 * 86400,) * 2)
+DISK.age(30)
+check(not u.file().exists() and DISK.entry(u.chat)["mode"] == "private", "unused for a month it goes; its mode is not forgotten")
+
+
+def forget_id(id_):
+    sent = []
+
+    async def send(obj):
+        sent.append(obj)
+    asyncio.run(fd._op_forget_chat({"chats": [id_]}, send, "p1"))
+    return sent[0]
+
+
+restart()
+check(c.file().is_file() and forget_id(c.id)["forgot_chats"] == [c.id] and not c.file().exists() and not DISK.entry(c.chat), "deleting needs no key")
+d = Phone()
+d.say("held")
+real_unlink = Path.unlink
+Path.unlink = lambda self, missing_ok=False: (_ for _ in ()).throw(PermissionError()) if self.suffix == ".fxm" else real_unlink(self, missing_ok=missing_ok)
+try:
+    said = forget_id(d.id)
+finally:
+    Path.unlink = real_unlink
+check(said["left"].get(d.id) == ["the computer's record of it"] and not said["forgot_chats"], f"what can't be deleted now is owed: {said}")
+check(forget_id(d.id)["forgot_chats"] == [d.id] and not d.file().exists(), "and goes the next time")
+rec = Phone()
+rec.say("x")
+r = rec.record()
+bm.RECORDS.kill(rec.chat)
+rec.file().unlink()
+bm.RECORDS.save(r)
+check(not rec.file().exists(), "a deleted record is not written")
+bm.RECORDS.gone_at.clear()
+rec.say("again")
+frames = []
+fd.job_forget({}, frames.append, threading.Event())
+said = frames[-1]
+check(not MEM.exists() and "the computer's record of your chats" in said["erased"], "Clear Everything takes the folder")
+check(not any(MARK in x or w in x for x in logged for w in WIRE.values()), "no word and no key in the log")
+for f in Path(HOME).rglob("*"):
+    if f.is_file() and any(x in f.read_bytes() for x in (MARK.encode(), MARK.encode("utf-16-le"), *KEY.values(), *(w.encode() for w in WIRE.values()))):
+        check(False, f"in the clear: {f.name}")
+
 print(f"{checks} checks, {failed} failed", flush=True)
 os._exit(1 if failed else 0)

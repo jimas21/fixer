@@ -21,5 +21,6 @@
   "video_ram_gb": 42,
   "picture_ram_gb": 0,
   "keep_minutes": 30,
+  "record_days": 30,
   "queue_max": 30
 }

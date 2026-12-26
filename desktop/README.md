@@ -39,8 +39,8 @@ in it and the Startup shortcut. Shared tools (uv, its cache and Python) stay.
 
 ## Files
 
-Requests and results live in memory and are dropped when the reply is sent. There is no uploads folder, outputs folder
-or history. Temporary copies of a running job (chat photos, ComfyUI's files) are wiped. Work on Fixer's own code keeps
+Requests and results live in memory and are dropped when the reply is sent. There is no uploads folder or outputs
+folder. The record of a chat is written only under a key the phone sends with each message (see Security). Temporary copies of a running job (chat photos, ComfyUI's files) are wiped. Work on Fixer's own code keeps
 the model's working notes. Notes about the owner live on the phone; the computer holds them only while answering.
 `trace_test.py` checks that a request leaves nothing behind.
 
@@ -52,6 +52,7 @@ the model's working notes. Notes about the owner live on the phone; the computer
 | `models\` | downloaded models, capped at 250 GB; nothing is removed automatically |
 | `.fixer-private\`, `skills\` | picture add-ons, the owner's skills |
 | `self\` | saved versions, the workbench, recovery code, notes on code work |
+| `self\memory\` | chat records sealed under the phone's keys, and the list of which chat is in which mode |
 | `run\` | files of running jobs, wiped at every start |
 | `keys.json`, settings files, `server.log` | pairing keys, settings, the log (no request content) |
 
@@ -113,7 +114,7 @@ manage the computer's work and only opens links it was given.
 | File | What it adds |
 |---|---|
 | `brain_files.py` | find pictures, take frames and clips from videos, read and write files |
-| `brain_memory.py` | notes about the owner, stored on the phone |
+| `brain_memory.py` | notes about the owner, stored on the phone; the record of each chat |
 | `brain_skills.py` | skill folders (`SKILL.md` instructions); nothing in a skill is run |
 | `skill_store.py` | other people's skills: shown whole, saved only on the owner's yes |
 | `capabilities.py` | a registry of extra tools; today the headless browser (`browser_service.py`, optional) |
@@ -170,7 +171,7 @@ Environment variables: `FIXER_HOME` (`C:\FixerDesktop`), `FIXER_PORT` (8765), `F
 
 `local.json` (see `local.example.json`) holds knobs, including `search_url`, `brain_slots`, `basalt_lend_mib`,
 `glimmer_share_gb`, `chat_agent`, `leave_free_minutes`, `comfy_cache_active_gb`, `comfy_cache_inactive_gb`,
-`qwen_edit`, `aio_version`, `video_max_seconds`.
+`qwen_edit`, `aio_version`, `video_max_seconds`, `record_days` (30: chat records unused that long are erased).
 
 `wording.json` holds the owner's own texts, each in place of a neutral default in the code: `personality`, `former` (earlier
 defaults), `my_word`, `picture_rule`, `writer_rule`, `change_rule`, `lyrics_rule`, `explicit_pattern`, `adult_toggles`,
@@ -193,6 +194,12 @@ the copy. A plain file put in its place also works.
 - **At rest:** settings, styles, pairing keys and the log are sealed with Windows DPAPI. Models, add-ons, skills and job
   files sit in randomly named folders inside folders that cannot be listed. Program code and chat model names are not
   covered. This stops commands and browsing, not a program written to get in under the owner's account.
+- **Chat records** (messages, look-ups, lines, working notes) are AES-256-GCM sealed in `self\memory\`, one key and one
+  folder for each mode. The keys are made on the phone and never written here; they are in memory while the chat engine
+  runs. Without the key a record is not read or written. Not protected: a program running under the owner's Windows
+  account can read Fixer's memory while it runs, or open the pairing keys, pose as Fixer and be sent a key. Such a
+  program can also see which chat ids share a mode, and the sizes and times of the files. Windows' page file can hold
+  pieces of a chat. An erased file's old bytes can stay on the drive, still sealed.
 - `fixerctl.py private` checks this from outside. `fixerctl.py open-up` (Fixer stopped) opens everything for repair; the
   next start closes it. Folders are closed only when the recovery code can reopen them (`deploy --kernel`, `restart`).
 - **Never deploy a checkout without this sealing over a sealed install** without `open-up` first.

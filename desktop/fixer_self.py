@@ -218,11 +218,17 @@ def _outline(path: str, text: str) -> list[tuple[int, int, int, str, str, str]]:
 
 # ---- the record, the notes and the job, one sealed file
 
+BOOKS = None                                                 # 12-25: the server's chat records: a chat kept under the phone's key
+                                                             # has its notes there (book, keep_book), not in the file below
+
+
 def _book_file():
     return fu.SELF / "reading.json"
 
 
 def _book(slot) -> dict:
+    if BOOKS and (kept := BOOKS.book(slot)) is not None:
+        return kept
     try:
         got = sec.load_json_object(_book_file()).get(str(slot or "chat"))
         return got if isinstance(got, dict) else {}
@@ -231,8 +237,14 @@ def _book(slot) -> dict:
 
 
 def _keep_book(slot, book: dict) -> None:
+    moved = bool(BOOKS and BOOKS.keep_book(slot, book))
+    if moved and not _book_file().exists():
+        return
+
     def put(data):
         now = time.time()
+        if moved:                                            # they are under the phone's key now: not here as well
+            return data.pop(str(slot or "chat"), None) is not None
         book["at"] = now
         data[str(slot or "chat")] = book
         old = [k for k, v in data.items() if not isinstance(v, dict) or now - float(v.get("at") or 0) > BOOK_DAYS * 86400]

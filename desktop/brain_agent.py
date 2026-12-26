@@ -801,11 +801,15 @@ class Page(str):
             gone = (links, pics)[k].pop()
             size = (size[0] - len(gone) - 1, size[1]) if k == 0 else (size[0], size[1] - sum(map(len, gone)) - 12)
             few[k] += 1
-        more = lambda k: f"\n({few[k]} more.)" if few[k] else ""  # noqa: E731
+        past = [0, 0]
+        if any(few) and not links and not pics:          # not even one row found room: it is passed over, or every next part would stand here
+            k = 0 if few[0] else 1
+            past[k], few[k] = 1, few[k] - 1
+        more = lambda k: ("\n(1 too long to show.)" if past[k] else "") + (f"\n({few[k]} more.)" if few[k] else "")  # noqa: E731
         numbers = number(pics, self.at) if number and pics else []
-        lists = end + (LINKS_HEAD + "\n".join(links) + more(0) if links or few[0] else "") + (PICTURES_HEAD + "\n".join(
-            (f"{numbers[i]}. " if numbers else "- ") + " | ".join(x for x in (words, size_, url) if x) for i, (url, words, size_) in enumerate(pics)) + more(1) if pics or few[1] else "")
-        there = start[1] + len(links), start[2] + len(pics)
+        lists = end + (LINKS_HEAD + "\n".join(links) + more(0) if links or few[0] or past[0] else "") + (PICTURES_HEAD + "\n".join(
+            (f"{numbers[i]}. " if numbers else "- ") + " | ".join(x for x in (words, size_, url) if x) for i, (url, words, size_) in enumerate(pics)) + more(1) if pics or few[1] or past[1] else "")
+        there = start[1] + len(links) + past[0], start[2] + len(pics) + past[1]
         after = lambda at: n + left(at, self._packed(*there) if any(few) else [x[first + 1:] for x in packs])  # noqa: E731
         kept, cut = len(body), ""
         parts = after(start[0] + kept)

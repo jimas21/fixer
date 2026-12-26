@@ -100,6 +100,7 @@ class Hands:
         me.carried.append(lambda: [x for m in HANDS if hasattr(m, "carry") for x in m.carry(self)])
         self.shows = None                                # (tool, arguments) -> what is called with its result: a step of its own (fixer_code.py)
         self.lines: list[str] = []                       # what the computer says under this answer about what was done
+        self.starting, self.begun = threading.Lock(), False  # an install starts under the lock: Stop comes before it or after it, never beside it
         self.needs: list[dict] = []                      # what waits for his yes in this answer: {"part", "why", "text", "saves"}
 
     # ---- what the hands ask about this answer
@@ -251,23 +252,30 @@ class Hands:
                 fixer_yes.switch(kind, False if kind == "after_web" else what, self.mode)
         fixer_yes.agree(self.slot, ask["ok"], ask.get("pid") or self.pid)
         said, done, got = [], [], {p["item"] for p in parts if p["do"] == "get"}
+        from_outside = lambda some: any(p["do"] != "terminal" and getattr(_hand(p["do"]), "OUTSIDE", True) for p in some)  # noqa: E731 - (the terminal marks the chat itself, when something came in)
+        began: list[dict] = []
         slow = brain_agent.Slow(self.emit, self.cancel, self, self.work, getattr(self.work, "turn", None), self.me)
         for p in sorted(parts, key=lambda p: 0 if _switch(p) else 2 if p.get("kind") in ("install", "undo") else 1):       # (an install comes last)
             if p["do"] != "get" and p.get("item") in got:
                 continue                                 # goes with its download
             also = next((x for x in parts if x["do"] != "get" and x.get("item") == p.get("item")), None) if p["do"] == "get" else None
             shown = self.shows(*_call_of(p)) if self.shows else lambda got: None
+            began += [p, also] if also else [p]
             try:                                         # (like any tool that can take long: he sees it run, and Stop ends the wait)
                 got_ = slow(lambda: _hand(p["do"]).approved(p, self, also) if also else _hand(p["do"]).approved(p, self),
                             brain_agent.step_of(*_call_of(p))["title"])
             except Exception as e:                       # noqa: BLE001
                 got_ = self._trouble(e)[0]
             if self.cancel.is_set():                     # nothing after it begins, and no answer carries on
+                if from_outside(began):                  # (what was let go of may still bring it in)
+                    fs.mark_outside(self.slot)
+                shown("Not done: stopped.")
+                self._stopped(parts)
                 return True
             said.append(got_)
             shown(str(said[-1]))
             done += [] if _switch(p) else [isinstance(said[-1], Done)]
-        if any(p["do"] != "terminal" and getattr(_hand(p["do"]), "OUTSIDE", True) for p in parts):        # (the terminal marks the chat itself, when something came in)
+        if from_outside(parts):
             fs.mark_outside(self.slot)
         self.needs = []
         if done and all(done):
@@ -276,6 +284,13 @@ class Hands:
                     "anything is left. Don't do these again.)")
         note.approved = all(p["do"] == "self" or _switch(p) for p in parts) and any(p["do"] == "self" and p["kind"] != "test" for p in parts)
         return note
+
+    def _stopped(self, parts: list[dict]) -> None:
+        """After Stop: whether the install in the question began. The last thing this answer says, so it goes out as its closing line."""
+        if any(p["do"] == "self" and p["kind"] == "install" for p in parts):
+            with self.starting:
+                line = "**Installing now.** Fixer restarts and tests itself. It takes a few minutes." if self.begun else "Stopped. Nothing was installed."
+            getattr(self.emit, "real", self.emit)({"t": "text", "v": line, "closing": True})
 
     def _renew(self, ask: dict) -> bool:
         """What he said yes to is not what is there now: the question again, as things are."""

@@ -739,14 +739,14 @@ class Work:
         room = args.get("_room") if isinstance(args.get("_room"), int) else fs.READ_CHARS      # set by brain_agent.run, never by the model
         self._outside = read_outside
         try:
-            if self.cancel is not None and self.cancel.is_set():
-                raise Trouble("stopped")
+            self._not_stopped()
             if name in ("start_work", "work"):
                 got = self._by_itself(name, args)
             elif name == "projects" and args.get("action") == "add_packages":
                 got = self._packages(args)               # (not under the lock: it asks the package index)
             elif name == "run_code":                     # (not under the lock: it can take minutes)
                 with _LOCK:
+                    self._not_stopped()
                     self._named()
                     self._busy_with()
                 got = self._run(args)
@@ -762,6 +762,7 @@ class Work:
                     if isinstance(args["_items"], str):
                         return args["_items"], False
                 with _LOCK:
+                    self._not_stopped()                  # (it may have waited long for its turn)
                     if name != "projects":
                         self._named()
                     if name == "change_file":
@@ -778,6 +779,10 @@ class Work:
         if len(got) > room:
             got = got[:max(0, room - 60)] + f"\n(Cut here: {len(got) - max(0, room - 60):,} more characters.)"
         return got, self.turn.outside
+
+    def _not_stopped(self) -> None:
+        if self.cancel is not None and self.cancel.is_set():
+            raise Trouble("stopped")
 
     def _busy_with(self) -> None:
         """While work goes on by itself in a project, a chat only reads it."""
@@ -998,15 +1003,17 @@ class Work:
         """What was asked. The first time in an answer, and again in a fresh part of it, the layout of the project comes before it."""
         t, room = self.turn, args["_room"] if isinstance(args.get("_room"), int) else 0
         now, first = (t.pid, self.me.part), ("", False)
+        args = {k: v for k, v in args.items() if k != "_mapped"}                 # (set below, never by the model)
+        bare = args.get("action", "list") == "list" and not args.get("path")
         self.emit({"t": "status", "v": f"Reading {t.name}"})
         if t._mapped != now and room > fs.MAP_LEAST:
             first = fs.layout(t, {r: s.st_size for r, s in files(t.pid).items()}, min(fs.LAYOUT_CHARS, room - fs.MAP_LEAST))
         first, whole = first
         if not first:
             return self._asked(args)
-        got = self._asked({**args, "_room": room - len(first) - 2})
+        got = self._asked(t._after_map(args, room, first))
         t._mapped = now
-        return first if args.get("action", "list") == "list" and not args.get("path") and whole else first + "\n\n" + got
+        return first + t._given(room // 4) if bare and whole else first + "\n\n" + got
 
     def _asked(self, args: dict) -> str:
         act, t = str(args.get("action") or "list"), self.turn

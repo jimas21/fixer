@@ -1218,8 +1218,9 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     # 12-26: judged by how it ended, not by whether anything was said on the way. (Going on after a result, having nothing to add is fine.)
     if not (actions or drafts or went_back) and (calls or (not text.strip() and (called or not carried))):
         half = bool(text.strip())                        # words, and a call that could not run any more
-        if half:
+        if half:                                         # (the model has to see them to go on from them)
             emit({"t": "text", "v": "\n\n"})
+            msgs.append({"role": "assistant", "content": text})
         ask, asked = SAY_REST if half else SAY_IT, msgs[-1]
         if asked["role"] == "user" and isinstance(asked["content"], str):
             msgs[-1] = {**asked, "content": asked["content"] + "\n\n" + ask}

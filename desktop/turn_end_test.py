@@ -212,6 +212,97 @@ def case_a_yes_can_be_stopped():
         check(isinstance(got, fh.Note) and done == ["a", "a", "b"], f"without Stop all of it, in order: {done}")
 
 
+def answered(does, parts, stop_in=None, shows=None):
+    """His yes to `parts`, carried out by `does(part, ctx, also)`; Stop once `stop_in` is set. (what the answer gives, its frames, let go)."""
+    cancel, frames, slot = threading.Event(), [], "chat:" + os.urandom(3).hex()
+    hands = fh.Hands(slot, "default", "", "yes", fs.Turn(slot, "yes", frames.append), frames.append, cancel, None)
+    hands.shows = shows
+    if stop_in:
+        threading.Thread(target=lambda: (stop_in.wait(10), time.sleep(0.2), cancel.set()), daemon=True).start()
+    with swapped((fh, "_hand", lambda do: types.SimpleNamespace(approved=does, OUTSIDE=do in ("get", "place", "link")))):
+        got = hands.answer("yes", {"id": "x", "parts": parts, "saves": [], "ok": [], "pid": ""}, False)
+    return got, frames, slot
+
+
+def case_stop_leaves_the_mark_and_no_open_step():
+    inside, let_go, steps = threading.Event(), threading.Event(), ba.Steps(lambda f: None)
+    rows: list = []
+    steps.emit = rows.append
+
+    def shows(name, args):
+        step = steps.begin(ba.step_of(name, args))
+        return lambda said: steps.end(step, said if ba._worked(name, args, said) else "That didn't work")
+
+    def stuck(part, ctx, also=None):
+        inside.set()
+        let_go.wait(20)
+        return "Fetched."
+    get, sets, run = {"do": "get", "item": "a", "path": "a"}, {"do": "set", "path": "x"}, {"do": "terminal", "path": "chat", "args": {"command": "x"}}
+    got, _, slot = answered(stuck, [get], inside, shows)
+    check(got is True and fs.is_outside(slot), "stopped while it fetches: the chat counts as having read from outside, as what is left behind still brings it in")
+    check(len(rows) == 2 and "seconds" in rows[-1]["v"] and rows[-1]["v"].get("failed") is True, f"its step is over, and claims nothing: {rows}")
+
+    def second(part, ctx, also=None):
+        return stuck(part, ctx) if part["do"] == "terminal" else "Fetched."
+    inside.clear()
+    check(fs.is_outside(answered(second, [get, run], inside)[2]), "so does a part that was over before the Stop")
+    inside.clear()
+    check(not fs.is_outside(answered(stuck, [sets], inside)[2]), "one that brings nothing in marks nothing")
+    inside.clear()
+    check(not fs.is_outside(answered(stuck, [run, get], inside)[2]), "nor does one that never began")
+    let_go.set()
+
+
+def case_stop_during_an_install():
+    inside, let_go, applied, unapproved = threading.Event(), threading.Event(), [], []
+    part = {"do": "self", "kind": "install", "path": "install", "digest": "d"}
+
+    def kernel(command, limit=0):
+        inside.set()
+        let_go.wait(20)
+        return {"ok": True, "suites": 3, "candidate": "c1"}
+
+    def begins(command):                                 # Stop comes just as it starts
+        applied.append(command)
+        inside.set()
+        time.sleep(0.6)
+    texts = lambda frames: [f for f in frames if f["t"] == "text"]  # noqa: E731
+    with swapped((fs, "_kernel", kernel), (fs, "changed", lambda *a: False), (fu, "work_approve", lambda *a, **k: None),
+                 (fu, "work_unapprove", lambda: unapproved.append(1)), (fu, "spawn_kernel", applied.append)):
+        over = threading.Event()
+
+        def install(p, ctx, also=None):
+            try:
+                return fs.approved(p, ctx)
+            finally:
+                over.set()
+        got, frames, _ = answered(install, [part], inside)
+        check(got is True and texts(frames) == [{"t": "text", "v": "Stopped. Nothing was installed.", "closing": True}], f"it says that nothing was installed: {frames}")
+        let_go.set()
+        check(over.wait(10) and not applied and unapproved == [1], f"and nothing is, once the check it left behind ends: {applied}")
+        got, frames, _ = answered(install, [part])
+        check(applied == [["apply", "c1"]] and "Installing now" in texts(frames)[-1]["v"], f"without Stop it goes in: {frames}")
+        applied.clear()
+        inside.clear()
+        with swapped((fs, "_kernel", lambda *a, **k: {"ok": True, "suites": 3, "candidate": "c1"}), (fu, "spawn_kernel", begins)):
+            got, frames, _ = answered(install, [part], inside)
+        check(applied == [["apply", "c1"]] and len(texts(frames)) == 1 and "Installing now" in texts(frames)[0]["v"] and texts(frames)[0].get("closing"),
+              f"a Stop that comes too late is not told as one that worked: {frames}")
+
+
+def case_an_update_waits_for_what_was_stopped():
+    seen = [{"chatting": 0, "stopping": 1}, {"chatting": 0, "stopping": 1}, {"chatting": 0, "stopping": 0}, {}]
+    asked = []
+
+    def state(port):
+        asked.append(seen[min(len(asked), len(seen) - 1)])
+        return asked[-1]
+    with swapped((fu, "_fx", lambda: types.SimpleNamespace(state=state, port_open=lambda p: True)), (fu, "_knob", lambda name, default: 0.01)):
+        check(fu._wait_idle(10) and len(asked) == 4, f"until its tool has let go: {len(asked)}")
+        seen[:], asked[:] = [{"stopping": 1}], []
+        check(not fu._wait_idle(0.1), "but not for ever")
+
+
 # ---------------------------------------------------------------- it ends in words, and says where it is
 
 def case_ends_in_words():
@@ -226,6 +317,8 @@ def case_ends_in_words():
     check(got.closed[-2:] == [True, True] and got.closed.count(True) == 2 and got.text, f"a closed round that calls again: {got.closed}")
     got = go(lambda msgs, last: ("It is nearly done.", [RUN], "") if last and ba.SAY_REST not in str(msgs) else "The rest." if last else [("nothing", {})])
     check(got.text.endswith("It is nearly done.\n\nThe rest."), f"words with such a call are finished: {got.text!r}")
+    check(got.saw[-1][-2] == {"role": "assistant", "content": "It is nearly done."} and ba.SAY_REST in got.saw[-1][-1]["content"],
+          f"and the model sees them, before it is asked to go on: {got.saw[-1][-2:]}")
     got = go(lambda msgs, last: ("It is whole.", [RUN], "") if last and ba.SAY_REST not in str(msgs) else "" if last else [("nothing", {})])
     check(got.text.strip().endswith("It is whole."), f"or stand as they are: {got.text!r}")
     got = go(["Hello."])
@@ -353,7 +446,7 @@ def case_waiting_for_a_lock():
 
     def holder():
         with term.held(lock, "projects") as more:
-            more["files"] = lambda: 3000
+            more["files"] = 3000
             has.set()
             let_go.wait(20)
     with swapped((fu, "_log", lines.append), (wall, "SLOW_S", 0.3)):
@@ -374,6 +467,31 @@ def case_waiting_for_a_lock():
     check(any(x.startswith("terminal: waited for the projects lock") for x in lines) and any(
         x.startswith("terminal: held the projects lock") and x.endswith(", 3000 files") for x in lines), f"a long wait and a long hold are written down: {lines}")
     check(free(lock), "and it is free again")
+    walked, lines[:] = [], []
+
+    def value():
+        with term.held(lock, "projects") as more:
+            more["files"] = lambda: walked.append(1) or 1 / 0
+            return "done"
+    with swapped((fu, "_log", lines.append), (wall, "SLOW_S", -1)):
+        check(value() == "done" and not walked and any("held the projects lock" in x for x in lines), f"nothing is counted for the log: {walked} {lines}")
+    with swapped((fu, "_log", lambda x: 1 / 0), (wall, "SLOW_S", -1)):
+        check(value() == "done" and free(lock), "and a log that fails costs nothing")
+
+
+def case_a_change_that_waited():
+    me = fs.Turn("chat:w", "do it", lambda f: None)
+    work = fw.Work("chat:w", "default", me, lambda f: None, threading.Event(), held=dict)
+    work.call("projects", {"action": "new", "name": "waits"})
+    out, top = [], fw._at(work.turn.pid)
+    with fw._LOCK:
+        t = threading.Thread(target=lambda: out.append(work.call("change_file", {"path": "a.txt", "replace": "x"})[0]), daemon=True)
+        t.start()
+        time.sleep(0.3)
+        check(not out, "it waits for the lock")
+        work.cancel.set()
+    t.join(10)
+    check(out == ["Not done: stopped."] and not (top / "a.txt").exists(), f"after Stop nothing is written: {out}")
 
 
 def case_states_are_kept_under_the_lock():

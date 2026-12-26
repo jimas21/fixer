@@ -237,12 +237,16 @@ def _shell(command: str, shell: str, ident: str, env: dict) -> tuple[list[str] |
 @contextmanager
 def held(lock, name: str, cancel=None):
     """The lock, waited for in short steps: Stop ends the wait. The log is told of a long wait and of a long hold, in numbers only.
-    Gives a dict whose "files" (a function) says how many files it was about."""
+    Gives a dict whose "files" may say how many files it was about: a number the caller has already, as nothing is counted here."""
     more, since = {}, time.monotonic()
 
     def told(what: str) -> None:
-        if (took := time.monotonic() - since) > wall.SLOW_S:
-            fu._log(f"terminal: {what} the {name} lock {took:.0f} s" + (f", {more['files']()} files" if "files" in more else ""))
+        try:
+            if (took := time.monotonic() - since) > wall.SLOW_S:
+                n = more.get("files")
+                fu._log(f"terminal: {what} the {name} lock {took:.0f} s" + (f", {n} files" if isinstance(n, int) else ""))
+        except Exception:                                # noqa: BLE001 - a line for the log never takes the place of what the call gives
+            pass
     while not lock.acquire(timeout=0.2):
         if cancel is not None and cancel.is_set():
             raise Trouble("stopped")

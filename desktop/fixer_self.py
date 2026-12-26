@@ -964,18 +964,37 @@ class Turn:
             return "", args
         if args.get("action") == "map" and not str(args.get("text") or "").strip():
             return "", args                              # (it is the map itself)
+        bare = args.get("action", "list") == "list" and not args.get("path")      # (the map is all it brings)
         with self._lock:                                 # up to four steps at once: one of them brings it
-            if self._mapped or self._left():             # (a job says itself what to read next, and needs the room: the map comes after it)
+            if self._mapped or self._left() or room < MAP_LEAST * 2:     # (a job says itself what to read next, and needs the room: the map comes after it)
                 return "", args
             try:
-                got = code_map(self) if room >= MAP_LEAST * 2 else ""
+                more = self._given(room // 4) if bare else ""
+                got = code_map(self, min(MAP_CHARS, self._limit(args) - len(more) if bare else room - MAP_LEAST))
+                got += more if got else ""
             except Exception as e:                       # noqa: BLE001 - it never costs the step
                 fu._log("the map could not be made: " + type(e).__name__)
                 got = ""
-            if not got or room - len(got) < MAP_LEAST:
+            if not got:
                 return "", args
             self._mapped = True
-        return got, {**args, "_room": room - len(got) - 2, "_mapped": True}
+        return got, self._after_map(args, room, got)
+
+    def _after_map(self, args: dict, room: int, first: str) -> dict:
+        """The step with the room that is left beside the map or the layout. "_mapped": it is those that make a read short, not the room."""
+        return {**args, "_room": room - len(first) - 2, "_mapped": self._limit({"_room": room}) >= READ_CHARS}
+
+    def _given(self, limit: int) -> str:
+        """His documents in work that goes on by itself, as a list names them: neither the map nor the layout has them."""
+        out, size = [], 0
+        for f in [f for f, (kind, _) in self.view().items() if kind == "given"]:
+            line = f"{f} ({len(_rows(self.text(f))):,} lines)"
+            size += len(line) + 1
+            if size > limit:
+                out.append("(more files: give part of a path)")
+                break
+            out.append(line)
+        return "\n\n" + "\n".join(out) if out else ""
 
     # ---- his yes
 
@@ -2309,6 +2328,8 @@ def approved(part: dict, ctx) -> str:
         chk = _kernel(["check"])
     finally:
         fu.work_unapprove()                              # his yes is used once: what is not installed now is asked about again
+    if ctx.cancel.is_set():                              # (he is told by the answer he stopped: fixer_hands.Hands._stopped)
+        return fixer_hands.Done("Stopped. Nothing was installed.")
     if chk.get("busy"):
         return once_more("Not installed yet: another check of Fixer's code is running now. Answer this when it has ended:", "Another check is running, so he is asked again.")
     if chk.get("needs_approval") and changed(part, [part]):
@@ -2323,11 +2344,15 @@ def approved(part: dict, ctx) -> str:
         said = "Not installed. The checks did not pass:\n" + bad[:1800]
         emit({"t": "text", "v": said + "\n\nThe change is kept. Reply **fix it** to have it put right.\n\n"})
         return fixer_hands.Done(said)
-    try:
-        fu.spawn_kernel(["apply", chk.get("candidate")])
-        said = f"The checks passed ({chk.get('suites', 0)} test suites). **Installing now.** Fixer restarts and tests itself. It takes a few minutes."
-    except fu.Trouble as e:
-        said = f"Not started: {e}."
+    with ctx.starting:                                   # from here on Stop comes too late
+        if ctx.cancel.is_set():
+            return fixer_hands.Done("Stopped. Nothing was installed.")
+        try:
+            fu.spawn_kernel(["apply", chk.get("candidate")])
+            ctx.begun = True
+            said = f"The checks passed ({chk.get('suites', 0)} test suites). **Installing now.** Fixer restarts and tests itself. It takes a few minutes."
+        except fu.Trouble as e:
+            said = f"Not started: {e}."
     emit({"t": "text", "v": said + "\n\n"})
     return fixer_hands.Done(said)
 

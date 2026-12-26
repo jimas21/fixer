@@ -382,6 +382,7 @@ SENT_CHARS = 36_000             # what every app version had room to send: a mes
 ARG_CHARS = 300                 # of one argument of a call
 PAGE = 6000                     # of the record per look_back
 HITS = 20                       # places a search in it shows
+ENDED_EARLY = "answer_ended_early"  # kept among an answer's calls, but no call: the computer's note of how far it came (fixer_desktop.py)
 STUBS = 10                      # earlier calls of one answer that are shown
 KILLED_S = 60                   # how long a deleted chat makes no new record
 CALL_ONLY = frozenset(("my_code", "change_code", "update_myself", "look_up", "open_skill", "find_skills", "suggest_skill",
@@ -863,6 +864,11 @@ class ChatRecord:
                 + sum(map(_step_size, self.steps)))
 
 
+def _calls(rec: ChatRecord, n: int) -> list[dict]:
+    """The calls of the answer to message `n`, for the model: without the computer's own note."""
+    return [e for e in rec.work.get(n) or [] if e["tool"] != ENDED_EARLY]
+
+
 def _step_size(s: dict) -> int:
     return 200 + sum(len(x) for d in (s["v"], s["ref"]) for x in d.values() if isinstance(x, str))
 
@@ -1290,7 +1296,7 @@ class Records:
                 if m["n"] not in todo:
                     continue
                 words = _key(m["role"], m["text"])[1]
-                calls = "".join(f"\n(you used {e['tool']} {e['args']})" for e in rec.work.get(m["n"]) or [])
+                calls = "".join(f"\n(you used {e['tool']} {e['args']})" for e in _calls(rec, m["n"]))
                 done = rec.part.get(m["n"], 0)
                 text = words[done:]
                 if len(text) > room:
@@ -1465,7 +1471,7 @@ class Records:
         """The calls of an earlier answer, as the model is shown them: what was asked, not what came back."""
         with self.lock:
             out = []
-            for e in (rec.work.get(n) or [])[-STUBS:]:
+            for e in _calls(rec, n)[-STUBS:]:
                 call = f"r{e['r']}"
                 out += [{"role": "assistant", "content": "", "tool_calls": [{"id": call, "type": "function", "function": {
                             "name": e["tool"], "arguments": e["args"]}}]},
@@ -1511,7 +1517,7 @@ class Records:
                 except (TypeError, ValueError, OverflowError):
                     return 0
             who = lambda m: ("you" if m["role"] == "assistant" else "me") + ("" if m["sent"] else ", not sent this time")  # noqa: E731
-            results = [(n, e) for n in sorted(rec.work) for e in rec.work[n]]
+            results = [(n, e) for n in sorted(rec.work) for e in _calls(rec, n)]
 
             def result_text(e) -> str:
                 if e["tool"] in CALL_ONLY or (e["tool"] == BOOK and not e["result"]):
@@ -1531,7 +1537,7 @@ class Records:
                 m = next((m for m in rec.msgs if m["n"] == n), None)
                 if m is None:
                     return f"There is no message {n}.", False
-                under = "".join(f"\nResult {e['r']}: {e['tool']} {e['args']}" for e in rec.work.get(n) or [])
+                under = "".join(f"\nResult {e['r']}: {e['tool']} {e['args']}" for e in _calls(rec, n))
                 whole = f"Message {n} ({who(m)}):\n{bare(m['text'])}" + under
                 out = m["role"] == "assistant" and bool(_LINK.search(m["text"]))
             elif find:
@@ -1555,7 +1561,7 @@ class Records:
                 for m in rec.msgs:
                     parts.append(f"{m['n']} ({who(m)}): {bare(m['text'])}")
                     out = out or (m["role"] == "assistant" and bool(_LINK.search(m["text"])))
-                    parts += [f"  result {e['r']}: {e['tool']} {e['args']}" for e in rec.work.get(m["n"]) or []]
+                    parts += [f"  result {e['r']}: {e['tool']} {e['args']}" for e in _calls(rec, m["n"])]
                 whole = "\n".join(parts) or "There is nothing earlier to read."
             page = whole[start:start + PAGE]
             if start + PAGE < len(whole):

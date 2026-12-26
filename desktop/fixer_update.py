@@ -2300,8 +2300,9 @@ def _wait_idle(secs: float) -> bool:
             return True
         # "held": answers and pictures that are finished but the phone has not collected; a restart loses them, so they
         # are waited for too, though not for ever (a phone that is off would otherwise hold every update up)
+        # "stopping": answers he stopped whose tool has not let go yet; they count as chatting no more, but still write
         waiting_for_phone = bool(st and st.get("held")) and time.monotonic() < held_end
-        calm = calm + 1 if st is not None and not (st.get("busy") or st.get("waiting") or st.get("chatting")
+        calm = calm + 1 if st is not None and not (st.get("busy") or st.get("waiting") or st.get("chatting") or st.get("stopping")
                                                   or waiting_for_phone) else 0
         if calm >= 2:
             return True

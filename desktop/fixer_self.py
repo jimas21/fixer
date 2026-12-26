@@ -62,7 +62,7 @@ YES_WORDS |= {"yes please", "yeah"}
 NO_WORDS = {"no", "nope", "cancel", "cancel it", "don't", "dont", "drop it", "leave it", "no thanks", "stop"}
 NO_WINDOW = 0x08000000
 # Owner-only like fixer_update.PROTECTED and PINNED, until those name them too: what shuts a project's code in, and what says how it went.
-OWNERS = {"fixer_box.py", "fixer_work.py", "box_test.py", "work_test.py", "work_session_test.py"}
+OWNERS = {"fixer_box.py", "fixer_work.py", "box_test.py", "work_test.py", "work_session_test.py", "fixer_wall.py", "fixer_term.py", "wall_test.py", "term_test.py"}
 
 # ---- reading its own code with a small memory (12-25)
 READ_CHARS = 14000            # of one my_code result
@@ -89,6 +89,13 @@ WRAP = ("(Added automatically: your memory for this part is full. Keep now, with
         "now. The work goes on in a fresh part right after.)")
 PUSH = ("(Added automatically: the job is not done, so that was not shown to me. Not read yet: {left}. Go on reading, and "
         "keep what you find with note.)")
+# the same for work in a project or the terminal, when none of its own code was read
+WORK_PART = ("(Added automatically: this is part {part} of the same answer: your memory was full, so what the tools gave you is no longer in "
+             "front of you. What was done and your notes are below. Go on with what I asked from where you stopped. Don't start over.")
+WORK_DONE = "If all of what I asked for is done and a run showed it, tell me now in a few words."
+WRAP_WORK = ("(Added automatically: your memory for this part is full. Keep now, with my_code note, what is not in your notes yet: what is done, "
+             "what you found out, and what is left to do. Several notes in one go. Only note and drop work now. The work goes on in a "
+             "fresh part right after.)")
 CLOSING = "(Added automatically: no more reading in this answer. Read in this answer: {read}."
 CLOSING_END = (" Answer me now, once, from your notes and what is in front of you. Name the files and lines you covered")
 # 12-25: what a chat that has read outside things is told with its own code. It took "waits for his yes" for "not allowed".
@@ -555,6 +562,7 @@ class Turn:
         self.tests_old = False                           # ...and the copy was changed after that
         self._told = False                               # ASKS was given in this answer
         self.beside: list = []                           # what else is said in the line under the answer (fixer_work)
+        self.carried: list = []                          # what else a fresh part is told (fixer_work, fixer_hands): each gives lines
         if outside:
             mark_outside(self.slot)
 
@@ -1086,8 +1094,9 @@ class Turn:
     def next_part(self) -> str:
         with self._lock:
             self.part, self.moved = self.part + 1, False
-            out = [READING + NEXT_PART.format(part=self.part)]
             earlier = {p: e for p, e in (self._my().get("files") or {}).items() if p not in self.now}
+            more, own = self._carried(), bool(self.now or earlier or self.job_on)
+            out = [READING + NEXT_PART.format(part=self.part) if own or not more else WORK_PART.format(part=self.part)]
             if self.now:
                 out += ["Read in this answer:", *_file_lines(self, self.now)]
             if earlier:
@@ -1097,8 +1106,9 @@ class Turn:
                 path, at = next(((p, v[0][0]) for p, v in whole.items()),
                                 next(((p, v[0]) for p, v in places.items()), ("", 1)))
                 out.append(f"Not read yet: {self._left_words()}. Go on with read of {path} from line {at:,}.")
-            else:
+            elif own or not more:
                 out.append(COVERED)
+            out += [*more, WORK_DONE] if more else []
             # without this a fresh part could make the same edit twice
             if changed := [*(f"desktop/{r.rsplit('/', 1)[-1]}" for r in sorted(self.touched)), *sorted(self.draft)]:
                 out.append(CHANGED.format(files=", ".join(changed)))
@@ -1107,8 +1117,11 @@ class Turn:
             out += _note_lines(self._my())
             return "\n".join(out) + ")"
 
+    def _carried(self) -> list[str]:
+        return [x for f in self.carried for x in f()]
+
     def wrap(self) -> str:
-        return WRAP
+        return WRAP if self.now or self.job_on or not self._carried() else WRAP_WORK
 
     def push(self) -> str:
         return PUSH.format(left=self._left_words())

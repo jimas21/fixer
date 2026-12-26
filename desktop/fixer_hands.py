@@ -56,6 +56,9 @@ class Hands:
         self.env, self.work = env, work
         self.words, self.grant = fixer_yes.own_words(said), fixer_yes.grants(said)
         self.links, self.read_outside = brain_agent.Links(), False
+        if work:
+            work.hands = self                            # its runs ask him the same way
+        me.carried.append(lambda: [x for m in HANDS if hasattr(m, "carry") for x in m.carry(self)])
         self.needs: list[dict] = []                      # what waits for his yes in this answer: {"part", "why", "text", "saves"}
 
     # ---- what the hands ask about this answer
@@ -125,7 +128,7 @@ class Hands:
         if not self.needs or self.cancel.is_set():
             return ""
         needs, self.needs = self.needs, []
-        parts, ok = [], ["web"]
+        parts, ok = [], []
         for n in needs:
             parts += [n["part"]] if n["part"] not in parts else []
             ok += [x for x in n["ok"] if x not in ok]
@@ -135,9 +138,11 @@ class Hands:
             lines += [x for p in mine for x in _hand(p["do"]).describe(p, self)]
         lines += [n["text"] for n in needs if n["text"]]
         whys = {n["why"] for n in needs}
+        if "web" in whys or any(p["do"] != "terminal" for p in parts):       # (a folder for a program says nothing of the web)
+            ok.insert(0, "web")
         if "web" in whys and (saw := fs._SAW.get(self.slot)):
             lines.append("Read in this chat: " + ", ".join(saw) + ".")
-        does = {p["do"] for p in parts}
+        does, runs = {p["do"] for p in parts}, sum(p["do"] == "terminal" for p in parts)
         one = len({p.get("item") or p.get("path") for p in parts}) == 1
         what = "this" if one else "these"
         head = (f"Get and use {what}?" if any(p.get("use") for p in parts) else f"Get {what} and put {'it' if one else 'them'} in place?") if len(does) > 1 else \
@@ -147,6 +152,8 @@ class Hands:
             head = own[0].head(parts) if all(m is own[0] for m in own) else "Do these?"
         elif any(hasattr(m, "head") for m in own):
             head = "Do these?"
+        if runs:
+            head = "Go ahead with these?" if len(does) > 1 else "Run this?" if runs == 1 else "Run these?"
         saves: list = []                                 # (no "always" where an old file goes, a stranger's program comes in, or a setting is deep)
         for x in (x for n in needs for x in n["saves"]) if not whys & {"replace", "program", "deep"} else ():
             saves += [x] if x not in saves else []
@@ -180,8 +187,8 @@ class Hands:
                 said.append(_hand(p["do"]).approved(p, self, also) if also else _hand(p["do"]).approved(p, self))
             except Exception as e:                       # noqa: BLE001
                 said.append(self._trouble(e)[0])
-        if any(getattr(_hand(p["do"]), "OUTSIDE", True) for p in ask["parts"]):
+        if any(p["do"] != "terminal" and getattr(_hand(p["do"]), "OUTSIDE", True) for p in ask["parts"]):        # (the terminal marks the chat itself, when something came in)
             fs.mark_outside(self.slot)
         self.needs = []
         return Note("(Added automatically: I said yes, and the computer did this: " + "\n".join(said) + "\nGo on with what I asked for, if "
-                    "anything is left. Don't fetch, place or change these again.)")
+                    "anything is left. Don't do these again.)")

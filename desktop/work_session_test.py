@@ -643,6 +643,8 @@ def main() -> int:
     box.open_to = lambda pid, home: [(home / d).mkdir(parents=True, exist_ok=True) for d in ("files", "tmp")]
     box.open_read = lambda pid, folder: folder.mkdir(parents=True, exist_ok=True)
     box.ready, box.run = (lambda: None), run
+    begin_ = fw.Work._begin                              # these projects are isolated, so that the fake box runs them; term_test has the others
+    fw.Work._begin = lambda self, args, *a, **k: begin_(self, {"isolated": True, **args}, *a, **k)
     try:
         want = sys.argv[1:]
         for name, case in list(globals().items()):

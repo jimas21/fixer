@@ -1,8 +1,10 @@
 """fixer_work: code projects that are not Fixer itself (12-25). Only the owner changes this file.
 
-A project is a folder of ordinary files (nothing could run them otherwise), under a random name in a folder that cannot be
-listed. What it is called, which chat works on it and which mode it belongs to, and every earlier state of it, are sealed.
-  work/<id>/files, work/<id>/tmp         the project; a run (fixer_box.py) reads and writes here and nowhere else
+A project is a folder of ordinary files. In the ordinary mode it is one he can open himself, under its own name; what belongs to a
+sealed mode, and what is isolated, has a random name in a folder that cannot be listed. Which chat works on a project, which mode it
+belongs to, and every earlier state of it, are sealed. Its programs run for real (fixer_term.py), or, isolated, shut in (fixer_box.py).
+  Projects/<name>                        a project of the ordinary mode
+  work/<id>/files, work/<id>/tmp         the others; a shut-in run reads and writes here and nowhere else
   self/projects.json                     sealed: the projects, and the one each chat works on
   self/projects/<id>/                    sealed: the snapshots (each file once, by its content)
   work/<id>/pkgs/on                      packages he approved for it; its code can only read them
@@ -21,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 import zipfile
@@ -41,6 +44,8 @@ KEYS = re.compile(r"(^|/)([.]env(?![.](example|sample|template)$)([.][^/]*)?|id_
 DEVICE = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)([.]|$)", re.I)
 DEFAULT = "default"                                      # brain_memory.DEFAULT: the one mode that is no sealed room
 _LOCK = threading.RLock()
+ENDS: list = []                                          # called with a project's id before its folder goes or moves (fixer_term)
+_AT: dict[str, str] = {}                                 # id -> its folder in Projects, "" = in work
 
 
 class Trouble(Exception):
@@ -67,6 +72,20 @@ def _home(pid: str) -> Path:
     return box.place() / pid
 
 
+def _at(pid: str) -> Path:
+    """Where its files are."""
+    if pid not in _AT:
+        p = _load()["projects"].get(pid)
+        if p is None:
+            return _home(pid) / "files"
+        _AT[pid] = p.get("dir") or ""
+    return fu.ROOT / "Projects" / _AT[pid] if _AT[pid] else _home(pid) / "files"
+
+
+def mode_of(pid: str) -> str:
+    return (_load()["projects"].get(pid) or {}).get("mode") or ""
+
+
 def _kept(pid: str) -> Path:
     return fu.SELF / "projects" / pid
 
@@ -87,8 +106,8 @@ def clean(rel: str) -> str:
 def path_in(pid: str, rel: str) -> Path:
     """The only way from a name to a place on disk. No part of it may be a link: the code that ran here could have made one,
     and this program may open files that code may not."""
-    p = _home(pid) / "files"
-    for part in clean(rel).split("/"):
+    p = _at(pid)
+    for part in ("", *clean(rel).split("/")):
         p = p / part
         try:
             if os.lstat(p).st_file_attributes & 0x400:
@@ -99,20 +118,27 @@ def path_in(pid: str, rel: str) -> Path:
 
 
 def files(pid: str) -> dict[str, os.stat_result]:
-    """Every file of a project. Links are left out, and so is what Python writes for itself."""
-    top, out = str(_home(pid) / "files"), {}
-    todo = [top]
+    """Every file of a project. Links are left out, and what is made anew from the rest: packages, caches, git's own folder."""
+    top, out = str(_at(pid)), {}
+    try:
+        todo = [] if os.lstat(top).st_file_attributes & 0x400 else [top]
+    except OSError:
+        todo = []
     while todo:
         try:
             entries = list(os.scandir(todo.pop()))
         except OSError:
             continue
         for e in entries:
-            st = os.lstat(e.path)
-            if st.st_file_attributes & 0x400 or e.name == "__pycache__":
+            try:
+                st = os.lstat(e.path)
+            except OSError:                              # a program that runs there took it away
                 continue
-            if e.is_dir(follow_symlinks=False):
-                todo.append(e.path)
+            if st.st_file_attributes & 0x400:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if e.name.lower() not in LEFT_OUT:
+                    todo.append(e.path)
             else:
                 out[os.path.relpath(e.path, top).replace("\\", "/")] = st
     return dict(sorted(out.items()))
@@ -123,14 +149,78 @@ def _room_for(pid: str, more: dict[str, int]) -> None:
     now.update(more)
     if big := [r for r, n in more.items() if n > ONE]:
         raise Trouble(f"{big[0]} is over {ONE // 2 ** 20} MB, the most for one file")
-    if len(now) > FILES or sum(now.values()) > TOTAL:
+    if (len(now) > FILES or sum(now.values()) > TOTAL) and not _AT.get(pid):      # (in Projects its programs make files as they like)
         raise Trouble(f"a project holds at most {FILES:,} files and {TOTAL // 2 ** 20} MB")
 
 
+def _hold(pid: str, rel: str, delete: bool):
+    """The file itself as Windows holds it, and certain to lie in the project. A program that runs there could put a link in the
+    way between a look and a write, and this program may change files that program may not. Returns its handle."""
+    import ctypes
+
+    import fixer_wall as wall
+    p, k = path_in(pid, rel), wall._k
+    if not delete:
+        p.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        if p.stat().st_file_attributes & 1:              # read-only, as git makes its files
+            os.chmod(p, stat.S_IWRITE)
+    ctypes.set_last_error(0)
+    h = k.CreateFileW(ctypes.c_wchar_p(str(p)), 0x00010000 | (0 if delete else 0xC0000000), 7, None, 3 if delete else 4, 0x00200080, None)
+    if h in (None, wall._BAD):
+        raise ctypes.WinError(ctypes.get_last_error())
+    made, buf = not delete and ctypes.get_last_error() != 183, ctypes.create_unicode_buffer(32768)
+    k.GetFinalPathNameByHandleW(ctypes.c_void_p(h), buf, 32768, 0)
+    real, want = (os.path.normcase(x) for x in (buf.value.removeprefix("\\\\?\\"), os.path.join(os.path.realpath(fu.ROOT), os.path.relpath(p, fu.ROOT))))
+    if real != want:
+        if made:
+            _dispose(h)
+        k.CloseHandle(ctypes.c_void_p(h))
+        raise Trouble(f"{rel} is a link, and links are not followed")
+    return h
+
+
+def _dispose(h) -> None:
+    import ctypes
+
+    import fixer_wall as wall
+    if not wall._k.SetFileInformationByHandle(ctypes.c_void_p(h), 4, ctypes.byref(ctypes.c_int(1)), 4):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def _write(pid: str, rel: str, data: bytes) -> None:
-    p = path_in(pid, rel)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(data)                                  # in place: a file moved in from elsewhere would not be open to a run
+    import msvcrt
+    try:
+        h = _hold(pid, rel, False)
+        with os.fdopen(msvcrt.open_osfhandle(h, 0), "r+b") as f:       # in place: a file moved in from elsewhere would not be open to a run
+            f.truncate()
+            f.write(data)
+    except PermissionError:
+        raise Trouble(f"another program holds {rel}; stop it first") from None
+
+
+def _unlink(pid: str, rel: str) -> None:
+    import ctypes
+
+    import fixer_wall as wall
+    try:
+        h = _hold(pid, rel, True)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        raise Trouble(f"another program holds {rel}; stop it first") from None
+    try:
+        _dispose(h)
+    finally:
+        wall._k.CloseHandle(ctypes.c_void_p(h))
+
+
+def _wipe(folder: Path) -> None:
+    def again(do, path, _):
+        with contextlib.suppress(OSError):
+            os.chmod(path, stat.S_IWRITE)
+            do(path)
+    shutil.rmtree(folder, onexc=again)
 
 
 def unpack(data: bytes) -> tuple[list[tuple[str, bytes]], list[str]]:
@@ -208,7 +298,8 @@ def snapshot(pid: str, why: str, pin: bool = False) -> int:
         if was and was[1:] == [st.st_size, st.st_mtime_ns]:
             now[rel] = was
         elif st.st_size <= ONE:
-            now[rel] = [_obj(pid, path_in(pid, rel).read_bytes()), st.st_size, st.st_mtime_ns]
+            with contextlib.suppress(OSError, Trouble):  # a program holds it, or Windows can't keep a file of that name
+                now[rel] = [_obj(pid, path_in(pid, rel).read_bytes()), st.st_size, st.st_mtime_ns]
     if kept and {r: f[0] for r, f in now.items()} == {r: f[0] for r, f in last.items()}:
         if pin and not kept[-1].get("pin"):
             kept[-1]["pin"] = True
@@ -244,7 +335,7 @@ def restore(pid: str, n: int) -> list[str]:
     now, changed = snaps(pid)[-1]["files"], []
     for rel in now:
         if rel not in then:
-            path_in(pid, rel).unlink(missing_ok=True)
+            _unlink(pid, rel)
             changed.append(rel)
     for rel, f in then.items():
         if (now.get(rel) or [None])[0] != f[0]:
@@ -303,10 +394,15 @@ def pack(pid: str, since: int | None = None, more: dict[str, str] | None = None)
 
 def _drop(d: dict, pid: str) -> bool:
     """One project, with everything kept of it. True when it is gone. (`d` is saved by the caller.)"""
-    for p in (_home(pid), _kept(pid)):
-        shutil.rmtree(p, ignore_errors=True)
-    if _home(pid).exists() or _kept(pid).exists():
+    for end in ENDS:
+        end(pid)
+    places = [_home(pid), _kept(pid), *([_at(pid)] if _at(pid).parent.name == "Projects" else [])]
+    for p in places:
+        if p.exists():
+            _wipe(p)
+    if any(p.exists() for p in places):
         return False
+    _AT.pop(pid, None)
     d["projects"].pop(pid, None)
     d["chats"] = {s: p for s, p in d["chats"].items() if p != pid}
     return True
@@ -353,6 +449,40 @@ def forget_all() -> tuple[bool, int]:
     except Exception as e:                               # noqa: BLE001
         fu._log("the projects were not cleared: " + type(e).__name__)
         return False, 0
+
+
+def unbox(pid: str) -> None:
+    """Before a real run: a project of before 12-25 was made for the box alone."""
+    d = _load()
+    p = d["projects"].get(pid)
+    if p and not p.get("real") and not p.get("isolated"):
+        box.close_to(pid, _home(pid) / "files", _home(pid) / "pkgs" / "on")
+        p["real"] = True
+        _store(d)
+
+
+def _hide(pid: str, p: dict) -> None:
+    """A project that goes up to a sealed mode leaves the folder that shows its name."""
+    if not p.get("dir"):
+        return
+    import fixer_wall as wall
+    src, to = _at(pid), _home(pid) / "files"
+    for end in ENDS:
+        end(pid)
+    box.place()
+    to.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(src, to)
+    except OSError:
+        raise Trouble("another program has the project's folder open; close it and try again") from None
+    p.pop("dir")
+    _AT[pid] = ""
+    try:                                                 # open to programs only while one of its own runs, from here on
+        wall.open_reading(to)
+        for x in wall.left_open(to):
+            wall.open_reading(x)
+    except wall.Off as e:
+        fu._log(f"a project's folder stays open to programs: {e}")
 
 
 # ------------------------------------------------------------------ one answer's dealings
@@ -427,6 +557,10 @@ class Work:
         self.last: dict | None = None                    # the last run: {"ok", "words", "bad", "ran", "skipped", "out"}
         self.wrote = ""                                  # the last file changed
         self.start = None                                # the server's half of start_work and work (fixer_desktop._WorkStart)
+        self.hands = None                                # the answer's fixer_hands.Hands, which asks him before a run
+        self.free = None                                 # a session's own word on that (Session._free); neither: only shut in, on a copy
+        self.failing = ""                                # how the last run ended, when that was badly
+        me.carried.append(self.carry)
         me.beside.append(self.proof)
         with _LOCK:
             try:
@@ -448,6 +582,7 @@ class Work:
             return False
         if p["mode"] != self.mode or self.slot not in p["slots"] or d["chats"].get(self.slot) != pid:
             if p["mode"] != self.mode:
+                _hide(pid, p)
                 p["slots"] = []
                 d["chats"] = {s: q for s, q in d["chats"].items() if q != pid}
             p["mode"], d["chats"][self.slot] = self.mode, pid
@@ -471,6 +606,17 @@ class Work:
         if not self.turn.pid:
             raise Trouble("this chat has no project yet: make one with projects, new or bring_in")
         return self.turn.pid
+
+    def isolated(self) -> bool:
+        return (_load()["projects"].get(self.turn.pid) or {}).get("isolated") is True
+
+    def carry(self) -> list[str]:
+        """What a fresh part of a long answer is told about the project."""
+        t = self.turn
+        if not t.pid:
+            return []
+        return [f"The project is {t.name}." + (f" Changed in this answer: {', '.join(sorted(x)[:40])}." if (x := self.changed.get(t.name)) else ""),
+                *([f"The last run did not go well. {self.failing}"] if self.failing else [])]
 
     def _taint(self) -> None:
         """Written after this chat read something from outside: the project counts as outside from here on, for good."""
@@ -583,6 +729,16 @@ class Work:
         with _LOCK:
             pid = self._named(args.get("name"))
             name = self.turn.name
+        if not self.isolated():
+            import fixer_term
+            specs = _package_names(args.get("packages"))
+            self._busy_with()
+            if self.hands and fixer_term.asks({"do": "terminal", "path": pid, "kind": "packages", "args": {"packages": specs}}, self.hands):
+                return fixer_term.WAITS
+            if not self.hands and not (self.free and self.free()):
+                raise Trouble("the terminal is switched off on this computer (hands in its settings)")
+            self._taint()
+            return fixer_term.pip(self, specs)
         self.emit({"t": "status", "v": "Working out what that would install…"})
         got = work_out(pid, _package_names(args.get("packages")))
         have = (_load()["projects"].get(pid) or {}).get("packages") or []
@@ -621,7 +777,7 @@ class Work:
                 got = files(pid)
                 rows.append(f"{p['name']}: {len(got)} files, {sum(s.st_size for s in got.values()) / 1024:,.0f} KB, since "
                             f"{datetime.date.fromtimestamp(p['at']):%d %b %Y}" + (", from outside" if p["outside"] else "")
-                            + (" (this chat's)" if pid == self.turn.pid else ""))
+                            + (", isolated" if p.get("isolated") else "") + (" (this chat's)" if pid == self.turn.pid else ""))
             return "\n".join(rows) or "There are no projects yet."
         if act in ("new", "bring_in"):
             return self._begin(args, act == "bring_in")
@@ -701,26 +857,43 @@ class Work:
             if len(d["projects"]) >= MOST:
                 raise Trouble(f"there is room for {MOST} projects; delete one first")
             pid = os.urandom(8).hex()
+        shut = args.get("isolated") is True
+        folder = "" if self.mode != DEFAULT or shut else next(
+            x for x in (name, *(f"{name}-{n}" for n in range(2, 999))) if not os.path.lexists(fu.ROOT / "Projects" / x))
         try:
-            if made:
+            if made and folder:
+                import fixer_wall as wall
+                try:
+                    wall.open_places()
+                except wall.Off as e:
+                    raise Trouble(str(e)) from None
+                (fu.ROOT / "Projects" / folder).mkdir()
+                _AT[pid] = folder
+            elif made and shut:
                 box.open_to(pid, _home(pid))
+            elif made:
+                box.place()
+                (_home(pid) / "files").mkdir(parents=True)
             _room_for(pid, {r: len(b) for r, b in items})
             for rel, data in items:
                 _write(pid, rel, data)
             snapshot(pid, "brought in" if fill else "new")
         except BaseException:
             if made:
-                for p in (_home(pid), _kept(pid)):
+                for p in (_at(pid) if pid in _AT else _home(pid), _kept(pid)):
                     shutil.rmtree(p, ignore_errors=True)
+                _AT.pop(pid, None)
             raise
         if made:
-            d["projects"][pid] = {"name": name, "mode": self.mode, "outside": outside, "at": time.time(), "slots": []}
+            d["projects"][pid] = {"name": name, "mode": self.mode, "outside": outside, "at": time.time(), "slots": [],
+                                  **({"dir": folder} if folder else {}), **({"isolated": True} if shut else {"real": True})}
         d["projects"][pid]["outside"] |= outside
         _store(d)
         self._open(pid)
         self.turn._seen = None
         if not fill:
-            return f"{name} is made, empty. change_file makes its files."
+            return f"{name} is made, empty. change_file makes its files." + (f" Its folder is {_at(pid)}." if folder else "") + (
+                " It is isolated: its Python runs shut in, without internet." if shut else "")
         return (f"Brought in {len(items)} files ({sum(len(b) for _, b in items) / 1024:,.0f} KB)." +
                 (f" Left out: {', '.join(left[:20])}" + (f" and {len(left) - 20} more" if len(left) > 20 else "") + "." if left else ""))
 
@@ -752,6 +925,9 @@ class Work:
 
     def _change(self, args: dict) -> str:
         t, want = self.turn, str(args.get("path") or "").strip().replace("\\", "/")
+        if args.get("rename_to"):
+            return self._rename(want, str(args["rename_to"]).strip().replace("\\", "/"))
+        edits = [e for e in args.get("edits") or [] if isinstance(e, dict)] if isinstance(args.get("edits"), list) else []
         find, new = str(args.get("find") or "").replace("\r\n", "\n"), str(args.get("replace") or "").replace("\r\n", "\n")
         full = want if want in t.view() else f"{t.name}/{want}"
         rel = t.view()[full][1] if full in t.view() else clean(want[len(t.name) + 1:] if want.startswith(t.name + "/") else want)
@@ -768,11 +944,11 @@ class Work:
                     old = raw.decode("utf-8").replace("\r\n", "\n")
                 except UnicodeDecodeError:
                     raise Trouble(f"{rel} is not text I can change") from None
-        elif find or args.get("delete"):
+        elif find or edits or args.get("delete"):
             raise Trouble(f"there is no {rel} in the project; list shows its files")
         snapshot(t.pid, "before a change")                # what a run changed is kept as well
         if args.get("delete"):
-            p.unlink()
+            _unlink(t.pid, rel)
             self._taint()
             self._touched([rel])
             snapshot(t.pid, f"{rel} deleted")
@@ -782,6 +958,17 @@ class Work:
             if old and (e.get("h") != fs._print(old) or fs._gaps(e.get("r") or [], e.get("n") or 0)):
                 raise Trouble(f"whole needs every line of {rel} read in this answer first")
             text = new
+        elif edits:
+            edits, text, done = ([{"find": find, "replace": new, "line": args.get("line")}] if find else []) + edits, old, []
+            for k, e in enumerate(edits, 1):
+                a, b = (str(e.get(x) or "").replace("\r\n", "\n") for x in ("find", "replace"))
+                if not a:
+                    raise Trouble(f"edit {k} has no text to find; nothing was changed")
+                had = text
+                text, why, at = fs.put_in(had, a, b, e.get("line"))
+                if text is None:
+                    return why.replace("Not changed:", f"Not changed, none of the {len(edits)} edits: in edit {k}", 1)
+                done.append((had, a, b, at))
         elif known:
             if not find:
                 raise Trouble("that file exists: give the exact text to replace in find, or whole")
@@ -795,12 +982,58 @@ class Work:
         _write(t.pid, rel, data)
         self._taint()
         self._touched([rel])
-        if known and not args.get("whole"):
+        self.me.moved = True
+        if edits:
+            for one in done:
+                t._edited(full, *one)
+        elif known and not args.get("whole"):
             t._edited(full, old, find, new, at)
         else:
             t._edited(full, None, "", text)
         snapshot(t.pid, f"{rel} " + ("changed" if known else "made"))
         return ("Changed." if known else "Made.") + fs.parses(rel, text)
+
+    def _rename(self, want: str, to: str) -> str:
+        """A file or a folder of the project under another name or in another place."""
+        t = self.turn
+        cut = lambda x: clean(x[len(t.name) + 1:] if x.startswith(t.name + "/") else x)  # noqa: E731
+        src, dst, have = cut(want), cut(to), files(t.pid)
+        pairs = [(src, dst)] if src in have else [(r, dst + r[len(src):]) for r in have if r.startswith(src + "/")]
+        lower = {r.lower() for r in have} - {a.lower() for a, _ in pairs}
+        if not pairs:
+            raise Trouble(f"there is no {src} in the project; list shows its files")
+        if bad := [b for _, b in pairs if b.lower() in lower or KEYS.search(clean(b))]:
+            raise Trouble(f"{bad[0]} is there already, or is a name for keys")
+        if any(have[a].st_size > ONE for a, _ in pairs):
+            raise Trouble("one of them is too big for this; move it with the terminal")
+        self.emit({"t": "status", "v": f"Renaming {t.name}/{src}"})
+        snapshot(t.pid, "before a change")
+        held = [(a, b, path_in(t.pid, a).read_bytes()) for a, b in pairs]
+        for a, b, data in held:
+            if a.lower() == b.lower():                   # only the letters' case: the new one would be the old one
+                _unlink(t.pid, a)
+            _write(t.pid, b, data)
+        for a, b, _ in held:
+            if a.lower() != b.lower():
+                _unlink(t.pid, a)
+        self._taint()
+        self._touched([*(a for a, _ in pairs), *(b for _, b in pairs)])
+        self.me.moved = True
+        snapshot(t.pid, f"{src} is {dst} now")
+        return f"Changed. {src} is {dst} now" + (f" ({len(pairs)} files)." if len(pairs) > 1 else ".")
+
+    def _copied(self, argv: list[str], **more) -> box.Ran:
+        """Shut in, on a copy: when his yes for a real run is not there."""
+        cid = os.urandom(8).hex()
+        try:
+            box.open_to(cid, _home(cid))
+            for rel in files(self.turn.pid):
+                to = _home(cid) / "files" / rel
+                to.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path_in(self.turn.pid, rel), to)
+            return box.run(cid, _home(cid), argv, **more)
+        finally:
+            shutil.rmtree(_home(cid), ignore_errors=True)
 
     def _run(self, args: dict) -> str:
         if not self.runs:
@@ -827,15 +1060,24 @@ class Work:
         else:
             raise Trouble("what is tests, file or words")
         minutes = args.get("minutes") if isinstance(args.get("minutes"), (int, float)) else self.minutes
+        import fixer_term
+        shut = self.isolated()
+        real = not shut and bool(self.hands or (self.free and self.free()))
+        if real and self.hands and fixer_term.asks({"do": "terminal", "path": t.pid, "kind": "code", "args": {k: v for k, v in args.items() if k[0] != "_"}}, self.hands):
+            return fixer_term.WAITS
         self.emit({"t": "status", "v": f"Running {'the tests of ' + t.name if what == 'tests' else label}"})
         with _LOCK:                                      # before it runs: what it writes may be read while it is still running
             self._taint()
         before = {r: (s.st_size, s.st_mtime_ns) for r, s in files(t.pid).items()}
-        r = box.run(t.pid, _home(t.pid), argv, minutes=min(20.0, max(0.05, float(minutes))), cancel=self.cancel, feed=feed, **self.limits)
+        if real:
+            r = fixer_term.run_python(self, argv, float(minutes), feed, f"{t.name}: {label}")
+        else:
+            most = {"minutes": min(20.0, max(0.05, float(minutes))), "cancel": self.cancel, "feed": feed, **self.limits}
+            r = box.run(t.pid, _home(t.pid), argv, **most) if shut else self._copied(argv, **most)
         made = sorted(k for k, s in files(t.pid).items() if before.get(k) != (s.st_size, s.st_mtime_ns))
         t._seen = None
         said = r.out                                     # names as he knows them, not where things are on this disk
-        for where in (str(_home(t.pid) / "files") + os.sep, str(_home(t.pid)), str(fu.ROOT)):
+        for where in (str(_at(t.pid)) + os.sep, str(_home(t.pid) / "files") + os.sep, str(_home(t.pid)), str(fu.ROOT)):
             said = said.replace(where, "")
         head, words = r.first(), f"exit code {r.code}" if r.ended == "exit" else "stopped before it ended"
         if what == "tests":
@@ -867,6 +1109,11 @@ class Work:
         self.last = {"ok": r.ended == "exit" and not r.code, "words": words, "bad": [str(x)[:120] for x in [*(got.get("names") or []), *(got.get("unrun") or [])]]
                      if what == "tests" else [], "ran": int(got.get("ran") or 0) + int(got.get("scripts") or 0), "skipped": int(got.get("skipped") or 0), "out": said}
         self.ran.append([t.name, (label + ": " if what != "tests" else "") + words, True])
+        self.failing = "" if self.last["ok"] else f"{label}: {words}\n{said[-1500:]}"
+        if real and made:
+            snapshot(t.pid, f"after {label}")
+        elif not real and not shut:
+            head += " It ran shut in, on a copy: what it wrote is not kept."
         return head + (f"\nIt wrote: {', '.join(made[:20])}" + (f" and {len(made) - 20} more" if len(made) > 20 else "") + "." if made else "") \
             + ("\n\n" + said.strip() if said.strip() else "\n\n(It printed nothing.)")
 
@@ -1190,7 +1437,7 @@ def _fetch(pid: str, a: dict) -> None:
 
 def questions(slot) -> list[dict]:
     """What waits here for his yes in this chat, for the yes book (fixer_yes.Source), newest first."""
-    said = lambda a: "Add " + a["what"] if a["kind"] == "packages" else a["what"].replace("copying", "Copy", 1)  # noqa: E731
+    said = lambda a: "Add " + a["what"] if a["kind"] == "packages" else re.sub("^(copy|runn)ing", lambda m: "Copy" if m[1] == "copy" else "Run", a["what"])  # noqa: E731
     return [{"id": a["id"], "at": a["at"], "text": f"**{said(a)}?**\n\nReply **yes** or **no**."}
             for a in sorted(_asks(slot), key=lambda a: -a["at"]) if a["state"] == "open"]
 
@@ -1223,6 +1470,9 @@ def owner_said(text: str, emit, slot, go_on=None, only: str = ""):
             if a["kind"] == "packages":
                 emit({"t": "status", "v": "Getting the packages…"})
                 _fetch(a["pid"], a)
+            elif a["kind"] == "run":
+                import fixer_yes
+                fixer_yes.agree(a["slot"], ["web"], a["pid"])
             _settle(a["id"], "yes")
             good.append(a["what"])
             if a.get("sid"):
@@ -1483,7 +1733,7 @@ class Session:
 
     def heard(self, a: dict, answer: str) -> None:
         """His yes or no to something this work asked for."""
-        self.tell({"yes": f"I approved {a['what']}: it is there now.", "failed": f"I approved {a['what']}, but it could not be fetched. Do without it."}
+        self.tell({"yes": f"I approved {a['what']}" + (": it is there now." if a["kind"] == "packages" else "."), "failed": f"I approved {a['what']}, but it could not be fetched. Do without it."}
                   .get(answer, f"I said no to {a['what']}. Do without it."))
 
     # ---- the frame around it
@@ -1580,7 +1830,24 @@ class Session:
             self.me = fs.Turn(s["slot"], "", self._hear)
             t = self.env.tune
             self.work = _Held(s, self.docs, book, self.me, self._hear, self.cancel, minutes=t("run_minutes", 5), memory_gb=t("run_memory_gb", 2), disk_mb=t("run_disk_mb", 1024))
+            self.work.free = self._free
         self.files = self.me if s["own"] else self.work.turn
+
+    def _free(self) -> bool:
+        """May its programs run for real? After it read outside things he is asked once (Ask After Web); until his yes they run
+        shut in, on a copy."""
+        import fixer_yes
+        s = self.s
+        if not (s["read_web"] or not self.me.clean) or s.get("may_run") or not fixer_yes.after_web():
+            return True
+        if fixer_yes.agreed(s["slot"], "web", s["pid"]):
+            s["may_run"] = True                          # for as long as this work goes on
+            return True
+        if not any(a["kind"] == "run" and a.get("sid") == s["id"] for a in _asks(s["slot"])):
+            a = _ask_him(kind="run", slot=s["slot"], sid=s["id"], pid=s["pid"], what=f"running {s['title']} for real")
+            text = f"**Run {s['title']} for real?** This work read things from the web. Programs run as you: they can read your files and use the internet."
+            self.say("ask", text + "\n\nReply **yes**, or **no**.", ask={"id": a["id"], "kind": "question", "items": [], "text": text, "yes": "yes", "no": "no"})
+        return False
 
     def _ask(self, msgs: list, tools: list, closed: bool = False) -> tuple[str, list, str]:
         self._hold()
@@ -1747,6 +2014,20 @@ class Session:
             return got
         if name == "change_file" and str(a.get("path") or "").replace("\\", "/").startswith(GIVEN):
             return "Not changed: what I gave you is only read."
+        if name in ("terminal", "terminal_jobs"):
+            import fixer_term
+            if self.work.isolated() or not self._free():
+                return "Not done: " + ("the project is isolated." if self.work.isolated() else "I am asked first whether its programs may run for real. run_code works meanwhile, on a copy.")
+            try:
+                got, outside = fixer_term.call(name, a, fixer_term.Alone(self.work))
+            except Trouble as e:
+                got, outside = f"Not done: {e}.", False
+            if outside:
+                s["read_web"] = True
+            if name == "terminal":
+                s["used"]["runs"] += 1
+                self._fact("run", what="command", path="", ok=got.startswith("Exit code 0"), words=got.split("\n")[0][:200], bad=[])
+            return got[:room]
         self.work.last = None
         got = self.work.call(name, {**a, "_room": room}, s["read_web"])[0]
         if name == "run_code" and self.work.last:
@@ -1960,6 +2241,11 @@ class Session:
     def _want(self, specs) -> str:
         """Asks him for packages; the work goes on meanwhile with what doesn't need them."""
         s = self.s
+        if not self.work.isolated():
+            import fixer_term
+            if not self._free():
+                return "Not done yet: I am asked whether its programs may run for real. Go on with what doesn't need the packages."
+            return fixer_term.pip(self.work, _package_names(specs))
         got = work_out(s["pid"], _package_names(specs))
         have = (_load()["projects"].get(s["pid"]) or {}).get("packages") or []
         adds = [p for p in got["packages"] if p not in have]
@@ -2309,7 +2595,7 @@ _STEP = {"type": "array", "items": {"type": "object", "properties": {
     "files": {"type": "array", "items": {"type": "string"}}}, "required": ["title", "done", "check"]}}
 _READS = {"project_files", "my_code", "web_search", "read_page", "helper", "note"}
 _OFFERS = {"read": _READS, "plan": _READS | {"plan"}, "review": _READS | {"review"},
-           "step": _READS | {"change_file", "run_code", "change_code", "update_myself", "change_plan", "ask_me", "step_done"}}
+           "step": _READS | {"change_file", "run_code", "terminal", "terminal_jobs", "change_code", "update_myself", "change_plan", "ask_me", "step_done"}}
 
 
 def work_tools(own: bool) -> list[dict]:
@@ -2322,7 +2608,7 @@ def work_tools(own: bool) -> list[dict]:
                         {"only": _list("words from the names of the tests to run, for example agent")}))
     else:
         base = [t for t in brain_agent.RESEARCH if t["function"]["name"] in ("web_search", "read_page")] + [
-            t for t in tools() if t["function"]["name"] in ("project_files", "change_file", "run_code")]
+            t for t in tools() if t["function"]["name"] in ("project_files", "change_file", "run_code")] + __import__("fixer_term").tools()
         base.append(_fn("note", "Keep something for the next stretch: file, line, what you found, what is left to do.", {
             "text": _s("what to keep"), "drop": {"type": "integer", "description": "the number of a note that is done or wrong"}}))
     return base + [
@@ -2385,12 +2671,13 @@ def begin(work: "Work", args: dict, about: dict) -> dict:
     else:
         if not work.runs:
             raise Trouble("running code is switched off on this computer (run_code in its settings), and nothing could be tested without it")
-        if why := box.ready():
-            raise box.Off(why)
         name = str(args.get("project") or "").strip().lower()
         if name and not any(p["name"] == name for p in work._mine(_load()).values()):
             work._begin({"name": name}, False)
         pid = work._named(name)
+        import fixer_wall
+        if why := box.ready() if work.isolated() else fixer_wall.ready():
+            raise box.Off(why)
         title = work.turn.name
         if other := next((h for h in _heads().values() if h["pid"] == pid and h["state"] in GOING), None):
             raise Trouble(f"work on {title} is going on in another chat ({other['now'] or 'making its plan'})")
@@ -2489,9 +2776,9 @@ def tools(runs: bool = True) -> list[dict]:
     from brain_agent import _fn, _s
     whole = {"type": "integer"}
     out = [
-        _fn("projects", "My code projects on the computer, each in a folder of its own, apart from your own code. new makes an empty "
-            "one; bring_in fills one from files I sent, a public repository's link (github.com, gitlab.com, codeberg.org) or a folder on "
-            "this PC that I named: I am asked first. add_packages asks me for Python packages its code needs. "
+        _fn("projects", "My code projects on the computer, each in a real folder, apart from your own code. new makes an empty one (isolated: its "
+            "Python runs shut in, without internet; only when I ask for that, or for code from strangers); bring_in fills one from files I sent, a public repository's link (github.com, gitlab.com, codeberg.org) or a folder on "
+            "this PC that I named: I am asked first. add_packages puts Python packages into it. "
             "hand_over sends me the whole project as a zip. undo takes the last change back, or goes to a state that history "
             "lists. close ends this chat's work on it, delete removes it for good: only when I say so. The project this chat works on is the last one "
             "named.", {
@@ -2499,7 +2786,7 @@ def tools(runs: bool = True) -> list[dict]:
                 "name": _s("the project: lowercase letters, digits, dashes"),
                 "from": _s("bring_in: \"files\" for what I attached, the link, or the folder's full path"),
                 "packages": {"type": "array", "items": {"type": "string"}, "description": "add_packages: their names on the package index"},
-                "number": {**whole, "description": "undo: the state to go to"}}, ["action"]),
+                "isolated": {"type": "boolean"}, "number": {**whole, "description": "undo: the state to go to"}}, ["action"]),
         _fn("project_files", "Read the project this chat works on. Find first, read second: outline a file to see its functions with "
             "their lines, or search, then read what you need. changes shows what is different since the project came, or since a "
             "state from its history. Say only about the code what you read in this answer.", {
@@ -2511,19 +2798,22 @@ def tools(runs: bool = True) -> list[dict]:
                 "to": {**whole, "description": "read: the last line you want"},
                 "number": {**whole, "description": "changes: the state to compare with"}}, ["action"]),
         _fn("change_file", "Change one file of the project: the exact text to replace, copied without line numbers. Empty find with a "
-            "new path makes a new file. whole replaces a file you have read completely. Every change can be undone."
+            "new path makes a new file. whole replaces a file you have read completely. edits: several replacements in one go, all or none. "
+            "rename_to: another name or place for a file or folder. Every change can be undone."
             + (" After a change, run the tests." if runs else ""), {
                 "path": _s("the file"), "find": _s("the exact text to replace"), "replace": _s("the new text"),
                 "line": {**whole, "description": "when the text occurs more than once: the one nearest this line"},
-                "whole": {"type": "boolean"}, "delete": {"type": "boolean"}}, ["path"]),
+                "edits": {"type": "array", "items": {"type": "object", "properties": {"find": {"type": "string"}, "replace": {"type": "string"}, "line": whole},
+                                                     "required": ["find", "replace"]}},
+                "rename_to": _s("the new path"), "whole": {"type": "boolean"}, "delete": {"type": "boolean"}}, ["path"]),
     ]
     if runs:
         out.append(_fn(
             "run_code", "Run the project's tests, one of its Python files, or a short piece of Python, and get the exit code and the "
-            "output. It runs shut in: it sees only this project, has no internet, no packages but the ones I approved for it, and ends at the time limit. "
+            "output. It runs for real on my PC; in an isolated project shut in, without internet. "
             "Never say something works or passes unless a run in this answer showed it.", {
                 "what": {"type": "string", "enum": ["tests", "file", "words"]},
                 "path": _s("file: which; tests: only this test file"), "text": _s("words: the code"),
                 "args": {"type": "array", "items": {"type": "string"}}, "input": _s("file: what it reads as typed input"),
-                "minutes": {"type": "number", "description": "5 unless it needs more, 20 at most"}}, ["what"]))
+                "minutes": {"type": "number", "description": "5 unless it needs more"}}, ["what"]))
     return out

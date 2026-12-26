@@ -243,6 +243,15 @@ def open_to(pid: str, home: Path) -> None:
             raise Off("Windows did not open the project's folder to it")
 
 
+def close_to(pid: str, *folders: Path) -> None:
+    """Takes a project's own identity out of the rights of its folders. While it is in them, Windows gives nothing there to the
+    programs of fixer_wall.py, which have fewer rights than the owner's own and are in no container (measured 12-25)."""
+    for d in folders:
+        if d.is_dir() and subprocess.run([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe"), str(d), "/remove:g",
+                                          f"*{_sid(pid)[1]}"], capture_output=True, stdin=subprocess.DEVNULL, timeout=120, creationflags=fu.NO_WINDOW).returncode:
+            raise Off("Windows did not open the project's folder to its programs")
+
+
 def open_read(pid: str, folder: Path) -> None:
     """A folder of a project that its runs can read and not change (its added packages)."""
     folder.mkdir(parents=True, exist_ok=True)

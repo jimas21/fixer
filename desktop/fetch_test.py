@@ -872,7 +872,8 @@ def case_the_courier_alone():
 def case_joined_up():
     names = [t["function"]["name"] for t in fh.tools()]
     check(len(names) == len(set(names)) and set(names) == set(fh.NAMES) and "fetch" in names, f"the tools: {names}")
-    check(len(json.dumps(fh.tools())) < 6000, f"short: {len(json.dumps(fh.tools()))}")
+    mine = [t for t in fh.tools() if t["function"]["name"] in ("fetch", "place")]      # (every hand has a suite of its own)
+    check(len(json.dumps(mine)) < 2600, f"short: {len(json.dumps(mine))}")
     for f in ("fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_courier.py"):
         check(f in fu.PROTECTED, f"{f} is one of the deep files")
     check("fetch_test.py" in fu.PINNED, "and so is this suite")

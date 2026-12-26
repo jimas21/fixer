@@ -1,0 +1,854 @@
+"""The terminal of the chat (12-25): programs of a project run for real, as the owner's own user, behind the wall of fixer_wall.py.
+Only the owner changes this file.
+
+Every program starts through fixer_wall.start; there is no other way here. Its place is the project's folder
+(Projects/<name>, or the hidden folder of a sealed mode's project). Its environment is built from nothing: no key or token of
+the owner's is in it, and what the package tools keep goes into tools/cache.
+
+A run is a `Job`. Its whole output is a file in this start's own hidden folder; the model gets the beginning and the end with
+line numbers and can read any part. A job in the background lives over answers. It ends on the owner's word, with its project or
+its chat, or with the server; the next message then says so.
+
+What asks him first (fixer_hands puts the question together): a folder of his that a command names or works in, once a job; the
+first run after this chat read outside things (Ask After Web), once a job. Installs from the official indexes do not.
+What is refused outright is in REFUSED: a pattern catches mistakes, the wall is what holds."""
+from __future__ import annotations
+
+import codecs
+import json
+import os
+import re
+import shutil
+import sys
+import threading
+import time
+from pathlib import Path
+
+import brain_agent
+import fixer_box as box
+import fixer_secure as sec
+import fixer_self as fs
+import fixer_update as fu
+import fixer_wall as wall
+import fixer_work as fw
+import fixer_yes
+
+NAMES, DOES = ("terminal", "terminal_jobs"), ("terminal",)
+Trouble = fw.Trouble
+MOST, FORE, LONG = 6, 10, 120                            # jobs in the background; minutes in the foreground: usual, most
+HEAD, TAIL, PAGE, KEPT = 2000, 8000, 9000, 50 * 2 ** 20  # characters given to the model; of one read; bytes kept of one output
+FREE_GB = 10                                             # a run ends before the disk is full
+ENDED_KEPT = 40                                          # finished jobs whose output can still be read
+BOOT = os.urandom(6).hex()                               # this start of the server
+JOBS: dict[str, "Job"] = {}
+_LOCK = threading.RLock()
+_SCRATCH: dict[str, Path] = {}                           # a chat without a project runs its commands in a folder of its own
+
+LINK = re.compile(r"https?://[^\s\"'<>)\]]+", re.I)
+LOCAL = re.compile(r"https?://(?:localhost|0\.0\.0\.0|127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|\[::)", re.I)
+# pages that tools name in their own help and errors: no sign that anything was fetched
+HELP = re.compile(r"https?://(?:www\.)?(?:docs\.python\.org|peps\.python\.org|packaging\.python\.org|pip\.pypa\.io|setuptools\.pypa\.io|"
+                  r"pyinstaller\.org|docs\.pytest\.org|(?:docs\.)?npmjs\.com|nodejs\.org|vite(?:js)?\.dev|react\.dev|nextjs\.org|webpack\.js\.org|"
+                  r"eslint\.org|typescriptlang\.org|doc\.rust-lang\.org|aka\.ms|go\.microsoft\.com|learn\.microsoft\.com|git-scm\.com)"
+                  r"(?=[/:?#]|[.,;:]*$)", re.I)
+FETCHES = re.compile(r"\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|start-bitstransfer|aria2c|yt-dlp|urlopen|urlretrieve|webclient)\b"
+                     r"|\brequests\.|\bgit\b[^;&|\n]*\b(?:clone|pull|fetch|submodule|ls-remote)\b|\bgh\s+\w", re.I)
+INSTALL = re.compile(r"^\s*(?:&\s*)?(?:\S*python[\w.]*(?:\.exe)?\s+-m\s+)?\S*?\b(?:pip3?|uv|npm|pnpm|yarn|cargo|dotnet|go)(?:\.exe|\.cmd)?\s+"
+                     r"(?:pip\s+|mod\s+)?(?:install|i|ci|add|sync|restore|get|tidy|download|create|init|fetch|update|upgrade)\b", re.I)
+OTHER_INDEX = re.compile(r"--(?:extra-)?index(?:-url)?\b|--registry\b|--find-links\b|\s-[if]\s|git\+|--source\b", re.I)
+_END = r"[\\/]*(?:\*[.*]*)?(?=['\"\s;)]|$)"
+_AIMS = (r"(?:c:(?:[\\/]+(?:users[\\/]+[^\\/'\"\s;]+|users|fixerdesktop))?" + _END + r"|c:[\\/]+windows\b|(?:~|\$home|\$env:(?:userprofile|systemroot|windir|systemdrive)"
+         r"|%(?:userprofile|systemroot|windir|systemdrive)%)" + _END + ")")
+REFUSED = [(re.compile(p, re.I), why) for p, why in (
+    (r"\bfixerctl\b|\bfixer_update\.py\b|put fixer back|\bself[\\/]+(?:start\.py|kernels?|anchor)|fixer.{0,80}\b(?:un)?install\.ps1\b",
+     "Fixer is not installed, changed or stopped from inside a job. Its own code goes through change_code and update_myself"),
+    (r"\bformat(?:\.com)?\s+[a-z]:|\bformat-volume\b|\bclear-disk\b|\bdiskpart\b|\bcipher\b\s+/w|\bbcdedit\b|\bvssadmin\b.*\bdelete\b",
+     "wiping or formatting a disk can't be undone"),
+    (r"\b(?:remove-item|ri|rm|rmdir|rd|del|erase)\b[^;&|\n]*?['\"\s]" + _AIMS,
+     "that would delete Windows, the whole user folder or all of Fixer. Name the folder that is meant"),
+    (r"-verb\s+runas|\brunas(?:\.exe)?\s|\bsudo\s|\bschtasks\b.*/(?:create|change|run)|\b(?:register|set|start)-scheduledtask\b|\bsc(?:\.exe)?\s+(?:create|config|start)\b|"
+     r"\bnew-service\b|\bwmic\b.*\bcall\b|win32_process|\binvoke-(?:cim|wmi)method\b",
+     "programs here have no administrator rights and start nothing through Windows' own services"),
+    (r"\bcmdkey\b|\bvaultcmd\b|\blogin data\b|\bcookies\.sqlite\b|[\\/]network[\\/]cookies\b|\blogins\.json\b|\.ssh[\\/]+id_|\bprotecteddata\b|"
+     r"\bcryptunprotectdata\b|\bgit\s+credential\b", "saved keys, passwords and browser logins are not read"))]
+
+
+# ---------------------------------------------------------------- one run
+
+class Job:
+    def __init__(self, label: str, slot: str, mode: str, pid: str, cwd: Path, background: bool, ident: str = ""):
+        self.id, self.label, self.slot, self.mode, self.pid = ident or os.urandom(3).hex(), label, slot, mode, pid
+        self.cwd, self.background, self.outside, self.told = cwd, background, False, False
+        self.at, self.secs, self.code, self.ended = time.time(), 0.0, None, ""
+        self.size, self.tail = 0, bytearray()
+        self.run = self.inw = self.ear = None
+        self.grants, self.leave, self.done, self.lock = [], [], threading.Event(), threading.RLock()
+
+    @property
+    def file(self) -> Path:
+        return _outs() / f"{self.id}.txt"
+
+    def text(self) -> str:
+        """Its output so far, as lines: no colours, and of a line that was written over again and again the last."""
+        try:
+            raw = self.file.read_bytes()
+        except OSError:
+            raw = b""
+        if (more := self.size - len(raw)) > 0:           # over what is kept: the end of it follows from memory
+            tail = bytes(self.tail)
+            raw += tail[-more:] if more <= len(tail) else f"\n(… {more - len(tail):,} bytes were not kept …)\n".encode() + tail
+        return _plain(raw)
+
+    def last(self) -> str:
+        return next((x.strip() for x in reversed(_plain(bytes(self.tail[-2000:])).split("\n")) if x.strip()), "")
+
+    def first(self) -> str:
+        """The computer's own line about it."""
+        return {"": f"Running for {time.time() - self.at:.0f} s.",
+                "exit": f"Exit code {_code(self.code)} after {self.secs:.1f} s.",
+                "time": f"Stopped after {self.secs / 60:.1f} minutes, still running.",
+                "stopped": f"Stopped after {self.secs:.0f} s.",
+                "disk": f"Stopped after {self.secs:.0f} s: the disk is nearly full."}[self.ended]
+
+    def end(self, how: str) -> None:
+        """Ends it and all it started. Gone when this returns."""
+        with self.lock:
+            if self.ended:
+                return
+            code = self.run.code
+            self.run.stop()
+            self.ear.join(10)
+            self.code, self.secs = code if how == "exit" else self.run.code, time.time() - self.at
+            self.ended = how
+            for g in self.grants:
+                try:
+                    g.end()
+                except wall.Off as e:
+                    fu._log(f"a folder stays open to programs until the next start: {e}")
+            if self.inw is not None:
+                self.inw, w = None, self.inw
+                os.close(w)
+            for p in self.leave:
+                p.unlink(missing_ok=True)
+        _note_down()
+        self.done.set()
+
+
+def _code(c) -> str:
+    return "?" if c is None else str(c) if c < 2 ** 31 else hex(c)
+
+
+def _plain(raw: bytes) -> str:
+    text = raw.decode("utf-16-le" if raw[:2] == codecs.BOM_UTF16_LE else "utf-8", "replace").replace("\r\n", "\n")
+    text = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])", "", text)
+    return "\n".join(x.rstrip("\r").rsplit("\r", 1)[-1] for x in text.split("\n")).replace("\0", "")
+
+
+def _outs() -> Path:
+    """Where the outputs are: new and nameless at every start, and nothing behind the wall can read it."""
+    d = sec.run_folder(fu.ROOT, "jobs")
+    if not d.is_dir():
+        d.mkdir(parents=True, exist_ok=True)
+        wall.close_reading(d)
+    return d
+
+
+def tool_dirs() -> list[str]:
+    """The folders of the tools that are there (fixer_tools.py knows them, once it is here)."""
+    try:
+        import fixer_tools
+        return [str(x) for x in fixer_tools.path_dirs()]
+    except ModuleNotFoundError as e:
+        if e.name != "fixer_tools":
+            raise
+        return [str(fu.ROOT / "tools")]
+
+
+def python_for(top: Path) -> str:
+    """The project's own Python, or the one this program's was made from. Never Fixer's own with its packages."""
+    mine = top / ".venv" / "Scripts" / "python.exe"
+    return str(mine if mine.is_file() else Path(sys.base_prefix) / "python.exe")
+
+
+def environment(top: Path, job: str = "", **more: str) -> dict[str, str]:
+    tools_, own = fu.ROOT / "tools", os.path.normcase(str(fu.ROOT))
+    cache, win = tools_ / "cache", os.environ.get("SystemRoot", r"C:\Windows")
+    dirs = [str(p) for p in (top / ".venv" / "Scripts", top / "node_modules" / ".bin") if p.is_dir()]
+    dirs += [*tool_dirs(), str(tools_ / "npm"), sys.base_prefix, f"{win}\\System32", win, f"{win}\\System32\\WindowsPowerShell\\v1.0"]
+    dirs += [d for d in os.environ.get("PATH", "").replace('"', "").split(os.pathsep) if d and not os.path.normcase(d).startswith(own)]
+    env = wall.environment(os.pathsep.join(dict.fromkeys(dirs)))
+    env.update({
+        # programs keep their things here, not in his profile: they can't write there, and his settings in it may hold tokens
+        "APPDATA": str(cache / "appdata" / "Roaming"), "LOCALAPPDATA": str(cache / "appdata" / "Local"),
+        "npm_config_userconfig": str(cache / "npmrc"), "npm_config_prefix": str(tools_ / "npm"), "npm_config_fund": "false",
+        "npm_config_update_notifier": "false", "HF_HOME": str(cache / "hf"), "GH_CONFIG_DIR": str(cache / "gh"),
+        "DOTNET_CLI_HOME": str(cache / "dotnet"), "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "GOPATH": str(cache / "go"), "GOCACHE": str(cache / "gobuild"),
+        # git without the logins that Windows keeps for him
+        "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "",
+        "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1",
+        "PIP_REQUIRE_VIRTUALENV": "1", "NO_COLOR": "1", "FIXER_JOB": job or "1"})
+    if (top / ".venv").is_dir():
+        env["VIRTUAL_ENV"] = str(top / ".venv")
+    for k in ("APPDATA", "LOCALAPPDATA"):
+        Path(env[k]).mkdir(parents=True, exist_ok=True)
+    return {**env, **more}
+
+
+def bash() -> str:
+    """A copy of Git's bash under tools (his own can't start behind the wall while a window of it is open)."""
+    return next((str(p) for d in ("*/bin/bash.exe", "*/usr/bin/bash.exe") for p in sorted((fu.ROOT / "tools").glob(d))), "")
+
+
+def _shell(command: str, shell: str, ident: str, env: dict) -> tuple[list[str] | str, list[Path]]:
+    """(what is started, files to clear away after it)."""
+    pwsh = shutil.which("pwsh", path=env["PATH"])
+    if shell == "bash":
+        if not (exe := bash()):
+            raise Trouble("bash is not here; use powershell or cmd")
+        return [exe, "-lc", command], []
+    if shell == "cmd" or (not shell and not pwsh and "&&" in command):       # (the older PowerShell doesn't know &&)
+        one = " & ".join(x for x in command.splitlines() if x.strip())
+        return f'"{env.get("ComSpec", "cmd.exe")}" /d /s /c "chcp 65001>nul & {one}"', []
+    if shell not in ("", "powershell"):
+        raise Trouble("shell is powershell, cmd or bash")
+    f = fu.ROOT / "tmp" / f"job-{ident}.ps1"
+    # in front on the first line, so that the line numbers in its errors are those of the command
+    f.write_text("$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=$OutputEncoding=[Text.UTF8Encoding]::new($false);" + command
+                 + "\n$fxok=$?;if($fxok){exit 0};if($LASTEXITCODE){exit $LASTEXITCODE};exit 1\n", encoding="utf-8-sig")
+    return [pwsh or "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(f)], [f]
+
+
+def start(argv, label: str, *, slot: str, mode: str, pid: str, cwd: Path, env: dict, minutes: float | None, feed: bytes | None = None,
+          background: bool = False, folders=(), leave=(), ident: str = "") -> Job:
+    """Starts it behind the wall. `minutes` None: no limit. `folders`: those of the project and of his that it may write."""
+    job = Job(label, slot, mode, pid, cwd, background, ident)
+    job.leave = list(leave)
+    in_r = in_w = out_r = out_w = None
+    try:
+        with _LOCK:
+            if background and sum(j.background and not j.ended for j in JOBS.values()) >= MOST:
+                raise Trouble(f"{MOST} jobs run in the background already; stop one first")
+            if why := wall.ready():
+                raise Trouble(why)
+            for d in folders:
+                job.grants.append(wall.Grant(d))
+            out_r, out_w = os.pipe()
+            if background or feed is not None:
+                in_r, in_w = os.pipe()
+            job.file.write_bytes(b"")
+            job.at = time.time()
+            job.run = wall.start(argv, cwd, env, stdin=in_r, stdout=out_w)
+            JOBS[job.id] = job
+    except BaseException as e:
+        for g in job.grants:
+            g.end()
+        for f in (in_w, out_r):
+            if f is not None:
+                os.close(f)
+        for p in job.leave:
+            p.unlink(missing_ok=True)
+        if isinstance(e, wall.Off):
+            raise Trouble(str(e)) from e
+        raise
+    finally:
+        for f in (in_r, out_w):
+            if f is not None:
+                os.close(f)
+
+    def listen():
+        try:
+            with open(job.file, "ab", buffering=0) as f:
+                while got := os.read(out_r, 65536):
+                    if job.size < KEPT:
+                        f.write(got[:KEPT - job.size])
+                    job.size += len(got)
+                    job.tail.extend(got)
+                    del job.tail[:-200_000]
+        except OSError:                                  # (the disk is full: the program goes on, unheard)
+            while os.read(out_r, 65536):
+                pass
+        finally:
+            os.close(out_r)
+
+    def tell():
+        try:
+            with os.fdopen(in_w, "wb") as f:
+                f.write(feed)
+        except OSError:                                  # it ended without reading it
+            pass
+
+    def watch():
+        end = None if minutes is None else time.monotonic() + minutes * 60
+        looked, how = 0.0, "exit"
+        while job.run.wait(0.2) is None and not job.ended:
+            now = time.monotonic()
+            if end is not None and now > end:
+                how = "time"
+                break
+            if now - looked > 3:
+                looked = now
+                if shutil.disk_usage(fu.ROOT).free < FREE_GB * 2 ** 30:
+                    how = "disk"
+                    break
+        job.end(how)
+    job.ear = threading.Thread(target=listen, daemon=True)
+    job.ear.start()
+    if background:
+        job.inw = in_w
+        if feed:
+            _type(job, feed)
+        _note_down()
+    elif in_w is not None:
+        threading.Thread(target=tell, daemon=True).start()
+    threading.Thread(target=watch, daemon=True).start()
+    for old in [j for j in list(JOBS.values()) if j.done.is_set()][:-ENDED_KEPT]:
+        _gone(old)
+    return job
+
+
+def _type(job: Job, data: bytes) -> None:
+    def put():
+        try:
+            os.write(job.inw, data)
+        except (OSError, TypeError):                     # it ended meanwhile
+            pass
+    t = threading.Thread(target=put, daemon=True)        # (a program that doesn't read would hold the answer)
+    t.start()
+    t.join(2)
+
+
+def follow(job: Job, emit, cancel, me=None) -> None:
+    """Waits for it; his phone sees what it is at. Stop ends it."""
+    said, t = "", time.monotonic()
+    while not job.done.wait(0.25):
+        if cancel is not None and cancel.is_set():
+            job.end("stopped")
+            break
+        line = brain_agent._plain(job.last(), 80)
+        now = f"Running: {brain_agent._plain(job.label, 60)}" + (f" · {line}" if line else "")
+        if now != said and (not said or time.monotonic() - t >= 1):
+            said, t = now, time.monotonic()
+            emit({"t": "status", "v": now})
+    job.done.wait(20)
+    job.told = True
+    if getattr(me, "until", 0):                          # waiting for a program is no work of the model's
+        me.until += job.secs
+
+
+def _gone(job: Job) -> None:
+    JOBS.pop(job.id, None)
+    try:
+        job.file.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- what ended with the server, a project, a chat
+
+def _list_file() -> Path:
+    return fu.SELF / "jobs.json"
+
+
+def _note_down() -> None:
+    """What runs in the background now, sealed, so that the next start can say what ended with this one."""
+    try:
+        now = [{"boot": BOOT, "id": j.id, "slot": j.slot, "label": j.label[:200]} for j in list(JOBS.values()) if j.background and not j.ended]
+        if now or _list_file().exists():
+            sec.update_json(_list_file(), lambda d: d.update(jobs=[x for x in d.get("jobs") or [] if x["boot"] != BOOT][-50:] + now), indent=None)
+    except Exception as e:                               # noqa: BLE001
+        fu._log("the list of jobs was not written: " + type(e).__name__)
+
+
+def note(slot) -> str:
+    """For the end of his message: what runs in the background here, and what ended since."""
+    slot, out = str(slot or "chat"), []
+    try:
+        for j in [j for j in list(JOBS.values()) if j.background and j.slot == slot]:
+            if not j.ended:
+                out.append(f"{j.id} is running: {j.label[:100]}")
+            elif not j.told:
+                j.told = True
+                out.append(f"{j.id} has ended: {j.label[:100]}. {j.first()[:-1]}")
+        if _list_file().exists():
+            lost = [x for x in sec.load_json_object(_list_file()).get("jobs") or [] if x["boot"] != BOOT and x["slot"] == slot]
+            if lost:
+                out += [f"{x['id']} ended because Fixer restarted: {x['label'][:100]}" for x in lost]
+                sec.update_json(_list_file(), lambda d: d.update(jobs=[x for x in d.get("jobs") or [] if x not in lost]), indent=None)
+    except Exception as e:                               # noqa: BLE001 - his message goes on without it
+        fu._log("the jobs were not named: " + type(e).__name__)
+    return "(Added automatically: jobs in the background: " + "; ".join(out) + ".)" if out else ""
+
+
+def end_project(pid: str) -> None:
+    """Its programs end before its folder goes or moves."""
+    for j in [j for j in list(JOBS.values()) if j.pid == pid]:
+        j.end("stopped")
+        _gone(j)
+
+
+fw.ENDS[:] = [end_project]
+
+
+def forget(slots: set[str] | None) -> bool:
+    """Deleted chats (lower case; None: every chat): their jobs end, and what those printed goes."""
+    try:
+        for j in [j for j in list(JOBS.values()) if slots is None or j.slot.casefold() in slots]:
+            j.end("stopped")
+            _gone(j)
+        for s in [s for s in _SCRATCH if slots is None or s.casefold() in slots]:
+            shutil.rmtree(_SCRATCH.pop(s), ignore_errors=True)
+        if _list_file().exists():
+            sec.update_json(_list_file(), lambda d: d.update(jobs=[x for x in d.get("jobs") or [] if slots is not None and x["slot"].casefold() not in slots]),
+                            indent=None)
+        return True
+    except Exception as e:                               # noqa: BLE001
+        fu._log("the jobs of a deleted chat were not all cleared: " + type(e).__name__)
+        return False
+
+
+# ---------------------------------------------------------------- what the model sees of an output
+
+def _rows(text: str) -> list[str]:
+    rows = text.split("\n")
+    while rows and not rows[-1].strip():
+        rows.pop()
+    return rows
+
+
+def _numbered(rows: list[str], first: int) -> str:
+    return "\n".join(f"{n}: {x}" for n, x in enumerate(rows, first))
+
+
+def shown(text: str, ident: str, head: int = HEAD, tail: int = TAIL) -> str:
+    """The first and the last of it with line numbers, and how to get at the rest."""
+    rows = _rows(text)
+    if not rows:
+        return "(It printed nothing.)"
+    if sum(map(len, rows)) + len(rows) <= head + tail:
+        return _numbered(rows, 1)
+    a = b = size = 0
+    while a < len(rows) and size + len(rows[a]) < head:
+        size += len(rows[a]) + 1
+        a += 1
+    size = 0
+    while b < len(rows) - a and size + len(rows[-1 - b]) < tail:
+        size += len(rows[-1 - b]) + 1
+        b += 1
+    out = [_numbered(rows[:a], 1)] if a else []
+    if not b:                                            # a last line that is longer than all of that
+        return "\n".join([*out, f"(… cut: {ident} has {len(rows)} lines, some very long …)", f"{len(rows)}: … {rows[-1][-tail:]}"])
+    if a + b < len(rows):
+        out.append(f"(… lines {a + 1} to {len(rows) - b} are left out: terminal_jobs read, id {ident}, from_line …)")
+    return "\n".join([*out, _numbered(rows[len(rows) - b:], len(rows) - b + 1)])
+
+
+def page(text: str, first: int, room: int = PAGE) -> str:
+    rows = _rows(text)
+    if first > len(rows):
+        return f"It has {len(rows):,} lines."
+    out, size, n = [], 0, first
+    while n <= len(rows) and (not out or size + len(rows[n - 1]) < room):
+        out.append(f"{n}: {rows[n - 1][:room]}")
+        size += len(out[-1]) + 1
+        n += 1
+    return "\n".join(out) + (f"\n(Lines {first} to {n - 1} of {len(rows):,}. Go on with from_line {n}.)" if n <= len(rows) else
+                             f"\n(That is the end: {len(rows):,} lines.)")
+
+
+def from_outside(command: str, said: str) -> bool:
+    """Did it bring words in from outside? It fetches something or names a link, or its output does. A plain install from the
+    official indexes does not, whatever links the tool prints."""
+    links = lambda t: [u for u in LINK.findall(t) if not LOCAL.match(u)]  # noqa: E731
+    if FETCHES.search(command) or links(command):
+        return True
+    parts = [x for x in re.split(r"&&|\|\||[;&\n]", command) if x.strip() and not re.match(r"\s*(?:cd|set-location|echo|write-\w+)\b", x, re.I)]
+    if parts and all(INSTALL.match(x) for x in parts) and not OTHER_INDEX.search(command):
+        return False
+    return any(not HELP.match(u) for u in links(said))
+
+
+# ---------------------------------------------------------------- where it runs, and what it names
+
+def _under(p: str, top) -> bool:
+    p, top = os.path.normcase(p), os.path.normcase(str(top)).rstrip("\\")
+    return p == top or p.startswith(top + "\\")
+
+
+def _spelled(command: str) -> str:
+    """The command with the names Windows has for his folders written out."""
+    home = os.environ.get("USERPROFILE", "")
+    text = re.sub(r"\$(?:env:(\w+)|\{env:(\w+)\})", lambda m: os.environ.get(m[1] or m[2], m[0]), command, flags=re.I)
+    text = re.sub(r"%(\w+)%", lambda m: os.environ.get(m[1], m[0]), text)
+    return re.sub(r"(?<![\w$])\$home\b|(?<![\w/\\.~-])~(?=[\\/])", lambda _: home, text, flags=re.I)
+
+
+def _open(p: str) -> bool:
+    return any(_under(p, fu.ROOT / x) for x in wall.OPEN)
+
+
+def places(command: str, top: Path, cwd: Path) -> list[str]:
+    """Folders outside the project that the command names. Programs it starts there, and Windows' own, don't count."""
+    text, out = _spelled(command), []
+    found = [m[1] or m[2] for m in re.finditer(r"[\"']([A-Za-z]:[\\/][^\"'\n|<>*?]*)|(?<![\w\"'])([A-Za-z]:[\\/][^\s\"'|<>*?;,)\]}]*)", text)]
+    found += [os.path.join(cwd, m[0]) for m in re.finditer(r"(?<![\w.:\\/])\.\.(?:[\\/][^\s\"'|<>*?;,)\]}]*|(?=[\s\"';]|$))", text)]
+    system = [os.environ[k] for k in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData") if os.environ.get(k)]
+    for p in map(os.path.abspath, found):
+        if any(_under(p, s) for s in system) or (p.lower().endswith((".exe", ".cmd")) and os.path.isfile(p)) or _under(p, top) or _open(p):
+            continue
+        if _under(p, fu.ROOT):
+            raise Trouble("that names a part of Fixer itself, which programs can't change. Its own code goes through my_code and change_code")
+        while not os.path.isdir(p) and os.path.dirname(p) != p:
+            p = os.path.dirname(p)
+        if os.path.isdir(p) and p.lower() not in [x.lower() for x in out]:
+            out.append(p)
+    return out
+
+
+def _scratch(slot: str) -> Path:
+    with _LOCK:
+        d = _SCRATCH.get(slot)
+        if d is None or not d.is_dir():
+            d = _SCRATCH[slot] = fu.ROOT / "tmp" / ("chat-" + os.urandom(6).hex())
+            d.mkdir(parents=True)
+        return d
+
+
+def _place(work, pid: str, slot: str, where: str) -> tuple[Path, Path, list[str]]:
+    """(the project's folder, where it runs, a folder of his that this takes)."""
+    top, where = fw._at(pid) if pid else _scratch(slot), where.strip().strip('"')
+    if re.match(r"[A-Za-z]:[\\/]|~[\\/]|[$%]", where):
+        p = Path(os.path.abspath(_spelled(where)))
+        if not p.is_dir():
+            raise Trouble(f"there is no folder {where[:120]}")
+        if _under(str(p), top) or _open(str(p)):
+            return top, p, []
+        try:
+            wall._allowed(p)
+        except wall.Off as e:
+            raise Trouble(str(e)) from None
+        return top, p, [str(p)]
+    if where in ("", ".") or not pid or where == work.turn.name:
+        return top, top, []
+    p = fw.path_in(pid, where)
+    if not p.is_dir():
+        raise Trouble(f"there is no folder {where[:80]} in the project")
+    return top, p, []
+
+
+# ---------------------------------------------------------------- the tools
+
+def tools() -> list[dict]:
+    fn, s = brain_agent._fn, brain_agent._s
+    return [
+        fn("terminal", "Run a command for real on my PC, in the folder of our code project (or in where): any language, internet, installs, builds, "
+           "tests, git. Python packages: pip install puts them into the project's .venv. A finished program goes to me with place. background: for "
+           "servers, watchers and a window I want to use; it goes on over answers. The computer asks me when a yes is needed: never ask for it yourself. Never say "
+           "something works unless a run showed it.", {
+               "command": s("the command or a short script"), "where": s("another folder: in the project, or a whole path of mine"),
+               "shell": {"type": "string", "enum": ["powershell", "cmd", "bash"]},
+               "minutes": {"type": "number", "description": f"{FORE} unless it needs more, {LONG} at most"},
+               "background": {"type": "boolean"}, "input": s("what it reads as typed input")}, ["command"]),
+        fn("terminal_jobs", "Runs of terminal: list them, read any part of an output, type a line into one in the background, stop one.", {
+            "action": {"type": "string", "enum": ["list", "read", "type", "stop"]}, "id": s("the job"), "text": s("type: the line"),
+            "from_line": {"type": "integer", "description": "read: the first line; without it the start and the end"}}, ["action"])]
+
+
+WAITS = ("Waits for my yes: the computer shows me the question under your answer. Don't ask it yourself. Tell me in a sentence what it is for, "
+         "and stop.")
+
+
+def words(command: str) -> str:
+    """What a run is called: its first line."""
+    lines = [x.strip() for x in command.splitlines() if x.strip()]
+    line = next((x for x in lines if not x.startswith("#")), "")
+    return line[:120] + ("…" if len(line) > 120 or len(lines) > 1 else "")
+
+
+def refused(command: str) -> None:
+    for p, why in REFUSED:
+        if p.search(command):
+            raise Trouble(why)
+
+
+def call(name: str, args: dict, ctx) -> tuple[str, bool]:
+    if name == "terminal_jobs":
+        return _jobs(args, ctx)
+    command = str(args.get("command") or "").strip()
+    if len(command) > 20_000:
+        raise Trouble("that is too long for one command; put it in a file of the project and run that")
+    refused(command)
+    if why := wall.ready():                              # (the open folders are made there too)
+        raise Trouble(why)
+    pid = _project(ctx)
+    top, cwd, his = _place(ctx.work, pid, ctx.slot, str(args.get("where") or ""))
+    his += [p for p in places(command, top, cwd) if not any(_under(p, h) for h in his)]
+    part = {"do": "terminal", "path": pid or "chat", "folders": his,
+            "args": {k: args[k] for k in ("command", "where", "shell", "minutes", "background", "input") if args.get(k) not in (None, "")}}
+    if asks(part, ctx):
+        return WAITS, False
+    return _go(part, ctx)
+
+
+def _project(ctx) -> str:
+    """The chat's project, once something may run in it ("" = none)."""
+    work = ctx.work
+    if work and not work.runs:
+        raise Trouble("running code is switched off on this computer (run_code in its settings)")
+    if not work or not work.turn.pid:
+        return ""
+    with fw._LOCK:
+        work._named()
+        work._busy_with()
+        if work.isolated():
+            raise Trouble("this project is isolated: run_code runs its Python shut in, and nothing else runs in it")
+    return work.turn.pid
+
+
+def asks(part: dict, ctx) -> bool:
+    """Notes down what of this needs his yes first. True: it waits."""
+    for x in ctx.grant["no"]:
+        d = x if ":" in x else ctx.env.known_folder(x)
+        if d and any(_under(f, d) for f in part.get("folders") or []):
+            raise Trouble("my message says to leave that folder alone")
+    new = [f for f in part.get("folders") or [] if not (fixer_yes.always("run_folder", f) or fixer_yes.agreed(ctx.slot, "run:" + f, ctx.pid))]
+    if new:
+        ctx.need(part, "folder", saves=[["run_folder", f] for f in new], ok=["run:" + f for f in new])
+    if ctx.web():
+        ctx.need(part, "web", saves=[["after_web", ""]])
+    return any(n["part"] is part for n in ctx.needs)
+
+
+def describe(part: dict, ctx) -> list[str]:
+    """The computer's lines about it in a question."""
+    a = part["args"]
+    what = a.get("command") or ("the project's own code" if part.get("kind") == "code" else "pip install " + " ".join(map(str, a.get("packages") or [])))
+    what = " ".join(what.replace("`", "'").split())
+    out = ["Runs: `" + what[:1500] + "`" + (f" (and {len(what) - 1500:,} more characters)" if len(what) > 1500 else "")]
+    if part.get("folders"):
+        out.append("In: " + ", ".join(f"`{f}`" for f in part["folders"]) + ". It can change and delete files there, and that can't be undone.")
+    return [*out, "Programs run as you: they can read your files and use the internet."]
+
+
+def approved(part: dict, ctx) -> str:
+    """Carries out what he said yes to; what it printed goes to the answer."""
+    if (ctx.pid or "chat") != part["path"]:
+        raise Trouble("that project is not open in this chat now: open it and run it again")
+    if part.get("kind") == "code":
+        return ctx.work._run(part["args"])
+    if part.get("kind") == "packages":
+        return ctx.work._packages(part["args"])
+    refused(part["args"]["command"])
+    return _go(part, ctx)[0]
+
+
+def _go(part: dict, ctx) -> tuple[str, bool]:
+    a, work, pid = part["args"], ctx.work, "" if part["path"] == "chat" else part["path"]
+    command, back, said, before = a["command"], a.get("background") is True, "", {}
+    top, cwd, _ = _place(work, pid, ctx.slot, str(a.get("where") or ""))
+    minutes = a.get("minutes") if isinstance(a.get("minutes"), (int, float)) else FORE
+    if pid:
+        with fw._LOCK:                                   # before it runs: what it writes may be read while it is still running
+            work._taint()
+            fw.unbox(pid)
+            fw.snapshot(pid, "before " + words(command)[:80])
+        if re.search(r"\bpip3?\b[^;&|\n]*\binstall\b", command, re.I) and "venv" not in command:
+            said = venv(work, ctx.emit, ctx.cancel, ctx.me)
+        before = _look(pid)
+    given, cant = [fw._at(pid)] if pid else [], []
+    for f in part.get("folders") or []:
+        try:
+            given.append(wall._allowed(f))
+        except wall.Off:
+            cant.append(f)                               # (his whole user folder, say: programs can read there and no more)
+    feed = (str(a["input"]).rstrip("\n") + "\n").encode("utf-8") if a.get("input") else None
+    ident = os.urandom(3).hex()
+    env = environment(top, ident)
+    argv, leave = _shell(command, str(a.get("shell") or ""), ident, env)
+    job = start(argv, words(command), slot=ctx.slot, mode=ctx.mode, pid=pid, cwd=cwd, env=env, feed=feed, background=back, folders=given, leave=leave,
+                minutes=None if back else min(float(LONG), max(0.02, float(minutes))), ident=ident)
+    if back:
+        ctx.emit({"t": "status", "v": "Running: " + brain_agent._plain(job.label, 60)})
+        job.done.wait(4)                                 # one that can't start says so here
+        job.told = bool(job.ended)
+    else:
+        follow(job, ctx.emit, ctx.cancel, ctx.me)
+    out = job.text()
+    job.outside = from_outside(command, out)
+    if job.outside:
+        fs.mark_outside(ctx.slot)
+        ctx.me.took_in = True
+    made = _after(work, pid, job, before, ctx.me, f"`{words(command)[:80]}`")
+    lines = [said + job.first() + f" Job {job.id}" + ("." if job.ended else ": it goes on in the background.")]
+    if job.ended == "time":
+        lines.append("Use background for what goes on, more minutes for a long build.")
+    if cant:
+        lines.append("Programs can only read in " + ", ".join(cant) + ".")
+    if made:
+        lines.append("Changed: " + ", ".join(made[:20]) + (f" and {len(made) - 20} more" if len(made) > 20 else "") + ".")
+    if job.ended and job.code and re.search(r"is denied|permissionerror|eperm|eacces", out, re.I):
+        lines.append("Programs write in the project, tools and temp only. place puts a file in a folder of mine.")
+    return "\n".join(lines) + "\n\n" + shown(_near(out, pid, top), job.id), job.outside or bool(pid and work.turn.outside)
+
+
+def _look(pid: str) -> dict:
+    return {r: (s.st_size, s.st_mtime_ns) for r, s in fw.files(pid).items()}
+
+
+def _near(text: str, pid: str, top: Path) -> str:
+    """Names as he knows them. Where a sealed mode's project lies is not told."""
+    text = text.replace(str(top) + os.sep, "")
+    return text.replace(str(top), ".") if pid and top.parent.name != "Projects" else text
+
+
+def _after(work, pid: str, job: Job, before: dict, me, name: str) -> list[str]:
+    """What a run changed is kept as a state, and the line under the answer says how it ended."""
+    made = []
+    if pid:
+        now = _look(pid)
+        made = sorted([r for r, s in now.items() if before.get(r) != s] + [r + " (deleted)" for r in before if r not in now])
+        with fw._LOCK:
+            work._taint()
+            if made:
+                work.turn._seen = None
+                fw.snapshot(pid, "after " + name.strip("`"))
+        work.ran.append([work.turn.name, f"{name}: " + (f"exit code {_code(job.code)}" if job.ended == "exit" else job.first()[:-1].lower()), True])
+    end = job.text()[-4000:]
+    if work:
+        work.failing = f"{name}: {job.first()}\n{end[-1500:]}" if job.ended not in ("", "exit") or job.code else ""
+    if made or new(me, (name, end)):                     # the same command with the same end again is no headway
+        me.moved = True
+    return made
+
+
+def new(me, what) -> bool:
+    """Was this not seen in this answer yet?"""
+    seen = me.__dict__.setdefault("ran_here", [])
+    if what in seen:
+        return False
+    seen.append(what)
+    return True
+
+
+def _mine(ctx) -> list[Job]:
+    return [j for j in list(JOBS.values()) if j.mode == ctx.mode and (j.slot == ctx.slot or (j.pid and j.pid == ctx.pid))]
+
+
+def _jobs(args: dict, ctx) -> tuple[str, bool]:
+    act, want = str(args.get("action") or "list"), str(args.get("id") or "").strip()
+    mine = _mine(ctx)
+    if act == "list":
+        return "\n".join(f"{j.id}: {j.label}. {j.first()}" + (" In the background." if j.background and not j.ended else "") for j in mine) \
+            or "Nothing has run here.", False
+    j = next((j for j in reversed(mine) if (j.id == want if want else act == "read" or not j.ended)), None)
+    if not j:
+        raise Trouble("there is no such job; list shows them")
+    near = lambda: _near(j.text(), j.pid, fw._at(j.pid) if j.pid else j.cwd)  # noqa: E731
+    if act == "type":
+        if j.ended or j.inw is None:
+            raise Trouble("only a job that runs in the background takes typed input")
+        had = len(near())
+        _type(j, (str(args.get("text") or "") + "\n").encode("utf-8"))
+        j.done.wait(1.5)
+        body = shown(near()[had:].lstrip("\n"), j.id)
+    elif act == "stop":
+        j.end("stopped")
+        j.told = ctx.me.moved = True
+        return f"{j.id} is stopped, with all it started.", False
+    elif act == "read":
+        at = args.get("from_line")
+        body = page(near(), at) if isinstance(at, int) and at > 0 else shown(near(), j.id)
+    else:
+        raise Trouble("the actions are list, read, type and stop")
+    j.told = j.told or bool(j.ended)
+    if new(ctx.me, (j.id, body)):
+        ctx.me.moved = True
+    j.outside = j.outside or from_outside(j.label, body)
+    return j.first() + "\n\n" + body, j.outside
+
+
+# ---------------------------------------------------------------- what the project tools run (fixer_work.py)
+
+def _run_in(work, argv: list[str], label: str, minutes: float, feed: bytes | None = None, leave=(), ident: str = "", **more: str) -> Job:
+    pid = work.turn.pid
+    if why := wall.ready():
+        raise Trouble(why)
+    with fw._LOCK:
+        fw.unbox(pid)
+    job = start(argv, label, slot=work.slot, mode=fw.mode_of(pid), pid=pid, cwd=fw._at(pid), env=environment(fw._at(pid), ident, **more),
+                minutes=min(float(LONG), max(0.02, float(minutes))), feed=feed, folders=[fw._at(pid)], leave=leave, ident=ident)
+    follow(job, work.emit, work.cancel, work.me)
+    return job
+
+
+def run_python(work, argv: list[str], minutes: float, feed: bytes, label: str) -> box.Ran:
+    """Python of a project, for real. `argv` as fixer_box.run takes it."""
+    if why := wall.ready():
+        raise Trouble(why)
+    pid, ident, leave = work.turn.pid, os.urandom(3).hex(), []
+    report, code = fu.ROOT / "tmp" / f"report-{ident}.json", feed.decode("utf-8", "replace") if argv[0] == "-" else ""
+    if argv[0] == box.tester():
+        leave = [fu.ROOT / "tmp" / f"tests-{ident}.py"]
+        leave[0].write_text(box.TESTS, encoding="utf-8")
+        argv = [str(leave[0]), *argv[1:]]
+    added = fw._home(pid) / "pkgs" / "on"                # (packages of before 12-25)
+    job = _run_in(work, [python_for(fw._at(pid)), *argv], label, minutes, feed, leave, ident, FIXER_BOX_REPORT=str(report), PYTHONDONTWRITEBYTECODE="1",
+                  PYTHONPATH=os.pathsep.join([str(fw._at(pid)), *([str(added)] if added.is_dir() else [])]))
+    got, out = None, job.text()
+    try:
+        if report.stat().st_size < 100_000:
+            got = json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    report.unlink(missing_ok=True)
+    if from_outside(code, out):
+        fs.mark_outside(work.slot)
+        work._taint()
+    if new(work.me, (label, out[-4000:])):
+        work.me.moved = True
+    return box.Ran(job.code if job.code is not None else 1, job.ended, job.secs, shown(out, job.id) if len(out) > HEAD + TAIL else out, 0,
+                   got if isinstance(got, dict) else None)
+
+
+def venv(work, emit, cancel, me=None) -> str:
+    """The project's own place for Python packages, made when the first one is wanted."""
+    if (fw._at(work.turn.pid) / ".venv" / "Scripts" / "python.exe").is_file():
+        return ""
+    job = _run_in(work, [str(Path(sys.base_prefix) / "python.exe"), "-m", "venv", ".venv"], "python -m venv .venv", 5)
+    if job.ended != "exit" or job.code:
+        raise Trouble("the project's place for packages could not be made: " + job.text()[-400:])
+    return "Made .venv for its packages. "
+
+
+def pip(work, specs: list[str]) -> str:
+    """Packages from the official index into the project."""
+    said = venv(work, work.emit, work.cancel)
+    job = _run_in(work, [python_for(fw._at(work.turn.pid)), "-m", "pip", "install", *specs], "pip install " + " ".join(specs), 30)
+    work.me.moved = True
+    if job.ended != "exit" or job.code:
+        raise Trouble(f"{job.first()}\n{shown(job.text(), job.id, 500, 3000)}")
+    return said + f"Installed: {', '.join(specs)}. run_code and terminal can use them."
+
+
+class Alone:
+    """What a session of work that goes on by itself has instead of the hands of an answer: its project, and no question."""
+
+    def __init__(self, work):
+        self.work, self.me, self.emit, self.cancel, self.slot = work, work.me, work.emit, work.cancel, work.slot
+        self.pid, self.mode, self.grant, self.needs, self.env = work.turn.pid, fw.mode_of(work.turn.pid), {"no": []}, [], None
+
+    def web(self) -> bool:
+        return False                                     # (asked before: fixer_work.Session)
+
+    def need(self, part, why, **_):
+        raise Trouble("a folder of mine needs my yes in the chat; stay inside the project")
+
+
+# ---------------------------------------------------------------- what goes along into a fresh part of a long answer
+
+def carry(ctx) -> list[str]:
+    out, mine = [], _mine(ctx)
+    if run := [f"{j.id}: {j.label[:100]}" for j in mine if j.background and not j.ended]:
+        out.append("Running in the background: " + "; ".join(run) + ".")
+    if done := [f"{j.label[:100]} ({j.first()[:-1].lower()}, job {j.id})" for j in mine if j.ended][-8:]:
+        out.append("The last commands: " + "; ".join(done) + ". terminal_jobs reads what they printed.")
+    return out

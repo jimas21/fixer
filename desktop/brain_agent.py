@@ -289,7 +289,7 @@ CANT_FILE = "No file was attached in this chat."
 FROM_OUTSIDE = frozenset(("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video",
                           "read_file", "look_again", "scan_pictures", "work_on_picture"))
 # results that can hold the model's own words from before: no link in them becomes one that may be opened
-OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place", "settings"))
+OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place", "settings", "terminal", "terminal_jobs"))
 # tool -> the phone's name for it. (`edit_photo` also turns "change" into the phone's "prompt".)
 PLAN = {"make_image": "make", "make_video": "video", "edit_photo": "redraw", "remove_from_photo": "remove",
         "cut_out": "cutout", "upscale_photo": "upscale", "another_take": "more", "watch_video": "watch_video",
@@ -647,7 +647,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     memory for reading its own code is full and there is work left, the state for a fresh part is returned (else None).
     `record`: this answer's place in the chat record: `look_back(args)` and `kept(tool, args, result, outside)`.
     `work_on`: my code projects (fixer_work.Work): `names` and `call(name, args, read_outside)` -> (text, is it outside text).
-    `hands`: fetching and putting things in place (fixer_hands.Hands): `names` and `call(name, args, read_outside, links)`, as
+    `hands`: the terminal, fetching and putting things in place (fixer_hands.Hands): `names` and `call(name, args, read_outside, links)`, as
     work_on. `his`: the links in the messages I typed myself (None: every link in a message of mine counts as mine).
     `rest(name)`: "" or why that tool can't work right now. `hidden`: words added to my message that are not mine, so no
     link in them counts as one I gave. `book`: the answer's brain_memory.Casebook. `steps`: tells the phone what was done (Steps)."""
@@ -677,6 +677,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     part = bool(resume and resume.get("part"))           # a fresh part of the same answer (nothing came back from outside)
     carried = bool(resume) and (not part or bool(resume.get("carried")))     # the phone brought a picture back
     coding, stuck, pushes, low = False, False, 0, None   # work on its own code: in the last round; no headway; pushes
+    at_work = bool(resume and resume.get("at_work"))     # it changes or runs something of mine: that goes on in fresh parts as well
     if resume:                                           # the same answer going on: what it had read and spent still counts
         spent, read_web, seen_outside, known, asked_which = (resume[k] for k in (
             "spent", "read_web", "seen_outside", "known", "asked_which"))
@@ -686,6 +687,10 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         original = None
     made: list[str] = []                                 # the making calls that started, and whether one wants to come back
     wanted, parked = False, ""
+
+    def live(name: str, args: dict) -> dict | None:
+        """The step of something that can take minutes, shown while it runs."""
+        return steps.begin(step_of(name, args)) if name in ("terminal", "run_code") else None
 
     def wrap_up() -> dict | None:
         """The part's memory is full: what was found is noted, then the work goes on with a fresh one."""
@@ -707,14 +712,14 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             own({"action": "note", "text": text})
         return {"part": True, "carried": carried, "closed": closed_making, "tools": tools, "photo": photo, "spent": 0,
                 "read_web": read_web, "seen_outside": seen_outside, "known": known, "asked_which": asked_which,
-                "went_back": went_back}
+                "went_back": went_back, "at_work": at_work}
 
     for rnd in range(CODE_ROUNDS):
         left = job.left() if job else 0                  # lines of a job not read yet
-        on_code = bool(job) and (left > 0 or coding)
+        on_code = bool(job) and (left > 0 or coding or at_work)
         end = min(room, PART_CHARS) - min(PART_END, room // 4) if on_code else room - 1500
         full = spent > end
-        if job and ((left and (full or stuck or rnd >= rounds - 1 or not job.in_time())) or (full and coding)):
+        if job and ((left and (full or stuck or rnd >= rounds - 1 or not job.in_time())) or (full and coding) or (at_work and (full or rnd >= rounds - 1))):
             if not stuck and job.go_on():
                 return wrap_up()
             last = True
@@ -797,7 +802,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         told: set[str] = set()                           # calls that did something outside the pool below: each is a step
         for c in calls:
             name, args = c["name"], parsed[c["id"]]
-            at = time.monotonic()
+            at, step = time.monotonic(), None
             if args is None:
                 results[c["id"]] = "That call wasn't readable. Send it again with valid arguments."
                 continue
@@ -860,6 +865,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                     results[c["id"]] = "Not opened: only whole links from me, a search or a page read in this chat. Search for it instead."
                     continue
                 share = max(1500, min(RESULT_CHARS, room - spent - sum(map(len, results.values()))))
+                at_work = at_work or name in ("change_file", "run_code")
+                step = live(name, args)
                 results[c["id"]], outside = work_on.call(name, {**args, "_room": share}, read_web or seen_outside)
                 spent += len(c["arguments"] or "")
                 ran.add(c["id"])
@@ -868,7 +875,9 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                     foreign.add(c["id"])
                     brought.add(c["id"])
             elif hands and name in hands.names:          # fetching, putting in place: in the order asked, it asks him itself
-                rounds = max(rounds, DESK_ROUNDS)
+                running = name in ("terminal", "terminal_jobs")
+                at_work, rounds = at_work or running, CODE_ROUNDS if running else max(rounds, DESK_ROUNDS)
+                step = live(name, args)
                 results[c["id"]], outside = hands.call(name, args, read_web or seen_outside, known)
                 spent += len(c["arguments"] or "")
                 ran.add(c["id"])
@@ -951,7 +960,9 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 else:
                     seen[key] = ""
                     work.append((c["id"], name, args))
-            if c["id"] in told or c["id"] in ran:
+            if step:                                     # it was shown while it ran
+                steps.end(step, results[c["id"]] if _worked(name, args, results[c["id"]]) else "That didn't work")
+            elif c["id"] in told or c["id"] in ran:
                 steps.did(step_of(name, args), time.monotonic() - at, not _worked(name, args, results[c["id"]]))
 
         def record_them(ids):
@@ -1130,6 +1141,10 @@ _PROJECT = {"list": "Listed Projects", "new": "New Project", "bring_in": "Brough
             "hand_over": "Handed Over the Project", "undo": "Undid a Change", "history": "Read the History"}
 
 
+_TERM = {"list": ("Listing Commands", "Listed Commands"), "read": ("Reading the Output", "Read the Output"),
+         "type": ("Typing Into a Program", "Typed Into a Program"), "stop": ("Stopping a Command", "Stopped a Command")}
+
+
 def step_of(name: str, args: dict) -> dict:
     """One tool call as a step: kind, title while it runs, title once done, what it was about."""
     act = str(args.get("action") or "")
@@ -1202,6 +1217,10 @@ def step_of(name: str, args: dict) -> dict:
         got = ("file", "Putting in Place", "Put in Place", get("name") or get("item"))
     elif name == "settings":
         got = ("other", *_SETTING.get(act, _SETTING["read"]), get("name"))
+    elif name == "terminal":
+        return {"kind": "code", "title": "Running a Command", "_done": "Ran a Command", "what": _plain(get("command"), 80), "_out": True}
+    elif name == "terminal_jobs":
+        got = ("code", *_TERM.get(act, _TERM["list"]), "")
     else:
         got = ("other", "Using a Tool", "Used a Tool", "")
     kind, now, done, what, *link = got
@@ -1249,6 +1268,12 @@ class Steps:
         if isinstance(text, str) and text.startswith("That didn't work"):
             return self._send(step, failed=True, seconds=self._took(step))
         more = {}
+        if isinstance(text, str) and text.startswith("Waits for my yes"):
+            return self._send({**step, "title": "Waits for Your Yes"}, seconds=self._took(step))
+        if step.get("_out") and isinstance(text, str):   # a command: how it ended, and the end of what it printed
+            head, _, said = text.partition("\n\n")
+            rows = [_plain(re.sub(r"^\d+: ", "", x)) for x in said.split("\n") if x.strip()]
+            more["text"] = "\n".join([head.split("\n")[0].split(" Job ")[0], *rows[-8:]])
         if step["kind"] == "web" and isinstance(text, str) and (found := _FOUND.findall(text)):
             self.titles.update({url: title for title, url in found})
             more["text"] = "\n".join(f"{_plain(title, 120)} · {_site(url)}" for title, url in found[:10])

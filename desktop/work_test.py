@@ -128,7 +128,7 @@ def case_names():
     check(".env" not in str(fw.files(c.work.turn.pid)) and "keys" in c.do("change_file", path=".env", replace="K=1"), "no file for keys")
     c.do("change_file", path="Tool.py", replace="a = 1\n")
     check("exists" in c.do("change_file", path="tool.py", replace="b = 1\n"), "another case of the letters is the same file")
-    home = fw._home(c.work.turn.pid) / "files"
+    home = fw._at(c.work.turn.pid)
     outside = ROOT / "outside"
     outside.mkdir(exist_ok=True)
     (outside / "s.py").write_text("private = 1", encoding="utf-8")
@@ -161,7 +161,7 @@ def case_bring_in():
     check(fs.is_outside("chat:a") and c.me.took_in, "it marks the chat")
     check(c.work.call("project_files", {"action": "list"})[1] is True, "and its words count as outside text")
     c.do("change_file", path="a.py", find="y = 2", replace="y = 3")
-    check((fw._home(c.work.turn.pid) / "files" / "a.py").read_bytes() == b"x = 1\r\ny = 3\r\n", "Windows line ends stay")
+    check((fw._at(c.work.turn.pid) / "a.py").read_bytes() == b"x = 1\r\ny = 3\r\n", "Windows line ends stay")
     other = Chat("chat:b")
     check("given" in other.do("projects", "list") and not fs.is_outside("chat:b"), "another chat of the mode sees its name")
     other.do("projects", "history", name="given")
@@ -198,7 +198,7 @@ def case_change():
     said = c.do("change_file", path="a.py", find="x = 1", replace="x = 2")
     check("at lines 1, 3, 5" in said, f"several places are listed: {said}")
     c.do("change_file", path="a.py", find="x = 1", replace="x = 2", line=4)
-    check((fw._home(c.work.turn.pid) / "files" / "a.py").read_text() == "x = 1\ny = 0\nx = 2\ny = 0\nx = 1\n", "line picks the nearest")
+    check((fw._at(c.work.turn.pid) / "a.py").read_text() == "x = 1\ny = 0\nx = 2\ny = 0\nx = 1\n", "line picks the nearest")
     later = Chat()
     check("read in this answer first" in later.do("change_file", path="a.py", whole=True, replace="z = 1\n"), "whole needs it read")
     later.do("project_files", "read", path="a.py")
@@ -283,7 +283,7 @@ def case_runs():
     real, box.run = box.run, fake
     try:
         c = Chat()
-        c.do("projects", "new", name="runs")
+        c.do("projects", "new", name="runs", isolated=True)
         c.do("change_file", path="a.py", replace="x = 1\n")
         check(c.line() == "runs: changed, nothing run", f"changed and not run: {c.line()}")
         c = Chat()
@@ -358,7 +358,7 @@ def case_in_the_loop():
     real, box.run = box.run, lambda *a, **k: ran.append(1) or box.Ran(0, "exit", 0.1, "", 0, {"ran": 1, "failed": 0, "skipped": 0, "names": []})
     try:
         c = Chat(fetch=lambda link: zipped(**{"r/a.py": "x = 1"}))
-        told = talk([[("projects", {"action": "new", "name": "loop"}), ("change_file", {"path": "a.py", "replace": "x = 1\n"}), ("run_code", {"what": "tests"})],
+        told = talk([[("projects", {"action": "new", "name": "loop", "isolated": True}), ("change_file", {"path": "a.py", "replace": "x = 1\n"}), ("run_code", {"what": "tests"})],
                      [("run_code", {"what": "tests"})], "done"], c)
         check(len(ran) == 2 and "Made." in told[1] and not any("already have" in t for t in told), f"in order, and the same run again: {told}")
         check(not fs.is_outside("chat:a"), "its own project keeps the chat clean")

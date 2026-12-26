@@ -125,6 +125,8 @@ manage the computer's work and only opens links it was given.
 | `video_scan.py` | finds what the owner asks for inside videos from a link |
 | `fixer_work.py` | code projects: from attached files or a public repository, changed with undo, run, handed back as a zip |
 | `fixer_hands.py` | the one place the tools that act on this PC are joined to a chat answer, and the one question before what needs a yes |
+| `fixer_term.py` | the terminal: a project's programs, run for real, in front or in the background |
+| `fixer_wall.py` | the write wall every such program runs behind: it may read what the owner can, and write only where it was let |
 | `fixer_fetch.py` | downloads any file by its link, with resume and checksums; large ones as a side job |
 | `fixer_place.py` | puts a fetched file where it belongs: chat models, picture models, add-ons, the project, a folder of the owner's |
 | `fixer_tools.py` | tools and chat engines from the web: unpacked safely, tried behind the wall, kept version by version |
@@ -136,7 +138,12 @@ manage the computer's work and only opens links it was given.
 A voice can be added from a link (`voices`, in Settings or by asking): a `.pt` file on huggingface.co or github.com, 2 MB at most,
 read in the speaker's own Python as numbers only and kept sealed. A link the model found itself needs a yes first.
 
-A project's code runs shut in (`fixer_box.py`): a Windows container and a job, nothing registered in Windows. It reaches
+A project is a real folder: `Projects\<name>` in the install, or a hidden one for a sealed mode. Its programs run for real as the
+owner's user (`fixer_term.py`), with internet and installs, behind a write wall (`fixer_wall.py`): they write only in `Projects`,
+`tools`, `tmp` and folders the owner said yes to, and can't end or change Fixer. Reading is not walled off. Their environment holds no key.
+At most 6 run in the background; they end with their project, on his word, or with the server.
+
+An isolated project ("run it isolated") has its code shut in instead (`fixer_box.py`): a Windows container and a job, nothing registered in Windows. It reaches
 only its own project, no network, no other program, no screen or clipboard, and ends at its limits. At the first run after
 every start this is tried from inside; if any of it is possible, nothing is run. Windows' own folders stay readable, and
 it is not a virtual machine. The line under an answer (what was read, what was run and how it ended) is written by the

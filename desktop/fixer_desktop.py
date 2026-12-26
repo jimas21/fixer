@@ -208,6 +208,8 @@ import fixer_yes  # noqa: E402
 import fixer_fetch  # noqa: E402
 import fixer_hands  # noqa: E402
 import fixer_knobs  # noqa: E402
+import fixer_term  # noqa: E402
+import fixer_wall  # noqa: E402
 import fixer_place  # noqa: E402
 brain_memory.RECORDS.disk = brain_memory.Disk(ROOT / "self" / "memory")   # 12-25: chats, sealed under the phone's key
 fixer_self.BOOKS = brain_memory.RECORDS
@@ -5394,7 +5396,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         brain_memory.RECORDS.retry(chatrec, numbers[-1])  # sent again: what that message looked up before goes
     jobs = p.get("_queue") or []
     note = _queue_note(jobs, p.get("slot"), None, None)  # no card or memory figures pushed into my message
-    note = "\n\n".join(x for x in (note, fixer_self.outcome_note(p.get("slot")), _takes_note(p), _project_note(p), fixer_work.work_note(p.get("slot"))) if x)   # what became of an update to its own code
+    note = "\n\n".join(x for x in (note, fixer_self.outcome_note(p.get("slot")), _takes_note(p), _project_note(p), fixer_work.work_note(p.get("slot")), fixer_term.note(p.get("slot"))) if x)   # what became of an update to its own code
     # 12-25: what it read of its own code in this chat, and its notes: last, at the very end of my newest message (and
     # before `foreign` below, so a chat its notes mark as outside counts as outside in this same answer)
     reading = fixer_self.reading_note(p.get("slot"))
@@ -13981,7 +13983,7 @@ def job_forget(p: dict, emit, cancel):
     unread_kept = not fixer_self.forget_reading()      # 12-25: what chats read of its own code, and their notes
     records = fixer_self.forget_records()             # 12-25: hand-over files, request text, marks, approval requests
     projects_gone, projects_stay = fixer_work.forget_all()   # the sealed modes' code projects; the ordinary mode's stay
-    fetched_gone = fixer_fetch.forget(None) & fixer_place.forget(None) & fixer_yes.forget(None)      # files from the web that were not put anywhere, open questions
+    fetched_gone = fixer_term.forget(None) & fixer_fetch.forget(None) & fixer_place.forget(None) & fixer_yes.forget(None)      # files from the web that were not put anywhere, open questions
     TIMINGS.clear()                                    # the speed numbers hold no words, but "nothing is held" means nothing
     for f in (SCAN_MEMORY, SCAN_MEMORY.with_suffix(".tmp")):   # 12-21: what video scans learned from corrections
         try:
@@ -16888,7 +16890,8 @@ def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | 
     if not fixer_self.forget_chats(set(chats)):
         for i in chats.values():
             left.setdefault(i, []).append("the record of the code it read")
-    if not fixer_work.forget_chats(set(chats)):
+    terminal_gone = fixer_term.forget(set(chats))        # before the projects: a program in one holds its folder
+    if not (fixer_work.forget_chats(set(chats)) & terminal_gone):
         for i in chats.values():
             left.setdefault(i, []).append("its code project")
     if not (fixer_fetch.forget(set(chats)) & fixer_place.forget(set(chats)) & fixer_yes.forget(set(chats))):
@@ -17587,6 +17590,8 @@ def main():
         if not CLOSED:
             log.warning("process_lock is on, but other programs can still open this process")
     _JOB.own()                                         # 11-18: first, before any child: every child dies with us
+    if not fixer_wall.guard_me():                      # 12-25: a program of a project can't end or open this process (without it none is run)
+        log.warning("this process could not be closed to the programs of projects; none will run")
     hidden = sec.open_run(ROOT)                        # 12-24: photos, videos, the browser's files: wiped, and not listable
     sec.temp_inside(ROOT, empty=True)                  # what versions before this one left in ROOT/tmp
     sec.temp_inside(ROOT, folder=sec.run_folder(ROOT) / "tmp")   # before anything can write: temp files inside, and

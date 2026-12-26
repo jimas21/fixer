@@ -6,9 +6,9 @@ where it belongs. Up to 50 MB comes inside the answer, more as a side job with t
 connection and after a restart from where it was.
 
 What asks him first (fixer_yes.py; the computer writes the question): a link the model put together itself, before anything is
-opened, and a download over 5 GB he did not link himself. A link he typed is its own yes. A site's refusal (401, 403, 429, a
-human check) is told as it is; nothing here tries to get around one. A checksum is only ever said to match when the site
-published one.
+opened, and a download over 5 GB he did not link himself. A link he typed is its own yes, and a known tool (fixer_tools.py) from its
+maker's address needs none. A site's refusal (401, 403, 429, a human check) is told as it is; nothing here tries to get around one.
+A checksum is only ever said to match when the site published one.
 
 The network is `env.open` (fixer_desktop._HandsEnv): https only, public addresses only, every redirect checked. Standard library only
 (brain_agent for the shape of a tool and what counts as one link)."""
@@ -634,11 +634,12 @@ def tools() -> list[dict]:
     _s = brain_agent._s
     return [brain_agent._fn("fetch", "Download any file from the web to my computer: a model, a program, an archive, a document. Work from a link: mine, or one "
                 "a search or a page gave. get: one file. list: the files at a Hugging Face, GitHub or Civitai link; without a link, what this chat "
-                "has fetched. stop, drop: end one or throw it away. It waits in a holding place under an id; place puts it where it belongs. "
+                "has fetched, and the known tools (git, node, ...): get takes their name in item, without a link. stop, drop: end one or "
+                "throw it away. It waits in a holding place under an id; place puts it where it belongs. "
                 "The computer asks me when a yes is needed: never ask for it yourself.", {
                     "action": {"type": "string", "enum": ["get", "list", "stop", "drop"]},
                     "link": _s("the whole https link"),
-                    "item": _s("a file name from a list, or the id of something fetched")}, ["action"])]
+                    "item": _s("a file name from a list, the id of something fetched, or a known tool")}, ["action"])]
 
 
 def _mine(ctx, ident: str) -> dict:
@@ -661,7 +662,7 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
     action, link, want = (str(args.get(k) or "").strip() for k in ("action", "link", "item"))
     if action == "list" and not link:
         rows = [f"{c['id']}  {c['name']}  {size_words(c['size'])}  {_state(c)}" for c in cards(ctx.slot)]
-        return "\n".join(rows) or "Nothing was fetched in this chat.", bool(rows)
+        return ("\n".join(rows) or "Nothing was fetched in this chat.") + "\n" + _tools().listing(), bool(rows)
     if action in ("stop", "drop"):
         c = _mine(ctx, want)
         if action == "drop":
@@ -680,11 +681,21 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
     if action != "get":
         raise Trouble("the actions are get, list, stop and drop")
     if not link:
+        tool = _tools().starter_name(want)
+        if tool and not any(want.casefold() in (c["id"], c["name"].casefold()) for c in cards(ctx.slot)):
+            ctx.emit({"t": "status", "v": f"Looking for {tool}"})
+            row = _tools().find(tool, ctx.env)
+            link = want = ""
+            c = new_card(ctx.slot, ctx.mode, ctx.phone, grant=ctx.grant_kept(), link=row["url"], url=row["url"], site=site_of(row["url"]),
+                         name=clean_name(row["name"]), size=row["size"], sha=row["sha"], source="starter", listed=True)
+            return _once(c, ctx) or _begin(c, ctx)
         c = _mine(ctx, want)
         if c["state"] in ("ready", "placed", "asked") or c["id"] in LIVE:
-            return f"{c['id']}, {c['name']}: {_state(c)}.", c["source"] != "him"
+            return f"{c['id']}, {c['name']}: {_state(c)}.", c["source"] not in ("him", "starter")
         return start(c, ctx)
     source = ctx.source(link)
+    if source != "him" and _tools().official(link):
+        source = "starter"                               # a known tool at its maker's address: no yes, also after web reading
     if not source and not fixer_yes.always("site", site_of(link)):
         c = new_card(ctx.slot, ctx.mode, ctx.phone, link=link, url="", site=site_of(link), name=clean_name(want or urllib.parse.unquote(
             urllib.parse.urlsplit(link).path.rstrip("/").rsplit("/", 1)[-1]) or site_of(link)), want=want, grant=ctx.grant_kept())
@@ -692,15 +703,39 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
                  saves=[["site", site_of(link)]], ok=["link:" + brain_agent.Links._key(link)])
         return _WAITS.format(id=c["id"]), False
     c = known(link, want, source, ctx)
-    for old in cards(ctx.slot):
-        if old["id"] != c["id"] and old["url"] == c["url"] and old["state"] in ("ready", "going", "placed", "asked"):
-            remove(c["id"])
-            return f"It was fetched before: {old['id']}, {old['name']}: {_state(old)}.", True
+    if before := _once(c, ctx):
+        return before
     own = source == "him" and (ctx.asked_for(link) or not ctx.said(link))
     if c["size"] >= ctx.env.tune("fetch_ask_bytes", ASK_FROM) and not own and not fixer_yes.always("site", c["site"]):
         room_for(c, ctx.env)
         ctx.need({"do": "get", "item": c["id"]}, "size", "", saves=[["site", c["site"]]])
         return _WAITS.format(id=c["id"]) + f" It is {c['name']}, {size_words(c['size'])}.", True
+    return start(c, ctx)
+
+
+def _tools():
+    """fixer_tools.py, which leans on this module: so not at the top."""
+    import fixer_tools
+    return fixer_tools
+
+
+def _once(c: dict, ctx) -> tuple[str, bool] | None:
+    """The same file, fetched in this chat before."""
+    for old in cards(ctx.slot):
+        if old["id"] != c["id"] and old["url"] == c["url"] and old["state"] in ("ready", "going", "placed", "asked"):
+            remove(c["id"])
+            return f"It was fetched before: {old['id']}, {old['name']}: {_state(old)}.", old["source"] != "starter"
+    return None
+
+
+def _begin(c: dict, ctx) -> tuple[str, bool]:
+    """start, once its size is known."""
+    try:
+        if not c["size"]:
+            probe(c, ctx.env)
+    except Trouble:
+        remove(c["id"])
+        raise
     return start(c, ctx)
 
 
@@ -721,6 +756,8 @@ def known(link: str, want: str, source: str, ctx, card: dict | None = None) -> d
     row = pick(title, rows, one, want)
     new = {"link": link, "url": row["url"], "site": site_of(link), "name": clean_name(row["name"]), "size": row["size"], "sha": row["sha"],
            "source": source, "listed": bool(want) or not one, **({"nsfw": row["nsfw"]} if "nsfw" in row else {})}
+    if not new["sha"] and _tools().official(new["url"]):
+        new["sha"] = _tools().published_sum(new["url"], ctx.env)
     if card:
         card.update(new)
         save(card)
@@ -738,7 +775,7 @@ def known(link: str, want: str, source: str, ctx, card: dict | None = None) -> d
 def start(c: dict, ctx) -> tuple[str, bool]:
     """Fetches it: inside the answer, or as a side job. (what the model is told, did a site name it)."""
     room_for(c, ctx.env)
-    outside = c["source"] != "him" or bool(c.get("named") or c.get("listed"))
+    outside = c["source"] != "starter" and (c["source"] != "him" or bool(c.get("named") or c.get("listed")))
     if not 0 < c["size"] <= ctx.env.tune("fetch_inline_bytes", INLINE):
         c.update(state="going", job=os.urandom(3).hex(), why="", out=[])
         save(c)

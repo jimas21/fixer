@@ -153,6 +153,15 @@ def open_places() -> None:
             raise Off(f"Windows did not open {d} to programs")
 
 
+def open_moved(folder: str | Path) -> None:
+    """A folder that was moved into one of Fixer's open folders is opened like the rest of it (a moved one keeps the mark it had)."""
+    p, home = os.path.normcase(os.path.abspath(folder)), _real(HOME)
+    if _real(p) != p or not any(_under(os.path.dirname(p), os.path.join(home, x.lower())) for x in OPEN):
+        raise Off(f"{folder} is not in one of the open folders")
+    if not _mark(p, _LOW):
+        raise Off(f"Windows did not open {folder} to programs")
+
+
 def _real(p: str | Path) -> str:
     return os.path.normcase(os.path.realpath(p))
 

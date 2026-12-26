@@ -824,7 +824,7 @@ def case_pictures_and_add_ons():
     ff.forget(None)
     i = got_in(chat("get https://p.example/w.safetensors", env=env), site, "https://p.example/w.safetensors", weights("blocks.0.w", cut=2))
     check("cut off" in use(h, "place", item=i, **{"as": "picture_model"}), "a cut-off file is not taken")
-    check("can't be put in place yet" in use(h, "place", item=i, **{"as": "engine"}), "engines come later")
+    check("Waits for my yes" in use(h, "place", item=i, **{"as": "engine"}) and "all your rights" in h.question(), "an engine asks (tools_test.py has the rest)")
 
 
 def case_the_project():

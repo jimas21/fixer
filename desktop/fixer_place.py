@@ -1,12 +1,13 @@
 """Putting a file where it belongs (12-25: one place for every kind, not a tool per kind).
 
-`TABLE` has one row per kind: what is checked before, where it goes, how it is taken back. A new kind is a new row (the engine and
-the tools come with their own slice). The file goes by one rename on the same disk, so a half-copied model is never listed.
+`TABLE` has one row per kind: what is checked before, where it goes, how it is taken back. A new kind is a new row. Tools and chat
+engines are unpacked and tried by fixer_tools.py. The file goes by one rename on the same disk, so a half-copied model is never listed.
 
 What asks him first (fixer_hands puts the question together, fixer_yes keeps his answer):
   - anything but the chat's own project, when this chat read outside things and the file is not from his own link: once a job
     (Ask After Web);
   - a folder of his that his words did not name; an existing file, always; a fetched script, shortcut or stranger's program, always;
+  - a tool or an engine: it runs when it is put in place, so always, but for a known tool from its maker's address;
   - using a new model, when his words did not say so. Installing one never changes which model answers.
 The folders of his are reached only through fixer_courier.py, a program of its own.
 
@@ -25,6 +26,7 @@ from pathlib import Path
 import fixer_courier
 import fixer_fetch as ff
 import fixer_secure as sec
+import fixer_tools as ft
 import fixer_update as fu
 import fixer_yes
 
@@ -165,9 +167,34 @@ def _pc_folder(src, part: dict, env) -> tuple[str, dict]:
     return f"`{part['name']}` is in `{folder}`." + (" What was there before is kept for 30 days." if any(x[3] for x in got) else ""), {"files": got}
 
 
-TABLE = {"chat_model": _chat_model, "picture_model": _picture_model, "add_on": _add_on, "project": _project, "pc_folder": _pc_folder}
+def _unpacking(part: dict, env) -> None:
+    if emit := getattr(env, "emit", None):
+        emit({"t": "status", "v": f"Unpacking {part['from']['name'][:40]}"})
+
+
+def _tool(src: Path, part: dict, env) -> tuple[str, dict]:
+    card = part["from"]
+    if ft.installer(card, src):
+        if not part.get("installer"):                    # the question did not say so: its name did not show it before it was here
+            raise Trouble("it turned out to be an installer that needs administrator rights: place it again, then the question says so. " + ft.portable_words(card))
+        return ft.open_installer(src, card), {}
+    _unpacking(part, env)
+    said, back = ft.install(src, part, card, env.free())
+    src.unlink(missing_ok=True)
+    return said, back
+
+
+def _engine(src: Path, part: dict, env) -> tuple[str, dict]:
+    _unpacking(part, env)
+    said, back = ft.engine_in(src, part["from"], env)
+    src.unlink(missing_ok=True)
+    return said, back
+
+
+TABLE = {"chat_model": _chat_model, "picture_model": _picture_model, "add_on": _add_on, "project": _project, "pc_folder": _pc_folder,
+         "tool": _tool, "engine": _engine}
 COURIER = Path(fixer_courier.__file__)
-LATER = ("engine", "tool")                               # rows still to come
+RUN = ("tool", "engine")                                 # kinds that are run when they are put in place
 
 
 def _courier(job: dict) -> list:
@@ -220,11 +247,12 @@ def _granted(folder: Path, names: list[str], ctx, places: list) -> bool:
 def tools() -> list[dict]:
     _s = ff.brain_agent._s
     return [ff.brain_agent._fn("place", "Put a fetched item (or a file or folder of our code project) where it belongs: chat_model, picture_model, add_on, "
-                "project (into our code project), pc_folder (a folder of mine). undo takes the last one back. A model is only used after when "
+                "project (into our code project), pc_folder (a folder of mine), tool (a program for our work: unpacked, tried, on PATH), engine (one "
+                "that runs chat models). undo takes the last one back. A model is only used after when "
                 "I asked for that: then use true. The computer asks me when a yes is needed: never ask for it yourself.", {
                     "item": _s("the id fetch gave, or the path in the project"),
                     "as": {"type": "string", "enum": [*TABLE, "undo"]},
-                    "name": _s("another name for it, if needed"),
+                    "name": _s("another name for it, if needed; a tool's short name"),
                     "to": _s("pc_folder: desktop, documents, downloads or a whole path; project: a folder in it; add_on: the model family"),
                     "use": {"type": "boolean"}}, ["as"])]
 
@@ -233,8 +261,6 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
     kind, want, to = (str(args.get(k) or "").strip() for k in ("as", "item", "to"))
     if kind == "undo":
         return undo(ctx, want), False
-    if kind in LATER:
-        raise Trouble("engines and tools can't be put in place yet")
     if kind not in TABLE:
         raise Trouble("as is one of " + ", ".join([*TABLE, "undo"]))
     try:
@@ -256,6 +282,15 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
             **({"item": card["id"]} if card else {"path": want})}
     if kind == "chat_model":
         part["slot"] = ctx.env.slot_name()
+    known = ft.goes_ahead(card) if kind == "tool" else ""
+    if kind in RUN:
+        part["tool"] = str(args.get("name") or "")
+        if kind == "tool" and not known:
+            ft.tool_name(part["tool"], card["name"])     # (a name that can't be used is said now, not after his yes)
+            part["installer"] = ft.installer(card, ff.held_file(card))
+        ran = f"program:{kind}:{card['url'] or card['link']}"
+        if not known and (part.get("installer") or not fixer_yes.agreed(ctx.slot, ran, ctx.pid)):
+            ctx.need(part, "program", ok=[ran])
     if kind == "project" and card and (card["state"] == "going" or card["state"] == "asked" and not 0 < card["size"] <= ff.INLINE):
         raise Trouble("it is still coming in: place it in the project when it is here")
     grant = [ctx.grant, *([card["grant"]] if card else [])]
@@ -280,7 +315,7 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
         if part["web"] and (ends & SCRIPTS or (ends & PROGRAMS and not his)):
             part["runs"] = sorted(ends & (SCRIPTS | PROGRAMS))[0]
             ctx.need(part, "program")
-    if kind != "project" and not his and ctx.web():
+    if kind != "project" and not his and not known and ctx.web():
         ctx.need(part, "web", saves=[["after_web", ""]])
     asked = card and card["state"] == "asked"
     if asked and not any(n["part"] is part for n in ctx.needs):
@@ -304,7 +339,9 @@ def describe(part: dict, ctx) -> list[str]:
     else:
         out = [f"`{part['path'].replace('`', '')[:200]}` from the project."]
     kind = part["as"]
-    if kind == "pc_folder":
+    if kind in RUN:
+        out += _what_runs(part, ff.load(part["item"]) or {})
+    elif kind == "pc_folder":
         out.append(f"To: `{part['to']}`" + (f" as `{part['name']}`." if part.get("item") else "."))
         if part.get("over"):
             out.append("Replaces " + ", ".join(f"`{n[:80]}`" for n in part["over"][:5]) + (f" and {len(part['over']) - 5} more" if len(part["over"]) > 5 else "")
@@ -315,6 +352,17 @@ def describe(part: dict, ctx) -> list[str]:
         out.append({"chat_model": "To: the chat models", "picture_model": "To: the picture models", "add_on": "To: the add-ons",
                     "project": "To: the project"}[kind] + (f", used for **{part['slot']}** from then on." if part["use"] else "."))
     return out
+
+
+def _what_runs(part: dict, card: dict) -> list[str]:
+    if part["as"] == "engine":
+        return ["To: the chat engines. It runs with all your rights on this PC. The engine before it stays."]
+    if part.get("installer"):
+        return ["An installer: it may need administrator rights, so it takes a click at the PC, and it can change this PC. " + ft.portable_words(card)]
+    out = [f"To: the tools, as `{ft.tool_name(part.get('tool') or '', card.get('name') or '')}`. A program: it can read your files and use the network, "
+           "and write only in Fixer's projects and tools."]
+    like = ft.starter_name(ft.tool_name(part.get("tool") or "", card.get("name") or ""))
+    return out + ([f"Not from the maker's own address: {ff.site_of(ft.OFFICIAL[like][0])}."] if like and ft.official(card.get("url")) != like else [])
 
 
 def approved(part: dict, ctx) -> str:
@@ -376,9 +424,13 @@ def undo(ctx, want: str = "") -> str:
     mine = [x for x in _notes() if x["slot"] == ctx.slot and (not want or want.casefold() in (x["item"], x["name"].casefold()))]
     if not mine:
         raise Trouble("nothing was put in place in this chat that can be taken back; add-ons are removed in their own list, a project has its own undo")
-    x = mine[-1]
+    x, said = mine[-1], ""
     if set_ := x.get("slot_set"):
         ctx.env.model_back(set_[0], Path(x["moved"]), set_[1])
+    if x.get("tool"):
+        said = ft.back(*x["tool"])
+    if x.get("engine"):
+        said = ft.engine_back(Path(x["engine"]), ctx.env)
     if x.get("files"):
         _courier({"do": "back", "files": x["files"]})
     if x.get("moved"):
@@ -391,10 +443,13 @@ def undo(ctx, want: str = "") -> str:
             if x.get("pictures"):
                 ctx.env.pictures_changed()               # it may hold the file
             _in(p, to)
-    if x["item"] and ff.load(x["item"]):
-        ff.change(x["item"], state="ready", then=None)
+    if x["item"] and (card := ff.load(x["item"])):
+        if ff.held_file(card).is_file():
+            ff.change(x["item"], state="ready", then=None)
+        else:                                            # it was unpacked, so there is nothing to put anywhere again
+            ff.remove(x["item"])
     sec.update_json(_notes_file(), lambda d: d.update(placed=[y for y in d.get("placed") or [] if y != x]), indent=None)
-    return f"{x['name']} is taken back."
+    return said or f"{x['name']} is taken back."
 
 
 def forget(slots: set[str] | None) -> bool:
@@ -412,7 +467,8 @@ def forget(slots: set[str] | None) -> bool:
 
 
 def tidy() -> None:
-    """At the start of the server: replaced files kept longer than a month go."""
+    """At the start of the server: replaced files kept longer than a month go, and what is left of old versions of tools."""
+    ft.tidy()
     for p in (fu.SELF / "undo").glob("*"):
         if p.is_file() and time.time() - p.stat().st_mtime > UNDO_DAYS * 86400:
             p.unlink(missing_ok=True)

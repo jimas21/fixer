@@ -677,7 +677,8 @@ _SLOT_WARNED: set = set()                       # said once in the log, not on e
 # This file in it makes it one, and says which model families the program was built for and which flags it has on top of
 # the release's: {"families": ["museglimmer"], "flags": ["--keep-sleep-ram"]}. No such folder: nothing changes.
 LOCAL_BUILD = "local-build.json"
-ENGINE_OFF: dict[Path, float] = {}               # a local build that did not start -> not used before this time
+ENGINE_OFF: dict[Path, float] = {}               # an engine that did not start -> not used before this time
+ENGINE_NEWS: list[str] = []                      # what he is told about that, above the next answer
 
 
 def _local_build(exe: Path) -> dict | None:
@@ -697,9 +698,10 @@ def _engine(pack: Path | None = None) -> Path | None:
     version numbers: 0.10 is after 0.9. 12-25: of one version, a local build goes before the release, for the models it was
     built for ("local_engine" 0: never)."""
     def runs(exe: Path) -> bool:
+        if time.monotonic() < ENGINE_OFF.get(exe, 0.0):
+            return False
         built = _local_build(exe)
-        return built is None or (pack is not None and _tune("local_engine", 1) >= 1
-                                 and time.monotonic() >= ENGINE_OFF.get(exe, 0.0) and _family(pack) in built["families"])
+        return built is None or (pack is not None and _tune("local_engine", 1) >= 1 and _family(pack) in built["families"])
 
     def version(exe: Path):
         folder = exe.parents[1].name
@@ -710,16 +712,35 @@ def _engine(pack: Path | None = None) -> Path | None:
 
 def _local_build_failed(exe: Path | None, pack: Path) -> bool:
     """A local build did not start: the official engine is used for the next hour. False when there is no other."""
-    if exe is None or _local_build(exe) is None:
-        return False
-    ENGINE_OFF[exe] = time.monotonic() + 3600
+    return exe is not None and _local_build(exe) is not None and _engine_failed(exe, pack, 3600) is not None
+
+
+def _engine_failed(exe: Path | None, pack: Path | None, secs: float = 24 * 3600) -> Path | None:
+    """12-25, any engine: it did not start, so the one before it is used for this long. None when there is no other."""
+    if exe is None or pack is None:
+        return None
+    ENGINE_OFF[exe] = time.monotonic() + secs
     other = _engine(pack)
     if other is None:
         del ENGINE_OFF[exe]
-        return False
-    log.warning("the chat engine built here (%s) did not start; %s is used for the next hour", exe.parents[1].name,
-                other.parents[1].name)
-    return True
+        return None
+    log.warning("the chat engine %s did not start; %s is used for the next %d h", exe.parents[1].name, other.parents[1].name, secs // 3600)
+    said = f"The chat engine `{exe.parents[1].name}` did not start, so `{other.parents[1].name}` is used."
+    ENGINE_NEWS[:] = [*(x for x in ENGINE_NEWS if x != said), said][-3:]
+    return other
+
+
+def _engine_news() -> str:
+    """What the next answer begins with after an engine or changed settings did not start; told once."""
+    said, ENGINE_NEWS[:] = " ".join(ENGINE_NEWS), []
+    return said + "\n\n" if said else ""
+
+
+def on_start_failed(settings: dict) -> bool:
+    """The chat model did not start, and its start settings are not those of its last good start in this run of the server (or there
+    was none). `settings`: {"model": its id, "start": what it was started with}. True = they were put back, and it is started once
+    more before the engine gets the blame. Nothing here yet: the settings' own part of the server takes this over."""
+    return False
 
 
 def _pack_name(pack: Path) -> str:
@@ -1884,6 +1905,7 @@ class LlamaBrain:
         self.drafter = False                 # ...with its drafter
         self.linux_off = 0.0                 # no Ubuntu before this time (it failed)
         self.room_off = 0.0                  # no drafter before this time (there was no room for it)
+        self.good: dict[str, dict] = {}      # 12-25: model -> the settings of its last good start (on_start_failed)
         self._asleep = False                 # 12-25: off the card with all it holds kept in RAM (_sleep, _wake)
         self.can_sleep: bool | None = None   # what this start's engine answered to that; None = not asked yet
 
@@ -1970,11 +1992,37 @@ class LlamaBrain:
                 self._stop()
 
     def _start(self, repo: str, choice, status, gpu: bool = True, gen: int | None = None) -> int:
+        """12-25: a start that fails for good is not the end. Changed settings are put back first (on_start_failed), then the engine
+        before this one is used, once: when that fails too it was not the engine, and the first one counts again. "room" (the
+        card or the RAM is taken) is never an engine's fault."""
+        gen, asked, was = self.gen if gen is None else gen, False, None
+        while True:
+            used = {"model": repo, "start": dict(_model_settings(repo)["start"])}
+            try:
+                port = self._start_tries(repo, choice, status, gpu, gen)
+                self.good[repo] = used
+                return port
+            except UserFacing as e:
+                if not hasattr(e, "engine"):                 # stopped, or no room was asked for: not a start that failed
+                    raise
+                if not asked and self.good.get(repo) != used:
+                    asked = True
+                    if on_start_failed(used):
+                        status("Those settings did not start. Starting with the ones before…")
+                        ENGINE_NEWS.append("The changed settings did not start, so the ones before are back.")
+                        continue
+                if was is None and getattr(e, "ended_early", "") != "room" and (other := _engine_failed(e.engine, _pack(repo))):
+                    was = e.engine
+                    status(f"The chat engine did not start. Starting {other.parents[1].name}…")
+                    continue
+                ENGINE_OFF.pop(was, None)
+                ENGINE_NEWS.clear()
+                raise
+
+    def _start_tries(self, repo: str, choice, status, gpu: bool, gen: int) -> int:
         """12-23: an engine that ends by itself while it loads is started once more before chat says it couldn't. Seen
         with a new model after a restart: three starts in a row ended within seconds, and the very same start
         worked minutes later; nothing had kept the engine's words. Now they are logged (_engine_words)."""
-        if gen is None:
-            gen = self.gen
         self.tight = False
         self.wanted = repo                                   # self.repo is only set once it has loaded
 
@@ -1984,6 +2032,7 @@ class LlamaBrain:
             except UserFacing as e:
                 # 12-25: an engine built here that doesn't start gives way to the official one ("room" is not its fault)
                 if getattr(e, "ended_early", "") != "room" and _local_build_failed(getattr(e, "engine", None), _pack(repo)):
+                    status(f"The chat engine built here did not start. Starting {_engine(_pack(repo)).parents[1].name}…")
                     return once()
                 if not getattr(e, "ended_early", False):
                     raise
@@ -2100,9 +2149,16 @@ class LlamaBrain:
                         gone.ended_early, gone.in_ubuntu, gone.drafted = "other", True, drafted
                         raise gone from None
                 else:
-                    proc = self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                                        stderr=subprocess.STDOUT, env=_basalt_env(), cwd=str(exe.parents[1]),
-                                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    try:
+                        proc = self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                                            stderr=subprocess.STDOUT, env=_basalt_env(), cwd=str(exe.parents[1]),
+                                                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    except OSError as e:                     # Windows can't run that file at all
+                        log.warning("the chat engine %s can't be run (%s)", exe.parents[1].name, type(e).__name__)
+                        _wipe_basalt_private()
+                        gone = UserFacing("The chat model couldn't start on your computer.")
+                        gone.ended_early, gone.engine = "other", exe
+                        raise gone from None
                     _JOB.add(proc)
                 said, loaded = _engine_words(proc)           # what it prints while it loads, for the log if it gives up
             # the wait for the model to load: no lock held. In Ubuntu it is seconds, so a long wait means it can't be reached
@@ -4739,6 +4795,8 @@ def _chat_turn(p: dict, emit, cancel):
                 own["_loaded"] = time.monotonic() - loads
                 if cancel.is_set():
                     return None                          # stopped or deleted while the model loaded: nothing is read
+                if told := _engine_news():
+                    emit({"t": "text", "v": told})
                 _served(own.get("slot"))
                 return _chat_agent(own, emit, cancel, port)
             except BaseException:                        # it never reached the model's loop: still the latest answer
@@ -6003,6 +6061,19 @@ class _HandsEnv:
         """The slot as it was, if it still points at this one."""
         if ident := next((i for i, f in _chat_packs().items() if f == pack), None):
             cls._point(name, before, only_if=ident)
+
+    engine_home = staticmethod(lambda: BASALT_DIR / "engine")
+
+    @staticmethod
+    def engine_now() -> Path | None:
+        """The folder of the engine the chat model starts with next."""
+        exe = _engine(_pack())
+        return exe.parents[1] if exe else None
+
+    @staticmethod
+    def engine_runs(folder: Path) -> bool:
+        args = getattr(LLAMA.proc, "args", None)
+        return LLAMA.alive() and isinstance(args, list) and Path(args[0]).parents[1] == folder
 
     @staticmethod
     def in_use(p: Path) -> str:

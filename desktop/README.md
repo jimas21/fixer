@@ -127,6 +127,9 @@ manage the computer's work and only opens links it was given.
 | `fixer_hands.py` | the one place the tools that act on this PC are joined to a chat answer, and the one question before what needs a yes |
 | `fixer_fetch.py` | downloads any file by its link, with resume and checksums; large ones as a side job |
 | `fixer_place.py` | puts a fetched file where it belongs: chat models, picture models, add-ons, the project, a folder of the owner's |
+| `fixer_tools.py` | tools and chat engines from the web: unpacked safely, tried behind the wall, kept version by version |
+| `tool_starters.py` | the known tools (Git, Node, uv, Python, ffmpeg, a C compiler, Rust) and where their makers publish them |
+| `fixer_wall.py` | the wall that programs run behind: which folders they may write |
 | `fixer_courier.py` | a small program of its own that copies one granted file out of the install, and takes it back |
 | `fixer_yes.py` | the questions that wait for the owner, what his own words grant, and Ask After Web |
 

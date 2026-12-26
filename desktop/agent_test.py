@@ -1535,7 +1535,98 @@ def case_boxes_do_not_outrank_words():
     check(all(t.get("box") for t in plan(frames)["actions"][0]["targets"]), "removing needs its boxes")
 
 
-for case in (case_one_voice_and_readings, case_settings_reading, case_no_figures_in_my_message, case_speed, case_speed_of_a_carried_turn, case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
+def step_frames(frames) -> list[dict]:
+    return [f["v"] for f in frames if f["t"] == "step"]
+
+
+def ended(frames) -> dict:
+    """Each step as it ended, by its title."""
+    return {s["title"]: s for s in step_frames(frames) if "seconds" in s}
+
+
+def engine_turn(lines: list, **p) -> list:
+    """One round through the real stream reader and the working line: `lines` are the engine's deltas."""
+    class R:
+        status = 200
+
+        def __iter__(self):
+            for d in lines:
+                yield b"data: " + json.dumps({"choices": [{"delta": d}]}).encode() + b"\n"
+            yield b"data: [DONE]\n"
+
+    out: list = []
+    real = fd._llama_request, fd._chat_body, fd._fit_request, fd._room_for_chat
+    off = not p.get("think")
+    fd._llama_request = lambda *a, **k: (types.SimpleNamespace(close=lambda: None), R())
+    fd._chat_body = lambda p_, port, cancel=None: ({"messages": [], "max_tokens": 10}, {"start": {"context": 8000}}, off, not off)
+    fd._fit_request, fd._room_for_chat = (lambda *a, **k: 0), (lambda *a, **k: None)
+    try:
+        steps = ba.Steps(out.append, True)
+        line = ba.Line(out.append, steps)
+        fd._chat_llama_once({"_doing": line.working, "_thought": [], **p}, line.frame, threading.Event(), 1)
+        line.over()
+    finally:
+        fd._llama_request, fd._chat_body, fd._fit_request, fd._room_for_chat = real
+    return out
+
+
+def case_the_line_is_true():
+    think, say = {"reasoning_content": "hm, "}, {"content": "Hello."}
+    call = {"tool_calls": [{"index": 0, "id": "a", "function": {"name": "web_search", "arguments": "{}"}}]}
+    lines = lambda fs: [f["v"] for f in fs if f["t"] == "status"]  # noqa: E731
+    check(lines(engine_turn([say, say])) == ["Reading…", "Writing…"], "effort off: it reads, then it writes")
+    got = engine_turn([think, think, say])
+    check(lines(got) == ["Reading…", "Working…", "Writing…"] and not step_frames(got) and not any(f["t"] == "thought" for f in got),
+          f"effort off, a model that thinks all the same: never Thinking: {got}")
+    got = engine_turn([think, think, say, say], think=True)
+    check(lines(got) == ["Reading…", "Thinking…", "Writing…"], f"thinking shows only while it arrives: {lines(got)}")
+    at = [f["t"] if f["t"] != "step" else "end" if "seconds" in f["v"] else "begin" for f in got if f["t"] != "status"]
+    check(at == ["begin", "thought", "thought", "end", "text", "text"], f"its words stand between its two frames: {at}")
+    check(step_frames(got)[0]["kind"] == "think" and step_frames(got)[0]["id"] == step_frames(got)[1]["id"], "one step, begun and ended")
+    check(lines(engine_turn([think, call], think=True)) == ["Reading…", "Thinking…", "Working…"], "a tool call being written is not thinking")
+    frames, _, _ = talk([[("web_search", {"query": "a"})], "ok"], caps=["steps"])
+    check(not any("Thinking" in str(f.get("v")) for f in frames), "a whole answer without thinking never says it")
+
+
+def case_steps_carry_their_detail():
+    PAGE = "https://good.example/a"
+
+    def read(u, cancel=None):
+        ba.page_text("<html><title>Lamps &amp; more</title><body>words</body></html>")
+        return "page words"
+    script = [[("web_search", {"query": "best lamp"}), ("look_up", {"what": ["jobs"]})],
+              [("read_page", {"url": PAGE}), ("my_code", {"action": "read", "path": "desktop/brain_agent.py", "name": "run"})], "ok"]
+    frames, _, _ = talk(script, caps=["steps"], read=read)
+    got = ended(frames)
+    check(got["Searched the Web"]["what"] == "best lamp" and got["Searched the Web"]["text"] == "T · good.example", f"a search: {got}")
+    check(got["Read a Page"]["what"] == "good.example · Lamps & more" and got["Read a Page"]["link"] == PAGE, f"a page: {got.get('Read a Page')}")
+    check(got["Checked the Computer"]["what"] == "jobs", "a look-up")
+    check(got["Read Its Code"]["what"] == "desktop/brain_agent.py, run", f"its own code: {got.get('Read Its Code')}")
+    seen = step_frames(frames)
+    check(all(sum(x["id"] == s["id"] for x in seen) == 2 for s in seen), "each begins and ends once")
+    frames, _, _ = talk(script)
+    check(not step_frames(frames), "an app that doesn't know steps gets none")
+
+    def down(q, n):
+        raise fd.UserFacing("Web search isn't available right now.")
+    frames, _, _ = talk([[("web_search", {"query": "a"})], "no"], search=down, caps=["steps"])
+    check(step_frames(frames)[-1].get("failed") is True and "Searched the Web" not in ended(frames), "a search that failed doesn't claim it searched")
+    frames, _, _ = talk([[("change_code", {"path": "nothing/there.py", "find": "a", "replace": "b"})], "no"], caps=["steps"])
+    check([s.get("failed") for s in step_frames(frames)] == [True], f"nor a change that was not made: {step_frames(frames)}")
+    out: list = []
+    s = ba.Steps(out.append)
+    line = ba.Line(out.append, s)
+    for _ in range(70):
+        line.frame({"t": "thought", "v": "x" * 1000})
+    line.over()
+    sent = "".join(f["v"] for f in out if f["t"] == "thought")
+    check(len(sent) == ba.STEP_TEXT + 1 and sent.endswith("…"), f"the thinking one answer sends has an end: {len(sent)}")
+    for i in range(300):
+        s.did({"kind": "other", "title": "t", "what": ""}, 0)
+    check(len({x["id"] for x in step_frames(out)}) == ba.STEP_MOST, "and so have its steps")
+
+
+for case in (case_the_line_is_true, case_steps_carry_their_detail, case_one_voice_and_readings, case_settings_reading, case_no_figures_in_my_message, case_speed, case_speed_of_a_carried_turn, case_plain_and_research, case_failures_are_plain, case_web_text_has_no_power, case_making_things, case_again,
              case_several_photos, case_stop, case_show_prompt, case_own_words, case_engine_gives_up, case_room_for_chat, case_fits_the_model, case_switch_waits_for_an_answer, case_thinking_kept, case_pictures_in_history,
              case_boilerplate_and_repeats, case_turn_log, case_carry_is_off_without_an_app_that_can, case_carry_goes_on,
              case_carry_without_a_look, case_carry_count, case_carry_one_try_at_a_time, case_carry_is_dropped, case_carry_waits, case_carry_holds_the_rules,

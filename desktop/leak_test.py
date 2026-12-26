@@ -683,6 +683,26 @@ with swapped((bs.BROWSER, "do", lambda fn, timeout=0: fn(Chromium()))):
     except bs.Refused:
         check(True, "refused")
 
+# ---------------------------------------------------------------- the steps of an answer, as the phone shows and keeps them
+import brain_agent as ba  # noqa: E402
+
+KEY, HEX = "sk-" + "a1B2" * 8, "0f1e2d3c" * 5
+steps_out: list = []
+st = ba.Steps(steps_out.append)
+HOME_FILE = "C:" + chr(92) + "Users" + chr(92) + "x y" + chr(92) + "private" + chr(92) + "notes.txt"
+for name, args in (("web_search", {"query": f"why is {KEY} refused, password: {MARK}"}),
+                   ("read_page", {"url": f"https://me:{MARK}@a.example/p?id=4&api_key={HEX}&token={MARK}"}),
+                   ("my_code", {"action": "read", "path": HOME_FILE}), ("run_code", {"what": "file", "path": "/home/me/private/run.py"}),
+                   ("change_code", {"path": "a.py", "find": MARK, "replace": MARK}), ("make_file", {"name": "a.txt", "content": MARK}),
+                   ("remember", {"text": MARK}), ("run_code", {"what": "words", "text": MARK}),
+                   ("projects", {"action": "bring_in", "name": "tool", "from": HOME_FILE}), ("something_new", {"text": MARK})):
+    st.end(st.begin(ba.step_of(name, args)), "done")
+said = json.dumps(steps_out)
+check(not any(x in said for x in (KEY, HEX, MARK, "private", "Users", "/home")), f"a step holds no key, folder or contents: {said}")
+check("https://a.example/p?id=4" in said and "notes.txt" in said and "_done" not in said and "_at" not in said,
+      "what it was about is still there")
+check(len(steps_out) == 20, "each was sent")
+
 # ---------------------------------------------------------------- what the public repository holds
 BAD = [r"10\.0" + r"\.0\.\d+", r"\w+@(?!192\.0\.2\.|127\.)\d+\.\d+\.\d+\.\d+", r"C:\\+Users\\+(?!x\b|<)[A-Za-z]\w+",
        "/vol" + r"ume\d+/"]

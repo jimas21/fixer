@@ -16,9 +16,13 @@ the model into putting my words in an address of its own).
 from __future__ import annotations
 
 import copy
+import html
 import json
 import os
 import re
+import secrets
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from html.parser import HTMLParser
 from pathlib import Path
@@ -429,6 +433,8 @@ class _Text(HTMLParser):
 
 def page_text(raw: str) -> str:
     """The readable words of an HTML page."""
+    named = re.search(r"<title[^>]*>([^<]{1,400})", raw[:200_000], re.I)
+    PAGE.title = html.unescape(named.group(1)) if named else ""
     low = raw.lower()
     parts = [raw]
     for tag in ("article", "main"):                      # plain searches: a pattern over a huge broken page takes minutes
@@ -532,7 +538,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         caps=None, cap_names: frozenset = frozenset(), cap_web: frozenset = frozenset(), used=None, notes=None,
         skills=None, keep=None, resume: dict | None = None, job=None, record=None, rest=None, hidden: str = "",
         original: list | None = None, sees: bool = True, look_first: bool = True,
-        unseen: set | None = None, book=None, work_on=None) -> dict | None:
+        unseen: set | None = None, book=None, work_on=None, steps=None) -> dict | None:
     """One answer. `turn(messages, tools, closed)` streams the model's words to the phone itself and returns (text, tool calls),
     each call {"id", "name", "arguments"}, and after those, if it has it, the thinking behind them. The rest are the helpers behind the research tools (text in, text out).
     `photo`: the open pictures as message parts (photo 1 first), shown when the model asks to look or is about to change one.
@@ -546,7 +552,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     `record`: this answer's place in the chat record: `look_back(args)` and `kept(tool, args, result, outside)`.
     `work_on`: my code projects (fixer_work.Work): `names` and `call(name, args, read_outside)` -> (text, is it outside text).
     `rest(name)`: "" or why that tool can't work right now. `hidden`: words added to my message that are not mine, so no
-    link in them counts as one I gave. `book`: the answer's brain_memory.Casebook."""
+    link in them counts as one I gave. `book`: the answer's brain_memory.Casebook. `steps`: tells the phone what was done (Steps)."""
+    steps = steps or Steps(emit, False)
     msgs = list(messages)
     names = {t["function"]["name"] for t in tools}
     needed = {t["function"]["name"]: t["function"]["parameters"]["required"] for t in tools}
@@ -671,6 +678,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         look = look_first and bool(photo or (original and BACK_TO in able)) and bool(LOOK_FIRST & able)
         if look:                                         # nothing is changed in a photo it hasn't seen in this answer
             shown, photo, seen_outside = photo, None, True
+            steps.did(step_of("look_at_photo", {}), 0)
             rounds = max(rounds, min(rnd + 3, CODE_ROUNDS))     # room to write the call again
             if used:
                 used("look_at_photo")
@@ -684,8 +692,10 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                         and (c["name"] not in brain_skills.NAMES or (skills and skills.outside(parsed[c["id"]])))
                         and c["name"] not in (SHOW, LOOK_BACK, brain_memory.BOOK) and c["id"] not in refused):
                     used(c["name"])
+        told: set[str] = set()                           # calls that did something outside the pool below: each is a step
         for c in calls:
             name, args = c["name"], parsed[c["id"]]
+            at = time.monotonic()
             if args is None:
                 results[c["id"]] = "That call wasn't readable. Send it again with valid arguments."
                 continue
@@ -705,9 +715,11 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 results[c["id"]] = no
             elif notes and name in brain_memory.NAMES:
                 results[c["id"]] = notes.handle(name, args, read_web or seen_outside)
+                told.add(c["id"])
             elif record and name == LOOK_BACK:
                 rounds = max(rounds, DESK_ROUNDS)
                 results[c["id"]], outside = record.look_back(args)
+                told.add(c["id"])
                 if outside:                              # old web text brought back counts as a fresh page does
                     read_web = seen_outside = True
                     if used:
@@ -750,6 +762,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                     foreign.add(c["id"])
             elif name == "look_at_photo":
                 results[c["id"]] = "It follows below." if photo or shown else "You have already seen it."
+                if photo:
+                    told.add(c["id"])
                 shown, photo = photo or shown, None
                 seen_outside = True
             elif name == BACK_TO:
@@ -758,6 +772,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 else:
                     results[c["id"]] = WENT_BACK + (" It follows below." if original else "")
                     shown, photo, original = original, None, None
+                    told.add(c["id"])
                     went_back = seen_outside = True
             elif look and (name in PLAN or name == SHOW):    # the whole round waits, or the plan would end the answer here
                 results[c["id"]] = SEE_FIRST if name in LOOK_FIRST else NOT_RUN
@@ -807,6 +822,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             elif name == "my_code" and args.get("action") in ("job", "note", "drop"):   # one after another, always run
                 rounds = CODE_ROUNDS if args["action"] == "job" else max(rounds, 20)
                 results[c["id"]] = own(args)
+                told.add(c["id"])
                 spent += len(c["arguments"] or "")
             else:
                 if name == "my_code":
@@ -820,6 +836,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 else:
                     seen[key] = ""
                     work.append((c["id"], name, args))
+            if c["id"] in told or c["id"] in ran:
+                steps.did(step_of(name, args), time.monotonic() - at, not _worked(name, args, results[c["id"]]))
 
         def record_them(ids):
             for c in calls:
@@ -855,6 +873,14 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             share = max(1500, min(RESULT_CHARS, (room - spent - sum(map(len, results.values()))) // len(work)))
 
             def one(w):
+                PAGE.title = ""
+                step = steps.begin(step_of(w[1], w[2]))
+                got = ask(w)
+                if not cancel.is_set():
+                    steps.end(step, got)
+                return got
+
+            def ask(w):
                 _, name, args = w
                 try:
                     if name == "web_search":
@@ -921,6 +947,257 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         emit({"t": "plan", "v": {"say": "\n\n".join(said), "actions": actions, **({"back": parked} if parked else {})}})
     elif not said and not carried:                       # going on after a result, having nothing to add is fine
         emit({"t": "text", "v": "I went round in circles on that one. Ask me again, maybe a bit differently?"})
+
+
+# ---------------------------------------------------------------- what an answer did, for the phone (12-25)
+# One {"t": "step", "v": {...}} frame when a step begins and one with the same id when it is over: "kind", "title", "what" it
+# was about, and where there is one a "link" and a "text" to open; "seconds" only once it is over. An answer's thinking is a
+# step too: its words are the "thought" frames between its two frames. Only what the chat itself was about goes in, never a
+# text of the program's own.
+STEP_TEXT = 60_000                                       # characters of thinking one answer sends and the phone keeps
+STEP_MOST = 200                                          # steps of one answer
+PAGE = threading.local()                                 # .title: of the page this thread read last
+_FOUND = re.compile(r"^\d+\. (.+)\n(https?://\S+)", re.M)
+_FOLDERS = re.compile(r"""[A-Za-z]:[\\/](?:[^\\/:*?"<>|\n]+[\\/])*|~?/(?:home|root|mnt|etc|var|tmp|Users)/(?:[^\s/]+/)*""")
+_KEYLIKE = re.compile(
+    r"\b(?:(?:sk|pk|rk|gh[opsu]|glpat|hf|xox[abprs])[-_]|github_pat_|AKIA|AIza|ya29\.|eyJ)(?=[\w.-]*\d)[\w.-]{10,}"
+    r"|\b(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9]{32,}\b|(?i:(?<=password[=:])|(?<=secret[=:])|(?<=token[=:])|(?<=key[=:]))\s*\S+")
+_SECRET_NAME = re.compile(r"(token|secret|password|passwd|signature|credentials?|api_?key|(^|[_-])(key|auth|sig|sid|session(_?id)?))$", re.I)
+
+
+def _plain(text, most: int = 200) -> str:
+    """Words for a step: one line, no folders of this computer, nothing that looks like a key."""
+    text = _KEYLIKE.sub("…", _FOLDERS.sub("", " ".join(str(text or "").split())))
+    return text if len(text) <= most else text[:most].rstrip() + "…"
+
+
+def _site(url) -> str:
+    return re.sub(r"^https?://(?:[^/@]*@)?(www\.)?", "", str(url or "").strip(), flags=re.I).split("/")[0].split("?")[0][:80]
+
+
+def _link(url) -> str:
+    """A link the phone may open: without a name and password, and without parts of it that are keys."""
+    url = str(url or "").strip()
+    if not re.match(r"https?://[^\s/]", url, re.I) or len(url) > 1000:
+        return ""
+    url = re.sub(r"^(https?://)[^/@]*@", r"\1", url, flags=re.I)
+    head, _, query = url.partition("?")
+    kept = [x for x in query.split("&") if x and not _SECRET_NAME.search(x.split("=")[0])]
+    return head + ("?" + "&".join(kept) if kept else "")
+
+
+def _spot(args: dict) -> str:
+    """A file, and the function or line in it."""
+    where = str(args.get("name") or "") or (f"line {args['line']}" if args.get("line") else "")
+    return ", ".join(x for x in (str(args.get("path") or ""), where) if x)
+
+
+_CODE = {"read": ("Reading Its Code", "Read Its Code"), "outline": ("Reading Its Code", "Read Its Code"),
+         "job": ("Reading Its Code", "Read Its Code"), "list": ("Searching Its Code", "Searched Its Code"),
+         "search": ("Searching Its Code", "Searched Its Code"), "note": ("Keeping a Note", "Kept a Note"),
+         "drop": ("Dropping a Note", "Dropped a Note")}
+_BOOK = {"open": ("Reading Notes", "Read Notes"), "find": ("Searching Notes", "Searched Notes"), "save": ("Saving a Note", "Saved a Note")}
+_SELF = {"check": ("Testing Its Changes", "Tested Its Changes"), "test": ("Testing Its Changes", "Tested Its Changes"),
+         "install": ("Preparing the Install", "Prepared the Install"), "undo": ("Undoing an Install", "Asked for Undo"),
+         "history": ("Reading Versions", "Read Versions")}
+_PROJECT = {"list": "Listed Projects", "new": "New Project", "bring_in": "Brought In a Project", "add_packages": "Asked for Packages",
+            "hand_over": "Handed Over the Project", "undo": "Undid a Change", "history": "Read the History"}
+
+
+def step_of(name: str, args: dict) -> dict:
+    """One tool call as a step: kind, title while it runs, title once done, what it was about."""
+    act = str(args.get("action") or "")
+    get = lambda k: args.get(k) if isinstance(args.get(k), str) else ""  # noqa: E731
+    many = lambda k: ", ".join(_site(x) if re.match(r"https?://", str(x), re.I) else str(x)  # noqa: E731
+                               for x in (args.get(k) if isinstance(args.get(k), list) else [args.get(k)]) if x)
+    if name == "web_search":
+        got = ("web", "Searching the Web", "Searched the Web", get("query"))
+    elif name in ("read_page", "render_page", "page_screenshot", "page_dom"):
+        got = ("page", "Reading a Page", "Read a Page", _site(args.get("url")), args.get("url"))
+    elif name == "find_pictures":
+        got = ("picture", "Finding Pictures", "Found Pictures", many("queries") or _site(args.get("page")), args.get("page"))
+    elif name == "hunt_pictures":
+        got = ("picture", "Starting a Picture Search", "Started a Picture Search", get("looking_for"))
+    elif name == "get_from_video":
+        got = ("video", "Opening the Video", "Opened the Video", _site(args.get("url")), args.get("url"))
+    elif name == "send_to_me":
+        got = ("file", "Getting Files", "Got Files", many("items"))
+    elif name == "make_file":
+        got = ("file", "Writing a File", "Wrote a File", get("name"))
+    elif name == "read_file":
+        got = ("file", "Reading a File", "Read a File", get("name"))
+    elif name in ("look_again", "scan_pictures"):
+        got = ("check", "Looking at Pictures", "Looked at Pictures", many("items"))
+    elif name == "work_on_picture":
+        got = ("picture", "Opening a Picture", "Opened a Picture", get("item"))
+    elif name == "look_at_photo":
+        got = ("check", "Looking at the Photo", "Looked at the Photo", "")
+    elif name == BACK_TO:
+        got = ("picture", "Going Back to the Original", "Went Back to the Original", "")
+    elif name == "look_up":
+        got = ("check", "Checking the Computer", "Checked the Computer", many("what"))
+    elif name == "my_code":
+        got = ("code", *_CODE.get(act, _CODE["read"]), "" if act == "drop" else _spot(args) or get("text"))
+    elif name == "change_code":
+        got = ("code", "Changing Its Code", "Changed Its Code", get("path"))
+    elif name == "update_myself":
+        got = ("code", *_SELF.get(act, ("Self-Update", "Self-Update")), many("only") or many("packages"))
+    elif name in brain_memory.NAMES:                     # its words stay in the memory, not in the chat
+        got = ("note", "Saving a Memory", "Saved a Memory", "") if name == "remember" else ("note", "Forgetting", "Forgot", "")
+    elif name == brain_memory.BOOK:
+        got = ("note", *_BOOK.get(act, ("Changing Notes", "Changed Notes")), get("name") or get("text"))
+    elif name == LOOK_BACK:
+        got = ("check", "Reading This Chat", "Read This Chat", get("text"))
+    elif name == brain_skills.OPEN:
+        got = ("skill", "Opening a Skill", "Opened a Skill", get("name"))
+    elif name == "find_skills":
+        got = ("skill", "Searching Skills", "Searched Skills", get("query"))
+    elif name == "suggest_skill":
+        got = ("skill", "Checking a Skill", "Suggested a Skill", "")
+    elif name == "projects":
+        got = ("code", *[_PROJECT.get(act, "Changed Projects")] * 2, get("name") or many("packages"))
+    elif name == "project_files":
+        read = act in ("read", "outline")
+        got = ("code", "Reading Project Code" if read else "Searching Project Code", "Read Project Code" if read else "Searched Project Code",
+               _spot(args) or get("text"))
+    elif name == "change_file":
+        got = ("code", "Changing a File", "Changed a File", get("path"))
+    elif name == "run_code":
+        got = ("code", "Running Code", "Ran Code", get("path") or ("tests" if args.get("what") == "tests" else ""))
+    elif name == "start_work":
+        got = ("code", "Starting Work", "Started Work", get("project") or get("goal"))
+    elif name == "work":
+        got = ("wait", "Checking the Work", "Checked the Work", "")
+    elif name == "voices":
+        got = ("other", "Working on the Voice", "Worked on the Voice", get("name"))
+    else:
+        got = ("other", "Using a Tool", "Used a Tool", "")
+    kind, now, done, what, *link = got
+    link = _link(link[0]) if link else ""
+    return {"kind": kind, "title": now, "_done": done, "what": _plain(what), **({"link": link} if link else {})}
+
+
+def _worked(name: str, args: dict, got: str) -> bool:
+    """Did a call that changes something do it? Its own first words say so; a step never claims more than happened."""
+    if name == "change_code":
+        return got.startswith("Changed")
+    if name == "change_file":
+        return got.startswith(("Changed.", "Made.")) or " is deleted." in got[:300]
+    if name in brain_memory.NAMES:
+        return got.startswith(("Changed.", "Saved.", "Forgotten", "That is already"))
+    return not got.startswith(("That didn't work", "Not "))
+
+
+class Steps:
+    """The steps of one answer, sent as they happen. Off for an app that doesn't know them."""
+
+    def __init__(self, emit, on: bool = True):
+        self.emit, self.on = emit, on
+        self.tag, self.n, self.left = secrets.token_hex(3), 0, STEP_TEXT
+        self.titles: dict[str, str] = {}                 # of pages a search found, by link
+        self.lock = threading.Lock()
+
+    def _send(self, step: dict, **more) -> None:
+        self.emit({"t": "step", "v": {**{k: v for k, v in step.items() if k[0] != "_"}, **more}})
+
+    def begin(self, step: dict) -> dict | None:
+        with self.lock:
+            if not self.on or self.n >= STEP_MOST:
+                return None
+            self.n += 1
+            step = {"id": f"{self.tag}-{self.n}", **step, "_at": time.monotonic()}
+        self._send(step)
+        return step
+
+    def end(self, step: dict | None, got=None) -> None:
+        """It is over. `got`: what the tool gave back, for the names of what was found."""
+        if step is None:
+            return
+        text = got[0] if isinstance(got, tuple) and got else got
+        if isinstance(text, str) and text.startswith("That didn't work"):
+            return self._send(step, failed=True, seconds=self._took(step))
+        more = {}
+        if step["kind"] == "web" and isinstance(text, str) and (found := _FOUND.findall(text)):
+            self.titles.update({url: title for title, url in found})
+            more["text"] = "\n".join(f"{_plain(title, 120)} · {_site(url)}" for title, url in found[:10])
+        if step["kind"] == "page":
+            title = getattr(PAGE, "title", "") or self.titles.get(step.get("link") or "", "")
+            if title := _plain(title, 120):
+                more["what"] = f"{step['what']} · {title}"
+        self._send({**step, "title": step.get("_done") or step["title"]}, **more, seconds=self._took(step))
+
+    def did(self, step: dict, seconds: float, failed: bool = False) -> None:
+        """A step that is over already."""
+        with self.lock:
+            if not self.on or self.n >= STEP_MOST:
+                return
+            self.n += 1
+            step = {"id": f"{self.tag}-{self.n}", **step}
+        self._send(step if failed else {**step, "title": step.get("_done") or step["title"]}, seconds=round(max(0.0, seconds), 1),
+                   **({"failed": True} if failed else {}))
+
+    def words(self, text: str) -> str:
+        """What of a piece of thinking still goes to the phone."""
+        if not self.on:
+            return text
+        if self.left < 0:
+            return ""
+        kept, self.left = text[:self.left], self.left - len(text)
+        return kept + "…" if self.left < 0 else kept
+
+    @staticmethod
+    def _took(step: dict) -> float:
+        return round(time.monotonic() - step["_at"], 1)
+
+
+class Line:
+    """What the phone's working line says during one round with the chat model: "Reading…" until its first words, "Thinking…"
+    only while its thinking arrives, "Writing…" while the answer does. `quiet`: a round whose words are not the answer."""
+
+    def __init__(self, emit, steps: Steps | None = None, quiet: bool = False):
+        self.emit, self.steps, self.quiet, self.now, self.mind, self.off = emit, steps, quiet, "", None, False
+        if not quiet:                                    # (a job on its own code has a line of its own)
+            self.say("Reading…")
+
+    def say(self, words: str) -> None:
+        if words != self.now:
+            self.now = words
+            self.emit({"t": "status", "v": words})
+
+    def working(self) -> None:
+        """It writes a tool call, or thinks unseen: nothing of it is shown."""
+        self.over()
+        if not self.quiet:
+            self.say("Working…")
+
+    def over(self) -> None:
+        """The thinking has stopped."""
+        if self.mind:
+            self.steps.end(self.mind)
+        if self.now == "Thinking…" and self.quiet:
+            self.say("Working…")
+        self.mind = None
+
+    def frame(self, f: dict) -> None:
+        kind, words = f.get("t"), str(f.get("v") or "")
+        if kind == "thought":
+            if not words:
+                return
+            if self.now != "Thinking…":
+                self.say("Thinking…")
+            if self.steps and self.steps.on:
+                if not self.mind and words.strip():
+                    self.mind = self.steps.begin({"kind": "think", "title": "Thinking", "what": ""})
+                words = self.steps.words(words) if self.mind else ""
+                if not words:
+                    return
+                f = {**f, "v": words}
+        elif kind == "text" and words.strip():
+            self.over()
+            self.say("Writing…")
+        elif kind == "status":
+            self.now = words
+        self.emit(f)
 
 
 def _status(work: list, job=None) -> str:

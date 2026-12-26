@@ -20,6 +20,8 @@ Protocol (version "fixer1"):
   reply           a stream of frames: uint32 big-endian length | nonce | ciphertext | tag,
                   AAD = "<request AAD>|<frame number>", each a JSON object:
                   {"t":"text","v":...} {"t":"progress","v":0..1} {"t":"status","v":...}
+                  (12-25: a chat that sends the cap "steps" also hears {"t":"step","v":{"id","kind","title","what","link"?,"text"?,
+                  "seconds"?,"failed"?}}, brain_agent.Steps)
                   {"t":"image","v":<base64 PNG>} {"t":"info",...} {"t":"error","v":...} {"t":"done"}
                   (12-25: an image or mask says "origin": made | redrawn | edited, and "tool": the model that ran)
   11-17 additions (all additive, protocol string unchanged):
@@ -2949,6 +2951,7 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
     import http.client
     body, cfg, off, show = _chat_body(p, port, cancel)
     thought = p.get("_thought")                      # for the log line: how much it thought, shown or not
+    doing = p.get("_doing") or (lambda: None)        # the phone's working line, while nothing of what it writes is shown
     had = len(thought) if thought is not None else 0
     asked_room, ctx = body["max_tokens"], int(cfg["start"]["context"])
     how: list[tuple[int, bool]] = []
@@ -3044,6 +3047,10 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
                     thought.append(d["reasoning_content"])
                 if show:
                     emit({"t": "thought", "v": d["reasoning_content"]})
+                else:
+                    doing()
+            if d.get("tool_calls"):
+                doing()
             for c in d.get("tool_calls") or []:         # arrive in pieces, told apart by their index
                 got = calls.setdefault(int(c.get("index") or 0), {"id": "", "name": "", "arguments": ""})
                 f = c.get("function") or {}
@@ -3065,6 +3072,8 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
                         thought.append(inner)
                     if show and inner:
                         emit({"t": "thought", "v": inner})
+                    elif inner:
+                        doing()
                 elif "<think>" in delta:
                     pre, delta = delta.split("<think>", 1)
                     out, thinking = out + pre, True
@@ -3100,6 +3109,7 @@ def _chat_llama_try(p: dict, emit, cancel, port: int) -> tuple[str, list[dict]]:
         # It thought and then said nothing (the phone was left showing "…"): answer again, without thinking.
         if thought is not None:
             del thought[had:]
+        doing()
         return _chat_llama_once({**p, "think": False, "effort": None}, emit, cancel, port)
     return "".join(words), [{**c, "id": c["id"] or f"call_{i}"} for i, c in sorted(calls.items()) if c["name"]]
 
@@ -4621,6 +4631,11 @@ def job_chat(p: dict, emit, cancel):
         _answer_ends(chat, entry)
 
 
+def _agent_frame(p: dict) -> dict:
+    """The model has real tools. "steps": what the answer does comes as steps, so the phone reads none out of the status lines."""
+    return {"t": "agent", **({"steps": True} if "steps" in (p.get("caps") or []) else {})}
+
+
 def _chat_turn(p: dict, emit, cancel):
     global LAST_BRAIN
     p["_queue"] = _jobs_for(p)                           # the line is cut down to what this room may know
@@ -4670,7 +4685,9 @@ def _chat_turn(p: dict, emit, cancel):
         emit({"t": "info", "brain_paused": LLAMA.paused_for, "eta_s": eta})
         when = f"in about {max(1, round(eta / 60))} min" if eta else "in a few minutes"
         raise UserFacing(PAUSED_TEXT[:-1] + f", {when}.")
+    waits = time.monotonic()
     _wait_for_the_card(repo, status, cancel)
+    as_sent["_waited"] = time.monotonic() - waits
     if repo and choice is not None:                      # the phone shows which model wrote each answer
         emit({"t": "info", "model": repo, "model_name": repo.split("/", 1)[-1].replace("-", " ")})
     agent = choice is not None and "agent" in (p.get("caps") or []) and bool(p.get("agent_text")) and _tune("chat_agent", 1) >= 1
@@ -4685,9 +4702,11 @@ def _chat_turn(p: dict, emit, cancel):
             own["messages"] = list(own.get("messages") or [])
             if own["messages"]:
                 own["messages"][-1] = {**own["messages"][-1], "text": own["agent_text"]}
-            emit({"t": "agent"})
+            emit(_agent_frame(as_sent))
             try:
+                loads = time.monotonic()
                 port = LLAMA.ensure(repo, choice, status)
+                own["_loaded"] = time.monotonic() - loads
                 if cancel.is_set():
                     return None                          # stopped or deleted while the model loaded: nothing is read
                 _served(own.get("slot"))
@@ -4703,7 +4722,8 @@ def _chat_turn(p: dict, emit, cancel):
         if cancel.is_set():
             return None
         _served(p.get("slot"))
-        return _chat_llama({**p, "_slot": CHAT_SLOT}, emit, cancel, port)
+        line = brain_agent.Line(emit)
+        return _chat_llama({**p, "_slot": CHAT_SLOT, "_doing": line.working}, line.frame, cancel, port)
     p["messages"] = brain_memory.newest(p.get("messages"))
     with TRANSFORMERS_CHAT:                            # the fallback shares the card with image jobs
         _chat_transformers(repo, p, emit, cancel, status)
@@ -4850,7 +4870,7 @@ def _chat_carry(p: dict, emit, cancel) -> None:
     resume = {**state, "spent": spent, "known": state["known"] + result, "closed": final,
               "seen_outside": state["seen_outside"] or bool(images)}
     emit({"t": "info", "model": repo, "model_name": repo.split("/", 1)[-1].replace("-", " ")})
-    emit({"t": "agent"})
+    emit(_agent_frame(p))
     status("Looking at it…" if images else "Carrying on…")
     _agent_run(ctx, timed, cancel, port, resume)
     if not timed_first:
@@ -5704,6 +5724,13 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         if first[0] is None and frame.get("t") == "text" and str(frame.get("v") or "").strip():
             first[0] = time.monotonic()
         to_phone(frame)
+    steps = brain_agent.Steps(emit, "steps" in (p.get("caps") or []))
+    if resume is None:
+        for key, kind, title in (("_waited", "wait", "Waited for Another Job"), ("_loaded", "wait", "Loaded the Model")):
+            if (p.get(key) or 0) >= 2:
+                steps.did({"kind": kind, "title": title, "what": ""}, p[key])
+    elif isinstance(p.get("carry"), dict) and p["carry"].get("images"):
+        steps.did({"kind": "check", "title": "Looked at the Result", "what": ""}, 0)
     ctx["made"], parked = [], []                                 # this leg's MADE entries, and the id it was parked under
     answer, dropped = ctx.get("record"), []                      # this answer's place in the chat record
     record, book = answer.record if answer else None, ctx.get("book")
@@ -5768,17 +5795,20 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         mind: list[str] = []                             # this round's thinking, to go back with its tool calls
         # quiet (a job with lines unread): its words are not the answer, so they don't reach the phone
         out = (lambda f: None if f.get("t") == "text" else emit(f)) if quiet else emit
-        opening = None if quiet or closed or not offered else _Opening(out)
+        line = brain_agent.Line(out, steps, quiet)
+        opening = None if quiet or closed or not offered else _Opening(line.frame)
         began = time.monotonic()
         try:
             text, calls = _chat_llama_once({**p, "_raw": messages, "_tools": offered, "_closed": closed, "_slot": CHAT_SLOT,
-                                            "_thought": mind, "_dropped": dropped}, opening.frame if opening else out, cancel, port)
+                                            "_thought": mind, "_dropped": dropped, "_doing": line.working},
+                                           opening.frame if opening else line.frame, cancel, port)
         except BaseException:
             if opening:
                 opening.release()                        # what it had written is shown, as before
             raise
         finally:
             in_model[0] += time.monotonic() - began
+            line.over()
         names = {c["name"] for c in calls}
         waits = names & brain_agent.LOOK_FIRST and ("photo" in unseen or "original" in unseen and brain_agent.BACK_TO in names)
         if opening and calls and not opening.out and (waits or not names & brain_agent.WORDS_STAY):
@@ -5844,7 +5874,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                    book=book,
                                    original=ctx.get("original"), sees=bool(LLAMA.vision), unseen=unseen,
                                    look_first=_tune("look_before_edit", 1) >= 1,      # 0 = off: one short round less a change
-                                   work_on=ctx.get("work_on"))
+                                   work_on=ctx.get("work_on"), steps=steps)
             if not more or cancel.is_set():
                 break
             note = me.next_part()
@@ -15179,7 +15209,7 @@ CHATS_ACTIVE = 0                      # chats answering right now (the idle stop
 LAST_SEEN = time.monotonic()          # 11-17: the last request of any kind from a phone (chat, job, warm-up, queue)
 LEFT_AT: float | None = None          # 11-18: when a phone said "leave" (app went to the background); None = someone is here
 SIDE_OPS = {"chat", "hunt", "work"}   # 12-23: run beside the line (they need the chat model, not the card), phone there or not
-CHAT_TYPES = {"text", "thought", "agent", "plan", "started", "info", "memory", "read"}      # a reply's frames, all kept until it is collected
+CHAT_TYPES = {"text", "thought", "step", "agent", "plan", "started", "info", "memory", "read"}      # a reply's frames, all kept until it is collected
 HIDDEN_OPS = {"warm"}                 # make warm-ups: never listed, never noted, never wait
 QUEUED_OPS = {"image", "video", "cutout", "upscale", "comfy_run", "remove_model", "warm", "song", "album", "artwork",
               "video_scan", "voice"}   # warm: for "make" only

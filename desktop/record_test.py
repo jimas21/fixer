@@ -637,7 +637,7 @@ def near(writer, **tune):
 w = Writer(every)
 c, answer = near(w)
 states = [f["v"] for f in c.frames if f["t"] == "status"]
-check(w.asked and states == ["Summarizing…"] and "**Summarized:** the oldest" in answer and "Not summarized" not in answer, "written first, and said")
+check(w.asked and states[:1] == ["Summarizing…"] and set(states[1:]) <= {"Reading…", "Writing…"} and "**Summarized:** the oldest" in answer and "Not summarized" not in answer, "written first, and said")
 check(front_word() != "changed" and "EARLIER IN THIS CHAT" in c.first()[0]["content"], "then cut")
 c, answer = near(Writer(lambda t: "I can't."))
 check("ummarized" not in answer and len(c.first()) == 322, "a writer that fails, and it still fits: nothing is cut")

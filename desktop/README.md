@@ -187,6 +187,15 @@ itself in `self\kernels`.
 - **Undo:** say "undo the last update", use the tray, or `fixerctl.py undo`. `fixerctl.py self off` (or the tray) stops
   Fixer installing by itself. `fixerctl.py own` and `history` show the state.
 
+- **The way back:** the version before, then the owner's last deploy, then the copy of it in `self\anchor` (`fixer_anchor.py`),
+  which holds the last deploy that answered a real chat, and the one before, with recovery code, packages list and settings. A
+  deploy with the server off, or one that did not prove itself, leaves them. Nothing in a chat can write there: not its tools, not
+  the terminal, not the server. `Put Fixer Back.cmd` in the install's folder puts one of the two back; it needs no server,
+  phone or model. Settings stay as they are unless they can't be read, or it is told to put them back too.
+- **New recovery code** is tried by the code in charge on throwaway installs (`fixer_drill.py`): start, install, a broken version,
+  going back, and a power cut at each step. **A change to how records are sealed** must bring `seal_back.py`, which turns
+  today's records back into what the version before reads; it is tried on made-up records, and going back runs it.
+
 A self-update cannot change the files in `PROTECTED` or the parts named in `STATIC` (both in `fixer_update.py`): the
 installer and recovery, pairing and sealing, the request door and local guards, and the rules on who may install.
 Installed code runs as the owner's Windows user, so these gates are not a sandbox. Fixer writes only inside its

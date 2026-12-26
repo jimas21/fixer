@@ -29,7 +29,13 @@ WHAT IS HERE
                  swaps the files, starts it and proves it: /local/state from a new process, its own /local/health, and
                  fixer_probe: a real sealed chat sent the way the phone sends it. If anything fails it puts the previous
                  generation back, with the pairing files as they were, and starts that; if that does not come up either,
-                 the last one the owner deployed. It never tries more than those two.
+                 the last one the owner deployed, and after that the kept copy of it (the anchor).
+  the anchor     self/anchor (fixer_anchor.py): a copy of the owner's last deploy that proved itself, and of the one before. Nothing in a
+                 chat writes there. It comes after the last deploy in the order of going back, and "Put Fixer Back.cmd" in the
+                 install's folder puts it back by hand, with its own recovery code.
+  sealing        a change to how records are sealed must bring seal_back.py, a program that turns the records of today back into what the
+                 version before reads. It is tried on made-up records first (fixer_drill.sealing); without one that works, such
+                 a change is not installed. Every going-back to before that change runs it (put, _convert_to).
   the journal    self/journal.json says how far an update got. launch (what Windows starts at login) and guard (a second
                  process watching the first) read it: an update cut short by a power cut or a killed process is undone
                  before anything else happens.
@@ -63,6 +69,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -86,11 +93,12 @@ SUITES = "checks"                # the test suites, beside the code in the insta
 PROTECTED = {"fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_self.py", "fixer_secure.py", "pair.py",
              "comfy_guard.py", "uninstall.ps1", "run_tests.py", "skill_store.py", "fixer_box.py", "fixer_work.py",
              "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_courier.py",
-             "fixer_wall.py", "fixer_tools.py", "fixer_engines.py", "fixer_knobs.py", "fixer_term.py", "fixer_code.py", "fixer_learn.py", "fixer_links.py"}     # 12-25: his yes, and what it lets out
-KERNEL_FILES = ("fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_secure.py", "pair.py")
+             "fixer_wall.py", "fixer_tools.py", "fixer_engines.py", "fixer_knobs.py", "fixer_term.py", "fixer_code.py", "fixer_learn.py", "fixer_links.py", "fixer_anchor.py", "fixer_drill.py"}     # 12-25: his yes, and what it lets out
+KERNEL_FILES = ("fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_secure.py", "pair.py", "fixer_anchor.py", "fixer_drill.py",
+                "fixer_wall.py")
 # suites the chat cannot change: the safety behaviour and the going-back itself (run from the frozen kernel's copies)
 PINNED = {"explicit_safe_test.py", "guard_test.py", "session_test.py", "lookup_test.py", "tray_test.py", "uninstall_test.py",
-          "update_test.py", "self_test.py", "probe_test.py", "song_test.py", "browser_test.py",
+          "update_test.py", "anchor_test.py", "self_test.py", "probe_test.py", "song_test.py", "browser_test.py",
           "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py", "work_session_test.py", "fetch_test.py", "knobs_test.py", "learn_test.py", "links_test.py", "tools_test.py", "engines_test.py", "wall_test.py", "term_test.py", "code_mode_test.py"}     # 12-25: alone in testing _blocked
 NOT_SUITES = {"client_test.py", "trace_test.py", "video_scan_e2e.py"}      # tools that need the live server
 # parts of otherwise changeable files that stay exactly as the owner left them (compared without running anything)
@@ -106,7 +114,8 @@ IN_FLIGHT = {"swapping", "probing", "reverting"}
 KEEP = 12
 PTH = "fixer_bundles.pth"        # in the venv's site-packages: one line per package bundle of the generation that runs
 ASK_S = 24 * 3600                # how long a request waits for the owner's yes (12-25: a late plain yes counts, fixer_yes.py)
-START_STUB = '''# Fixer's start (written by fixer_update; not edited by hand). The newest recovery code, else the one before, else the tray.
+START_STUB = '''# Fixer's start (written by fixer_update; not edited by hand). The newest recovery code, else the one before, else the one of
+# the owner's last deploy (fixer_anchor), else the tray.
 import json, os, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__))
 root = os.path.dirname(here)
@@ -115,9 +124,14 @@ try:
 except Exception:
     k = {}
 args = sys.argv[1:] or ["launch"]
-for d in (k.get("now"), k.get("before")):
-    p = os.path.join(here, "kernels", str(d), "fixer_update.py")
-    if d and os.path.isfile(p):
+ways = [os.path.join(here, "kernels", str(d)) for d in (k.get("now"), k.get("before")) if d]
+try:
+    ways += [os.path.join(here, "anchor", d, "kernel") for d in open(os.path.join(here, "anchor", "now.txt"), encoding="utf-8").read().split()]
+except Exception:
+    pass
+for d in ways:
+    p = os.path.join(d, "fixer_update.py")
+    if os.path.isfile(p):
         try:
             rc = subprocess.call([sys.executable, "-I", p, *args], cwd=root)
             if rc in (0, 3):                             # done, or decided not to: only a kernel that broke is passed over
@@ -145,9 +159,10 @@ def configure(home=None, port=None, mutex=None) -> None:
     """Which install. A frozen kernel always works on the install it sits in, whatever the environment says; that is
     what keeps a test install's kernel away from the real one. Set before fixerctl is first used."""
     global ROOT, PORT, SELF, GENS, WORK, CANDS, SOURCE, OWN, SITE, JOURNAL, OUTCOME, CURRENT, LOCK, LOG, _FX
-    frozen = HERE.parent.name == "kernels" and HERE.parent.parent.name == "self"
-    if frozen:
+    if HERE.parent.name == "kernels" and HERE.parent.parent.name == "self":
         home = HERE.parents[2]
+    elif HERE.name == "kernel" and HERE.parents[1].name == "anchor" and HERE.parents[2].name == "self":     # fixer_anchor.py's copy
+        home = HERE.parents[3]
     if home:
         os.environ["FIXER_HOME"] = str(home)
     if port:
@@ -187,6 +202,23 @@ def _plain() -> bool:
     """The real install, on its usual port. Only then is anything started through CIM, which passes no environment on."""
     return str(ROOT).lower() == DEFAULT_HOME.lower() and str(PORT) == DEFAULT_PORT and _mutex() == DEFAULT_MUTEX \
         and not os.environ.get("FIXER_UPDATE_POPEN")
+
+
+def _way_back():
+    """fixer_anchor.py from beside this file (the copy of the owner's last deploy), working on this install; None: there is none."""
+    if not (HERE / "fixer_anchor.py").is_file():
+        return None
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import fixer_anchor
+    fixer_anchor.fu = sys.modules[__name__]
+    return fixer_anchor
+
+
+def _cut(point: str) -> None:
+    """A power cut, for the drills: this process is gone at the named point. Never on the real install."""
+    if os.environ.get("FIXER_UPDATE_CUT") == point and not _plain():
+        os._exit(9)
 
 
 def _log(msg: str) -> None:
@@ -346,9 +378,10 @@ def gen_ok(gen: str | None) -> bool:
 
 
 def snapshot(by: str, ask: str = "", parent: str | None = None, state: str = "good", source: Path | None = None,
-             bundles: list[str] | None = None, services: list[dict] | None = None) -> str:
+             bundles: list[str] | None = None, services: list[dict] | None = None, seal: str | None = None, **more) -> str:
     """Saves the managed files of `source` (the install by default) as a new generation, with the package bundles it
-    runs with (those in use now, unless given). The manifest is written last: a generation without one does not exist."""
+    runs with (those in use now, unless given) and how it seals (as now, unless given). The manifest is written last: a
+    generation without one does not exist."""
     bundles = installed_bundles() if bundles is None else list(bundles)
     services = running_services() if services is None else list(services)
     source = ROOT if source is None else Path(source)
@@ -358,7 +391,8 @@ def snapshot(by: str, ask: str = "", parent: str | None = None, state: str = "go
         _write(GENS / gen / "files" / rel, data)
         files[rel] = hashlib.sha256(data).hexdigest()
     _save(GENS / gen / "manifest.json", {"id": gen, "parent": parent, "at": time.time(), "by": by, "ask": ask[:2000],
-                                         "state": state, "files": files, "bundles": bundles, "services": services})
+                                         "state": state, "files": files, "bundles": bundles, "services": services,
+                                         "seal": sealed_as() if seal is None else seal, **more})
     return gen
 
 
@@ -406,10 +440,12 @@ def put(gen: str) -> None:
     m = manifest(gen)
     if not m or not gen_ok(gen):
         raise Trouble(f"generation {gen} is not whole")
+    _convert_to(str(m.get("seal") or ""))
     for rel, sha in m["files"].items():
         dst = ROOT / rel
         if not dst.is_file() or _sha(dst) != sha:
             _write(dst, (GENS / gen / "files" / rel).read_bytes())
+            _cut("put")
     for rel in managed():
         if rel not in m["files"]:
             (ROOT / rel).unlink(missing_ok=True)
@@ -440,6 +476,69 @@ def _lay_open(gen: str) -> None:
     _log(f"settings and folders could not all be laid open for {gen} ({why})")
 
 
+# ------------------------------------------------------------------ how records are sealed, and the way back from a change to it
+
+def sealed_as() -> str:
+    """Which way of sealing the records on this disk are in: "" as the owner's deploys do, else the generation of Fixer's own
+    that changed it."""
+    return str((_load(SELF / "seal.json", {}) or {}).get("now") or "")
+
+
+def _convert_to(want: str) -> None:
+    """Records of now into the way of sealing that a version reads: with the converter each such change had to bring, newest first
+    (fixer_drill.sealing proved it). What it is about to change is copied first. It never stops a going-back: a version
+    that runs and can't open a record is worth more than none, and the copy is kept."""
+    now, chain = sealed_as(), []
+    at = now
+    while at and at != want and at not in chain and (SELF / "converters" / at / "info.json").is_file():
+        chain.append(at)
+        at = str((_load(SELF / "converters" / at / "info.json", {}) or {}).get("before") or "")
+    if at != want:                                       # forwards: the newer code reads the older records (proved too)
+        if want and (SELF / "converters" / want / "info.json").is_file():
+            _save(SELF / "seal.json", {"now": want})
+        return
+    if chain:
+        _keep_records()
+    for seal in chain:
+        d = SELF / "converters" / seal
+        info = _load(d / "info.json", {}) or {}
+        try:
+            r = subprocess.run([_python(), "-B", str(d / "files" / "seal_back.py"), str(ROOT)], cwd=str(d / "files"), timeout=_knob("CONVERT_S", 900),
+                               stdin=subprocess.DEVNULL, capture_output=True, creationflags=NO_WINDOW if sys.platform == "win32" else 0,
+                               env={**os.environ, "FIXER_HOME": str(ROOT), "PYTHONPATH": os.pathsep.join(str(SITE / b) for b in info.get("bundles") or [])})
+            ok = r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        if not ok:
+            _log(f"the records could not all be brought back from {seal}; a copy of them as they were is in self/records")
+            return
+        _save(SELF / "seal.json", {"now": str(info.get("before") or "")})
+        _log(f"records brought back from {seal}")
+
+
+def _keep_records() -> None:
+    """A copy of the sealed records as they are, before a converter changes them: self/records/<time>, the last two."""
+    to = SELF / "records" / time.strftime("%Y%m%d-%H%M%S")
+    look = [p for p in ROOT.iterdir() if p.is_file() and p.suffix not in (".py", ".log") and not p.name.endswith(".new")]
+    for d in SELF.iterdir() if SELF.is_dir() else []:
+        if d.is_file():
+            look.append(d)
+        elif d.name not in ("gens", "kernels", "candidates", "source", "site", "tmp", "anchor", "work", "converters", "records", "undo", "projects"):
+            look += [p for p in d.rglob("*") if p.is_file()]
+    try:
+        look += [p for p in _fx()._sec().at(ROOT, ".fixer-private").rglob("*") if p.is_file()]       # (its outer folder lists nothing)
+    except Exception as e:                               # noqa: BLE001
+        _log(f"the private folder was not copied: {type(e).__name__}")
+    for p in look:
+        try:
+            if p.stat().st_size < 100 * 1024 * 1024 and p != LOCK and p.suffix.lower() not in (".safetensors", ".gguf", ".png", ".jpg", ".webp", ".mp4"):
+                _write(to / p.relative_to(ROOT), p.read_bytes())
+        except OSError as e:
+            _log(f"a record was not copied: {type(e).__name__}")
+    for old in sorted((SELF / "records").iterdir())[:-2]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
 def prune() -> None:
     j = journal()
     keep = {current(), owner_gen(), j.get("gen"), j.get("prev")}
@@ -448,7 +547,9 @@ def prune() -> None:
             shutil.rmtree(GENS / m["id"], ignore_errors=True)
     for d in sorted(CANDS.iterdir(), reverse=True)[3:] if CANDS.is_dir() else []:
         shutil.rmtree(d, ignore_errors=True)
-    used = {b for m in generations() for b in m.get("bundles") or []} | set(work_meta().get("bundles") or []) | set(installed_bundles())
+    back = _way_back()
+    kept = [back.read(a) or {} for a in back.listed()] if back else []
+    used = {b for m in [*generations(), *kept] for b in m.get("bundles") or []} | set(work_meta().get("bundles") or []) | set(installed_bundles())
     for d in SITE.iterdir() if SITE.is_dir() else []:    # a bundle no kept generation runs with, and nothing waits for
         if d.is_dir() and d.name not in used and time.time() - d.stat().st_mtime > 3600:
             shutil.rmtree(d, ignore_errors=True)
@@ -666,6 +767,14 @@ def pins_dir() -> Path | None:
     return k / "pins" if k and (k / "pins").is_dir() else None
 
 
+def start_text(kernel: Path) -> str:
+    """The start.pyw that belongs to this recovery code: START_STUB as it stands in its own fixer_update.py."""
+    for node in ast.parse((kernel / "fixer_update.py").read_bytes()).body:
+        if isinstance(node, ast.Assign) and [getattr(t, "id", "") for t in node.targets] == ["START_STUB"]:
+            return str(ast.literal_eval(node.value))
+    raise Trouble("the recovery code has no start file")
+
+
 def refresh_kernel(suites_from: Path | None = None) -> tuple[str, list[str]]:
     """The OWNER's step (fixerctl deploy --kernel): freezes the install's recovery files and the pinned suites as the new
     kernel, checks that it starts, then points self/kernel.json at it; the one before is kept. Returns (its name, the
@@ -696,8 +805,9 @@ def refresh_kernel(suites_from: Path | None = None) -> tuple[str, list[str]]:
     if name != old:
         # the one before is only kept if it, too, can open what this version seals and hides (fixer_secure.recovery_knows)
         _save(SELF / "kernel.json", {"now": name, "before": old if _fx()._sec().knows_style(was, _fx()._sec().STYLE) else None, "at": time.time()})
-    if not (SELF / "start.pyw").is_file() or (SELF / "start.pyw").read_text(encoding="utf-8") != START_STUB:
-        _write(SELF / "start.pyw", START_STUB.encode("utf-8"))
+    text = start_text(new).encode("utf-8")
+    if not (SELF / "start.pyw").is_file() or (SELF / "start.pyw").read_bytes() != text:
+        _write(SELF / "start.pyw", text)
     kept = _load(SELF / "kernel.json", {}) or {}
     for d in (SELF / "kernels").iterdir():
         if d.is_dir() and d.name not in (name, old, kept.get("now"), kept.get("before")):
@@ -772,6 +882,7 @@ def _note(state: str, **more) -> None:
     j.update(state=state, at=time.time(), pid=os.getpid(), **more)
     _save(JOURNAL, j)
     _log(f"{state} " + " ".join(f"{k}={v}" for k, v in more.items() if k != "was"))
+    _cut(state)
 
 
 def outcome() -> dict | None:
@@ -816,6 +927,8 @@ def work_write(rel: str, text: str, outside: bool = False, ask: str = "", by: st
     """A changed copy. Remembers the hash of the running file it started from (a copy made from code that has since
     been replaced is refused at check time), and whether the chat had read anything from outside by then: that mark is
     never taken off again, only the whole workbench can be thrown away."""
+    if ".." in rel or not re.fullmatch(rf"({SUITES}/)?[\w .-]+", rel):
+        raise Trouble(f"{rel} is no file of the install's own code")
     m = work_meta()
     base = m.setdefault("base", {})
     if rel not in base:
@@ -1009,8 +1122,8 @@ def _in_bed(code: dict, pins: dict, args: list[str], limit: float, bundles=()) -
 def _tree(files: Path) -> dict[str, str]:
     """What running the checks must leave as it is, each file with its hash: the candidate, the recovery code with the pinned
     checks, the saved generations, the installed code, what names the ones in use, and what Python runs at every start."""
-    look = [p for d in (files, SELF / "kernels", *GENS.glob("*/files")) for p in d.rglob("*")
-            if "__pycache__" not in p.parts]
+    look = [p for d in (files, *_fixed_places(), *GENS.glob("*/files"), SELF / "converters") for p in d.rglob("*") if "__pycache__" not in p.parts]
+    look += [p for p in ROOT.glob("*.cmd")]
     look += [ROOT / rel for rel in managed()] + [SELF / n for n in ("kernel.json", "current.json", "services.json", "start.pyw")]
     look += [*_site_packages().glob("*.pth"), *_site_packages().glob("*.py")]
     out = {}
@@ -1023,6 +1136,39 @@ def _tree(files: Path) -> dict[str, str]:
     return out
 
 
+def _fixed_places() -> tuple[Path, ...]:
+    """What no check may touch and what is put back if one did: the recovery code, and the copies of the owner's last deploys."""
+    return SELF / "kernels", SELF / "anchor"
+
+
+def hold_fixed() -> dict[str, bytes]:
+    """All of _fixed_places, and the files that start Fixer and the way back, read before anything of a change runs."""
+    return {str(p): p.read_bytes() for p in [*(p for d in _fixed_places() for p in d.rglob("*")), *ROOT.glob("*.cmd"), SELF / "start.pyw"]
+            if p.is_file() and "__pycache__" not in p.parts}
+
+
+def put_fixed_back(touched, held: dict[str, bytes]) -> None:
+    """What running the checks changed there goes back to how it was, or everything later would run on what is there now."""
+    k, tmp, todo = _load(SELF / "kernel.json", {}) or {}, _tmp("fixer-put-"), []
+    for p in map(Path, touched):
+        kernel = next((x for x in p.parents if x.parent == SELF / "kernels"), None)
+        if kernel is not None and kernel.name not in (k.get("now"), k.get("before")):
+            continue                                     # (a deploy cleared that kernel away)
+        if str(p) in held:
+            (tmp / str(len(todo))).write_bytes(held[str(p)])
+            todo.append([str(tmp / str(len(todo))), str(p)])
+        elif any(top in p.parents for top in _fixed_places()):
+            todo.append(["", str(p)])
+    # nor does a planted cached copy run in its place
+    todo += [["", str(x)] for top in _fixed_places() if top.is_dir() for x in top.rglob("__pycache__")]
+    if todo:                                             # by a process of its own: the server itself may not write to the kept deploys
+        subprocess.run([_python(), "-I", "-S", "-c", "import json, os, shutil, sys\nfor src, dst in json.load(sys.stdin):\n    if src:\n"
+                        "        os.makedirs(os.path.dirname(dst), exist_ok=True)\n        os.replace(src, dst)\n    elif os.path.isdir(dst):\n"
+                        "        shutil.rmtree(dst, ignore_errors=True)\n    elif os.path.lexists(dst):\n        os.remove(dst)\n"],
+                       input=json.dumps(todo).encode(), timeout=120, creationflags=NO_WINDOW if sys.platform == "win32" else 0)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def check() -> dict:
     """The workbench through the gates. {"ok", "candidate", "changed", "failed": [{"gate", "name", "why"}], "took", ...}.
     Installs nothing; a candidate that passes can be handed to apply. A workbench marked "outside" is parsed and
@@ -1030,7 +1176,7 @@ def check() -> dict:
     t0 = time.time()
     work, meta = work_files(), work_meta()
     cand = new_id()
-    cdir, failed, changed, already = CANDS / cand, [], [], []
+    cdir, failed, changed, already, seal = CANDS / cand, [], [], [], ""
     outside = bool(meta.get("outside"))
     fresh = [b for b in meta.get("bundles") or [] if (SITE / b / "bundle.json").is_file()]   # approved, not yet in use
     bundles = [*installed_bundles(), *(b for b in fresh if b not in installed_bundles())]
@@ -1044,7 +1190,7 @@ def check() -> dict:
         if ok:
             _save(cdir / "checked.json", {"digest": digest, "base": base, "changed": changed,
                                           "bundles": bundles, "base_bundles": base_bundles, "services": services,
-                                          "new_services": [s.get("name") for s in added],
+                                          "new_services": [s.get("name") for s in added], "seal": seal,
                                           "packages": bundle_packages(fresh), "ask": str(meta.get("ask") or ""), "at": time.time()})
         else:
             shutil.rmtree(cdir, ignore_errors=True)
@@ -1106,8 +1252,8 @@ def check() -> dict:
         return done(False)
     if outside and not work_approved():                  # written after outside text: not run or installed without his yes
         return done(False, needs_approval=True)
-    venv_before, before, kernel, pins = _dists(), _tree(files), kernel_dir(), pins_dir()
-    frozen = {str(p): p.read_bytes() for p in kernel.rglob("*") if p.is_file()}
+    venv_before, before, pins = _dists(), _tree(files), pins_dir()
+    fixed = hold_fixed()
     # everything a run is made from is read here, before anything of the candidate's has run: a file that it changes and
     # puts back later reaches no run, and what a pass names (the digests) is what the runs were made from
     code = {rel: (files / rel).read_bytes() for rel in managed(files)}
@@ -1118,13 +1264,9 @@ def check() -> dict:
     def left_alone() -> bool:
         """After anything of the candidate's has run: everything outside its own folder is as it was. The recovery code and
         its pinned checks are put back, or every later check would run on what is there now."""
-        after, k = _tree(files), _load(SELF / "kernel.json", {}) or {}
+        after = _tree(files)
         touched = sorted(p for p in {*before, *after} if before.get(p) != after.get(p))
-        for p in touched:
-            if kernel in Path(p).parents and kernel.name in (k.get("now"), k.get("before")):   # (else a deploy cleared it away)
-                _write(Path(p), frozen[p]) if p in frozen else Path(p).unlink(missing_ok=True)
-        for d in (SELF / "kernels").glob("*/__pycache__"):   # nor does a planted cached copy run in its place
-            shutil.rmtree(d, ignore_errors=True)
+        put_fixed_back(touched, fixed)
         if touched:
             failed.append({"gate": "left alone", "name": "files outside the checks", "why": "these changed while the checks ran, "
                            "which must touch nothing but their own folder (or the owner deployed just then): "
@@ -1137,9 +1279,16 @@ def check() -> dict:
             failed.append({"gate": "starts", "name": "fixer_desktop.py --selfcheck", "why": _why(out)})
         if left_alone() or not ok:                       # nothing it left behind is there when the checks run
             return done(False)
+    if {"fixer_secure.py", "brain_memory.py", "seal_back.py"} & set(changed):      # today's records must still open after going back
+        how = _drill().sealing(code, installed, bundles, base_bundles)
+        if how.get("why"):
+            failed.append({"gate": "sealing", "name": "the records", "why": how["why"]})
+        seal = "new" if how.get("converter") else ""
+        if left_alone() or how.get("why"):
+            return done(False)
     names = {rel.rsplit("/", 1)[-1] for rel in code} | set(pinned)
     suites = sorted(n for n in names if re.fullmatch(r".*_test[.]py|test_.*[.]py", n) and n not in NOT_SUITES)
-    limit, at_once = _knob("SUITE_S", 300), int(_knob("AT_ONCE", 4))
+    limit, at_once = _knob("SUITE_S", 900), int(_knob("AT_ONCE", 4))
     bad = []
     with ThreadPoolExecutor(at_once) as ex:              # the checks still pass, each in a folder of its own
         # the pinned checks first: no suite the change can write runs beside them or has run before them
@@ -1167,6 +1316,15 @@ def check() -> dict:
 
 
 # ------------------------------------------------------------------ stopping, starting, proving
+
+def _drill():
+    """fixer_drill.py from beside this file, working on this install."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import fixer_drill
+    fixer_drill.fu = sys.modules[__name__]
+    return fixer_drill
+
 
 def _me() -> set:
     return {os.getpid(), os.getppid()}
@@ -1379,15 +1537,27 @@ def _go(to: str, frm: str | None, was: dict, deep: bool) -> tuple[bool, str]:
 
 
 def _chain(prev: str | None) -> list[str]:
-    """Where to go back to, in order: the generation before, then the last one the owner deployed. Never more."""
+    """Where to go back to, in order: the generation before, then the last one the owner deployed. After those, _last_ways."""
     return [g for g in dict.fromkeys([prev, owner_gen()]) if g and gen_ok(g)]
+
+
+def _last_ways(tried: list[str]):
+    """After _chain: the copies of the owner's last proven deploys that nothing in a chat can write (fixer_anchor.py), each made a
+    generation again when its turn comes. One that is what was tried already is passed over."""
+    back, seen = _way_back(), [(manifest(g) or {}).get("files") for g in tried]
+    for a in back.listed() if back else []:
+        try:
+            if (back.read(a) or {}).get("files") not in seen:
+                yield back.as_generation(a)
+        except Exception as e:                           # noqa: BLE001
+            _log(f"the kept deploy {a} can't be used: {type(e).__name__}: {e}")
 
 
 def _retreat(bad: str | None, chain: list[str], was: dict, why: str) -> dict:
     log_tail = _tail(ROOT / "server.log")
     _note("reverting", why=why[:500])
     _mark(bad, "bad", why)
-    for i, gen in enumerate(chain):
+    for i, gen in enumerate(itertools.chain(chain, _last_ways(chain))):
         try:
             _stop_all()
             put(gen)
@@ -1424,7 +1594,8 @@ def recover() -> dict | None:
     why = "the update was cut short (the computer or the updater stopped part way)"
     bad = j.get("gen") if (manifest(j.get("gen")) or {}).get("state") in ("pending", "bad") else None
     _mark(bad, "bad", why)
-    for gen in _chain(j.get("prev") or current()):
+    ways = _chain(j.get("prev") or current())
+    for gen in itertools.chain(ways, _last_ways(ways)):
         try:
             put(gen)
             _put_sealed(bad)
@@ -1480,6 +1651,11 @@ def apply(cand: str) -> dict:
         prev = _save_current_state()
         new = snapshot("fixer", ask=str(chk.get("ask") or ""), parent=prev, state="pending", source=cdir / "files",
                        bundles=list(chk.get("bundles") or []), services=list(chk.get("services") or []))
+        if chk.get("seal"):                              # it seals another way: its converter back is kept apart, before anything is changed
+            for rel in managed(GENS / new / "files"):
+                _write(SELF / "converters" / new / "files" / rel, (GENS / new / "files" / rel).read_bytes())
+            _save(SELF / "converters" / new / "info.json", {"before": sealed_as(), "bundles": list(chk.get("bundles") or []), "at": time.time()})
+            _save(GENS / new / "manifest.json", {**(manifest(new) or {}), "seal": new})
         _note("staged", gen=new, prev=prev, was=was)
         time.sleep(_knob("SETTLE_S", 4))                 # the answer that asked for this is still on its way out
         idle = _knob("IDLE_S", 900)
@@ -1683,8 +1859,9 @@ def status() -> dict:
     cur, j, o = current(), journal(), outcome() or {}
     m = manifest(cur) or {}
     k = kernel_dir()
+    back = _way_back()
     return {"install": str(ROOT), "generation": cur, "made_by": m.get("by"), "matches_install": bool(cur) and not differs(cur),
-            "owner_generation": owner_gen(), "journal": j.get("state"), "workbench": sorted(work_files()),
+            "owner_generation": owner_gen(), "kept_deploys": back.listed() if back else [], "journal": j.get("state"), "workbench": sorted(work_files()),
             "workbench_outside": bool(work_meta().get("outside")), "kernel": k.name if k else None,
             "packages": bundle_packages(installed_bundles()), "services": running_services(),
             "waiting_for_approval": _asked(),
@@ -1722,6 +1899,8 @@ def cmd_check(args) -> int:
 
 
 def _with_guard() -> None:
+    if os.environ.get("FIXER_UPDATE_CUT") and not _plain():
+        return                                           # a power cut takes the guard too
     me = [sys.executable, "-I", str(Path(__file__).resolve()), "--home", str(ROOT), "--port", str(PORT), "--mutex", _mutex()]
     _spawn(me[0], [*me[1:], "guard", str(os.getpid())], ROOT)   # if this process dies part way, that one puts it right
 
@@ -1800,6 +1979,15 @@ def cmd_prove(args) -> int:
         ok, why = _probe()
     if current() == gen and not differs(gen):            # still what is installed: a later deploy or update has its own
         _mark(gen, "good" if ok else "unproven", why)
+        if ok and _way_back():                           # only here: the one copy that nothing else ever writes
+            lock = Lock("keeping the deploy")
+            if lock.take(wait=60):
+                try:
+                    _way_back().write(gen)
+                except Exception as e:                   # noqa: BLE001 - the one kept before stays
+                    _log(f"the deploy could not be kept as the way back: {type(e).__name__}: {e}")
+                finally:
+                    lock.release()
     _log(f"prove {gen}: {'good' if ok else 'not proven: ' + why}")
     print(json.dumps({"ok": ok, "why": why, "gen": gen}))
     return 0 if ok else 1
@@ -1845,7 +2033,16 @@ def cmd_launch(args) -> int:
             put(own)
             _set_current(own)
             _outcome("went_back", "Fixer did not start on its own changes", now=own, last_resort=True)
-            return 0 if _start(None, args) else 1
+            if _start(None, args):
+                return 0
+        for gen in _last_ways([own] if own else []):
+            _log("the tray still did not start; putting the kept copy of the owner's deploy back")
+            _stop_all()
+            put(gen)
+            _set_current(gen)
+            _outcome("went_back", "Fixer did not start on its own changes", now=gen, last_resort=True)
+            if _start(None, args):
+                return 0
         return 1
     finally:
         lock.release()

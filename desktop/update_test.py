@@ -858,14 +858,14 @@ def clean_up() -> None:
     check(not TMP.exists(), f"the temp folder is removed: {TMP}")
 
 
-def main() -> int:
+def main(every=None) -> int:
     if sys.platform != "win32":
         print("0 checks, 0 failed (Windows only)")
         return 0
     t0 = time.monotonic()
     live = sorted(fx.port_pids(LIVE_PORT))
     only = set(sys.argv[1:])
-    drills = [d for d in DRILLS if not only or only & set(d.__name__.split("_")[1:])]
+    drills = [d for d in every or DRILLS if not only or only & set(d.__name__.split("_")[1:])]
     try:
         with ThreadPoolExecutor(AT_ONCE) as ex:
             list(ex.map(run_drill, drills))

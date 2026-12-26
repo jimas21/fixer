@@ -49,7 +49,7 @@ PORT = int(os.environ.get("FIXER_PORT", "8765"))
 TRAY_MUTEX = os.environ.get("FIXER_TRAY_MUTEX", r"Global\FixerDesktopTray")
 NO_WINDOW = 0x08000000
 DEPLOY_FILES = ["fixer_desktop.py", "brain_agent.py", "brain_files.py", "brain_memory.py", "brain_skills.py", "skill_store.py", "capabilities.py", "browser_service.py", "video_scan.py", "fixer_secure.py", "comfy_guard.py", "tray.py", "taehv.py", "pair.py", "fixerctl.py", "client_test.py", "uninstall.ps1",
-                "trace_test.py", "browser_test.py", "fixer_update.py", "fixer_self.py", "fixer_box.py", "fixer_work.py", "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_knobs.py", "fixer_learn.py", "fixer_links.py", "fixer_courier.py", "fixer_wall.py", "fixer_term.py", "fixer_code.py", "fixer_tools.py", "fixer_engines.py", "tool_starters.py", "fixer_probe.py"]
+                "trace_test.py", "browser_test.py", "fixer_update.py", "fixer_self.py", "fixer_box.py", "fixer_work.py", "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_knobs.py", "fixer_learn.py", "fixer_links.py", "fixer_courier.py", "fixer_wall.py", "fixer_term.py", "fixer_code.py", "fixer_tools.py", "fixer_engines.py", "tool_starters.py", "fixer_probe.py", "fixer_anchor.py", "fixer_drill.py"]
 SHELLS = {"powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "bash.exe", "sh.exe"}
 OWN_SCRIPTS = re.compile(r"""(^|[\\/"\s])(tray|pair|fixerctl)\.py\b""")
 
@@ -788,10 +788,13 @@ def _after_deploy(fu, args, seen: bool) -> None:
         try:
             fu.spawn_kernel(["prove", gen])
             print(f"saved as generation {gen}; a real chat message is testing it in the background")
+            k = fu.kernel_dir()
+            print("when it has answered, this deploy is kept as the way back (Put Fixer Back.cmd)" if k and (k / "fixer_anchor.py").is_file() else
+                  "no way back is kept yet: the recovery code here is from before that (deploy --kernel)")
         except Exception as ex:                         # noqa: BLE001
             print(f"saved as generation {gen}, not yet proven ({ex})")
     else:
-        print(f"saved as generation {gen} (the server is off, so it was not tested)")
+        print(f"saved as generation {gen} (the server is off, so it was not tested; the way back that was kept stays as it is)")
 
 
 def cmd_deploy(args) -> int:
@@ -814,6 +817,10 @@ def cmd_deploy(args) -> int:
             if fu.journal().get("state") in fu.IN_FLIGHT:
                 fu._resume()                            # puts the files back and starts Fixer again as it was
                 print("an update Fixer was installing had been cut short; the previous files were put back first")
+            if "--drop-fixer-changes" in args and fu.sealed_as():
+                print("Nothing was deployed: Fixer itself changed how records are sealed, and without that change they would not open. "
+                      "Undo it first (the tray's Undo, or fixerctl.py undo), then deploy.")
+                return 4
             rc = _take_in(fu, args)
             if rc:
                 return rc

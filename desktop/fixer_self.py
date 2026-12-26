@@ -1549,7 +1549,7 @@ def _lan() -> str:
 SERVICES = Services()
 
 
-def _kernel(command: list[str], limit: float = 1200) -> dict:
+def _kernel(command: list[str], limit: float = 2400) -> dict:
     """One command of the frozen kernel, waited for. Its last line of output is JSON."""
     k = fu.kernel_dir()
     if k is None:
@@ -1601,9 +1601,9 @@ def run_tests(only: list[str]) -> dict:
     pick = [n for n in names if not want or any(w in n for w in want)]
     if not pick:
         return {"why": "no suite is called that. There are: " + ", ".join(names) + "."}
-    limit, at_once = fu._knob("SUITE_S", 300), int(fu._knob("AT_ONCE", 4))
+    limit, at_once = fu._knob("SUITE_S", 900), int(fu._knob("AT_ONCE", 4))
     mine = [*fu.installed_bundles(), *(b for b in fu.work_meta().get("bundles") or [] if (fu.SITE / b / "bundle.json").is_file())]
-    frozen, before = {str(p): p.read_bytes() for p in kernel.rglob("*") if p.is_file()}, fu._tree(fu.WORK / "files")
+    fixed, before = fu.hold_fixed(), fu._tree(fu.WORK / "files")
 
     def one(n):
         t = time.monotonic()
@@ -1614,11 +1614,7 @@ def run_tests(only: list[str]) -> dict:
         got = list(ex.map(one, pick))
     after = fu._tree(fu.WORK / "files")
     if touched := sorted(p for p in {*before, *after} if before.get(p) != after.get(p)):
-        for p in touched:
-            if str(p).startswith(str(kernel) + os.sep):
-                fu._write(fu.Path(p), frozen[p]) if p in frozen else fu.Path(p).unlink(missing_ok=True)
-        for d in (fu.SELF / "kernels").glob("*/__pycache__"):
-            shutil.rmtree(d, ignore_errors=True)
+        fu.put_fixed_back(touched, fixed)
         got.append({"name": "files outside the tests", "ok": False, "secs": 0.0, "already": False, "out": "these changed while the tests "
                     "ran, which must touch nothing but their own folder: " + ", ".join(os.path.relpath(p, fu.ROOT) for p in touched)[:600]
                     + "; tell the owner exactly this"})

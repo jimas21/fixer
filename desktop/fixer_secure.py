@@ -106,6 +106,7 @@ def _unprotect(data: bytes) -> bytes:
 _OUTER: Path | None = None                 # the Windows Temp folder, remembered when temp_inside() moves away from it
 _INSIDE: str | None = None                # the folder this process may write in, once confine() has run
 _UNINSTALLER = re.compile(r"(fixer-uninstall|fxu)-[0-9a-f]{8}[.]ps1")   # must sit outside: it deletes the install
+_KEPT = ("self/anchor", "Put Fixer Back.cmd")   # in the install, and still not this process's: the way back (fixer_anchor.py)
 _WRITES = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
 
 
@@ -150,10 +151,16 @@ def _may_write(path) -> bool:
         return True
     p = _norm(path)
     if _within(p, _INSIDE) or p == os.path.normcase(os.devnull):
-        return True
+        kept = [os.path.join(_INSIDE, os.path.normcase(x)) for x in _KEPT]
+        return not any(_within(p, k) for k in kept)
     if p.startswith("\\\\.\\") and p[5:6] != ":":          # a device (NUL, a pipe), not a disk by its device name
         return True
     return bool(_UNINSTALLER.fullmatch(os.path.basename(p))) and os.path.dirname(p) == _norm(windows_temp(_INSIDE))
+
+
+def _holds_none(path) -> bool:
+    """No folder that has the way back in it: moved or deleted, that would go along."""
+    return isinstance(path, int) or not any(_within(k, _norm(path)) and os.path.lexists(k) for k in (os.path.join(_INSIDE, os.path.normcase(x)) for x in _KEPT))
 
 
 def _guard(event: str, args) -> None:
@@ -163,7 +170,7 @@ def _guard(event: str, args) -> None:
             return
     elif event in ("os.rename", "os.link", "os.symlink"):   # (os.replace raises os.rename) from, to
         path = args[1]
-        if event == "os.rename" and not _may_write(args[0]):     # moved away is deleted where it was
+        if event == "os.rename" and not (_may_write(args[0]) and _holds_none(args[0])):     # moved away is deleted where it was
             raise PermissionError(13, "Fixer only changes files inside its own folder", os.fsdecode(args[0]))
     elif event in ("os.mkdir", "os.remove", "os.rmdir", "os.truncate", "os.chmod", "os.chown", "os.utime", "shutil.rmtree"):
         # 12-25: deleting, emptying and re-marking count as writing. Before, only making and opening were stopped, so
@@ -172,7 +179,7 @@ def _guard(event: str, args) -> None:
         path = args[0]
     else:
         return
-    if not _may_write(path):
+    if not _may_write(path) or (event == "shutil.rmtree" and not _holds_none(path)):
         raise PermissionError(13, "Fixer only writes inside its own folder", os.fsdecode(path))
 
 

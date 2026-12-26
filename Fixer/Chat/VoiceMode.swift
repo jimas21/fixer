@@ -313,7 +313,7 @@ struct VoiceScreen: View {
         switch voice.state {
         case .starting: return "Starting"
         case .listening: return "Listening"
-        case .thinking: return "Thinking"
+        case .thinking: return "Working"
         case .speaking: return "Speaking"
         case .paused: return "Paused"
         }

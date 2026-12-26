@@ -75,7 +75,7 @@ enum PCError: LocalizedError {
         case .bad: "Got an unreadable response from your computer. Try again."
         case .dropped: "Connection lost."
         case .stopped(let s): s
-        case .paused: "Paused while a video is being made."
+        case .paused(let s): s
         case .gone(let s): s
         }
     }
@@ -140,6 +140,29 @@ final class Desktop: ObservableObject {
     /// stops its chat model).
     private nonisolated static var forgetDue: Bool {
         forgetOwed && abs(Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: "pc.forgetTried")) > 600
+    }
+
+    /// How long an erase may take before the computer counts as not finished with it.
+    nonisolated static let forgetLimit = 20.0
+
+    /// What `work` gives back, or nil once `seconds` have passed: by the clock on the wall, which also runs while the iPhone
+    /// sleeps, and without waiting for the work to let go.
+    private nonisolated static func within<T: Sendable>(_ seconds: Double,
+                                                        _ work: @escaping @Sendable () async throws -> T) async throws -> T? {
+        let (answers, sink) = AsyncThrowingStream<T, Error>.makeStream()
+        let job = Task.detached(priority: .userInitiated) {
+            do {
+                sink.yield(try await work())
+                sink.finish()
+            } catch { sink.finish(throwing: error) }
+        }
+        let timer = Task.detached(priority: .userInitiated) {
+            try? await Task.sleep(for: .seconds(seconds))
+            sink.finish()
+        }
+        defer { job.cancel(); timer.cancel() }
+        for try await answer in answers { return answer }
+        return nil
     }
 
     /// Only the computer's own sealed word settles it, never a status code.
@@ -228,15 +251,18 @@ final class Desktop: ObservableObject {
                             if op != "forget", Self.forgetDue {
                                 try await Self.forgetGate.run {
                                     guard Self.forgetDue else { return }        // another request just delivered it
-                                    let (frames, sink) = AsyncThrowingStream<[String: Any], Error>.makeStream()
                                     // Not reached (next address), or a 401 (this request fails with its message): the
-                                    // clear stays owed.
-                                    try await Self.exchange(base: base, op: "forget", body: Data("{}".utf8),
-                                                            key: key, link: link, into: sink)
-                                    sink.finish()
-                                    var report: ForgetReport?
-                                    for try await f in frames { report = ForgetReport(f) ?? report }
-                                    Self.noteForget(report)
+                                    // clear stays owed. Not finished in time: owed too, and this request goes on.
+                                    let report = try await Self.within(Self.forgetLimit) { () async throws -> ForgetReport? in
+                                        let (frames, sink) = AsyncThrowingStream<[String: Any], Error>.makeStream()
+                                        try await Self.exchange(base: base, op: "forget", body: Data("{}".utf8),
+                                                                key: key, link: link, into: sink)
+                                        sink.finish()
+                                        var said: ForgetReport?
+                                        for try await f in frames { said = ForgetReport(f) ?? said }
+                                        return said
+                                    }
+                                    Self.noteForget(report ?? nil)
                                 }
                             }
                             try await Self.exchange(base: base, op: op, body: body, key: key, link: link, into: continuation,
@@ -599,7 +625,19 @@ final class Desktop: ObservableObject {
                 if !(await Self.live.contains(j.id)) { ids.append(j.id) }      // one being listened to is a later message
             }
         }
-        if !ids.isEmpty { _ = try? await cancelJobs(ids) }
+        await stopReplies(ids)
+    }
+
+    /// Stop, for chat replies on the computer. It is noted here first, so none of them is shown as working again, and said
+    /// again while the computer can't be reached. After that the inbox says it, when it next sees one of them running.
+    func stopReplies(_ ids: [String]) async {
+        guard !ids.isEmpty else { return }
+        for id in ids { StoppedReplies.add(id) }
+        for id in ids { await Self.live.markCollected(id) }
+        for wait in [0.0, 2, 5, 10, 20, 30, 60, 60] {
+            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            if (try? await cancelJobs(ids)) != nil { return }
+        }
     }
 
     /// A few plain facts about this phone, sent with each chat so "what phone am I on" can be answered exactly.
@@ -897,25 +935,27 @@ final class Desktop: ObservableObject {
 
     /// Tells the PC to erase everything it holds about this phone's conversations (chat model memory, the picture
     /// and video engine with any photo it was working on, their temporary files). The report once the PC confirms;
-    /// nil after `seconds` (PC off or away: it stays owed and goes first next time).
-    func forget(seconds: Double = 20) async -> ForgetReport? {
-        guard let link else { return nil }
-        let work = Task { () -> ForgetReport? in
+    /// none when it is off or away (it stays owed and goes first next time), and `late` when it had not finished after
+    /// `seconds` (owed too, and tried again later).
+    func forget(seconds: Double = Desktop.forgetLimit) async -> (report: ForgetReport?, late: Bool) {
+        guard let link else { return (nil, false) }
+        // a task of its own: a screen that closes meanwhile is not a computer that is late
+        return await Task { () -> (report: ForgetReport?, late: Bool) in
             do {
-                for try await f in self.call("forget", [:], link: link) {
-                    if let report = ForgetReport(f) { return report }
+                let answer = try await Self.within(seconds) { () async throws -> ForgetReport? in
+                    for try await f in self.call("forget", [:], link: link) {
+                        if let report = ForgetReport(f) { return report }
+                    }
+                    return nil
                 }
-            } catch {}                         // anything, a 401 too: stays owed until the PC confirms
-            return nil
-        }
-        let timer = Task {
-            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-            work.cancel()
-        }
-        let report = (try? await work.value) ?? nil
-        timer.cancel()
-        if let report { Self.noteForget(report) }
-        return report
+                guard let answer else {
+                    Self.noteForget(nil)
+                    return (nil, true)
+                }
+                if let answer { Self.noteForget(answer) }
+                return (answer, false)
+            } catch { return (nil, false) }    // anything, a 401 too: stays owed until the PC confirms
+        }.value
     }
 
     /// Chats deleted here that the computer hasn't confirmed as gone (ids only, oldest first).

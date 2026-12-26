@@ -446,7 +446,8 @@ struct MessageView: View {
     @ViewBuilder private var workLine: some View {
         if let live {
             WorkLine(steps: message.steps ?? [], thought: message.thought, since: live.started,
-                     running: running(live), answered: !message.text.isEmpty, progress: progress, showQueue: showQueue)
+                     running: running(live), status: busy.map { WorkStep.timed($0).words },
+                     answered: !message.text.isEmpty, progress: progress, showQueue: showQueue)
         } else if let job {
             WorkLine(steps: message.steps ?? [], thought: message.thought, since: job.started,
                      before: message.workSeconds ?? 0, running: RunningWork(title: job.title, since: job.started),
@@ -469,7 +470,7 @@ struct MessageView: View {
             return RunningWork(title: step.runningTitle, detail: step.detail, since: now.stepStarted)
         }
         guard let busy, message.steps?.contains(where: \.isOpen) != true else { return nil }     // that step's own row says it
-        return RunningWork(title: busy, since: now.stepStarted)
+        return RunningWork(title: WorkStep.timed(busy).words, since: now.stepStarted)
     }
 
     @ViewBuilder private var reply: some View {

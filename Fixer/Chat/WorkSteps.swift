@@ -55,10 +55,40 @@ struct WorkStep: Codable, Equatable, Identifiable {
             steps.append(step)
             return step
         }
+        // the last row of a long answer is used again for each later step: that one begins now
+        if step.isOpen {
+            let same = steps[i].isOpen && steps[i].title == step.title && steps[i].detail == step.detail
+            step.began = same ? steps[i].began ?? Date() : Date()
+        }
         step.id = steps[i].id
         step.text = step.text ?? steps[i].text
         steps[i] = step
         return step
+    }
+
+    /// A status line without the time the computer may put at its end ("… · 1 min 5 sec"), and that time.
+    static func timed(_ line: String) -> (words: String, seconds: Double?) {
+        guard let cut = line.range(of: " · ", options: .backwards) else { return (line, nil) }
+        let parts = line[cut.upperBound...].split(separator: " ")
+        guard parts.count == 2 || parts.count == 4 else { return (line, nil) }
+        var total = 0.0
+        for i in stride(from: 0, to: parts.count, by: 2) {
+            guard let n = Double(parts[i]) else { return (line, nil) }
+            switch parts[i + 1] {
+            case "min": total += n * 60
+            case "sec": total += n
+            default: return (line, nil)
+            }
+        }
+        return (String(line[..<cut.lowerBound]), total)
+    }
+
+    /// A step met while it was already going on: the computer's line says since when.
+    static func hear(_ line: String, in steps: inout [WorkStep]) {
+        guard let ran = timed(line).seconds, let i = steps.lastIndex(where: \.isOpen) else { return }
+        let began = Date().addingTimeInterval(-ran)
+        if let now = steps[i].began, now.timeIntervalSince(began) < 2 { return }
+        steps[i].began = began
     }
 
     /// The answer is over: what never heard its end counts as ended now.
@@ -113,6 +143,7 @@ struct LiveWork: Equatable {
     let started: Date
     var step: WorkStep? = nil
     var stepStarted = Date()
+    var line = ""                   // the status line shown now, without its time
     var told = false                // the computer sends the steps itself
 }
 
@@ -134,6 +165,7 @@ struct WorkLine: View {
     var since: Date? = nil                  // working: counted from here
     var before: Double = 0                  // working: seconds already counted
     var running: RunningWork? = nil
+    var status: String? = nil               // working: what the computer says it is doing, for the newest open step
     var answered = false                    // the answer's words have begun
     var progress: Double? = nil
     var showQueue: (() -> Void)? = nil
@@ -173,7 +205,17 @@ struct WorkLine: View {
     private var goingOn: RunningWork? {
         guard working else { return nil }
         if let running { return running }
-        return steps.last(where: \.isOpen).map { RunningWork(title: $0.title, detail: $0.detail, since: $0.began ?? Date()) }
+        return steps.last(where: \.isOpen).map { going($0) }
+    }
+
+    /// A step going on. The newest one has the computer's own line; what the step is about goes beside it unless the line
+    /// says more itself.
+    private func going(_ step: WorkStep) -> RunningWork {
+        let since = step.began ?? Date()
+        guard let status, !status.isEmpty, status != "Working…", steps.last(where: \.isOpen)?.id == step.id else {
+            return RunningWork(title: step.title, detail: step.detail, since: since)
+        }
+        return RunningWork(title: status, detail: status.hasPrefix(step.title) ? step.detail : "", since: since)
     }
 
     private var header: some View {
@@ -251,7 +293,7 @@ struct WorkLine: View {
 
     @ViewBuilder private func state(_ step: WorkStep) -> some View {
         if working, step.isOpen {
-            runningRow(RunningWork(title: step.title, detail: step.detail, since: step.began ?? Date()))
+            runningRow(going(step))
         } else {
             done(step)
         }

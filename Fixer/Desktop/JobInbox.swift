@@ -18,15 +18,33 @@ final class JobInbox {
 
     private nonisolated static let placesKey = "jobs.reply"          // a reply's job -> the bubble it is written into
     /// Some reply was not heard to its end.
-    nonisolated static var owed: Bool { !(UserDefaults.standard.dictionary(forKey: placesKey) ?? [:]).isEmpty }
+    nonisolated static var owed: Bool { !places.isEmpty || StoppedReplies.any }
+    /// Each value is the bubble's id and its chat's (an older build kept the bubble's alone).
+    private nonisolated static var places: [String: String] {
+        UserDefaults.standard.dictionary(forKey: placesKey) as? [String: String] ?? [:]
+    }
 
-    /// Replies the computer no longer has are not looked for again.
-    private func forgetPlaces(but listed: Set<String>) async {
-        for id in (UserDefaults.standard.dictionary(forKey: Self.placesKey) ?? [:]).keys where !listed.contains(id) {
+    nonisolated static func place(_ id: String) -> UUID? {
+        places[id]?.split(separator: " ").first.flatMap { UUID(uuidString: String($0)) }
+    }
+
+    /// The job whose reply is written into that bubble.
+    nonisolated static func reply(into message: UUID) -> String? { places.keys.first { place($0) == message } }
+
+    nonisolated static func setPlace(_ id: String, _ message: UUID?, in conv: UUID?) {
+        var all = places
+        if all.count > 20 { all = [:] }
+        all[id] = message == nil ? nil : [message, conv].compactMap { $0?.uuidString }.joined(separator: " ")
+        UserDefaults.standard.set(all, forKey: placesKey)
+    }
+
+    /// Replies the computer no longer has: asked for once more, it says so, and that ends the bubble that waits.
+    private func endPlaces(but listed: Set<String>) async {
+        for (id, value) in Self.places where !listed.contains(id) {
             if await Desktop.live.contains(id) { continue }
-            var now = UserDefaults.standard.dictionary(forKey: Self.placesKey) ?? [:]
-            now[id] = nil
-            UserDefaults.standard.set(now, forKey: Self.placesKey)
+            let ids = value.split(separator: " ").compactMap { UUID(uuidString: String($0)) }
+            if let follow, ids.count == 2, !StoppedReplies.has(id) { follow(ids[1], "chat", id, "", JobRooms.room(id)) }
+            else { Self.setPlace(id, nil, in: nil) }
         }
     }
 
@@ -35,9 +53,15 @@ final class JobInbox {
         sweeping = true
         defer { sweeping = false }
         guard let q = try? await Desktop.shared.queueList() else { return }
-        await forgetPlaces(but: Set(q.jobs.map(\.id)))
+        let listed = Set(q.jobs.map(\.id))
+        await endPlaces(but: listed)
+        StoppedReplies.keep(listed)
+        let stopped = q.jobs.filter { $0.mine && StoppedReplies.has($0.id) }
+        for job in stopped where job.state == "ready" || job.state == "failed" { Desktop.shared.ack(job.id, link: link) }
+        let going = stopped.filter { $0.state == "running" || $0.state == "waiting" }.map(\.id)
+        if !going.isEmpty { _ = try? await Desktop.shared.cancelJobs(going) }      // the computer may not have heard it
         for job in q.jobs where job.mine && Self.followed.contains(job.kind) {
-            guard let follow, !(await Desktop.live.contains(job.id)), let slot = job.slot, slot.hasPrefix("chat:"),
+            guard let follow, !StoppedReplies.has(job.id), !(await Desktop.live.contains(job.id)), let slot = job.slot, slot.hasPrefix("chat:"),
                   let conv = UUID(uuidString: String(slot.dropFirst(5).prefix(36))) else { continue }
             follow(conv, job.kind, job.id, job.label, job.mode ?? JobRooms.room(job.id))
         }
@@ -72,6 +96,24 @@ final class JobInbox {
                 toMake?(job.kind, words, said, frames)
             }
         }
+    }
+}
+
+/// Replies he stopped, for as long as the computer still lists them: none is shown or collected again. Ids only.
+enum StoppedReplies {
+    private static let key = "jobs.stopped"
+    private static let lock = NSLock()
+    private static var ids: [String] { UserDefaults.standard.stringArray(forKey: key) ?? [] }
+    static var any: Bool { !ids.isEmpty }
+    static func has(_ id: String) -> Bool { ids.contains(id) }
+    static func add(_ id: String) {
+        lock.withLock { () -> Void in
+            UserDefaults.standard.set(Array((ids.filter { $0 != id } + [id]).suffix(40)), forKey: key)
+        }
+        JobInbox.setPlace(id, nil, in: nil)
+    }
+    static func keep(_ listed: Set<String>) {
+        lock.withLock { () -> Void in UserDefaults.standard.set(ids.filter { listed.contains($0) }, forKey: key) }
     }
 }
 

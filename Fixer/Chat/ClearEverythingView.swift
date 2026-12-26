@@ -248,7 +248,8 @@ struct ClearEverythingView: View {
         var pcLine: String?
         if desktop.isPaired {
             set("pc", .working, "Erasing…")
-            if let report = await Desktop.shared.forget() {
+            let answer = await Desktop.shared.forget()
+            if let report = answer.report {
                 let erased = report.erased.joined(separator: "; ")
                 computerNotes = ["Erased: \(erased)"]
                 if report.left.isEmpty {
@@ -260,7 +261,7 @@ struct ClearEverythingView: View {
                     pcLine = "Computer Not Clean"
                 }
             } else {
-                set("pc", .warning, "Waiting")
+                set("pc", .warning, answer.late ? "Not Finished" : "Waiting")
                 computerNotes = ["Erases When Next Reached"]
                 pcLine = "Computer Not Erased Yet"
             }

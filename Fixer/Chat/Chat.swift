@@ -1183,8 +1183,10 @@ final class Chat: ObservableObject {
             if let place = r.place { dropIfEmpty(place) }
             save()
             let id = r.id
-            Task { _ = try? await Desktop.shared.cancelJobs([id]) }
+            StoppedReplies.add(id)
+            Task { await Desktop.shared.stopReplies([id]) }
         } else if busy != nil {
+            if let hold = computerReply, let id = JobInbox.reply(into: hold.message) { StoppedReplies.add(id) }
             finishWork(stopped: true)
             stop()
         } else if jobs.contains(where: { $0.conversation == here }) {
@@ -1251,11 +1253,19 @@ final class Chat: ObservableObject {
     /// A status line from the computer: the ones that name a tool become steps, unless it sends those itself.
     private func noteStatus(_ line: String, into reply: UUID) {
         guard let work = live, work.message == reply else { return }
-        let next = work.told ? nil : WorkStep.from(status: line)
+        let (words, ran) = WorkStep.timed(line)
+        let next = work.told ? nil : WorkStep.from(status: words)
         if let next, let now = work.step, now.kind == next.kind, now.detail == next.detail { return }
         closeStep()
         live?.step = next
-        live?.stepStarted = Date()          // also for a line that is not kept: it is shown while it runs
+        live?.line = words
+        // Also for a line that is not kept: it is shown while it runs. A line with a time says since when.
+        if let ran {
+            let began = Date().addingTimeInterval(-ran)
+            if abs(began.timeIntervalSince(work.stepStarted)) > 2 { live?.stepStarted = began }
+        } else if words != work.line || next != nil || work.step != nil {
+            live?.stepStarted = Date()
+        }
     }
 
     private func finishWork(_ only: UUID? = nil, stopped: Bool = false) {
@@ -1947,15 +1957,10 @@ final class Chat: ObservableObject {
     }
 
     /// Where the reply of a job is being written, so that a restart can finish the same bubble.
-    private func replyPlace(_ id: String) -> UUID? {
-        (UserDefaults.standard.dictionary(forKey: "jobs.reply")?[id] as? String).flatMap { UUID(uuidString: $0) }
-    }
+    private func replyPlace(_ id: String) -> UUID? { JobInbox.place(id) }
 
-    private func setReplyPlace(_ id: String, _ message: UUID?) {
-        var all = UserDefaults.standard.dictionary(forKey: "jobs.reply") ?? [:]
-        if all.count > 20 { all = [:] }
-        all[id] = message?.uuidString
-        UserDefaults.standard.set(all, forKey: "jobs.reply")
+    private func setReplyPlace(_ id: String, _ message: UUID?, in conv: UUID? = nil) {
+        JobInbox.setPlace(id, message, in: conv)
     }
 
     /// Replies that are a model going on after a picture, not an answer to a message: nothing of mine to send again.
@@ -1981,6 +1986,7 @@ final class Chat: ObservableObject {
         var status: String?
         var running: Bool?              // the computer is still writing it; nil = not said yet
         var stopped = false             // Stop was pressed on it here
+        var ready = false               // it may be shown: one that was stopped has said so by then
         var paint: PacedText?
 
         init(id: String, conv: UUID, place: UUID?) {
@@ -2021,6 +2027,13 @@ final class Chat: ObservableObject {
     private func settle(_ got: Collected, at place: UUID, whole: Bool, carried: Bool, in all: inout [Message]) -> Bool {
         guard let i = all.firstIndex(where: { $0.id == place }) else { return false }
         got.put(into: &all[i])
+        if var steps = all[i].steps {               // open since an earlier start of Fixer: how long they took isn't known
+            for j in steps.indices where steps[j].isOpen {
+                steps[j].seconds = 0
+                steps[j].began = nil
+            }
+            all[i].steps = steps
+        }
         if Self.isBare(all[i]) || (carried && all[i].text.isEmpty) {
             all.remove(at: i)
             return false
@@ -2031,11 +2044,12 @@ final class Chat: ObservableObject {
 
     /// The open chat shows a reply the computer is still writing as it comes, like one it was asked for just now.
     private func showFollowed(_ r: Following) {
-        guard followed == nil, r.running == true, !r.stopped, canSend, r.conv == conversation.id else { return }
+        guard r.ready, followed == nil, r.running == true, !r.stopped, canSend, r.conv == conversation.id else { return }
+        if conversation.messages.contains(where: { $0.id == r.place && $0.stopped == true }) { return }
         if !conversation.messages.contains(where: { $0.id == r.place }) {
             let id = append(Message(role: .fixer, text: ""))
             r.place = id
-            setReplyPlace(r.id, id)
+            setReplyPlace(r.id, id, in: r.conv)
         }
         guard let place = r.place, let m = conversation.messages.first(where: { $0.id == place }) else { return }
         followed = r
@@ -2095,10 +2109,16 @@ final class Chat: ObservableObject {
     /// waiting for them, its files below. While its chat is the open one it is shown as it comes, and Fixer is busy with
     /// it. Picture work it wanted to start is offered with one tap, not started unasked.
     private func finishReply(_ id: String, in conv: UUID, said: String? = nil) {
-        guard let link = Desktop.shared.link, !following.contains(where: { $0.id == id }) else { return }
+        guard let link = Desktop.shared.link, !following.contains(where: { $0.id == id }), !StoppedReplies.has(id) else { return }
         let r = Following(id: id, conv: conv, place: replyPlace(id))
         r.paint = PacedText { [weak self] _ in self?.drawFollowed() }
         following.append(r)
+        Task {
+            // The computer lists a stopped reply as running until its work lets go, and says so right after that.
+            try? await Task.sleep(for: .milliseconds(400))
+            r.ready = true
+            if following.contains(where: { $0 === r }) { showFollowed(r) }
+        }
         Task {
             var writer: String?
             var read: String?
@@ -2109,6 +2129,7 @@ final class Chat: ObservableObject {
             let carried = isCarry(id)
             do {
                 for try await f in Desktop.shared.jobStream("chat", [:], slot: nil, link: link, resume: (id: id, after: 0)) {
+                    if r.stopped { break }
                     let n = (f["n"] as? NSNumber)?.intValue ?? 0
                     switch f["t"] as? String {
                     case "state":
@@ -2118,6 +2139,7 @@ final class Chat: ObservableObject {
                         guard let v = f["v"] as? String else { break }
                         r.status = v
                         r.running = r.running ?? true
+                        WorkStep.hear(v, in: &r.steps)
                         if followed === r, let place = r.place {
                             busy = v
                             noteStatus(v, into: place)
@@ -2127,6 +2149,7 @@ final class Chat: ObservableObject {
                         if f["steps"] as? Bool == true { r.tells = true }
                     case "info":
                         if let v = f["model_name"] as? String { writer = v }
+                        if f["stopped"] != nil { r.running = false }
                     case "text":
                         let v = f["v"] as? String ?? ""
                         r.full += v
@@ -2177,9 +2200,11 @@ final class Chat: ObservableObject {
             } catch PCError.stopped(_) {
                 cut = true
             } catch {
-                guard await replyEnded(id, error) else { leaveFollowed(r); return }
+                // Stop counts also when the line is down, or was pressed while the computer was asked.
+                if !r.stopped, !(await replyEnded(id, error)), !r.stopped { leaveFollowed(r); return }
                 trouble = error
             }
+            if r.stopped || cut { await Desktop.live.markCollected(id) }      // still listed until its work lets go
             if r.stopped {                                   // its bubble was closed when Stop was pressed
                 following.removeAll { $0 === r }
                 setReplyPlace(id, nil)
@@ -2226,7 +2251,8 @@ final class Chat: ObservableObject {
                     if !got.words.isEmpty { c.unread = true }
                     History.save(c)
                 }
-            } else if !got.isEmpty, !(carried && got.words.isEmpty) {
+            } else if !got.isEmpty, !(carried && got.words.isEmpty),
+                      !cut || (!open && History.isLocked(conv)) {        // a stopped one gets no bubble of its own
                 var m = Message(role: .fixer, text: "")
                 if let place = r.place { m.id = place }      // in a locked chat it still finds its bubble (`History.merged`)
                 got.put(into: &m)
@@ -2235,8 +2261,12 @@ final class Chat: ObservableObject {
             } else {
                 left = nil
             }
-            if let e = trouble as? PCError, case .gone = e, let at, messages[at...].contains(where: { $0.role == .me }) {
-                trouble = nil                                // a later message took its place
+            if let e = trouble as? PCError, case .gone = e {
+                // no bubble waits for it, its failure is shown already, or a later message took its place
+                let waits = at.map { i in
+                    messages[i].stopped != true && !messages[i...].contains { $0.role == .me || $0.partial == r.place }
+                } ?? false
+                if !waits { trouble = nil }
             }
             if let trouble, !carried, exists(conv) {
                 fail(trouble, retry: mine.isEmpty ? nil : mine, in: conv, partial: left)
@@ -2996,7 +3026,7 @@ final class Chat: ObservableObject {
                                              Task { @MainActor in
                                                  running.id = id
                                                  hold.queued = true
-                                                 self?.setReplyPlace(id, replyID)
+                                                 self?.setReplyPlace(id, replyID, in: conv)
                                                  if carrying { self?.markCarry(id) }
                                                  self?.readReply(replyID, ["job": id, "slot": "chat:\(conv.uuidString)"], in: conv)
                                              }
@@ -3032,6 +3062,10 @@ final class Chat: ObservableObject {
         } catch {
             // its failure is shown now: the inbox must not show it again
             if let id = running.id, !(error is CancellationError), !Desktop.isDrop(error) { tellFailed(id) }
+            if let id = running.id, let e = error as? PCError, case .stopped = e {      // listed until its work lets go
+                setReplyPlace(id, nil)
+                await Desktop.live.markCollected(id)
+            }
             throw error
         }
         if let id = running.id, !Task.isCancelled { setReplyPlace(id, nil) }       // heard to its end: nothing to collect

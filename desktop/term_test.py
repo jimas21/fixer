@@ -277,6 +277,32 @@ def case_background():
     check("ended because Fixer restarted: sleep" in term.note("chat:s") and not term.note("chat:s"), "and the next start says so, once")
 
 
+def case_home():
+    """12-26: its home is inside, unless the command is about his folders."""
+    fresh()
+    c = project("homes")
+    inside = str(ROOT / "tools" / "cache" / "home")
+    got = c.sh(f"{PY} -c \"import pathlib; p = pathlib.Path.home(); (p / 'left.txt').write_text('x'); print(p)\"")
+    check(inside in got and (Path(inside) / "left.txt").is_file(), f"a program finds a home it can write in: {got}")
+    his = os.environ["USERPROFILE"]
+    seen, real = [], term.environment
+    term.environment = lambda *a, **k: seen.append(real(*a, **k)) or seen[-1]
+    try:
+        c.sh("echo hi")
+        c.sh(f"Get-Content '{HIS}\\code\\none.txt'")
+        c.yes()
+    finally:
+        term.environment = real
+    check([e["USERPROFILE"] for e in seen] == [inside, his], f"with a folder of his in the job, the names of his folders lead to his: {[e['USERPROFILE'] for e in seen]}")
+    for cmd, want in (("dir %USERPROFILE%\\x", True), ("ls $env:userprofile", True), ("ls ~/x", True), ("ls ~", True), ("cd $HOME", True), ("cat '~/a'", True), ("echo ${HOME}/a", True),
+                      ("npm run build", False), ("git diff HEAD~1", False), ("pip install a~=1.0", False), ("echo $homepage", False), ("ls C:\\PROGRA~1\\x", False)):
+        check(term.names_home(cmd) is want, f"names his home: {cmd}: {want}")
+    env = term.environment(c.top)
+    for k, name in (("GIT_CONFIG_GLOBAL", ".gitconfig"), ("RUSTUP_HOME", ".rustup")):
+        check(env.get(k) == (os.path.join(his, name) if os.path.exists(os.path.join(his, name)) else None), f"{k}: what git and cargo knew of him they still do")
+    check(env["npm_config_fund"] == env["npm_config_audit"] == env["npm_config_update_notifier"] == "false" and env["PIP_DISABLE_PIP_VERSION_CHECK"] == "1", "npm and pip ask nothing of their own")
+
+
 def case_places():
     fresh()
     (HIS / "code" / "a.txt").write_text("his")

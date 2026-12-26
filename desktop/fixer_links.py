@@ -802,10 +802,14 @@ class _Local(_Session):
             raise Trouble(why)
         pipes = [os.pipe() for _ in range(3)]            # its input, its output, its errors
         ours = [pipes[0][1], pipes[1][0], pipes[2][0]]
-        env, own = term.environment(top), {k: self.room / k for k in ("work", "data", "tmp", "cache")}
+        named = term.names_home(" ".join(map(str, c["argv"][1:])))
+        env, own = term.environment(top, his_home=named), {k: self.room / k for k in ("work", "data", "tmp", "cache")}
         shared = os.path.normcase(str(top / "cache")) + os.sep       # what the chat's programs share there is for each server its own
         env = {k: str(own["cache"] / v[len(shared):]) if os.path.normcase(v).startswith(shared) else v for k, v in env.items()}
         (own["cache"] / "global").mkdir(exist_ok=True)   # (npx fails without it)
+        if not named:                                    # 12-26: a home of its own, for each mode
+            (own["data"] / "home").mkdir(exist_ok=True)
+            env.update(wall.home_at(own["data"] / "home"))
         env.update(npm_config_prefix=str(own["cache"] / "global"), PYTHONUSERBASE=str(own["cache"] / "python"), UV_PROJECT_ENVIRONMENT=str(own["cache"] / "venv"),
                    UV_PYTHON_INSTALL_DIR=str(own["cache"] / "uvpython"), APPDATA=str(own["data"] / "Roaming"), LOCALAPPDATA=str(own["data"] / "Local"), TEMP=str(own["tmp"]), TMP=str(own["tmp"]),
                    UV_TOOL_DIR=str(own["cache"] / "uvtools"), DENO_DIR=str(own["cache"] / "deno"), BUN_INSTALL_CACHE_DIR=str(own["cache"] / "bun"))

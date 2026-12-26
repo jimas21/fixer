@@ -48,6 +48,9 @@ NAV_TIMEOUT_MAX_MS = 45_000
 HTML_CAP = 3_000_000             # characters of rendered HTML returned
 TEXT_CAP = 200_000               # characters of rendered text returned
 SHOT_CAP = 8_000_000             # bytes of a screenshot before base64
+# 12-26: nothing of Chromium's own goes out: no updates, crash or usage reports, account sync, or pings that a link asks for
+QUIET = ("--disable-background-networking", "--disable-component-update", "--disable-breakpad", "--disable-crash-reporter",
+         "--disable-domain-reliability", "--disable-sync", "--metrics-recording-only", "--no-pings", "--no-first-run")
 KEY = ""                         # this start's key; without one the service does not run
 PRIVATE_SUFFIXES = (".localhost", ".local", ".lan", ".internal")
 
@@ -218,7 +221,7 @@ def _launch(port: int) -> dict:
     """How Chromium is started. "<-loopback>": it otherwise goes straight to 127.0.0.1, past the proxy. WebRTC would go round a
     proxy too, so it is off (also in _new_context)."""
     return {"headless": True, "chromium_sandbox": True, "proxy": {"server": f"http://127.0.0.1:{port}", "bypass": "<-loopback>"},
-            "args": ["--disable-gpu", "--mute-audio", "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]}
+            "args": ["--disable-gpu", "--mute-audio", "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", *QUIET]}
 
 
 # ---------------------------------------------------------------- the browser, driven on one worker thread

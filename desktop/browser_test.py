@@ -58,6 +58,13 @@ ok(not bs._request_allowed("http://10.1.2.3/x"), "route blocks LAN IP")
 ok(not bs._request_allowed("data:text/html,hi"), "route blocks non-http scheme")
 
 
+# ---- 12-26: Chromium itself says nothing to its maker and fetches nothing for itself ----
+args = bs._launch(1)["args"]
+ok({"--disable-background-networking", "--disable-component-update", "--disable-breakpad", "--disable-crash-reporter", "--disable-domain-reliability",
+    "--disable-sync", "--no-pings"} <= set(args) and "--disable-quic" in args, "no updates, crash reports, sync or pings of its own")
+ok(not any(a.startswith(("--disable-features", "--user-data-dir")) for a in args), "Playwright's own list of features stands")
+
+
 # ---- the capability registry ----
 ok(cap.extra_tools({"browser"}) and len(cap.extra_tools({"browser"})) == 3, "browser offers 3 tools")
 ok(cap.extra_tools(set()) == [], "nothing offered when browser is off")

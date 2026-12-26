@@ -1162,6 +1162,9 @@ def case_out_of_reach():
     env = json.loads(use(hand(chat="b1"), "look", "env")[0].split("got ", 1)[1].rsplit(" with ", 1)[0])
     shared = {k: v for k, v in env.items() if k.upper() != "PATH" and str(wall.HOME).casefold() in v.casefold() and str(s.room).casefold() not in v.casefold()}
     check(not shared and {"CARGO_HOME", "NUGET_PACKAGES", "GOPATH", "GOCACHE", "GH_CONFIG_DIR", "DOTNET_CLI_HOME", "NPM_CONFIG_PREFIX"} <= {k.upper() for k in env}, f"no package or settings folder is shared: {shared}")
+    names = {k.upper(): v for k, v in env.items()}
+    check(names["USERPROFILE"] == names["HOME"] == names["HOMEDRIVE"] + names["HOMEPATH"] == str(s.room / "data" / "home") and (s.room / "data" / "home").is_dir(),
+          f"its home is its own too: {names['USERPROFILE']}")
     got = json.loads(use(hand(chat="b"), "look", "home")[0].split("got ", 1)[1].rsplit(" with ", 1)[0])
     check(all(str(s.room) in v for v in got.values()), f"so do its data, temporary files and packages: {got}")
     check(use(hand(chat="c"), "look", "write")[0].count("FalseTrue") == 1, "it writes the open folders, and not Fixer's own")

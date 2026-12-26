@@ -174,22 +174,34 @@ def python_for(top: Path) -> str:
     return str(mine if mine.is_file() else Path(sys.base_prefix) / "python.exe")
 
 
-def environment(top: Path, job: str = "", **more: str) -> dict[str, str]:
+_HOME_NAMED = re.compile(r"userprofile|homepath|\$\{?home\b|(?<![\w/\\.~-])~(?=[\\/\s\"';|&)]|$)", re.I)
+_LOOKED_UP = {"GIT_CONFIG_GLOBAL": ".gitconfig", "RUSTUP_HOME": ".rustup"}     # what git and cargo read in his folder: his name, his compilers
+
+
+def names_home(command: str) -> bool:
+    """Does it use one of the names of his user folder? Then they must lead there (_spelled reads them so, too)."""
+    return bool(_HOME_NAMED.search(command))
+
+
+def environment(top: Path, job: str = "", his_home: bool = False, **more: str) -> dict[str, str]:
     tools_, own = fu.ROOT / "tools", os.path.normcase(str(fu.ROOT))
     cache, win = tools_ / "cache", os.environ.get("SystemRoot", r"C:\Windows")
     dirs = [str(p) for p in (top / ".venv" / "Scripts", top / "node_modules" / ".bin") if p.is_dir()]
     dirs += [*tool_dirs(), str(tools_ / "npm"), sys.base_prefix, f"{win}\\System32", win, f"{win}\\System32\\WindowsPowerShell\\v1.0"]
     dirs += [d for d in os.environ.get("PATH", "").replace('"', "").split(os.pathsep) if d and not os.path.normcase(d).startswith(own)]
-    env = wall.environment(os.pathsep.join(dict.fromkeys(dirs)))
+    env = wall.environment(os.pathsep.join(dict.fromkeys(dirs)), his_home)
+    his = os.environ.get("USERPROFILE", "")
+    if his and not his_home:
+        env.update({k: p for k, x in _LOOKED_UP.items() if os.path.exists(p := os.path.join(his, x))})
     env.update({
         # programs keep their things here, not in his profile: they can't write there, and his settings in it may hold tokens
         "APPDATA": str(cache / "appdata" / "Roaming"), "LOCALAPPDATA": str(cache / "appdata" / "Local"),
-        "npm_config_userconfig": str(cache / "npmrc"), "npm_config_prefix": str(tools_ / "npm"), "npm_config_fund": "false",
-        "npm_config_update_notifier": "false", "HF_HOME": str(cache / "hf"), "GH_CONFIG_DIR": str(cache / "gh"),
-        "DOTNET_CLI_HOME": str(cache / "dotnet"), "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "GOPATH": str(cache / "go"), "GOCACHE": str(cache / "gobuild"),
+        "npm_config_userconfig": str(cache / "npmrc"), "npm_config_prefix": str(tools_ / "npm"),
+        "HF_HOME": str(cache / "hf"), "GH_CONFIG_DIR": str(cache / "gh"),
+        "DOTNET_CLI_HOME": str(cache / "dotnet"), "GOPATH": str(cache / "go"), "GOCACHE": str(cache / "gobuild"),
         # git without the logins that Windows keeps for him
         "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "",
-        "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1",
+        "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1", "PIP_NO_INPUT": "1",
         "PIP_REQUIRE_VIRTUALENV": "1", "NO_COLOR": "1", "FIXER_JOB": job or "1"})
     if (top / ".venv").is_dir():
         env["VIRTUAL_ENV"] = str(top / ".venv")
@@ -702,7 +714,7 @@ def _go(part: dict, ctx) -> tuple[str, bool]:
             cant.append(f)                               # (his whole user folder, say: programs can read there and no more)
     feed = (str(a["input"]).rstrip("\n") + "\n").encode("utf-8") if a.get("input") else None
     ident = os.urandom(3).hex()
-    env = environment(top, ident)
+    env = environment(top, ident, his_home=bool(part.get("folders")) or names_home(command))
     argv, leave = _shell(command, str(a.get("shell") or ""), ident, env)
     job = start(argv, words(command), slot=ctx.slot, mode=ctx.mode, pid=pid, cwd=cwd, env=env, feed=feed, background=back, folders=given, leave=leave,
                 minutes=None if back else min(float(LONG), max(0.02, float(minutes))), ident=ident, cancel=ctx.cancel)

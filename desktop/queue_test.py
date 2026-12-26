@@ -412,6 +412,7 @@ def case_brain():
         def model_info(self, repo, files_metadata=False):
             return Info(repos[repo])
 
+    token, fd._hf_token = fd._hf_token, lambda: ""       # (his own sign-in is not looked for)
     sys.modules["huggingface_hub"] = types.SimpleNamespace(HfApi=Api)
     fd._GGUF_PICK.clear()
     try:
@@ -423,6 +424,7 @@ def case_brain():
         _, weights, _ = fd.gguf_choice("someone/Foo-30B-A3B-GGUF")
         check(weights == "F-Q4_K_M.gguf", f"unpinned MoE name uses the roomy budget: {weights}")
     finally:
+        fd._hf_token = token
         sys.modules.pop("huggingface_hub", None)
         fd._GGUF_PICK.clear()
 

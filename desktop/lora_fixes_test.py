@@ -538,6 +538,40 @@ try:
     check(nm not in fd._lora_lib() and not any(e["file"] == nm for e in fd._lora_entries())
           and not list(fd.COMFY_LORAS.glob("*.inside")), "removed: file, notes and name are gone")
 
+    # 12-26: what a crash left of a half-finished add-on goes at the store's first use in a run, and only then
+    store = fd.COMFY_LORAS
+    st_file(store / ("a" * 32 + ".safetensors"), {"t": {}})
+    for n in ("b" * 32 + ".part", "b" * 32 + ".inside", "a" * 32 + ".inside"):
+        (store / n).write_bytes(b"x")
+    fd._ensure_lora_store()
+    check((store / ("b" * 32 + ".part")).is_file(), "not in the middle of a run: it may be a download")
+    fd._STORE["swept"] = None
+    fd._ensure_lora_store()
+    check(sorted(f.name[0] + f.suffix for f in store.glob("?" * 32 + ".*") if f.name[:32] in ("a" * 32, "b" * 32)) == ["a.inside", "a.safetensors"], "the notes of an add-on that is there stay")
+    for f in store.glob("a" * 32 + ".*"):
+        f.unlink()
+
+    # 12-26: the store's protection is looked at, and said once when it did not take
+    LOGS[:] = []
+    fd.COMFY_LORAS = Path(TMP) / "bare"
+    run_ = fd.subprocess.run
+    fd.subprocess.run = lambda *a, **k: None
+    fd._STORE["said"] = []
+    try:
+        fd._ensure_lora_store()
+        fd._ensure_lora_store()
+    finally:
+        fd.subprocess.run = run_
+    said = [m for m in LOGS if "not protected as it should be" in m]
+    check(len(said) == 1 and "not encrypted" in said[0] and "access list" in said[0] and str(TMP) not in said[0], f"one plain warning: {said}")
+    LOGS[:] = []
+    fd._ensure_lora_store()
+    said, sealed = [m for m in LOGS if "not protected as it should be" in m], os.stat(fd.COMFY_LORAS).st_file_attributes & 0x4000
+    check(not any("access list" in m for m in said) and bool(sealed) != bool(said), f"with the real commands it is right (encrypted here: {bool(sealed)}): {said}")
+    check(os.stat(fd.COMFY_LORAS).st_file_attributes & 0x6 == 0x6, "and hidden")
+    print("  the store is encrypted here:", bool(sealed))
+    fd.COMFY_LORAS = store
+
     # 31: concurrent edits from several threads are all applied
     lib_with({f"t{i}.safetensors": {"family": "sdxl"} for i in range(8)})
     ths = [threading.Thread(target=fd.job_lora_set, args=({"file": f"t{i}.safetensors", "strength": 0.1 * (i + 1)},

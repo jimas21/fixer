@@ -130,6 +130,38 @@ def _marked(path: str | Path) -> str:
         _k.LocalFree(sd)
 
 
+def only_ours(folder: str | Path) -> bool:
+    """Can this account and Windows itself open the folder, and nobody else, not even by a right that a folder above it hands down?"""
+    token, need, sid, text, sd = P(), D(), P(), P(), P()
+    if not _a.OpenProcessToken(P(_k.GetCurrentProcess()), 8, ctypes.byref(token)):
+        return False
+    try:
+        room = ctypes.create_string_buffer(256)          # TOKEN_USER: a pointer to who runs this
+        if not _a.GetTokenInformation(token, 1, room, 256, ctypes.byref(need)) \
+                or not _a.ConvertSidToStringSidW(P(struct.unpack_from("<Q", room)[0]), ctypes.byref(sid)):
+            return False
+        me = ctypes.wstring_at(sid.value)
+        _k.LocalFree(sid)
+    finally:
+        _k.CloseHandle(token)
+
+    def rights(sd) -> tuple[bool, set]:
+        if not _a.ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, 4, ctypes.byref(text), None):
+            return False, set()
+        flags, _, aces = ctypes.wstring_at(text.value).partition("(")
+        _k.LocalFree(text)
+        return "P" in flags.partition("D:")[2], set(aces.rstrip(")").split(")("))
+    if not _a.ConvertStringSecurityDescriptorToSecurityDescriptorW(f"D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)", 1, ctypes.byref(sd), None):
+        return False
+    want = rights(sd)
+    _k.LocalFree(sd)
+    if _a.GetNamedSecurityInfoW(ctypes.c_wchar_p(str(folder)), 1, 4, None, None, None, None, ctypes.byref(sd)):
+        return False
+    got = rights(sd)
+    _k.LocalFree(sd)
+    return want[0] and got == want
+
+
 def _low(mark: str) -> bool:
     """Is it open to a program behind the wall?"""
     who = mark.partition("(ML;")[2].partition(")")[0].rpartition(";")[2]
@@ -443,15 +475,51 @@ def _token(rank_: int = RANK) -> P:
         _k.CloseHandle(mine)
 
 
-def environment(path: str | None = None, **more: str) -> dict[str, str]:
-    """Built from nothing: what Windows' own programs need, and temporary files and the package tools' stores in Fixer's open
-    folders. No key of the owner's is in it, unless it is named in `more`."""
+# 12-26: the switches by which programs and libraries send nothing home about their use and look for no newer version of themselves
+QUIET = {"DO_NOT_TRACK": "1", "DISABLE_TELEMETRY": "1", "HF_HUB_DISABLE_TELEMETRY": "1", "HF_HUB_DISABLE_UPDATE_CHECK": "1",
+         "ORT_DISABLE_TELEMETRY": "1", "VLLM_NO_USAGE_STATS": "1", "GRADIO_ANALYTICS_ENABLED": "False", "NO_ALBUMENTATIONS_UPDATE": "1",
+         "PIP_DISABLE_PIP_VERSION_CHECK": "1", "npm_config_audit": "false", "npm_config_fund": "false", "npm_config_update_notifier": "false",
+         "NO_UPDATE_NOTIFIER": "1", "NEXT_TELEMETRY_DISABLED": "1", "DENO_NO_UPDATE_CHECK": "1", "GH_NO_UPDATE_NOTIFIER": "1",
+         "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "POWERSHELL_TELEMETRY_OPTOUT": "1", "POWERSHELL_UPDATECHECK": "Off"}
+
+
+def home_at(home: str | Path) -> dict[str, str]:
+    """The names by which a program finds its user's folder, for `home`."""
+    drive, rest = os.path.splitdrive(str(home))
+    return {"USERPROFILE": str(home), "HOME": str(home), "HOMEDRIVE": drive, "HOMEPATH": rest}
+
+
+def inside(home: Path, cache: Path, kept: Path | None = None, temp: Path | None = None, hf: Path | None = None) -> dict[str, str]:
+    """Every place where a program or its libraries put things of their own: its user's folders in `home`, caches in `cache`, and in
+    `kept` what is slow to make again and holds nothing of the owner's (compiled code). `hf`: where the downloaded models are."""
+    kept, temp, hf = kept or cache, temp or home / "tmp", hf or cache / "hf"
+    paths = {"APPDATA": home / "AppData" / "Roaming", "LOCALAPPDATA": home / "AppData" / "Local", "TEMP": temp, "TMP": temp, "TMPDIR": temp,
+             "HF_HOME": hf, "HF_HUB_CACHE": hf / "hub", "HF_XET_CACHE": hf / "xet", "HF_ASSETS_CACHE": hf / "assets",
+             "HF_MODULES_CACHE": hf / "modules", "HF_TOKEN_PATH": cache / "hf" / "token", "HF_STORED_TOKENS_PATH": cache / "hf" / "stored_tokens",
+             "MODELSCOPE_CACHE": cache / "modelscope", "XDG_CACHE_HOME": cache / "xdg", "XDG_CONFIG_HOME": cache / "xdg-config",
+             "XDG_DATA_HOME": cache / "xdg-data", "XDG_STATE_HOME": cache / "xdg-state", "YOLO_CONFIG_DIR": cache / "ultralytics",
+             "PIP_CACHE_DIR": cache / "pip", "UV_CACHE_DIR": cache / "uv", "npm_config_cache": cache / "npm",
+             "CUDA_CACHE_PATH": kept / "cuda", "TORCH_HOME": kept / "torch", "PYTORCH_KERNEL_CACHE_PATH": kept / "torch" / "kernels",
+             "TORCH_EXTENSIONS_DIR": kept / "torch" / "extensions", "TRITON_CACHE_DIR": kept / "triton", "CUPY_CACHE_DIR": kept / "cupy",
+             "WARP_CACHE_PATH": kept / "warp", "NUMBA_CACHE_DIR": kept / "numba", "MPLCONFIGDIR": kept / "mpl", "PYTHONPYCACHEPREFIX": kept / "pyc"}
+    return {**home_at(home), **{k: str(v) for k, v in paths.items()}}
+
+
+def environment(path: str | None = None, his_home: bool = False, **more: str) -> dict[str, str]:
+    """Built from nothing: what Windows' own programs need, and temporary files, the package tools' stores and the user's folder in
+    Fixer's open folders. No key of the owner's is in it, unless it is named in `more`. `his_home`: the user's folder is the owner's real
+    one, for a job that names something in it or was given a folder of his: the names it uses for them must lead there."""
     names = ("SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData",
              "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "USERPROFILE", "USERNAME", "USERDOMAIN", "COMPUTERNAME",
              "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PUBLIC", "ALLUSERSPROFILE", "OS", "NUMBER_OF_PROCESSORS",
              "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER")
     c, win = HOME / "tools" / "cache", os.environ.get("SystemRoot", r"C:\Windows")
-    return {**{n: os.environ[n] for n in names if n in os.environ},
+    # 12-26: they can't write in his real one, and what looks up its home failed there or went to a place Windows leaves open in it
+    own = {} if his_home else {**home_at(c / "home"), "APPDATA": str(c / "appdata" / "Roaming"), "LOCALAPPDATA": str(c / "appdata" / "Local")}
+    for k in ("HOME", "APPDATA", "LOCALAPPDATA"):
+        if k in own:
+            os.makedirs(own[k], exist_ok=True)
+    return {**{n: os.environ[n] for n in names if n in os.environ}, **own, **QUIET,
             # (a stray quote in PATH, as this PC has, stops Microsoft's compiler script)
             "PATH": (path or os.pathsep.join([f"{win}\\System32", win, f"{win}\\System32\\WindowsPowerShell\\v1.0"])).replace('"', ""),
             "TEMP": str(HOME / "tmp"), "TMP": str(HOME / "tmp"), "PIP_CACHE_DIR": str(c / "pip"), "UV_CACHE_DIR": str(c / "uv"),
@@ -757,7 +825,7 @@ def main(args: list[str]) -> int:
             raise Off(why)
         for d in allow:
             grants.append(Grant(d))
-        env = environment(os.environ.get("PATH"))
+        env = environment(os.environ.get("PATH"), his_home=bool(allow))
         try:
             stdio = None if window else tuple(f.fileno() for f in (sys.stdin, sys.stdout, sys.stderr))
         except (AttributeError, OSError, ValueError):    # (started without a console, by pythonw)

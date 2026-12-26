@@ -242,7 +242,7 @@ def case_its_settings():
     os.environ.update(env)
     try:
         one, two = fd._basalt_env(fe.of(exe, f)), fd._basalt_env(fe.KINDS["basalt"])
-        check(not any(k.upper().startswith("LLAMA_") for k in one) and "LLAMA_ARG_HOST" in two and one["TEMP"] == str(fd.BASALT_PRIVATE), "no stray variable changes its flags; Basalt's are as before")
+        check(not any(k.upper().startswith("LLAMA_") for k in one) and "LLAMA_ARG_HOST" in two and one["TEMP"] == str(fd.BASALT_PRIVATE) and all(e["APPDATA"].startswith(e["TEMP"]) and e["LOCALAPPDATA"].startswith(e["TEMP"]) for e in (one, two)), "no stray variable changes its flags; Basalt's are as before")
     finally:
         for k in env:
             os.environ.pop(k)
@@ -534,6 +534,9 @@ a = argparse.ArgumentParser(prog="convert.py")
 a.add_argument("--kind", default="auto", choices=["auto", "x"])
 a = a.parse_args()
 if os.environ.get("CUDA_VISIBLE_DEVICES") != "-1": sys.exit("the card is not hidden")
+e = os.environ
+if any(not e[k].startswith(e["TEMP"]) for k in ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "TORCH_HOME", "HF_HOME", "XDG_CACHE_HOME")) or not os.path.isdir(e["APPDATA"]):
+    sys.exit("its home is not in the room of this job")
 src = a.source
 files = sorted(os.listdir(src)) if os.path.isdir(src) else [os.path.basename(src)]
 for f in ([os.path.join(src, f) for f in files] if os.path.isdir(src) else [src]):

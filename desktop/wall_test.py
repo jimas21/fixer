@@ -128,6 +128,31 @@ def case_nothing_without_it():
         wall._PROVED.clear()
 
 
+def case_home():
+    """12-26: a program behind the wall has a home in the open folders, and the owner's own when his folder is part of the job."""
+    env, his = wall.environment(), wall.environment(his_home=True)
+    home = str(HOME / "tools" / "cache" / "home")
+    check(env["USERPROFILE"] == env["HOME"] == env["HOMEDRIVE"] + env["HOMEPATH"] == home and os.path.isdir(home), f"its home: {env['USERPROFILE']}")
+    check(all(env[k].startswith(str(HOME / "tools")) and os.path.isdir(env[k]) for k in ("APPDATA", "LOCALAPPDATA")), "and its settings")
+    check(all(his.get(k) == os.environ.get(k) for k in ("USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA")) and "HOME" not in his, "his real one, as it was")
+    check(all(e.get(k) == v for e in (env, his) for k, v in wall.QUIET.items()) and {"DO_NOT_TRACK", "HF_HUB_DISABLE_TELEMETRY", "npm_config_audit"} <= set(wall.QUIET), "no usage reports")
+    check(env["SystemRoot"] == os.environ["SystemRoot"] and env["ProgramData"] == os.environ["ProgramData"], "Windows' own places stay")
+    code, out = py("import os, pathlib\np = pathlib.Path.home() / 'AppData' / 'LocalLow' / 'x'\np.mkdir(parents=True)\n(p / 'a').write_text('1')\nprint(p)")
+    check(code == 0 and home in out and (Path(home) / "AppData" / "LocalLow" / "x" / "a").is_file(), f"it writes there: {code} {out}")
+    shutil.rmtree(Path(home) / "AppData")
+
+
+def case_only_ours():
+    d = HOME / "code" / "store"
+    d.mkdir()
+    check(not wall.only_ours(d), "a folder with the rights of the one above it is not only ours")
+    subprocess.run(["icacls", str(d), "/inheritance:r", "/grant:r", f"{os.environ['USERNAME']}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F"], capture_output=True, check=True)
+    subprocess.run(["icacls", str(d), "/remove:g", "*S-1-5-32-544", "*S-1-5-32-545", "*S-1-5-11", "*S-1-1-0"], capture_output=True, check=True)
+    check(wall.only_ours(d), "this account and Windows")
+    subprocess.run(["icacls", str(d), "/grant", "*S-1-1-0:(OI)(CI)R"], capture_output=True, check=True)
+    check(not wall.only_ours(d) and not wall.only_ours(HOME / "no such"), "one more may read: no")
+
+
 def case_it_holds():
     got = wall.prove()
     check(got.get("works") is True and len(got) >= 14, f"it does its own work, and every row is tried: {got}")
@@ -374,7 +399,7 @@ def main() -> int:
         for d in (PROJECT, *SHUT.values()):
             d.mkdir(parents=True)
         wall.open_places()
-        for case in (case_nothing_without_it, case_it_holds, case_writes, case_grant, case_cut_off, case_real_work, case_launcher, case_reading, case_proof,
+        for case in (case_nothing_without_it, case_home, case_only_ours, case_it_holds, case_writes, case_grant, case_cut_off, case_real_work, case_launcher, case_reading, case_proof,
                      case_moved, case_guard, case_above):
             t = time.monotonic()
             case()

@@ -504,6 +504,7 @@ def case_llama_key():
     port = stub.server_address[1]
     brain = fd.LLAMA
     saved = (fd.subprocess.Popen, fd._JOB, fd.ensure_files, fd._gpu_info, fd._free_port, fd._local_config)
+    saved_run = fd.subprocess.run
     used_keys: list[str] = []
     try:
         # the one client helper and the proof, straight
@@ -579,6 +580,7 @@ def case_llama_key():
               "the key is never in the argument list")
         check(key1 not in str(seen["env"]) and key1 not in str(dict(os.environ)), "no environment holds the key")
         check(seen["args"][seen["args"].index("--host") + 1] == "127.0.0.1", "it listens on this PC only")
+        check(all(seen["env"][k].startswith(str(fd.BASALT_PRIVATE)) for k in ("APPDATA", "LOCALAPPDATA", "XDG_CACHE_HOME")), "and so does the rest of its home")
         check(all(seen["env"][k] == str(fd.BASALT_PRIVATE) for k in ("TEMP", "TMP", "USERPROFILE")),
               "its log and temporary photos go to the private folder")
         brain._start("test/brain-gguf", choice, lambda s: None, gpu=False)
@@ -630,6 +632,7 @@ def case_llama_key():
         check(not any(k in line for k in used_keys for line in tap.lines), "the key never appears in the log")
     finally:
         (fd.subprocess.Popen, fd._JOB, fd.ensure_files, fd._gpu_info, fd._free_port, fd._local_config) = saved
+        fd.subprocess.run = saved_run
         os.environ.pop("LLAMA_ARG_API_KEY_FILE", None)
         brain.proc = None
         brain.stop()
@@ -663,6 +666,185 @@ def case_url_host_rule():
     check(out["absolute other host"][0] == 404, f"absolute URL naming another host: 404 ({out['absolute other host'][0]})")
     check(out["absolute loopback"][0] == 200, f"absolute URL naming 127.0.0.1: 200 ({out['absolute loopback'][0]})")
     check(out["plain"][0] == 200, f"plain request line: 200 ({out['plain'][0]})")
+
+
+PLACES = ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "HF_HOME", "HF_HUB_CACHE", "HF_TOKEN_PATH", "TORCH_HOME", "PYTORCH_KERNEL_CACHE_PATH",
+          "XDG_CACHE_HOME", "MPLCONFIGDIR", "CUDA_CACHE_PATH", "NUMBA_CACHE_DIR", "PIP_CACHE_DIR", "UV_CACHE_DIR", "PYTHONPYCACHEPREFIX")
+
+
+def inside_env(env: dict, what: str, root: str) -> None:
+    """What every helper's environment must be (12-26)."""
+    up = {k.upper(): v for k, v in env.items()}
+    check(len(up) == len(env), f"{what}: no name twice in another spelling")
+    out = [k for k in PLACES if not up.get(k, "").lower().startswith(root.lower() + os.sep)]
+    check(not out, f"{what}: every home and cache is inside: {out}")
+    check(up["HOMEDRIVE"] + up["HOMEPATH"] == up["USERPROFILE"], f"{what}: one home under both names")
+    check(not any("hf-secret" in v for v in env.values()), f"{what}: without the sign-in")
+    check(all(up.get(k) == "1" for k in ("HF_HUB_DISABLE_TELEMETRY", "DO_NOT_TRACK", "HF_HUB_DISABLE_IMPLICIT_TOKEN", "PIP_DISABLE_PIP_VERSION_CHECK"))
+          and up.get("NPM_CONFIG_AUDIT") == "false", f"{what}: no usage reports")
+    check(all(up.get(k) == os.environ[k] for k in ("PATH", "SYSTEMROOT", "PROGRAMDATA", "CUDA_PATH")), f"{what}: Windows, the driver and CUDA are found")
+    kept = os.path.relpath(up["CUDA_CACHE_PATH"], root).split(os.sep)[0]
+    check(kept in ("helpers", "voice"), f"{what}: compiled kernels outlast a restart: {kept}")
+
+
+def case_helper_homes():
+    import fixer_desktop as fd
+    root, tap = str(fd.ROOT), LogTap()
+    fd.log.addHandler(tap)
+    saved = (fd.subprocess.Popen, fd._JOB, fd.COMFY._knows_key, fd._comfy_guard_proof, fd.REAL_HOME, fd.BROWSER._ok)
+    before = {k: os.environ.get(k) for k in ("CUDA_PATH", "HF_TOKEN", "PYTHONPATH")}
+    os.environ.update(CUDA_PATH=r"C:\CUDA", HF_TOKEN="hf-secret")
+    seen: list = []
+
+    class Dead:
+        pid, stdin = 1, types.SimpleNamespace(write=lambda b: None, close=lambda: None)
+        poll = wait = kill = lambda self, *a: 0
+    fd.subprocess.Popen = lambda args, **k: seen.append(k.get("env")) or Dead()
+    fd._JOB = types.SimpleNamespace(add=lambda p: None)
+
+    def tried(f):
+        try:
+            f()
+        except fd.UserFacing:
+            pass
+        return seen[-1]
+    try:
+        fd.COMFY.proc, fd.BROWSER.proc, fd.BROWSER._ok = None, None, True
+        comfy, browser = tried(fd.COMFY.ensure), tried(fd.BROWSER.ensure)
+        for what, env in {"the picture engine": comfy, "the browser": browser, "the chat engine": fd._basalt_env(), "the second engine": fd._basalt_env({"env_without": ["LLAMA_"]}),
+                          "the picture helper": fd._helper_env("picture helper", fd.HELPER_PRIVATE, hf=fd.MODELS), "the voice": fd._voice_env("kokoro")}.items():
+            inside_env(env, what, root)
+        run = str(fd.ROOT / "run") + os.sep
+        check(all(comfy[k].startswith(str(fd.COMFY_PRIVATE)) and browser[k].startswith(run) for k in ("USERPROFILE", "LOCALAPPDATA", "TEMP")), "their homes are wiped with run/")
+        check(comfy["HF_HOME"] == str(fd.MODELS) and comfy["HF_HUB_CACHE"] == str(fd.MODELS / "hub"), "the picture engine still finds the models")
+        check(browser["PLAYWRIGHT_BROWSERS_PATH"] == str(fd.BROWSER_HOME) and browser["FIXER_BROWSER_HOST"] == "127.0.0.1", "the browser its Chromium")
+        starts = [x for x in tap.lines if " starts; its home: " in x]
+        check(len(starts) >= 6, f"each start says which home it got: {starts}")
+        # one name in REAL_HOME gives one helper his real folders back, and no more than those
+        fd.REAL_HOME = ("picture engine", "chat engine")
+        fd.COMFY.proc = fd.BROWSER.proc = None
+        comfy, browser, chat = tried(fd.COMFY.ensure), tried(fd.BROWSER.ensure), fd._basalt_env()
+        check(all(comfy.get(k) == os.environ.get(k) for k in ("USERPROFILE", "APPDATA", "LOCALAPPDATA")) and comfy["TEMP"].startswith(root) and comfy["CUDA_CACHE_PATH"].startswith(root)
+              and "HF_TOKEN" not in comfy, "switched back: his folders; caches, temporary files and the sign-in as before")
+        check(browser["USERPROFILE"].startswith(run), "the others stay inside")
+        check(chat["USERPROFILE"] == chat["HOME"] == str(fd.BASALT_PRIVATE) and chat["APPDATA"] == os.environ["APPDATA"], "the chat engine's log and photos stay in the folder that is wiped")
+    finally:
+        fd.subprocess.Popen, fd._JOB, fd.COMFY._knows_key, fd._comfy_guard_proof, fd.REAL_HOME, fd.BROWSER._ok = saved
+        fd.COMFY.proc = fd.BROWSER.proc = None
+        for k, v in before.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        fd.log.removeHandler(tap)
+        fd._wipe_basalt_private()
+
+
+# the real picture helper, started both ways; in a program of its own, because confine() can't be taken off again
+HELPER = """
+import json, os, sys, time
+sys.path.insert(0, sys.argv[1])
+import fixer_desktop as fd, psutil
+first = ("HF_TOKEN" in os.environ, fd._hf_token())
+class In:
+    said = [("sign-in", "from the server")]
+    def recv(self):
+        if not self.said: raise EOFError
+        return self.said.pop()
+got = []
+for closed in (False, True):
+    fd.CLOSED, w = closed, fd.Worker()
+    w._start()
+    end, env = time.time() + 60, {}
+    while time.time() < end and "helper" not in str(env.get("CUDA_CACHE_PATH")):
+        time.sleep(0.2)
+        try: env = psutil.Process(w.proc.pid).environ()
+        except psutil.Error: pass
+    alive = w.alive
+    w.stop()
+    got.append([env, alive, fd.HELPER_PRIVATE.exists()])
+fd._worker_main(In(), None)
+print(json.dumps({"first": first, "got": got, "token": fd._hf_token(), "root": str(fd.ROOT)}))
+"""
+
+
+def case_real_helper():
+    home = Path(TMP) / "helper-home"
+    home.mkdir()
+    r = subprocess.run([sys.executable, "-B", "-c", HELPER, str(HERE)], capture_output=True, text=True, timeout=180,
+                       env={**os.environ, "FIXER_HOME": str(home), "TEMP": str(home), "TMP": str(home), "HF_TOKEN": "hf-secret", "CUDA_PATH": r"C:\CUDA"})
+    lines = r.stdout.strip().splitlines()
+    check(r.returncode == 0 and lines, f"it runs: {r.returncode} {r.stderr[-800:]}")
+    if r.returncode or not lines:
+        return
+    d = json.loads(lines[-1])
+    check(d["first"] == [False, "hf-secret"], f"a sign-in given to the server is out of its environment, and known: {d['first'][0]}")
+    check(d["token"] == "from the server", "the helper is told it over the pipe")
+    os.environ["CUDA_PATH"], was = r"C:\CUDA", os.environ.get("CUDA_PATH")
+    for (env, alive, left), what in zip(d["got"], ("the helper", "the helper of a closed server")):
+        check(alive and not left, f"{what}: it runs, and its home goes with it")
+        inside_env(env, what, d["root"])
+    os.environ.pop("CUDA_PATH") if was is None else os.environ.__setitem__("CUDA_PATH", was)
+
+
+def case_sign_in():
+    import fixer_desktop as fd
+    his, was, real = Path(TMP) / "his", list(fd._HF_SIGN_IN), os.environ["USERPROFILE"]
+    f, ours = his / ".cache" / "huggingface" / "token", fd.ROOT / "hf_token"
+    f.parent.mkdir(parents=True)
+    f.write_text("hf-his\n")
+    calls: list = []
+
+    class Api:
+        def __init__(self, **k):
+            calls.append(("api", k))
+
+        def model_info(self, repo, **k):
+            calls.append(("info", k))
+            return types.SimpleNamespace(siblings=[types.SimpleNamespace(rfilename="a.py", size=1)])
+
+    def snapshot(repo, local_files_only=False, **k):
+        calls.append(("here" if local_files_only else "fetch", k))
+        if local_files_only:
+            raise FileNotFoundError
+        return TMP
+    fake = types.SimpleNamespace(HfApi=Api, snapshot_download=snapshot, scan_cache_dir=lambda p: 1 / 0)
+    hub, sys.modules["huggingface_hub"] = sys.modules.get("huggingface_hub"), fake
+    os.environ["USERPROFILE"] = str(his)
+    try:
+        fd._HF_SIGN_IN.clear()
+        check(fd._hf_token() == "hf-his" and fd.sec.is_sealed(ours) and f.read_text() == "hf-his\n", "his sign-in is used, copied sealed, and his file left alone")
+        f.write_text("another")
+        fd._HF_SIGN_IN.clear()
+        check(fd._hf_token() == "hf-his", "read inside from then on")
+        fd.ensure_model("a/b", ["*.py"], lambda s: None, revision="abc")
+        got = {n: k for n, k in calls}
+        check(got["api"] == {"token": "hf-his"} and got["fetch"]["token"] == "hf-his" and "token" not in got["here"], "what downloads gets it")
+        check(all(got[n]["revision"] == "abc" for n in ("here", "info", "fetch")), "a revision that is asked for is the only one fetched")
+        calls.clear()
+        fd.ensure_model("a/b", ["*.py"], lambda s: None)
+        check(not any("revision" in k for _, k in calls), "without one: as before")
+        # the cut-out tool runs code from its folder: the revision that is here, offline
+        asked, tool, snap = [], fd.ENGINE.tool, fd.MODELS / "hub" / "models--ZhengPeng7--BiRefNet_HR" / "snapshots" / "f00d"
+        fd.ENGINE.tool = lambda *a, **k: asked.append((a, k))
+        torch, sys.modules["torch"] = sys.modules.get("torch"), types.ModuleType("torch")
+        loads, tf = [], sys.modules.get("transformers")
+        sys.modules["transformers"] = types.SimpleNamespace(AutoModelForImageSegmentation=types.SimpleNamespace(from_pretrained=lambda p, **k: loads.append(k) or 1 / 0))
+        try:
+            fd._birefnet(fd.CUT_GENERAL, lambda s: None)
+            snap.mkdir(parents=True)
+            fd._birefnet(fd.CUT_GENERAL, lambda s: None)
+            try:
+                asked[-1][0][-1]("folder")
+            except ZeroDivisionError:
+                pass
+        finally:
+            fd.ENGINE.tool = tool
+            for n, m in (("torch", torch), ("transformers", tf)):
+                sys.modules.pop(n) if m is None else sys.modules.__setitem__(n, m)
+        check([k for _, k in asked] == [{}, {"revision": "f00d"}] and loads == [{"trust_remote_code": True, "local_files_only": True}], f"pinned: {[k for _, k in asked]} {loads}")
+    finally:
+        os.environ["USERPROFILE"] = real
+        sys.modules.pop("huggingface_hub") if hub is None else sys.modules.__setitem__("huggingface_hub", hub)
+        fd._HF_SIGN_IN[:] = was
+        ours.unlink(missing_ok=True)
 
 
 def main():

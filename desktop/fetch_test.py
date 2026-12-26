@@ -29,6 +29,7 @@ import fixer_update as fu  # noqa: E402
 import fixer_work as fw  # noqa: E402
 import fixer_yes as fy  # noqa: E402
 
+fd._hf_token = lambda: ""                                # (his own sign-in is not looked for)
 checks = failed = 0
 ROOT = Path(TMP)
 CHAT = "chat:a"
@@ -340,12 +341,12 @@ def case_the_real_opener():
             check(False, "a connection to a private address is refused")
         except OSError as e:
             check(isinstance(e, fd._PrivatePeer), "a connection to a private address is refused, whatever the name said before")
-    os.environ["HF_TOKEN"] = "k"
+    was, fd._hf_token = fd._hf_token, lambda: "k"
     try:
         check("Authorization" in fd._lora_headers("https://huggingface.co/a/b") and "Authorization" not in fd._lora_headers("https://cdn.huggingface.co/a")
               and "Authorization" not in fd._lora_headers("https://huggingface.co.evil.example/a"), "his key goes to its own site only")
     finally:
-        del os.environ["HF_TOKEN"]
+        fd._hf_token = was
 
 
 def case_names():
@@ -821,6 +822,19 @@ def case_pictures_and_add_ons():
     said = use(h, "place", item=i, to="qwen21", **{"as": "add_on"})
     lib = [e for e in fd._lora_entries() if e["name"] == "style"]
     check("is with the add-ons (qwen21)" in said and len(lib) == 1, f"it is in the app's own list: {said}")
+    # 12-26: one that is not added doesn't stay either; what it was fetched from is still known
+    ff.forget(None)
+    h = chat("get https://p.example/other.safetensors", env=env)
+    i = got_in(h, site, "https://p.example/other.safetensors", weights("transformer_blocks.0.lora_A.weight", "transformer_blocks.0.lora_B.weight"))
+    said, there = use(h, "place", item=i, to="nothing", **{"as": "add_on"}), ff.held_file(ff.load(i)).is_file()
+    check("to is one of" in said and there, f"a family that does not exist: nothing was tried, so it is still here: {said}")
+    real, fd._stream_lora = fd._stream_lora, lambda *a, **k: (_ for _ in ()).throw(fd.UserFacing("no room"))
+    said = use(h, "place", item=i, to="qwen21", **{"as": "add_on"})
+    fd._stream_lora = real
+    c = ff.load(i)
+    check("no room" in said and not ff.held_file(c).exists() and c["state"] == "failed" and "deleted" in ff._state(c), f"told, and the file is gone: {said} {c['state']}")
+    use(h, "fetch", action="get", item=i)
+    check(ff.held_file(ff.load(i)).is_file() and "is with the add-ons" in use(h, "place", item=i, to="qwen21", **{"as": "add_on"}), "and it can be fetched and added again")
     ff.forget(None)
     i = got_in(chat("get https://p.example/w.safetensors", env=env), site, "https://p.example/w.safetensors", weights("blocks.0.w", cut=2))
     check("cut off" in use(h, "place", item=i, **{"as": "picture_model"}), "a cut-off file is not taken")

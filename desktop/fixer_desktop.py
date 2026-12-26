@@ -105,6 +105,7 @@ from pathlib import Path
 
 ROOT = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
 import fixer_secure as sec  # noqa: E402  (sealing at rest, the hidden folders; standard library only)
+import fixer_wall  # noqa: E402  (the same)
 
 SHOWN = []
 if __name__ == "__main__" and "--selfcheck" not in sys.argv:
@@ -184,17 +185,40 @@ try:
 except OSError:
     pass                                                 # main() tries again, and there it must work
 os.environ["HF_HOME"] = str(MODELS)
-os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-os.environ["DISABLE_TELEMETRY"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-# Hugging Face read token (for gated models): first of these that exists. `hf auth login` writes the last one.
-for _t in (ROOT / "hf_token", MODELS / "token", Path.home() / ".cache" / "huggingface" / "token"):
-    if _t.is_file() and not os.environ.get("HF_TOKEN"):
+os.environ.update(fixer_wall.QUIET)                      # no usage reports, no looking for updates; children inherit it
+# 12-26: the Hugging Face sign-in (for gated models) is in no environment any more: every program started from here had it.
+# Only what downloads from there asks for it (_hf_token).
+SIGN_INS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN")
+_HF_SIGN_IN = [x for x in [os.environ.pop(n, "").strip() for n in SIGN_INS] if x][:1]
+
+
+def _hf_token() -> str:
+    """The Hugging Face sign-in, "" = none: from the environment the server was started with, else from the first of these files.
+    `hf auth login` writes the last one, in his profile: that is copied, sealed, to the first and read there from then on."""
+    if _HF_SIGN_IN:
+        return _HF_SIGN_IN[0]
+    ours = ROOT / "hf_token"
+    for f in (ours, MODELS / "token", Path.home() / ".cache" / "huggingface" / "token"):
         try:
-            os.environ["HF_TOKEN"] = (sec.read_text(_t) or "").strip()   # ROOT/hf_token may be sealed (DPAPI)
-        except Exception:                              # noqa: BLE001  (unreadable token: carry on without one)
-            pass
+            got = (sec.read_text(f) or "").strip() if f.is_file() else ""      # ROOT/hf_token may be sealed (DPAPI)
+        except Exception:                                # noqa: BLE001  (unreadable token: carry on without it)
+            continue
+        if got:
+            if not ours.exists():
+                try:
+                    sec.write_text(ours, got)
+                except Exception as e:                   # noqa: BLE001
+                    log.warning("the Hugging Face sign-in could not be copied into Fixer's folder: %s", e.__class__.__name__)
+            _HF_SIGN_IN[:] = [got]
+            return got
+    return ""
+
+
+def _signed_in() -> dict:
+    """For the calls of huggingface_hub that reach the internet."""
+    return {"token": t} if (t := _hf_token()) else {}
 
 from aiohttp import web  # noqa: E402
 import brain_agent  # noqa: E402
@@ -219,7 +243,6 @@ import fixer_knobs  # noqa: E402
 import fixer_links  # noqa: E402
 import fixer_term  # noqa: E402
 import fixer_code  # noqa: E402
-import fixer_wall  # noqa: E402
 import fixer_place  # noqa: E402
 brain_memory.RECORDS.disk = brain_memory.Disk(ROOT / "self" / "memory")   # 12-25: chats, sealed under the phone's key
 fixer_self.BOOKS = brain_memory.RECORDS
@@ -468,29 +491,31 @@ def _part_has_weights(part: Path) -> bool:
         return False
 
 
-def ensure_model(repo: str, patterns: list[str], status, kind: str = "model") -> str:
-    """Downloads the files of `repo` matching `patterns` into the capped folder and returns its path."""
+def ensure_model(repo: str, patterns: list[str], status, kind: str = "model", revision: str | None = None) -> str:
+    """Downloads the files of `repo` matching `patterns` into the capped folder and returns its path. `revision`: that one and no newer."""
     from huggingface_hub import HfApi, snapshot_download
 
+    pin = {"revision": revision} if revision else {}
     try:
-        path = snapshot_download(repo, allow_patterns=patterns, local_files_only=True)
+        path = snapshot_download(repo, allow_patterns=patterns, local_files_only=True, **pin)
         if _complete(Path(path)):
             return path
     except Exception:
         pass
-    info = HfApi().model_info(repo, files_metadata=True)
+    info = HfApi(**_signed_in()).model_info(repo, files_metadata=True, **pin)
     files = wanted([(s.rfilename, s.size or 0) for s in info.siblings], patterns)
-    return ensure_files(repo, files, status, kind)
+    return ensure_files(repo, files, status, kind, **pin)
 
 
-def ensure_files(repo: str, files: list[tuple[str, int]], status, kind: str = "model") -> str:
+def ensure_files(repo: str, files: list[tuple[str, int]], status, kind: str = "model", revision: str | None = None) -> str:
     """Downloads exactly `files` [(name, size)] of `repo` into the capped folder (evicting least-recently-used
     models first) and returns the snapshot path."""
     from huggingface_hub import scan_cache_dir, snapshot_download
 
+    pin = {"revision": revision} if revision else {}
     names = [f for f, _ in files]
     try:
-        path = snapshot_download(repo, allow_patterns=names, local_files_only=True)
+        path = snapshot_download(repo, allow_patterns=names, local_files_only=True, **pin)
         if all((Path(path) / n).is_file() for n in names):
             return path
     except Exception:
@@ -529,7 +554,7 @@ def ensure_files(repo: str, files: list[tuple[str, int]], status, kind: str = "m
                          f"{gb(max(0, cap - used))} of {CAP_GB:.0f} GB are free. Remove a model first: in the model "
                          f"list, press and hold one marked “On your computer”.")
     status(f"Downloading {kind} ({max(1, round(need / 1024 ** 3))} GB)…")
-    return snapshot_download(repo, allow_patterns=names)
+    return snapshot_download(repo, allow_patterns=names, **pin, **_signed_in())
 
 
 # ---------------------------------------------------------------- which chat model answers (names from the llama.cpp days)
@@ -559,7 +584,7 @@ def gguf_choice(repo: str):
         return _GGUF_PICK[repo]
     from huggingface_hub import HfApi
     try:
-        info = HfApi().model_info(repo, files_metadata=True)
+        info = HfApi(**_signed_in()).model_info(repo, files_metadata=True)
         files = [(x.rfilename, x.size or 0) for x in info.siblings]
     except Exception:
         files = _cached_files(repo)          # offline: whatever is already on disk
@@ -1713,12 +1738,37 @@ def _owner_gone(owner: str) -> bool:
         return False                                         # can't tell: leave it alone
 
 
+# ---- where the programs the server starts have their home (12-26)
+# A helper gets the server's environment, so it finds Windows, the driver, CUDA and the fonts, but its user's folders, temporary files
+# and every cache are inside Fixer: the home and the temporary files under run/, wiped with it, and only what is slow to make again
+# (kernels compiled for the card, Python's compiled code; nothing of the owner's) in helpers/<name>, which stays.
+# The one place to give a helper the owner's real user folders back, should a start show that it can't do without: its name in REAL_HOME
+# ("picture engine", "picture helper", "chat engine", "browser", "voice"). Its caches and temporary files stay inside even then.
+REAL_HOME: tuple[str, ...] = ()
+HELPERS = ROOT / "helpers"
+
+
+def _helper_env(who: str, home: Path, kept: Path | None = None, cache: Path | None = None, temp: Path | None = None, hf: Path | None = None,
+                without: tuple = (), **own: str) -> dict:
+    """The environment of the helper `who`, its folders made. `without`: beginnings of names it must not get. `own` wins over all."""
+    kept = kept or HELPERS / who.replace(" ", "-")
+    env = {**fixer_wall.inside(home, cache or home / "cache", kept, temp, hf), **fixer_wall.QUIET, "PYTHONNOUSERSITE": "1", "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1"}
+    for d in (env["APPDATA"], env["LOCALAPPDATA"], env["TEMP"], env["CUDA_CACHE_PATH"]):
+        Path(d).mkdir(parents=True, exist_ok=True)
+    real = who in REAL_HOME
+    if real:                                             # (the chat engine's log and a chat's photo go to its home, whatever is set here)
+        for k in ("APPDATA", "LOCALAPPDATA") if who == "chat engine" else ("APPDATA", "LOCALAPPDATA", *fixer_wall.home_at(home)):
+            del env[k]
+    env.update(own)
+    taken, home = {k.upper() for k in env}, home.relative_to(ROOT) if home.is_relative_to(ROOT) else home
+    log.info("the %s starts; its home: %s", who, "the real user folders" if real else "inside, wiped with run" if home.parts[0] == "run" else f"inside, {home.as_posix()}")
+    return {**{k: v for k, v in os.environ.items() if k.upper() not in taken and k.upper() not in SIGN_INS and not (without and k.upper().startswith(without))}, **env}
+
+
 def _basalt_env(spec: dict | None = None) -> dict:
     """Its log has no off switch, and a chat photo stands there while it is read: both go to a private folder we wipe."""
-    home = str(BASALT_PRIVATE)
     left_out = tuple((spec or {}).get("env_without", ()))        # (a stray variable of its own would change its flags)
-    ours = {k: v for k, v in os.environ.items() if not (left_out and k.upper().startswith(left_out))}
-    return {**ours, "USERPROFILE": home, "HOME": home, "TEMP": home, "TMP": home, ENGINE_OWNER: _engine_owner()}
+    return _helper_env("chat engine", BASALT_PRIVATE, temp=BASALT_PRIVATE, hf=MODELS, without=left_out, **{ENGINE_OWNER: _engine_owner()})
 
 
 def _reap_stray_basalt() -> None:
@@ -3505,10 +3555,10 @@ class Engine:
         self.tools = {}
         _free()
 
-    def tool(self, repo: str, files: list[str], status, kind: str, load):
+    def tool(self, repo: str, files: list[str], status, kind: str, load, **pin):
         """A small model, loaded once and kept on the card until the idle unload."""
         if repo not in self.tools:
-            path = ensure_model(repo, files, status, kind)
+            path = ensure_model(repo, files, status, kind, **pin)
             self.tools[repo] = load(path)
         return self.tools[repo]
 
@@ -3610,7 +3660,7 @@ class Engine:
                 # A community retrain of the picture part only: the rest comes from the base model already here.
                 base_repo, filename, cls_name = overlay
                 from huggingface_hub import HfApi
-                size = next((s.size or 0 for s in HfApi().model_info(repo, files_metadata=True).siblings
+                size = next((s.size or 0 for s in HfApi(**_signed_in()).model_info(repo, files_metadata=True).siblings
                              if s.rfilename == filename), 0)
                 swap_dir = ensure_files(repo, [(filename, size)], status, "image model add-on")
                 status("Loading image model…")
@@ -3747,12 +3797,17 @@ class _RemoteLlama:
         self._running = False
 
 
-def _worker_main(inbox, outbox):
+def _worker_main(inbox, outbox, env: dict | None = None):
     """The helper process. Pictures, video, cut-out and upscale load their models here, so ending this process gives
     every byte of RAM and graphics memory back to Windows (Python keeps freed memory for itself otherwise: the
     server once held 41 GB after "unloading", and Windows paged it to disk)."""
     import queue
     global LLAMA
+    if env is not None:                                  # started by multiprocessing, which hands on the server's own
+        for k in set(os.environ) - {k.upper() for k in env}:
+            del os.environ[k]
+        os.environ.update(env)
+        tempfile.tempdir, sys.pycache_prefix = env["TEMP"], env["PYTHONPYCACHEPREFIX"]
     sec.confine(ROOT)                                    # 12-24: like the server: writes only inside its own folder
     lower_priority()
     lock = threading.Lock()
@@ -3788,9 +3843,14 @@ def _worker_main(inbox, outbox):
             cancel.set()
         elif msg[0] == "ack":
             acks.put(True)
+        elif msg[0] == "sign-in":                        # it downloads from Hugging Face too (ensure_files)
+            _HF_SIGN_IN[:] = [msg[1]]
 
 
-def _closed_helper(*ends):
+HELPER_PRIVATE = sec.run_folder(ROOT, "picture helper")  # its home: wiped at its start and stop
+
+
+def _closed_helper(*ends, env: dict | None = None):
     """12-25: multiprocessing has its child open the server to fetch the pipes, and a closed server (process_lock) refuses that.
     Here the helper is born with the two ends. This file's path is on its command line because fixerctl knows ours by it."""
     handles = [c.fileno() for c in ends]
@@ -3800,7 +3860,7 @@ def _closed_helper(*ends):
             "from multiprocessing.connection import PipeConnection as P; "
             "fd._worker_main(P(int(sys.argv[2]), writable=False), P(int(sys.argv[3]), readable=False))")
     proc = subprocess.Popen([sys._base_executable, "-c", code, str(Path(__file__).resolve()), *map(str, handles)],
-                            env={**os.environ, "__PYVENV_LAUNCHER__": sys.executable}, stdin=subprocess.DEVNULL,
+                            env={**(env or os.environ), "__PYVENV_LAUNCHER__": sys.executable}, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,   # its errors go where ours do
                             startupinfo=subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles}))
     proc.is_alive, proc.join = (lambda: proc.poll() is None), proc.wait      # what Worker asks of a multiprocessing one
@@ -3825,16 +3885,20 @@ class Worker:
         ctx = mp.get_context("spawn")
         recv_in, send_in = ctx.Pipe(duplex=False)        # server -> helper
         recv_out, send_out = ctx.Pipe(duplex=False)      # helper -> server
+        shutil.rmtree(HELPER_PRIVATE, ignore_errors=True)
+        env = _helper_env("picture helper", HELPER_PRIVATE, hf=MODELS)
         if CLOSED:
-            self.proc = _closed_helper(recv_in, send_out)
+            self.proc = _closed_helper(recv_in, send_out, env=env)
         else:
-            self.proc = ctx.Process(target=_worker_main, args=(recv_in, send_out), daemon=True, name="fixer-worker")
+            self.proc = ctx.Process(target=_worker_main, args=(recv_in, send_out, env), daemon=True, name="fixer-worker")
             self.proc.start()
         _JOB.add(self.proc)                              # 11-18: dies with the server even if own() failed
         recv_in.close()
         send_out.close()
         self.to_worker, self.from_worker = send_in, recv_out
         self.loaded = None
+        if token := _hf_token():
+            send_in.send(("sign-in", token))
 
     def stop(self):
         if self.proc is not None:
@@ -3843,6 +3907,7 @@ class Worker:
                 self.proc.join(10)
             except Exception:
                 pass
+            shutil.rmtree(HELPER_PRIVATE, ignore_errors=True)
         for c in (self.to_worker, self.from_worker):
             try:
                 if c is not None:
@@ -6695,7 +6760,15 @@ class _HandsEnv:
                 "name": re.sub(r"\.safetensors$", "", part["name"], flags=re.I), "nsfw": card.get("nsfw", True),      # (not known: counted as 18+)
                 "files": [{"name": re.sub(r"(\.safetensors)?$", ".safetensors", part["name"], count=1, flags=re.I), "url": card["url"], "size": card["size"], "sha256": card["got"],
                            "pickle": None, "virus": None}]}
-        job_lora_add({"family": family}, out.append, threading.Event(), plan, lambda _: _Local(src))
+        try:
+            job_lora_add({"family": family}, out.append, threading.Event(), plan, lambda _: _Local(src))
+        except BaseException:                            # 12-26: it stood there in the clear, its maker's notes in it, until the chat went
+            try:
+                src.unlink(missing_ok=True)
+                fixer_fetch.change(card["id"], state="failed", why="it could not be added, so the file was deleted")
+            except Exception as e:                       # noqa: BLE001 - what went wrong first is what he is told
+                log.warning("an add-on that was not added could not be deleted: %s", e.__class__.__name__)
+            raise
         got = next(f for f in out if f.get("t") == "info")
         src.unlink(missing_ok=True)
         return f"`{plan['name']}` is with the add-ons ({got['added'][0]['family']})." + (f" {got['warning']}" if got.get("warning") else "")
@@ -7092,6 +7165,7 @@ def _read_page(url: str, cancel=None) -> str:
 BROWSER_PORT = int(os.environ.get("FIXER_BROWSER_PORT", "0"))   # 0 = a free one, new at every start
 BROWSER_SCRIPT = Path(__file__).with_name("browser_service.py")
 BROWSER_HOME = ROOT / "browsers"
+BROWSER_PRIVATE = sec.run_folder(ROOT, "browser")        # its user's folders and Chromium's profile: wiped at every start
 BROWSER_ON = os.environ.get("FIXER_BROWSER", "1") == "1"
 
 
@@ -7143,8 +7217,9 @@ class Browser:
             if not self.available():
                 raise UserFacing("The browser on your computer isn't installed. Re-run the installer to add it.")
             self.port, self.key = BROWSER_PORT or _free_port(), secrets.token_hex(32)
-            env = {**os.environ, "FIXER_BROWSER_PORT": str(self.port), "FIXER_BROWSER_HOST": "127.0.0.1",
-                   "PLAYWRIGHT_BROWSERS_PATH": str(BROWSER_HOME)}
+            shutil.rmtree(BROWSER_PRIVATE, ignore_errors=True)
+            env = _helper_env("browser", BROWSER_PRIVATE, FIXER_BROWSER_PORT=str(self.port), FIXER_BROWSER_HOST="127.0.0.1",
+                              PLAYWRIGHT_BROWSERS_PATH=str(BROWSER_HOME))
             self.proc = subprocess.Popen([sys.executable, str(BROWSER_SCRIPT)], stdin=subprocess.PIPE,
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -7354,20 +7429,9 @@ def _voice_env(tool: str) -> dict:
     """What voice/env.ps1 sets for a tool, for running it offline: every cache, temp and home path inside its own folder. The
     server's Hugging Face sign-in is not handed on."""
     r = VOICE_DIR / tool
-    home, cache = r / "home", r / "cache"
-    paths = {"FIXER_VOICE": r, "TEMP": r / "tmp", "TMP": r / "tmp", "USERPROFILE": home, "HOME": home,
-             "APPDATA": home / "AppData/Roaming", "LOCALAPPDATA": home / "AppData/Local", "PYTHONPYCACHEPREFIX": cache / "pyc",
-             "HF_HOME": cache / "hf", "HF_HUB_CACHE": cache / "hf/hub", "HF_XET_CACHE": cache / "hf/xet",
-             "HF_TOKEN_PATH": cache / "hf/token", "XDG_CACHE_HOME": cache / "xdg", "TORCH_HOME": cache / "torch",
-             "MODELSCOPE_CACHE": cache / "modelscope", "NUMBA_CACHE_DIR": cache / "numba", "MPLCONFIGDIR": cache / "mpl",
-             "CUDA_CACHE_PATH": cache / "cuda"}
-    on = ("PYTHONNOUSERSITE", "HF_HUB_DISABLE_TELEMETRY", "HF_HUB_DISABLE_UPDATE_CHECK", "HF_HUB_DISABLE_IMPLICIT_TOKEN",
-          "DO_NOT_TRACK", "ORT_DISABLE_TELEMETRY", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
-    kept = {k: v for k, v in os.environ.items() if k.upper() not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "PYTHONPATH", "PYTHONHOME")}
-    if tool == "kokoro":                                 # numpy's own threads, beside the speaker's: they only get in its way
-        kept["BLIS_NUM_THREADS"] = "1"
-    return {**kept, **{k: str(v) for k, v in paths.items()}, **{k: "1" for k in on},
-            "FIXER_VOICE_THREADS": str(int(_tune("voice_threads", 8)))}
+    more = {"BLIS_NUM_THREADS": "1"} if tool == "kokoro" else {}     # numpy's own threads, beside the speaker's: they only get in its way
+    return _helper_env("voice", r / "home", kept=r / "cache", cache=r / "cache", temp=r / "tmp", without=("PYTHONPATH", "PYTHONHOME"),
+                       FIXER_VOICE=str(r), HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", FIXER_VOICE_THREADS=str(int(_tune("voice_threads", 8))), **more)
 
 
 def _voice_command(tool: str, script: Path) -> list[str]:
@@ -8830,9 +8894,13 @@ def _birefnet(repo: str, status):
     def load(path):
         from transformers import AutoModelForImageSegmentation
         status("Loading the cut-out tool…")
-        m = AutoModelForImageSegmentation.from_pretrained(path, trust_remote_code=True)
+        m = AutoModelForImageSegmentation.from_pretrained(path, trust_remote_code=True, local_files_only=True)
         return m.to("cuda").half().eval()
-    return ENGINE.tool(repo, ["*.json", "*.py", "model.safetensors"], status, "cut-out tool", load), torch
+    # 12-26: it runs the Python that comes with the model: the revision that is here, never a newer one unseen
+    here = _snapshot(repo)
+    if here is None:
+        log.warning("the cut-out tool %s is not here: its present version is fetched, with the code in it", repo)
+    return ENGINE.tool(repo, ["*.json", "*.py", "model.safetensors"], status, "cut-out tool", load, **({"revision": here.name} if here else {})), torch
 
 
 def _matte(model, torch, img, size: int = 2048):
@@ -10887,8 +10955,9 @@ class Comfy:
             args += ["--cache-ram", f"{_tune('comfy_cache_active_gb', 3.0):g}",
                      f"{_tune('comfy_cache_inactive_gb', 6.0):g}"]
             t_spawn = time.monotonic()
+            env = _helper_env("picture engine", COMFY_PRIVATE / "home", hf=MODELS)
             self.proc = subprocess.Popen(args, cwd=str(COMFY_DIR), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL, creationflags=flags)
+                                         stderr=subprocess.DEVNULL, creationflags=flags, env=env)
             _JOB.add(self.proc)                        # dies with this server, however it exits
             _hand_over(self.proc, json.dumps({"key": self.key, "args": folders}))
             nonce = secrets.token_hex(16)
@@ -11507,9 +11576,10 @@ def _ensure_lora_store() -> None:
         account can read the contents; every other account, administrators included, sees ciphertext;
       - an ACL restricted to this account + SYSTEM, so no other account can even list it.
     None of this blocks this account's own reads, so ComfyUI loads the files normally. Each step is best-effort:
-    a failure never stops the store working (we are its owner). EFS keys live with this user's profile — back the
-    cert up once (`cipher /x`) or a lost profile means lost LoRAs."""
+    a failure never stops the store working (we are its owner); what did not take is said in the log, once (12-26).
+    EFS keys live with this user's profile — back the cert up once (`cipher /x`) or a lost profile means lost LoRAs."""
     COMFY_LORAS.mkdir(parents=True, exist_ok=True)
+    _sweep_lora_store()
     if os.name != "nt":
         return
     d = str(COMFY_LORAS)
@@ -11521,12 +11591,46 @@ def _ensure_lora_store() -> None:
         except Exception:                                                  # noqa: BLE001
             pass
 
+    encrypted = lambda: bool(os.stat(d).st_file_attributes & 0x4000)       # noqa: E731  (FILE_ATTRIBUTE_ENCRYPTED)
+    if not encrypted():                            # 12-26: cipher leaves out what is hidden and system: that comes after it
+        _run(["attrib", "-h", "-s", d])
+        _run(["cipher", "/e", d])                  # mark the folder EFS-encrypted; new files inherit it
     _run(["attrib", "+h", "+s", d])
-    _run(["cipher", "/e", d])                      # mark the folder EFS-encrypted; new files inherit it
     user = os.environ.get("USERNAME") or ""
     if user:                                       # ACL: only this account + SYSTEM (*S-1-5-18, locale-safe)
         _run(["icacls", d, "/inheritance:r",
               "/grant:r", f"{user}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F"])
+        # 12-26: this Windows keeps what was handed down as rights of the folder's own: administrators, users, whoever is signed in, everyone
+        _run(["icacls", d, "/remove:g", "*S-1-5-32-544", "*S-1-5-32-545", "*S-1-5-11", "*S-1-1-0"])
+    wrong = []
+    try:
+        if not encrypted():
+            wrong.append("it is not encrypted by Windows")
+        if not fixer_wall.only_ours(d):
+            wrong.append("its access list is not this account's and Windows' alone")
+    except Exception as e:                                                 # noqa: BLE001
+        wrong.append(f"it can't be looked at ({e.__class__.__name__})")
+    if wrong and wrong != _STORE["said"]:
+        log.warning("the add-ons' folder is not protected as it should be: %s; it works all the same", " and ".join(wrong))
+    _STORE["said"] = wrong
+
+
+_STORE: dict = {"swept": None, "said": []}
+_STORE_LOCK = threading.Lock()
+
+
+def _sweep_lora_store() -> None:
+    """Before the store's first use in this run: what a crash left of a half-finished add-on, and notes whose add-on is not there."""
+    with _STORE_LOCK:
+        if _STORE["swept"] == COMFY_LORAS:
+            return
+        _STORE["swept"] = COMFY_LORAS                    # (a download of this run starts after this: never its own part)
+        for f in [*COMFY_LORAS.glob("*.part"), *(x for x in COMFY_LORAS.glob("*.inside") if not x.with_suffix(".safetensors").exists())]:
+            try:
+                f.unlink()
+            except OSError as e:
+                log.warning("what was left of an add-on's download could not be deleted: %s", e.__class__.__name__)
+
 
 CREATE_RECIPES = {
     "moss": {
@@ -14696,8 +14800,8 @@ def _lora_headers(url: str) -> dict:
     tok = _civitai_token()
     if tok and _is_civitai_host(urllib.parse.urlsplit(url).hostname or ""):   # key only to Civitai, never a redirect host
         h["Authorization"] = f"Bearer {tok}"
-    if (urllib.parse.urlsplit(url).hostname or "").lower() == "huggingface.co" and os.environ.get("HF_TOKEN"):     # the same: only there
-        h["Authorization"] = f"Bearer {os.environ['HF_TOKEN']}"
+    if (urllib.parse.urlsplit(url).hostname or "").lower() == "huggingface.co" and (tok := _hf_token()):     # the same: only there
+        h["Authorization"] = f"Bearer {tok}"
     return h
 
 

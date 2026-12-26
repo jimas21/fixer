@@ -10,7 +10,7 @@ One chat model is in memory at a time, whichever engine runs it. An engine is pi
 never a stand-in for Basalt. An engine that talks another way than these two (the OpenAI shape, /health, a key file) needs code.
 
 Also here: reading a GGUF file (`facts`, `gguf_fits`), what a model run by the second engine lacks (`lacks`), and turning weights into
-Basalt's own format with Basalt's converter (`converter`, `convert`). Standard library only."""
+Basalt's own format with Basalt's converter (`converter`, `convert`). Standard library and fixer_wall only."""
 from __future__ import annotations
 
 import copy
@@ -21,6 +21,8 @@ import os
 import re
 import struct
 from pathlib import Path
+
+import fixer_wall as wall
 
 log = logging.getLogger("fixer")
 FILE = "engine.json"
@@ -462,7 +464,9 @@ def convert(script: Path, source: Path, out: Path, room: Path, run, look=None) -
     `room`. The graphics card is hidden from it, so it never takes it from a chat."""
     folder = script.parent.parent.parent
     argv = [str(folder / ".venv" / "Scripts" / "python.exe"), "-B", str(script)]
-    env = {"CUDA_VISIBLE_DEVICES": "-1", "HF_HUB_OFFLINE": "1", "PYTHONPATH": str(folder), "PYTHONUTF8": "1", "TEMP": str(room), "TMP": str(room)}
+    env = {**wall.inside(room / "home", room / "cache", temp=room), "CUDA_VISIBLE_DEVICES": "-1", "HF_HUB_OFFLINE": "1", "PYTHONPATH": str(folder), "PYTHONUTF8": "1"}
+    for k in ("APPDATA", "LOCALAPPDATA"):                # 12-26: its user's folders and caches go with the room
+        Path(env[k]).mkdir(parents=True, exist_ok=True)
     code, words = run([*argv, "--help"], room, grant=room, seconds=120, look=look, **env)
     if code != 0:
         raise Bad("the engine's converter does not start here")

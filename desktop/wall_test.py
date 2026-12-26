@@ -225,6 +225,19 @@ def case_grant():
         x.unlink()
     wall._mark(theirs, "S:")
     shutil.rmtree(theirs)
+    # 12-26: a list that is busy at the first look of a start is not the answer for the rest of it
+    kept, real = list(wall._PROVED), wall.sweep
+    wall._PROVED.clear()
+
+    def busy():
+        raise wall.Busy("busy now")
+    wall.sweep = busy
+    try:
+        check(wall.ready() == "busy now" and not wall._PROVED, "a busy list is said, and not kept")
+    finally:
+        wall.sweep = real
+    check(wall.ready() is None and wall._PROVED == [None], f"and the next run is proved and goes: {wall._PROVED}")
+    wall._PROVED[:] = kept or wall._PROVED
     home = os.environ.get("USERPROFILE") or str(Path.home())
     for wide in ("AppData", "AppData\\Local", "AppData\\Roaming", "AppData\\LocalLow"):
         if os.path.isdir(os.path.join(home, wide)):

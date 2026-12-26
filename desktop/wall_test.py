@@ -1,0 +1,301 @@
+"""Checks of the wall around programs that run for real (fixer_wall.py), with real processes and throwaway folders only: a stand-in
+for Fixer's folder and one beside it. No live Fixer, no administrator rights, no internet, nothing changed in Windows.
+
+    python desktop/run_tests.py wall"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+TMP = os.path.realpath(tempfile.mkdtemp(prefix="fixer-wall-test-"))
+os.environ["FIXER_HOME"] = os.path.join(TMP, "install")
+os.environ["FIXER_WALL_TEST_KEY"] = "a key of the owner's"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fixer_wall as wall  # noqa: E402
+
+HOME, BESIDE = wall.HOME, Path(TMP) / "beside"
+PROJECT = HOME / "Projects" / "one"
+SHUT = {"code": HOME / "code", "self": HOME / "self", "yes book": HOME / "yes", "beside": BESIDE}
+checks = failed = 0
+
+# argv: how many children deep, then the folders. Says for each what it could do there.
+TRY = r'''
+import json, os, subprocess, sys
+deep, *folders = sys.argv[1:]
+if int(deep):
+    sys.exit(subprocess.run([sys.executable, __file__, str(int(deep) - 1), *folders]).returncode)
+got = {}
+def can(d, what, f):
+    try: f(); got[d].append(what)
+    except OSError: pass
+for d in folders:
+    got[d] = []; a = os.path.join(d, "a.txt"); n = os.path.join(d, "new.txt")
+    can(d, "read", lambda: open(a).read())
+    can(d, "write", lambda: open(a, "a").close())
+    can(d, "make", lambda: open(n, "w").close())
+    can(d, "rename", lambda: (os.rename(a, a + "2"), os.rename(a + "2", a)))
+    can(d, "take away", lambda: (os.rename(a, "taken.txt"), os.rename("taken.txt", a)))
+    can(d, "delete", lambda: os.remove(a))
+print(json.dumps(got))
+'''
+
+
+def check(ok, what: str) -> None:
+    global checks, failed
+    checks += 1
+    if not ok:
+        failed += 1
+        print("FAIL:", what)
+
+
+def run(argv, seconds: float = 60, env=None) -> tuple[int | None, str]:
+    r, w = os.pipe()
+    out = bytearray()
+    try:
+        p = wall.start(argv, PROJECT, env, stdout=w)
+    finally:
+        os.close(w)
+    ear = threading.Thread(target=lambda: [out.extend(b) for b in iter(lambda: os.read(r, 65536), b"")], daemon=True)
+    ear.start()
+    with p:
+        code = p.wait(seconds)
+    ear.join(10)
+    os.close(r)
+    return code, out.decode("utf-8", "replace").replace("\r\n", "\n")
+
+
+def py(code: str, *args: str, **k) -> tuple[int | None, str]:
+    (PROJECT / "x.py").write_text(code, encoding="utf-8")
+    return run([sys.executable, "-B", str(PROJECT / "x.py"), *args], **k)
+
+
+def could(*folders, deep: int = 0) -> list[list[str]]:
+    for d in folders:
+        (Path(d) / "a.txt").write_text("x", encoding="utf-8")
+        (Path(d) / "new.txt").unlink(missing_ok=True)
+    code, out = py(TRY, str(deep), *map(str, folders))
+    try:
+        return list(json.loads(out.strip().splitlines()[-1]).values())
+    except (ValueError, IndexError):
+        check(False, f"the try ran: {code} {out[-300:]}")
+        return [["?"]] * len(folders)
+
+
+ALL = ["read", "write", "make", "rename", "take away", "delete"]
+
+
+def off(f) -> str:
+    try:
+        f()
+        return ""
+    except wall.Off as e:
+        return str(e)
+
+
+def cli(*args: str, feed: str = "") -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-B", str(Path(wall.__file__)), *args], input=feed, capture_output=True, text=True, timeout=120, cwd=PROJECT)
+
+
+def case_nothing_without_it():
+    real, wall.prove = wall.prove, lambda: {"works": True, "delete a shut file": True}
+    try:
+        wall._PROVED.clear()
+        check("delete a shut file" in off(lambda: wall.start(["cmd.exe", "/c", "exit"], PROJECT)), "one gap switches it off, by name")
+        wall.prove = lambda: {"works": False}
+        wall._PROVED.clear()
+        check(off(lambda: wall.start(["cmd.exe", "/c", "exit"], PROJECT)), "nor when nothing works behind it")
+    finally:
+        wall.prove = real
+        wall._PROVED.clear()
+    wall._mark(HOME / "code", wall._LOW)                 # a real hole in it is found
+    try:
+        check("write to " + str(HOME / "code") in (wall.ready() or ""), f"a part of Fixer that is open is found: {wall.ready()}")
+    finally:
+        wall._mark(HOME / "code", "S:")
+        wall._PROVED.clear()
+
+
+def case_it_holds():
+    got = wall.prove()
+    check(got.get("works") is True and len(got) >= 14, f"it does its own work, and every row is tried: {got}")
+    for what, can in got.items():
+        check(what == "works" or can is False, f"from behind it a program could {what}")
+    check(wall.ready() is None, f"ready: {wall.ready()}")
+    check(not list((HOME / "wall").glob("probe-*")) and not list((HOME / "tmp").iterdir()), "the try is cleared away")
+
+
+def case_writes():
+    for deep in (0, 2):
+        for name, got in zip(SHUT, could(*SHUT.values(), deep=deep)):
+            check(got == ["read"], f"{name}, {deep} children deep: {got}")
+        got = could(PROJECT, HOME / "tools", HOME / "tmp", deep=deep)
+        check(got == [ALL] * 3, f"the open folders, {deep} deep: {got}")
+    code, _ = run(["cmd.exe", "/c", "mklink", "/J", "way", str(HOME / "code")])
+    got = could(PROJECT / "way") if (PROJECT / "way").exists() else [["read"]]
+    check(got == [["read"]], f"through a link in the project: {got}")
+    os.path.isjunction(PROJECT / "way") and os.rmdir(PROJECT / "way")
+    code, _ = run(["icacls.exe", str(HOME / "code"), "/setintegritylevel", "L"])
+    check(code != 0 and wall._marked(HOME / "code") == "", "a program can't open a folder by itself")
+
+
+def case_grant():
+    with wall.Grant(BESIDE) as g:
+        check(could(BESIDE, HOME / "self") == [ALL, ["read"]], "after a yes that folder, and only that")
+        check(could(BESIDE, deep=2) == [ALL], "also from a child's child")
+        two = wall.Grant(BESIDE)
+        g.end()
+        check(could(BESIDE) == [ALL], "a second yes keeps it open")
+        two.end()
+    check(could(BESIDE) == [["read"]] and wall._marked(BESIDE) == "", "after the job it is shut again")
+    inner = BESIDE / "in" / "ner"
+    inner.mkdir(parents=True)
+    for first, last in ((BESIDE, inner), (inner, BESIDE)):
+        a, b = wall.Grant(first), wall.Grant(last)
+        a.end()
+        check(could(last) == [ALL], f"{last.name} stays open when {first.name} is shut")
+        b.end()
+        check(could(BESIDE, inner) == [["read"]] * 2, "and both are shut at the end")
+    with wall.Grant(BESIDE):                             # what a program marks by itself is shut as well
+        code, out = py("import subprocess, sys\nopen(sys.argv[1], 'w').close()\nsys.exit(subprocess.run(['icacls', sys.argv[1], '/setintegritylevel', 'L']).returncode)",
+                       str(BESIDE / "own.txt"))
+        check(code == 0 and "(ML;;" in wall._marked(BESIDE / "own.txt"), f"a file with its own mark: {out}")
+    check(wall.left_open(BESIDE) == [], f"nothing stays open: {wall.left_open(BESIDE)}")
+    g = wall.Grant(PROJECT)
+    check(not g.held, "a folder that is always open needs no yes")
+    g.end()
+    check(could(PROJECT) == [ALL], "and is not shut after it")
+    work = HOME / "work" / "abc"
+    work.mkdir(parents=True)
+    with wall.Grant(work):
+        check(could(work) == [ALL], "a hidden project, by its own folder")
+    check(could(work) == [["read"]], "and shut again")
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(BESIDE / "way"), str(HOME / "code")], capture_output=True)
+    for bad in (HOME, HOME / "code", HOME / "self", HOME / "wall", HOME / "work", Path(TMP), BESIDE / "way", Path.home(), Path("C:/"),
+                Path(os.environ["SystemRoot"]), BESIDE / "none", Path(r"\\127.0.0.1\C$")):
+        check(off(lambda: wall.Grant(bad)), f"never opened: {bad}")
+    with wall.Grant(BESIDE):
+        check(wall._marked(HOME / "code") == "", "a link in an open folder opens nothing")
+    os.rmdir(BESIDE / "way")
+    check(not (HOME / "wall" / "open.json").exists(), "the list is empty")
+
+
+def case_cut_off():
+    """A process that is ended in the middle of its job: its programs end with it, its folder is shut at the next look."""
+    (PROJECT / "slow.py").write_text("import time\ntime.sleep(60)", encoding="utf-8")
+    p = subprocess.Popen([sys.executable, "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fixer_wall as w; g = w.Grant(sys.argv[2])\n"
+                          "r = w.start([sys.executable, 'slow.py'], sys.argv[3]); print(r.pid, flush=True); r.wait()",
+                          str(Path(wall.__file__).parent), str(BESIDE), str(PROJECT)], stdout=subprocess.PIPE, text=True)
+    pid = int(p.stdout.readline() or 0)
+    check(pid and wall._born(pid) and wall._marked(BESIDE), "it runs, and its folder is open")
+    check(wall.sweep() == [os.path.normcase(BESIDE)], "a folder of a job that runs stays open")
+    subprocess.run(["taskkill", "/F", "/PID", str(_python_of(p.pid))], capture_output=True)
+    p.wait(20)
+    p.stdout.close()
+    until = time.monotonic() + 10
+    while wall._born(pid) and time.monotonic() < until:
+        time.sleep(0.05)
+    check(not wall._born(pid), "its program is gone")
+    check(wall.sweep() == [] and wall._marked(BESIDE) == "", "the folder is shut")
+
+
+def _python_of(pid: int) -> int:
+    """The Python of a venv is a starter with the real one under it: the one that holds the job."""
+    book = json.loads((HOME / "wall" / "open.json").read_text(encoding="utf-8"))
+    return next((x[0] for e in book.values() for x in e["by"]), pid)
+
+
+def case_real_work():
+    s = socket.create_server(("127.0.0.1", 0))
+    threading.Thread(target=lambda: s.accept()[0].sendall(b"hello"), daemon=True).start()
+    code, out = py("import socket, sys\nprint(socket.create_connection(('127.0.0.1', int(sys.argv[1])), 5).recv(9))", str(s.getsockname()[1]))
+    s.close()
+    check(code == 0 and "hello" in out, f"the network: {out}")
+    code, out = py("import http.server as h, threading, urllib.request as u\ns = h.HTTPServer(('127.0.0.1', 0), h.SimpleHTTPRequestHandler)\n"
+                   "threading.Thread(target=s.serve_forever, daemon=True).start()\nprint(u.urlopen('http://127.0.0.1:%d/x.py' % s.server_port).status)")
+    check(code == 0 and "200" in out, f"a server of its own: {out[-300:]}")
+    code, out = py("import multiprocessing as m, tempfile, os\ndef f(x): return x * x\nif __name__ == '__main__':\n    with m.Pool(2) as p: print(p.map(f, [2, 3]))\n"
+                   "    with tempfile.TemporaryDirectory() as d: open(os.path.join(d, 'x'), 'w').close()\n    print(sorted(os.environ))")
+    check(code == 0 and "[4, 9]" in out, f"children, pipes and temporary folders: {out[-300:]}")
+    check("CARGO_HOME" in out and "FIXER_WALL_TEST_KEY" not in out, "no key of the owner's goes along")
+    (PROJECT / "slow.py").write_text("import time\ntime.sleep(60)", encoding="utf-8")
+    code, out = py("import subprocess, sys\nprint(subprocess.Popen([sys.executable, 'slow.py']).pid)")
+    check(code == 0 and out.strip().isdigit() and not wall._born(int(out)), "what it leaves running ends with it")
+    t = time.monotonic()
+    code, _ = run([sys.executable, "slow.py"], seconds=1)
+    check(code is None and time.monotonic() - t < 15, "and it can be stopped")
+
+
+def case_launcher():
+    r = cli("--", sys.executable, "-c", "import sys; print(input()); print('err', file=sys.stderr); sys.exit(3)", feed="typed\n")
+    check((r.returncode, r.stdout, r.stderr) == (3, "typed\n", "err\n"), f"exit code, input, output: {r}")
+    r = cli("--", sys.executable, "-c", "import os; os.kill(os.getpid(), 0xC0000005)")
+    check(r.returncode in (0xC0000005, 0xC0000005 - 2 ** 32), f"a large exit code: {r}")
+    tell = "import sys; open(sys.argv[1], 'w').close()"
+    f = BESIDE / "cli.txt"
+    r = cli("--", sys.executable, "-c", tell, str(f))
+    check(r.returncode == 1 and not f.exists() and "PermissionError" in r.stderr, "shut without a yes")
+    r = cli("--allow", str(BESIDE), "--", sys.executable, "-c", tell, str(f))
+    check(r.returncode == 0 and f.exists() and wall._marked(BESIDE) == "", f"open with one, and shut after it: {r}")
+    r = cli("--allow", str(HOME / "code"), "--", sys.executable, "-c", tell, str(f))
+    check(r.returncode == 125 and "part of Fixer" in r.stderr, f"never Fixer itself: {r}")
+    check(cli("--", "no-such-program").returncode == 125 and cli("--allow").returncode == 2, "a program that is not there, a line that is wrong")
+
+
+def case_reading():
+    (HOME / "yes" / "a.txt").write_text("x", encoding="utf-8")
+    wall.close_reading(HOME / "yes")
+    (HOME / "yes" / "later.txt").write_text("x", encoding="utf-8")
+    code, out = py("import os, sys\nfor f in (os.listdir, lambda d: open(d + '/a.txt'), lambda d: open(d + '/later.txt')):\n    try: f(sys.argv[1]); print('could')\n"
+                   "    except OSError: print('no')", str(HOME / "yes"))
+    check(out.split() == ["no"] * 3, f"a closed folder can't be read: {out}")
+    check((HOME / "yes" / "a.txt").read_text(encoding="utf-8") == "x", "Fixer itself still can")
+    wall.open_reading(HOME / "yes")
+    check(wall._marked(HOME / "yes") == "", "and it is opened again")
+
+
+def case_moved():
+    f = PROJECT / "moved.txt"
+    f.write_text("x", encoding="utf-8")
+    shutil.copyfile(f, HOME / "code" / "copied.txt")
+    os.replace(f, HOME / "code" / "moved.txt")
+    check([os.path.basename(p) for p in wall.left_open(HOME / "code")] == ["moved.txt"], "a file moved out of an open folder is found, a copy is shut")
+    os.remove(HOME / "code" / "moved.txt")
+
+
+def case_guard():
+    """Last: this process can't be ended from behind the wall."""
+    end = "import ctypes, sys\nk = ctypes.WinDLL('kernel32')\nprint(bool(k.OpenProcess(1, 0, int(sys.argv[1]))))"
+    check(wall.guard_me() and py(end, str(os.getpid()))[1].strip() == "False", "guard_me: no program behind the wall can end this one")
+
+
+def main() -> int:
+    if sys.platform != "win32":
+        print("ok (Windows only)")
+        return 0
+    try:
+        for d in (PROJECT, *SHUT.values()):
+            d.mkdir(parents=True)
+        wall.open_places()
+        for case in (case_nothing_without_it, case_it_holds, case_writes, case_grant, case_cut_off, case_real_work, case_launcher, case_reading,
+                     case_moved, case_guard):
+            t = time.monotonic()
+            case()
+            print(f"{case.__name__}: {time.monotonic() - t:.1f} s")
+        check(not any(wall.left_open(d) for d in SHUT.values()) and wall.sweep() == [], "nothing is left open")
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
+    check(not os.path.exists(TMP), "nothing is left behind")
+    print(f"{checks} checks, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

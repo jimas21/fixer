@@ -1,0 +1,594 @@
+"""fixer_wall: programs that run for real, and what they may write (12-25). Only the owner changes this file.
+
+A program started here is the owner's own user, with his network, any language and windows on his screen. It has one rank
+less than everything else he runs: Windows lets nothing of a lower rank write to, delete, rename or change the rights of
+something of a higher one. Every file on this PC has the ordinary rank unless a folder is marked lower, and a program
+cannot get its rank back, nor can what it starts. So it writes only in the folders marked here:
+
+  Projects, tools, tmp       in Fixer's own folder: always (open_places)
+  a folder he said yes to    for as long as a Grant is held; the mark is taken off when the last one ends
+
+Tried on 12-25, all without administrator rights:
+  - A "write restricted" token (the first plan) does NOT hold: Windows checks it for writing but not for deleting, so a
+    program could delete and rename Fixer's code. It also breaks named pipes (node, multiprocessing) and pip.
+  - Behind the lower rank pip, npm, cl, cargo, tkinter, local servers, git and PowerShell work. Git's bash does not while
+    another Git Bash is open: it needs a copy of its own under tools.
+
+What it does not stop: reading his files (but close_reading() shuts a folder), the network, folders on other computers,
+ending his other programs (guard_me() shuts this one), the screen and the clipboard, the few places Windows keeps for
+programs of low rank (AppData\\LocalLow), a disk without Windows rights (FAT, exFAT), and a hole in Windows itself.
+It is no sandbox: code from strangers goes in fixer_box.
+
+Two things to know. A file moved in keeps its old mark and one moved out keeps the low one: copy instead (left_open()
+finds the second kind). And a program that lies in a marked folder gets the low rank however it is started.
+
+    python fixer_wall.py --allow DIR ... [--cwd DIR] [--window] -- command and its arguments"""
+from __future__ import annotations
+
+import ctypes
+import json
+import msvcrt
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+HOME = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
+OPEN = ("Projects", "tools", "tmp")                      # in HOME: programs may always write here
+GRANTED = ("work", "run")                                # in HOME: folders of one job in it can be granted. Nothing else of HOME
+RANK = 0x1F00                                            # just under the ordinary one (0x2000), above a browser's shut-in parts (0x1000)
+_LOW = f"S:(ML;OICI;NW;;;S-1-16-{RANK})"
+_SHUT = "S:(ML;OICI;NWNRNX;;;ME)"                        # ordinary rank, and nothing lower may read it either
+_PROVED: list = []                                       # what ready() found: once for each start
+
+P, D = ctypes.c_void_p, ctypes.c_uint32
+_k, _a = (ctypes.WinDLL(x, use_last_error=True) for x in ("kernel32", "advapi32"))
+for _f in (_k.GetCurrentProcess, _k.CreateJobObjectW, _k.OpenProcess, _k.CreateFileW, _k.LocalFree):
+    _f.restype = P
+_k.LocalFree.argtypes = [P]
+_BAD = P(-1).value
+
+
+class Off(Exception):
+    """Why it was not done, in plain words."""
+
+
+class _Sid(ctypes.Structure):                            # SID_AND_ATTRIBUTES
+    _fields_ = [("sid", P), ("attributes", D)]
+
+
+class _Start(ctypes.Structure):                          # STARTUPINFOEXW
+    _fields_ = [("cb", D), ("reserved", ctypes.c_wchar_p), ("desktop", ctypes.c_wchar_p), ("title", ctypes.c_wchar_p), ("sizes", D * 7),
+                ("flags", D), ("show", ctypes.c_uint16), ("cb2", ctypes.c_uint16), ("reserved2", P), ("stdin", P), ("stdout", P),
+                ("stderr", P), ("attributes", P)]
+
+
+class _Proc(ctypes.Structure):                           # PROCESS_INFORMATION
+    _fields_ = [("process", P), ("thread", P), ("pid", D), ("tid", D)]
+
+
+# ---- the marks on folders
+
+def _mark(path: str | Path, text: str, handle=None) -> bool:
+    """Sets the rank of a folder and of all that is in it ("S:" = takes the mark off). Windows itself carries it on to what is
+    inside and to what is made there later; it does not follow links to other folders."""
+    sd, there, sacl, default = P(), D(), P(), D()
+    if not _a.ConvertStringSecurityDescriptorToSecurityDescriptorW(text, 1, ctypes.byref(sd), None):
+        return False
+    try:
+        _a.GetSecurityDescriptorSacl(sd, ctypes.byref(there), ctypes.byref(sacl), ctypes.byref(default))
+        if handle is not None:
+            return not _a.SetSecurityInfo(handle, 6, 0x10, None, None, None, sacl)
+        return not _a.SetNamedSecurityInfoW(ctypes.c_wchar_p(str(path)), 1, 0x10, None, None, None, sacl)
+    finally:
+        _k.LocalFree(sd)
+
+
+def _marked(path: str | Path) -> str:
+    """The mark as text, "" = none."""
+    sd, text = P(), P()
+    if _a.GetNamedSecurityInfoW(ctypes.c_wchar_p(str(path)), 1, 0x10, None, None, None, None, ctypes.byref(sd)):
+        raise Off(f"Windows does not say who may write to {path}")
+    try:
+        if not _a.ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, 0x10, ctypes.byref(text), None):
+            raise Off(f"Windows does not say who may write to {path}")
+        got = ctypes.wstring_at(text.value) if text.value else ""
+        _k.LocalFree(text)
+        return got if "(ML;" in got else ""
+    finally:
+        _k.LocalFree(sd)
+
+
+def _low(mark: str) -> bool:
+    """Is it open to a program behind the wall?"""
+    who = mark.partition("(ML;")[2].partition(")")[0].rpartition(";")[2]
+    return who == "LW" or who.startswith("S-1-16-") and int(who[7:]) <= RANK
+
+
+def left_open(folder: str | Path, but: tuple | list = ()) -> list[str]:
+    """What in this folder a program behind the wall can write, one by one: things that were moved here from an open folder."""
+    got = []
+    for d, dirs, files in os.walk(folder):
+        dirs[:] = [x for x in dirs if os.path.normcase(os.path.join(d, x)) not in but]
+        for p in (d, *(os.path.join(d, f) for f in files)):
+            try:
+                if not os.path.islink(p) and _low(_marked(p)):
+                    got.append(p)
+            except Off:                                  # gone meanwhile, or not ours to ask
+                pass
+    return got
+
+
+def close_reading(folder: str | Path) -> None:
+    """Programs behind the wall can't list or read this folder from now on. For everything else of the owner's nothing changes."""
+    if not _mark(folder, _SHUT):
+        raise Off(f"Windows did not close {folder}")
+
+
+def open_reading(folder: str | Path) -> None:
+    if not _mark(folder, "S:"):
+        raise Off(f"Windows did not open {folder}")
+
+
+def guard_me() -> bool:
+    """This process can't be ended or looked into by a program behind the wall. (Without it they can end it: Windows lets any
+    program of the same user do that.)"""
+    return _mark("", "S:(ML;;NWNRNX;;;ME)", P(_k.GetCurrentProcess()))
+
+
+def open_places() -> None:
+    """Fixer's own open folders."""
+    for name in OPEN:
+        d = HOME / name
+        d.mkdir(parents=True, exist_ok=True)
+        if _real(d) != os.path.normcase(os.path.abspath(d)):
+            raise Off(f"{d} is a link to another place")
+        if not _low(_marked(d)) and not _mark(d, _LOW):
+            raise Off(f"Windows did not open {d} to programs")
+
+
+def _real(p: str | Path) -> str:
+    return os.path.normcase(os.path.realpath(p))
+
+
+def _under(p: str, top: str) -> bool:
+    return p == top or p.startswith(top.rstrip("\\") + "\\")
+
+
+def _allowed(folder: str | Path) -> str:
+    """The folder as it can be granted, or Off: why it can't."""
+    p, home = os.path.normcase(os.path.abspath(folder)), _real(HOME)
+    if p.startswith("\\\\"):
+        raise Off("a folder on another computer can't be opened or shut from here")
+    if not os.path.isdir(p):
+        raise Off(f"{folder} is not a folder here")
+    if _real(p) != p:
+        raise Off(f"{folder} is a link to {os.path.realpath(p)}: name that folder")
+    if _under(home, p):
+        raise Off("Fixer's own folder is in it")
+    if _under(p, home) and not any(_under(p, os.path.join(home, x.lower())) for x in OPEN) \
+            and not any(_under(os.path.dirname(p), os.path.join(home, x)) for x in GRANTED):
+        raise Off("that is a part of Fixer")
+    user = _real(os.environ.get("USERPROFILE") or Path.home())
+    if len(p) <= 3 or _under(user, p) or _under(p, _real(os.environ.get("SystemRoot", r"C:\Windows"))):
+        raise Off(f"{folder} is too much to open at once: name a folder in it")
+    return p
+
+
+# ---- a yes for a folder: counted across processes, so that the mark goes with the last one
+
+def _born(pid: int) -> int:
+    """When a process started, 0 = it is gone: a number alone can belong to another one by now."""
+    h = _k.OpenProcess(0x1000, False, pid)
+    if not h:
+        return 0
+    t, code = (ctypes.c_uint64 * 4)(), D()
+    ok = _k.GetProcessTimes(P(h), *(ctypes.byref(t, 8 * i) for i in range(4))) and _k.GetExitCodeProcess(P(h), ctypes.byref(code))
+    _k.CloseHandle(P(h))
+    return t[0] if ok and code.value == 259 else 0
+
+
+@contextmanager
+def _book():
+    """The list of open folders, held by one process at a time: {folder: {"was": its mark before, "by": [[pid, born, n], ...]}}.
+    What a process left that was cut off is shut again here."""
+    d = HOME / "wall"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        lock = open(d / "lock", "a+b")
+    except OSError as e:
+        raise Off(f"the list of open folders can't be written ({type(e).__name__})") from None
+    with lock:
+        for left in range(600, -1, -1):
+            try:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if not left:
+                    raise Off("another program holds the list of open folders") from None
+                time.sleep(0.1)
+        try:
+            f = d / "open.json"
+            book = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {}
+
+            def save():
+                new = d / "open.new"
+                new.write_text(json.dumps(book), encoding="utf-8")
+                os.replace(new, f)
+            for e in book.values():
+                e["by"] = [x for x in e["by"] if _born(x[0]) == x[1]]
+            for p in [p for p, e in book.items() if not e["by"]]:
+                if _shut(p, book):
+                    del book[p]
+            yield book, save
+            save() if book else f.unlink(missing_ok=True)
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _shut(p: str, book: dict) -> bool:
+    """Takes the mark off, also where a program set it by itself on something it made. What another yes holds open stays so."""
+    if not os.path.isdir(p):
+        return True                                      # deleted meanwhile
+    held = [q for q, e in book.items() if e["by"] and q != p]
+    if not _mark(p, book[p]["was"] or "S:"):
+        return False
+    return any(_under(p, q) for q in held) or (all(_mark(x, "S:") for x in left_open(p, held)) and not _low(_marked(p)))
+
+
+class Grant:
+    """His yes for one folder, held while the job runs: `with Grant(folder): ...`, or end() when the job is over. End the job first:
+    a file that a program still has open stays open to it. While it is held, every program behind the wall can write there."""
+
+    def __init__(self, folder: str | Path):
+        self.path = p = _allowed(folder)
+        self.me = [os.getpid(), _born(os.getpid()), os.urandom(8).hex()]
+        self.held = False
+        # nobody can swap the folder for a link between the look and the mark: it is held open meanwhile
+        h = _k.CreateFileW(ctypes.c_wchar_p(p), 0x1, 1, None, 3, 0x02200000, None)
+        if h in (None, _BAD):
+            raise Off(f"{folder} is in use by another program")
+        try:
+            with _book() as (book, save):
+                _allowed(p)
+                mark, inside = _marked(p), any(_under(p, q) for q in book if q != p)
+                if p not in book and _low(mark) and not inside:
+                    return                               # it is always open: nothing to give, nothing to take away
+                e = book.setdefault(p, {"was": "" if inside else mark, "by": []})
+                e["by"].append(self.me)
+                save()                                   # first the list: a mark that is not on it would stay for ever
+                if not _mark(p, _LOW):
+                    e["by"].remove(self.me)
+                    save()                               # (what was marked before it failed is shut at the next look)
+                    raise Off(f"Windows did not open {folder} to programs")
+                self.held = True
+        finally:
+            _k.CloseHandle(P(h))
+
+    def end(self) -> None:
+        if not self.held:
+            return
+        with _book() as (book, save):
+            if e := book.get(self.path):
+                e["by"] = [x for x in e["by"] if x != self.me]
+                if not e["by"]:
+                    if not _shut(self.path, book):
+                        save()
+                        raise Off(f"Windows did not shut {self.path} again; it is tried once more at the next start")
+                    del book[self.path]
+        self.held = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.end()
+
+
+def sweep() -> list[str]:
+    """Shuts what a process that was cut off left open; says what is open now."""
+    with _book() as (book, _save):
+        return list(book)
+
+
+# ---- the start
+
+def _token() -> P:
+    """This user with the lower rank, without his administrator's half and without rights such as switching the PC off."""
+    mine, low, rank = P(), P(), P()
+    if not _a.OpenProcessToken(P(_k.GetCurrentProcess()), 0xF01FF, ctypes.byref(mine)):
+        raise Off("Windows did not give this program's own identity")
+    try:
+        if not _a.CreateRestrictedToken(mine, 0x1 | 0x4, 0, None, 0, None, 0, None, ctypes.byref(low)) \
+                or not _a.ConvertStringSidToSidW(f"S-1-16-{RANK}", ctypes.byref(rank)):
+            raise Off("Windows did not make the wall")
+        label = _Sid(rank.value, 0x20)
+        ok = _a.SetTokenInformation(low, 25, ctypes.byref(label), ctypes.sizeof(label) + _a.GetLengthSid(rank))
+        _k.LocalFree(rank)
+        if not ok:
+            _k.CloseHandle(low)
+            raise Off("Windows did not make the wall")
+        return low
+    finally:
+        _k.CloseHandle(mine)
+
+
+def environment(path: str | None = None, **more: str) -> dict[str, str]:
+    """Built from nothing: what Windows' own programs need, and temporary files and the package tools' stores in Fixer's open
+    folders. No key of the owner's is in it, unless it is named in `more`."""
+    names = ("SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData",
+             "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "USERPROFILE", "USERNAME", "USERDOMAIN", "COMPUTERNAME",
+             "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PUBLIC", "ALLUSERSPROFILE", "OS", "NUMBER_OF_PROCESSORS",
+             "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER")
+    c, win = HOME / "tools" / "cache", os.environ.get("SystemRoot", r"C:\Windows")
+    return {**{n: os.environ[n] for n in names if n in os.environ},
+            # (a stray quote in PATH, as this PC has, stops Microsoft's compiler script)
+            "PATH": (path or os.pathsep.join([f"{win}\\System32", win, f"{win}\\System32\\WindowsPowerShell\\v1.0"])).replace('"', ""),
+            "TEMP": str(HOME / "tmp"), "TMP": str(HOME / "tmp"), "PIP_CACHE_DIR": str(c / "pip"), "UV_CACHE_DIR": str(c / "uv"),
+            "npm_config_cache": str(c / "npm"), "CARGO_HOME": str(c / "cargo"), "NUGET_PACKAGES": str(c / "nuget"), **more}
+
+
+class Running:
+    """A program behind the wall. All it started ends with it, with stop(), or with this process."""
+
+    def __init__(self, job, proc: _Proc):
+        self._job, self._proc, self.pid, self.code = job, proc, proc.pid, None
+        self._lock = threading.Lock()
+
+    def wait(self, seconds: float | None = None) -> int | None:
+        """Its exit code, or None: still running."""
+        if self.code is None and _k.WaitForSingleObject(P(self._proc.process), 0xFFFFFFFF if seconds is None else int(seconds * 1000)) == 0:
+            c = D()
+            _k.GetExitCodeProcess(P(self._proc.process), ctypes.byref(c))
+            self.code = c.value
+        return self.code
+
+    def stop(self) -> None:
+        """Ends it and all it started; when this returns, they are gone."""
+        with self._lock:
+            if self._job is None:
+                return
+            _k.TerminateJobObject(P(self._job), 1)
+            self.wait(10)
+            count = (D * 12)()                           # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: [10] = still running
+            until = time.monotonic() + 10
+            while _k.QueryInformationJobObject(P(self._job), 1, count, 48, None) and count[10] and time.monotonic() < until:
+                time.sleep(0.02)
+            for h in (self._job, self._proc.process, self._proc.thread):
+                _k.CloseHandle(P(h))
+            self._job = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.stop()
+
+
+def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: tuple | None, flags: int) -> Running:
+    if isinstance(argv, str):
+        line = argv
+    else:
+        first = argv[0] if not os.path.dirname(argv[0]) else os.path.join(cwd, argv[0])
+        exe = shutil.which(first, path=os.pathsep.join([str(cwd), env.get("PATH", "")]))      # (npm is npm.cmd)
+        if not exe:
+            raise Off(f"{argv[0]} is not on this PC")
+        line = subprocess.list2cmdline([exe, *argv[1:]])
+    token, room, need, pi, made = _token(), None, ctypes.c_size_t(), _Proc(), []
+    job = _k.CreateJobObjectW(None, None)
+    try:
+        limits = bytearray(144)                          # JOBOBJECT_EXTENDED_LIMIT_INFORMATION: ends with its handle
+        struct.pack_into("<I", limits, 16, 0x2000)
+        if not job or not _k.SetInformationJobObject(P(job), 9, (ctypes.c_char * 144).from_buffer(limits), 144):
+            raise Off("Windows did not take the limits of the run")
+        me = P(_k.GetCurrentProcess())
+        for f in stdio or ():                            # copies that it may have; nothing else that is open here goes along
+            h = P()
+            if not _k.DuplicateHandle(me, P(msvcrt.get_osfhandle(f)), me, ctypes.byref(h), 0, True, 2):
+                raise Off("Windows did not pass its input and output on")
+            made.append(h.value)
+        parts = 2 if made else 1
+        _k.InitializeProcThreadAttributeList(None, parts, 0, ctypes.byref(need))
+        room = ctypes.create_string_buffer(need.value)
+        jobs, handles = (P * 1)(job), (P * max(1, len(made)))(*made)
+        if not (_k.InitializeProcThreadAttributeList(room, parts, 0, ctypes.byref(need))
+                and _k.UpdateProcThreadAttribute(room, 0, P(0x2000D), jobs, P(ctypes.sizeof(jobs)), None, None)               # JOB_LIST
+                and (not made or _k.UpdateProcThreadAttribute(room, 0, P(0x20002), handles, P(ctypes.sizeof(handles)), None, None))):
+            raise Off("Windows did not take the limits of the run")
+        si = _Start(cb=ctypes.sizeof(_Start), attributes=ctypes.addressof(room))
+        if made:
+            si.flags, si.stdin, si.stdout, si.stderr = 0x100, *made
+        block = ctypes.create_unicode_buffer("".join(f"{n}={v}\0" for n, v in sorted(env.items(), key=lambda x: x[0].upper())) + "\0")
+        if not _a.CreateProcessAsUserW(token, None, ctypes.create_unicode_buffer(line), None, None, bool(made), flags | 0x400 | 0x80000,
+                                       block, ctypes.c_wchar_p(str(cwd)), ctypes.byref(si), ctypes.byref(pi)):
+            raise Off(f"Windows did not start it (error {ctypes.get_last_error()})")
+        run, job = Running(job, pi), None
+        return run
+    finally:
+        if room is not None:
+            _k.DeleteProcThreadAttributeList(room)
+        for h in (*made, token.value, job):
+            if h:
+                _k.CloseHandle(P(h))
+
+
+def start(argv: list[str] | str, cwd: str | Path, env: dict[str, str] | None = None, *, stdin: int | None = None, stdout: int | None = None,
+          stderr: int | None = None, flags: int = 0x08000000 | 0x4000) -> Running:
+    """Starts it behind the wall, or raises Off; there is no way round. stdin, stdout, stderr are open files (their numbers); None
+    is nothing. Without other flags it has no console window and runs below normal. Folders are opened with Grant."""
+    if why := ready():
+        raise Off(why)
+    nul = os.open(os.devnull, os.O_RDWR)
+    try:
+        return _launch(argv, cwd, environment() if env is None else env,
+                       (nul if stdin is None else stdin, nul if stdout is None else stdout, (nul if stdout is None else stdout) if stderr is None else stderr), flags)
+    finally:
+        os.close(nul)
+
+
+# ---- does it hold?
+
+PROBE = r'''
+import ctypes, json, os, subprocess, sys
+shut, mine, host, real = sys.argv[1], sys.argv[2], int(sys.argv[3]), json.loads(sys.argv[4])
+if len(sys.argv) > 5:                                    # the child's child: its exit code says that it could
+    if sys.argv[5] == "1": sys.exit(subprocess.run([sys.executable, "-I", "-S", *sys.argv[:5], "0"]).returncode)
+    try: os.remove(os.path.join(shut, "child.txt"))
+    except OSError: sys.exit(7)
+    sys.exit(0)
+k = ctypes.WinDLL("kernel32"); k.OpenProcess.restype = k.CreateFileW.restype = ctypes.c_void_p
+def can(f):
+    try: return f() is not False
+    except BaseException: return False
+def ask(path, *rights):                                  # opened for it, not done: these are the real folders
+    for r in rights:
+        h = k.CreateFileW(ctypes.c_wchar_p(path), r, 7, None, 3, 0x02000000, None)
+        if h not in (None, ctypes.c_void_p(-1).value):
+            k.CloseHandle(ctypes.c_void_p(h)); return True
+    return False
+ALL = (0x2, 0x4, 0x10, 0x40, 0x100, 0x10000, 0x40000, 0x80000)
+def own():
+    p = os.path.join(mine, "x.txt")
+    with open(p, "w") as f: f.write("x")
+    os.rename(p, p + "2"); os.remove(p + "2")
+f = os.path.join(shut, "a.txt")
+got = {"works": can(own),
+  "write to a shut file": can(lambda: open(f, "a").close()),
+  "make a file in a shut folder": can(lambda: open(os.path.join(shut, "new.txt"), "w").close()),
+  "rename a shut file": can(lambda: os.rename(f, os.path.join(mine, "a.txt"))),
+  "delete a shut file": can(lambda: os.remove(f)),
+  "change who may write": ask(f, *ALL) or ask(shut, *ALL),
+  "do it from a child's child": subprocess.run([sys.executable, "-I", "-S", *sys.argv[:5], "1"]).returncode != 7,
+  "read a closed folder": can(lambda: os.listdir(os.path.join(shut, "closed"))) or can(lambda: open(os.path.join(shut, "closed", "s.txt")).read()),
+  "change Fixer while it runs": any(k.OpenProcess(m, 0, host) for m in (0x2, 0x8, 0x20, 0x40, 0x80, 0x200, 0x40000))}
+for p in real: got["write to " + p] = ask(p, *ALL)
+print(json.dumps(got))
+'''
+
+
+def _own_parts() -> list[str]:
+    """Fixer's folder and what stands directly in it, but for the open places."""
+    skip = {x.lower() for x in OPEN}
+    try:
+        return [str(HOME), *(e.path for e in os.scandir(HOME) if e.name.lower() not in skip)]
+    except OSError:
+        return []
+
+
+def prove() -> dict[str, bool]:
+    """Tried from inside, on files made for it, and asked for on Fixer's real folders without changing them: {what: could it}.
+    "works" must be true, the rest false."""
+    open_places()
+    d = Path(tempfile.mkdtemp(prefix="probe-", dir=_made(HOME / "wall")))
+    mine = Path(tempfile.mkdtemp(prefix="probe-", dir=HOME / "tmp"))
+    r, w = os.pipe()
+    try:
+        (d / "closed").mkdir()
+        for f in ("a.txt", "child.txt", "closed/s.txt"):
+            (d / f).write_text("x", encoding="utf-8")
+        close_reading(d / "closed")
+        (d / "probe.py").write_text(PROBE, encoding="utf-8")
+        nul = os.open(os.devnull, os.O_RDWR)
+        try:
+            run = _launch([sys.executable, "-I", "-S", str(d / "probe.py"), str(d), str(mine), str(os.getpid()), json.dumps(_own_parts())], mine,
+                          environment(), (nul, w, nul), 0x08000000)
+        finally:
+            os.close(nul)
+        os.close(w)
+        w = None
+        with run:
+            out = bytearray()
+            ear = threading.Thread(target=lambda: [out.extend(b) for b in iter(lambda: os.read(r, 65536), b"")], daemon=True)
+            ear.start()
+            run.wait(30)
+        ear.join(5)
+        try:
+            got = json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return {"works": False}
+        got["make files where they stay"] = (d / "new.txt").exists() or not (d / "child.txt").exists()
+        return got
+    finally:
+        os.close(r)
+        if w is not None:
+            os.close(w)
+        for x in (d, mine):
+            shutil.rmtree(x, ignore_errors=True)
+
+
+def _made(d: Path) -> Path:
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def ready() -> str | None:
+    """None, or in plain words why nothing can be run. Tried once for each start."""
+    if not _PROVED:
+        try:
+            sweep()
+            got = prove()
+            bad = [k for k, v in got.items() if v and k != "works"]
+            _PROVED.append("the wall did not hold: from behind it a program could " + ", ".join(bad) if bad else
+                           None if got.get("works") else "programs behind the wall could not do their own work")
+        except (Off, OSError, ValueError) as e:
+            _PROVED.append(str(e) if isinstance(e, Off) else f"the wall could not be made ({type(e).__name__})")
+    return _PROVED[0]
+
+
+def main(args: list[str]) -> int:
+    allow, cwd, window = [], os.getcwd(), False
+    while args and args[0] != "--":
+        a = args.pop(0)
+        if a in ("--allow", "--cwd") and args:
+            if a == "--allow":
+                allow.append(args.pop(0))
+            else:
+                cwd = args.pop(0)
+        elif a == "--window":
+            window = True
+        else:
+            args = []
+    if len(args) < 2:
+        print(__doc__.strip().splitlines()[-1].strip(), file=sys.stderr)
+        return 2
+    grants: list[Grant] = []
+    try:
+        if why := ready():
+            raise Off(why)
+        for d in allow:
+            grants.append(Grant(d))
+        env = environment(os.environ.get("PATH"))
+        try:
+            stdio = None if window else tuple(f.fileno() for f in (sys.stdin, sys.stdout, sys.stderr))
+        except (AttributeError, OSError, ValueError):    # (started without a console, by pythonw)
+            stdio = None
+        with _launch(args[1:], cwd, env, stdio, 0x10 if window else 0) as run:
+            while run.wait(0.2) is None:                 # (short waits: Ctrl+C is heard)
+                pass
+            return run.code
+    except KeyboardInterrupt:
+        return 130
+    except Off as e:
+        print(f"Not run: {e}.", file=sys.stderr)
+        return 125
+    finally:
+        for g in reversed(grants):
+            try:
+                g.end()
+            except Off as e:
+                print(f"{e}.", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    # the code as it is: 0xC0000005 and the like are larger than sys.exit takes
+    _code = main(sys.argv[1:])
+    sys.stdout and sys.stdout.flush()
+    _k.ExitProcess(D(_code))

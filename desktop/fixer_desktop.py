@@ -182,6 +182,7 @@ import fixer_work  # noqa: E402
 import fixer_yes  # noqa: E402
 import fixer_fetch  # noqa: E402
 import fixer_hands  # noqa: E402
+import fixer_place  # noqa: E402
 brain_memory.RECORDS.disk = brain_memory.Disk(ROOT / "self" / "memory")   # 12-25: chats, sealed under the phone's key
 fixer_self.BOOKS = brain_memory.RECORDS
 import fixer_update  # noqa: E402
@@ -482,7 +483,7 @@ def ensure_files(repo: str, files: list[tuple[str, int]], status, kind: str = "m
         used = cache.size_on_disk - here
     except Exception:
         used = 0
-    used += _tree_size(COMFY_LORAS) + _tree_size(MODELS / "comfy-vae")   # LoRAs and the moved VAE count too
+    used += _tree_size(COMFY_LORAS) + _tree_size(PICTURES_ADDED) + _tree_size(MODELS / "comfy-vae")   # LoRAs and the moved VAE count too
     if used + need > cap:
         def gb(b):
             return max(1, round(b / 1024 ** 3))
@@ -3665,7 +3666,7 @@ def job_status(p: dict, emit, cancel):
         sizes = {r.repo_id: r.size_on_disk for r in cache.repos if r.size_on_disk > 50 * 1024 ** 2}
     except Exception:
         used, repos, sizes = 0, [], {}
-    used += _tree_size(COMFY_LORAS) + _tree_size(MODELS / "comfy-vae")   # LoRAs and the moved VAE count too
+    used += _tree_size(COMFY_LORAS) + _tree_size(PICTURES_ADDED) + _tree_size(MODELS / "comfy-vae")   # LoRAs and the moved VAE count too
     for alias, real in BRAIN_ALIASES.items():          # the phone may know a chat model by its alias
         if real in sizes:
             sizes[alias] = sizes[real]
@@ -3769,7 +3770,7 @@ def _remove_chat_pack(entry: dict, emit) -> None:
                     raise UserFacing("That model's file is still held by something on your computer. Try again in a moment.")
                 time.sleep(1)
     (pack.parent / (pack.name + ".settings.json")).unlink(missing_ok=True)
-    left = scan_cache_dir(MODELS / "hub").size_on_disk + _tree_size(COMFY_LORAS) + _tree_size(MODELS / "comfy-vae")
+    left = scan_cache_dir(MODELS / "hub").size_on_disk + _tree_size(COMFY_LORAS) + _tree_size(PICTURES_ADDED) + _tree_size(MODELS / "comfy-vae")
     emit({"t": "info", "removed": entry["id"], "name": entry["name"], "freed_gb": round(freed / 1024 ** 3, 1),
           "models_gb": round(left / 1024 ** 3, 1), "cap_gb": CAP_GB})
 
@@ -3809,7 +3810,7 @@ def job_remove_model(p: dict, emit, cancel):
         freed += hit.size_on_disk
         cache.delete_revisions(*[rev.commit_hash for rev in hit.revisions]).execute()
     left = (scan_cache_dir(MODELS / "hub").size_on_disk
-            + _tree_size(COMFY_LORAS) + _tree_size(MODELS / "comfy-vae"))
+            + _tree_size(COMFY_LORAS) + _tree_size(PICTURES_ADDED) + _tree_size(MODELS / "comfy-vae"))
     emit({"t": "info", "removed": entry["id"], "name": entry["name"], "freed_gb": round(freed / 1024 ** 3, 1),
           "models_gb": round(left / 1024 ** 3, 1), "cap_gb": CAP_GB})
 
@@ -5914,6 +5915,17 @@ def _project_note(p: dict) -> str:
     return fixer_work.note(p.get("slot"), _mode_of(p), _says_mode(p)) if _tune("code_projects", 1) >= 1 else ""
 
 
+PICTURES_ADDED = MODELS / "added"                        # picture models put there by the chat, by ComfyUI's own folder names
+
+
+class _Local:
+    """A file on the disk, read as a download is."""
+
+    def __init__(self, path: Path):
+        self.f, self.headers = open(path, "rb"), {"Content-Length": str(path.stat().st_size)}
+        self.read, self.close = self.f.read, self.f.close
+
+
 class _HandsEnv:
     """What fetching and putting in place need from this server (fixer_hands.Hands.env). `p`: the chat's request; None in a side job."""
 
@@ -5923,6 +5935,88 @@ class _HandsEnv:
     tune = staticmethod(lambda name, default: _tune(name, default))
     open = staticmethod(lambda link, headers: _open_checked(link, headers=headers))
     free = staticmethod(lambda: shutil.disk_usage(ROOT).free)
+
+    # ---- putting in place (fixer_place.py)
+
+    def put(self, card: dict, part: dict, work=None) -> str:
+        return fixer_place.put(card, part, self, work)
+
+    def slot_name(self) -> str:
+        return _slot_for(self.p.get("model"))["name"]
+
+    chat_folder = staticmethod(lambda: BASALT_DIR / "model")
+    knows = staticmethod(lambda pack: _family(pack) in FAMILIES and bool(_family(pack)))
+    picture_folder = staticmethod(lambda kind: PICTURES_ADDED / kind)
+
+    @staticmethod
+    def pictures_changed() -> None:
+        if not QUEUE.busy():                             # never under a picture or video that is being drawn
+            COMFY.stop()                                 # so the next one sees it
+
+    @staticmethod
+    def _point(name: str, model: str | None, only_if: str | None = None) -> tuple[str, str | None]:
+        """Points one slot at a model: (its name, what it pointed at). Loads nothing: the next message does, and lets the other go."""
+        _slots()                                         # the first run's save, before the lock: it takes it too
+        with SETTINGS_LOCK:
+            everything = _settings_to_change()
+            now = _parse_slots(everything) or _first_slots(next(iter(_chat_packs()), None))
+            slot = next((s for s in now["slots"] if s["name"].casefold() == name.casefold()), None) \
+                or next(s for s in now["slots"] if s["name"] == now["active"])
+            was = slot["model"]
+            if only_if is None or was == only_if:
+                slot["model"] = model
+                _save_owner({**everything, "chat_slots": now})
+        return slot["name"], was
+
+    @classmethod
+    def use_model(cls, name: str, pack: Path) -> tuple[str, str | None]:
+        return cls._point(name, next(i for i, f in _chat_packs().items() if f == pack))
+
+    @classmethod
+    def model_back(cls, name: str, pack: Path, before: str | None) -> None:
+        """The slot as it was, if it still points at this one."""
+        if ident := next((i for i, f in _chat_packs().items() if f == pack), None):
+            cls._point(name, before, only_if=ident)
+
+    @staticmethod
+    def in_use(p: Path) -> str:
+        ident = next((i for i, f in _chat_packs().items() if f == p), None)
+        if ident is None:
+            return ""
+        if any(s["model"] == ident for s in _slots()["slots"]):
+            return "another mode of the chat uses that model"
+        return "that model is loaded now; it can be taken back after the next message" if _loaded() == ident else ""
+
+    @staticmethod
+    def add_on(src: Path, part: dict) -> str:
+        """An add-on that is here already, through the same checks and into the same library as one added in the app."""
+        import urllib.parse
+        card, out = part["from"], []
+        host = urllib.parse.urlsplit(card["link"]).hostname or ""
+        civitai = host.removeprefix("www.") in ("civitai.com", "civitai.red")
+        family = part.get("to") or ""
+        if family and family not in LORA_FAMILIES:
+            raise UserFacing("to is one of " + ", ".join(LORA_FAMILIES))
+        plan = {"source": "civitai" if civitai else "link", "source_id": "" if civitai else card["url"], "base": "", "triggers": [],
+                "name": re.sub(r"\.safetensors$", "", part["name"], flags=re.I), "nsfw": card.get("nsfw", True),      # (not known: counted as 18+)
+                "files": [{"name": re.sub(r"(\.safetensors)?$", ".safetensors", part["name"], count=1, flags=re.I), "url": card["url"], "size": card["size"], "sha256": card["got"],
+                           "pickle": None, "virus": None}]}
+        job_lora_add({"family": family}, out.append, threading.Event(), plan, lambda _: _Local(src))
+        got = next(f for f in out if f.get("t") == "info")
+        src.unlink(missing_ok=True)
+        return f"`{plan['name']}` is with the add-ons ({got['added'][0]['family']})." + (f" {got['warning']}" if got.get("warning") else "")
+
+    @staticmethod
+    def known_folder(name: str) -> Path | None:
+        """Desktop, Documents or Downloads where Windows has them (they may be in OneDrive or on another disk)."""
+        import winreg
+        key = {"desktop": "Desktop", "documents": "Personal", "downloads": "{374DE290-123F-4565-9164-39C4925E467B}"}[name]
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
+                return Path(os.path.expandvars(winreg.QueryValueEx(k, key)[0]))
+        except OSError:
+            p = Path.home() / name.capitalize()
+            return p if p.is_dir() else None
 
     def start(self, card: dict) -> bool:
         """A large download as a side job of its own, with the work card. False: this chat can't have one."""
@@ -5990,6 +6084,7 @@ def job_fetch(p: dict, emit, cancel):
 
 def _fetch_again() -> None:
     """At the start of the server (on the loop): downloads go on from where they were, and a report not collected waits again."""
+    fixer_place.tidy()
     for card in fixer_fetch.unfinished():
         if not card["job"]:                              # a small one, cut off inside its answer: get with its id goes on
             fixer_fetch.change(card["id"], state="stopped")
@@ -8310,14 +8405,16 @@ def _comfy_paths_yaml() -> str:
     mo, km, kr = _snapshot(MOSS_REPO), _snapshot(KROMOSS_REPO), _snapshot(KREA2_REPO)
     def block(paths):
         return "|\n" + "".join(f"    {Path(x).as_posix()}\n" for x in paths if x)
+    def added(kind):                                     # 12-25: what the chat put there (fixer_place.py)
+        return PICTURES_ADDED / kind if (PICTURES_ADDED / kind).is_dir() else None
     _ensure_lora_store()
     COMFY_VAE.mkdir(parents=True, exist_ok=True)
     return ("fixer:\n"
-            f"  diffusion_models: {block([wan / 'split_files' / 'diffusion_models' if wan else None, qe, q21 / 'diffusion_models' if q21 else None, *(x / 'diffusion_models' for x in (mo, km, kr) if x)])}"
-            f"  text_encoders: {block([wan_te / 'split_files' / 'text_encoders' if wan_te else None, qb / 'split_files' / 'text_encoders' if qb else None, q21te, q21te_bf, *(x / 'text_encoders' for x in (mo, kr) if x)])}"
-            f"  upscale_models: {block([up])}"
-            f"  vae: {block([COMFY_VAE, wan / 'split_files' / 'vae' if wan else None, qb / 'split_files' / 'vae' if qb else None, q21 / 'vae' if q21 else None, *(x / 'vae' for x in (mo, kr) if x)])}"
-            f"  checkpoints: {block([*(qa / v for v in QWEN_AIO_VERSIONS if qa and (qa / v).is_dir()), song / 'checkpoints' if song else None])}"
+            f"  diffusion_models: {block([added('diffusion_models'), wan / 'split_files' / 'diffusion_models' if wan else None, qe, q21 / 'diffusion_models' if q21 else None, *(x / 'diffusion_models' for x in (mo, km, kr) if x)])}"
+            f"  text_encoders: {block([added('text_encoders'), wan_te / 'split_files' / 'text_encoders' if wan_te else None, qb / 'split_files' / 'text_encoders' if qb else None, q21te, q21te_bf, *(x / 'text_encoders' for x in (mo, kr) if x)])}"
+            f"  upscale_models: {block([added('upscale_models'), up])}"
+            f"  vae: {block([added('vae'), COMFY_VAE, wan / 'split_files' / 'vae' if wan else None, qb / 'split_files' / 'vae' if qb else None, q21 / 'vae' if q21 else None, *(x / 'vae' for x in (mo, kr) if x)])}"
+            f"  checkpoints: {block([added('checkpoints'), *(qa / v for v in QWEN_AIO_VERSIONS if qa and (qa / v).is_dir()), song / 'checkpoints' if song else None])}"
             f"  loras: {block([COMFY_LORAS, wan / 'split_files' / 'loras' if wan else None, wan_x, q21x, ang, mo / 'loras' if mo else None, km / 'experimental' if km else None])}")
 
 
@@ -13721,7 +13818,7 @@ def job_forget(p: dict, emit, cancel):
     unread_kept = not fixer_self.forget_reading()      # 12-25: what chats read of its own code, and their notes
     records = fixer_self.forget_records()             # 12-25: hand-over files, request text, marks, approval requests
     projects_gone, projects_stay = fixer_work.forget_all()   # the sealed modes' code projects; the ordinary mode's stay
-    fetched_gone = fixer_fetch.forget(None) & fixer_yes.forget(None)      # files from the web that were not put anywhere, open questions
+    fetched_gone = fixer_fetch.forget(None) & fixer_place.forget(None) & fixer_yes.forget(None)      # files from the web that were not put anywhere, open questions
     TIMINGS.clear()                                    # the speed numbers hold no words, but "nothing is held" means nothing
     for f in (SCAN_MEMORY, SCAN_MEMORY.with_suffix(".tmp")):   # 12-21: what video scans learned from corrections
         try:
@@ -14346,11 +14443,11 @@ def _wan_role(name: str) -> str | None:
     return None
 
 
-def _stream_lora(url: str, dest: Path, emit, cancel, max_bytes: int = LORA_MAX_BYTES):
+def _stream_lora(url: str, dest: Path, emit, cancel, max_bytes: int = LORA_MAX_BYTES, opened=None):
     """Download a safetensors file to `dest`, parsing and validating its header as it arrives. Returns
     (header dict, sha256 hex, size). Raises UserFacing on anything that isn't a safetensors file within the limits."""
     import hashlib
-    r = _open_checked(url)
+    r = (opened or _open_checked)(url)
     try:
         cl = r.headers.get("Content-Length")
         if cl and int(cl) > max_bytes:
@@ -14976,11 +15073,11 @@ def _addons_as_files(workflow: dict) -> dict:
     return out
 
 
-def job_lora_add(p: dict, emit, cancel):
-    """Download and install a LoRA. One at a time (its own lock), off the picture queue, streaming progress."""
+def job_lora_add(p: dict, emit, cancel, plan: dict | None = None, opened=None):
+    """Download and install a LoRA. One at a time (its own lock), off the picture queue, streaming progress. `plan`, `opened`: one that
+    was fetched already (_HandsEnv.add_on)."""
     with LORA_LOCK:
-        d = _parse_lora_link(str(p.get("link") or p.get("source_id") or ""))
-        plan = _plan_from_descriptor(d)
+        plan = plan or _plan_from_descriptor(_parse_lora_link(str(p.get("link") or p.get("source_id") or "")))
         if "choices" in plan:
             raise UserFacing("That page has several files — choose one first.")
         files = plan["files"]
@@ -15012,7 +15109,7 @@ def job_lora_add(p: dict, emit, cancel):
             part = COMFY_LORAS / f"{secrets.token_hex(16)}.part"
             try:
                 emit({"t": "status", "v": "Downloading the add-on…"})
-                header, sha, size = _stream_lora(f["url"], part, emit, cancel)
+                header, sha, size = _stream_lora(f["url"], part, emit, cancel, **({"opened": opened} if opened else {}))
                 if cancel.is_set():
                     raise UserFacing("Stopped.")
                 if f.get("sha256") and f["sha256"] != sha:
@@ -16631,7 +16728,7 @@ def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | 
     if not fixer_work.forget_chats(set(chats)):
         for i in chats.values():
             left.setdefault(i, []).append("its code project")
-    if not (fixer_fetch.forget(set(chats)) & fixer_yes.forget(set(chats))):
+    if not (fixer_fetch.forget(set(chats)) & fixer_place.forget(set(chats)) & fixer_yes.forget(set(chats))):
         for i in chats.values():
             left.setdefault(i, []).append("files it fetched")
     for k in brain_memory.RECORDS.disk.forget(set(chats)):

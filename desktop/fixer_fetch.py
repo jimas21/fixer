@@ -298,7 +298,8 @@ def _civitai(u, env) -> tuple[str, list[dict], str]:
         if x.get("pickleScanResult") not in (None, "Success") or x.get("virusScanResult") not in (None, "Success"):
             bad = True
             continue
-        rows.append(_row(x.get("name") or "", x.get("downloadUrl") or "", (x.get("sizeKB") or 0) * 1024, (x.get("hashes") or {}).get("SHA256")))
+        rows.append({**_row(x.get("name") or "", x.get("downloadUrl") or "", 0, (x.get("hashes") or {}).get("SHA256")),
+                     "nsfw": bool((got.get("model") or {}).get("nsfw"))})      # (its size is only roughly known: the file's own answer says it)
     if bad and not rows:
         raise Trouble("Civitai's own safety scan has not passed that file")
     return (got.get("model") or {}).get("name") or "Civitai", rows, "file" if v and len(rows) == 1 else ""
@@ -637,8 +638,7 @@ def tools() -> list[dict]:
                 "The computer asks me when a yes is needed: never ask for it yourself.", {
                     "action": {"type": "string", "enum": ["get", "list", "stop", "drop"]},
                     "link": _s("the whole https link"),
-                    "item": _s("a file name from a list, or the id of something fetched"),
-                    "what_for": _s("get: what it is for, in a few words")}, ["action"])]
+                    "item": _s("a file name from a list, or the id of something fetched")}, ["action"])]
 
 
 def _mine(ctx, ident: str) -> dict:
@@ -720,7 +720,7 @@ def known(link: str, want: str, source: str, ctx, card: dict | None = None) -> d
     title, rows, one = look_up(link, ctx.env)
     row = pick(title, rows, one, want)
     new = {"link": link, "url": row["url"], "site": site_of(link), "name": clean_name(row["name"]), "size": row["size"], "sha": row["sha"],
-           "source": source, "listed": bool(want) or not one}
+           "source": source, "listed": bool(want) or not one, **({"nsfw": row["nsfw"]} if "nsfw" in row else {})}
     if card:
         card.update(new)
         save(card)
@@ -786,5 +786,5 @@ def approved(part: dict, ctx, then: dict | None = None) -> str:
     said, _ = start(c, ctx)
     c = load(c["id"]) or c
     if then and c["state"] == "ready":
-        said += " " + ctx.env.put(c, then)
+        said += " " + ctx.env.put(c, then, ctx.work)
     return said

@@ -126,6 +126,8 @@ manage the computer's work and only opens links it was given.
 | `fixer_work.py` | code projects: from attached files or a public repository, changed with undo, run, handed back as a zip |
 | `fixer_hands.py` | the one place the tools that act on this PC are joined to a chat answer, and the one question before what needs a yes |
 | `fixer_fetch.py` | downloads any file by its link, with resume and checksums; large ones as a side job |
+| `fixer_place.py` | puts a fetched file where it belongs: chat models, picture models, add-ons, the project, a folder of the owner's |
+| `fixer_courier.py` | a small program of its own that copies one granted file out of the install, and takes it back |
 | `fixer_yes.py` | the questions that wait for the owner, what his own words grant, and Ask After Web |
 
 A voice can be added from a link (`voices`, in Settings or by asking): a `.pt` file on huggingface.co or github.com, 2 MB at most,

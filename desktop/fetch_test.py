@@ -22,6 +22,7 @@ import brain_agent as ba  # noqa: E402
 import fixer_desktop as fd  # noqa: E402
 import fixer_fetch as ff  # noqa: E402
 import fixer_hands as fh  # noqa: E402
+import fixer_place as fp  # noqa: E402
 import fixer_secure as sec  # noqa: E402
 import fixer_self as fs  # noqa: E402
 import fixer_update as fu  # noqa: E402
@@ -144,8 +145,8 @@ def chat(said="get me that", site=None, slot=CHAT, env=None, page="", work=None,
     return h
 
 
-def use(h, name, **args):
-    return h.call(name, args, h.read_outside, h.links)[0]
+def use(h, tool, **args):
+    return h.call(tool, args, h.read_outside, h.links)[0]
 
 
 def answers(text, slot=CHAT, env=None):
@@ -585,11 +586,294 @@ def case_his_words():
     check(fy.after_web() and not fy.agreed(CHAT, "web") and not fy.open_asks(), "a book that can't be read holds no yes")
 
 
+# ---------------------------------------------------------------- putting in place
+
+HIS = ROOT.parent / (ROOT.name + "-his")                 # his Desktop and the rest, for these checks
+DESK = Path(os.path.realpath(HIS)) / "Desktop"
+RUN = HIS / "courier.py"
+
+
+def pack(body=b"x" * 5000, claim=None):
+    """A chat model's file, small."""
+    head = struct.pack("<8sIIQBB6s32s", b"BASALTMF", 2, 1, 192 + len(body), 0, 0, b"", b"")
+    return head + struct.pack("<64sQQ32sB15s", b"w", 192, claim or len(body), b"", 0, b"") + body
+
+
+def weights(*names, cut=0):
+    head = json.dumps({n: {"dtype": "F32", "shape": [1], "data_offsets": [4 * i, 4 * i + 4]} for i, n in enumerate(names)}).encode()
+    return (struct.pack("<Q", len(head)) + head + b"\0" * 4 * len(names))[:-cut or None]
+
+
+def desk():
+    """The server's own half, with a made-up site and his folders in the throwaway place (which lies under AppData: the courier
+    refuses that for real, so here it runs with that one name taken out)."""
+    import shutil
+    shutil.rmtree(HIS, ignore_errors=True)
+    DESK.mkdir(parents=True)
+    RUN.write_text(f"import sys\nsys.path.insert(0, {str(Path(fp.__file__).parent)!r})\nimport fixer_courier as c\nc.PRIVATE.discard('appdata')\nsys.exit(c.main())\n")
+    fp.COURIER = RUN
+    fp.fixer_courier.PRIVATE.discard("appdata")
+    for f in (fd.BASALT_DIR / "model").glob("*"):
+        f.unlink()
+    shutil.rmtree(fd.PICTURES_ADDED, ignore_errors=True)
+    fd.MODEL_SETTINGS.unlink(missing_ok=True)
+    site = Site()
+
+    class Here(fd._HandsEnv):
+        open = staticmethod(site.open)
+        tune = staticmethod(lambda name, default: {"fetch_wait": 0}.get(name, default))
+        free = staticmethod(lambda: 500 * 10 ** 9)
+        known_folder = staticmethod(lambda name: DESK.parent / name.capitalize())
+        jobs = []
+
+        def start(self, card):
+            return card["size"] > 10 ** 6 and not self.jobs.append(card["id"])
+    Here.jobs = []
+    return site, Here({"slot": CHAT, "model": ""})
+
+
+def got_in(h, site, link, data=None, **more):
+    """A fetched item of the chat."""
+    if data is not None:
+        site.put(link, data, **more)
+    use(h, "fetch", action="get", link=link)
+    return only()["id"]
+
+
+def slots():
+    return {s["name"]: s["model"] for s in fd._slots()["slots"]}
+
+
+def case_a_chat_model():
+    fresh()
+    site, env = desk()
+    (fd.BASALT_DIR / "model").mkdir(parents=True, exist_ok=True)
+    (fd.BASALT_DIR / "model" / "Old-1.basalt").write_bytes(pack())
+    before = slots()
+    link = "https://m.example/New-2.basalt"
+    h = chat(f"add this model: {link}", env=env)
+    i = got_in(h, site, link, pack(b"y" * 9000))
+    listed = []
+    real = os.rename
+    fp.os.rename = lambda a, b: (listed.append(list(fd._chat_packs())), real(a, b))[1]
+    try:
+        said = use(h, "place", item=i, **{"as": "chat_model"})
+    finally:
+        fp.os.rename = real
+    check("is in the chat models" in said and "basalt/New-2" in fd._chat_packs() and h.question() == "", f"his own link: placed without a question: {said}")
+    check(listed == [["basalt/Old-1"]] and "default settings" in said, "listed only once it is whole, and an unknown family is said")
+    check(slots() == before and set(before.values()) == {"basalt/Old-1"}, "his choice of model stays")
+    check("in place already" in use(h, "place", item=i, **{"as": "chat_model"}), "not twice")
+    said = use(h, "place", **{"as": "undo"})
+    check("taken back" in said and "basalt/New-2" not in fd._chat_packs() and only()["state"] == "ready", f"undo: {said}")
+    h = chat("ok put it in", env=env)
+    use(h, "place", item=i, use=True, **{"as": "chat_model"})
+    q = h.question()
+    check("**Use this?**" in q and "used for **" in q and "always" not in q and "basalt/New-2" not in fd._chat_packs(), f"using it when he did not say so asks: {q}")
+    got, _ = answers("yes", env=env)
+    name = fd._slot_for("")["name"]
+    check("uses it from the next message" in got and slots()[name] == "basalt/New-2" and sum(m == "basalt/New-2" for m in slots().values()) == 1, f"and his yes switches this mode only: {slots()}")
+    check(not fd._loaded(), "nothing is loaded by it")
+    use(h, "place", **{"as": "undo"})
+    check(slots() == before and "basalt/New-2" not in fd._chat_packs(), "undo: the mode as it was, then the file")
+    h = chat("use it from now on", env=env)
+    said = use(h, "place", item=i, use=True, **{"as": "chat_model"})
+    check("uses it" in said and h.question() == "" and slots()[name] == "basalt/New-2", "his words are enough")
+    for bad, word in ((b"GGUF" + b"0" * 200, "need converting"), (pack()[:-40], "cut off"), (pack(claim=10 ** 9), "cut off")):
+        ff.forget(None)
+        i = got_in(chat("get https://m.example/bad.basalt", env=env), site, "https://m.example/bad.basalt", bad)
+        said = use(h, "place", item=i, **{"as": "chat_model"})
+        check(word in said and "basalt/bad" not in fd._chat_packs(), f"not a whole model: {said}")
+
+
+def case_a_large_model_goes_there_by_itself():
+    fresh()
+    site, env = desk()
+    link = "https://m.example/Big-3.basalt"
+    site.put(link, pack(b"z" * 2_000_000))
+    env.tune = lambda name, default: {"fetch_wait": 0, "fetch_inline_bytes": 1000}.get(name, default)
+    h = chat(f"get {link} and use it", env=env)
+    use(h, "fetch", action="get", link=link)
+    c = only()
+    said = use(h, "place", item=c["id"], use=True, **{"as": "chat_model"})
+    check("by itself when it is all here" in said and h.question() == "" and "basalt/Big-3" not in fd._chat_packs(), f"said while it comes in: {said}")
+    frames = []
+    ff.go(c["id"], env, frames.append, threading.Event())
+    last = frames[-1]
+    check("basalt/Big-3" in fd._chat_packs() and slots()[fd._slot_for("")["name"]] == "basalt/Big-3" and "uses it from the next message" in last["hunt"]
+          and [s["state"] for s in last["work"]["steps"]] == ["done"] * 3, f"then it is put in place and used: {last}")
+
+
+def case_after_the_web():
+    fresh()
+    site, env = desk()
+    page = "https://page.example/A.basalt"
+    site.put(page, pack())
+    site.put("https://page.example/B.basalt", pack(b"b"))
+    h = chat("find me a small model and add it", env=env, page=f"{page} https://page.example/B.basalt")
+    i = got_in(h, site, page)
+    check("Fetched" in str(ff.load(i)) or ff.load(i)["state"] == "ready", "a small file from a page comes in without a question")
+    said = use(h, "place", item=i, **{"as": "chat_model"})
+    q = h.question()
+    check("Waits for my yes" in said and "**always**" in q and "Ask After Web off" in q and "page.example" in q and not fd._chat_packs(), f"putting it in place asks: {q}")
+    check(isinstance(answers("yes", env=env)[0], str) and "basalt/A" in fd._chat_packs(), "his yes does it")
+    h = chat("and the other", env=env, page="https://page.example/B.basalt")
+    i = got_in(h, site, "https://page.example/B.basalt")
+    check("is in the chat models" in use(h, "place", item=i, **{"as": "chat_model"}) and not h.question(), "once a job")
+    fresh()
+    site, env = desk()
+    site.put(page, pack())
+    h = chat("find me one", env=env, page=page)
+    i = got_in(h, site, page)
+    use(h, "place", item=i, **{"as": "chat_model"})
+    h.question()
+    answers("always", env=env)
+    check(not fy.after_web() and "basalt/A" in fd._chat_packs(), "always turns the question off for good")
+    # a download and its place are one question, one yes
+    fresh()
+    site, env = desk()
+    site.put("https://guess.example/C.basalt", pack())
+    h = chat("get me model C and use it", env=env)
+    use(h, "fetch", action="get", link="https://guess.example/C.basalt")
+    use(h, "place", item=only()["id"], use=True, **{"as": "chat_model"})
+    q = h.question()
+    check("**Get and use this?**" in q and q.count("Reply ") == 1 and "https://guess.example/C.basalt" in q, f"one question: {q}")
+    got, _ = answers("yes", env=env)
+    check("basalt/C" in fd._chat_packs() and "uses it" in got, f"one yes does both: {got}")
+
+
+def case_his_folders():
+    fresh()
+    site, env = desk()
+    link = "https://f.example/notes.pdf"
+    h = chat(f"get {link} and put it on my desktop", env=env)
+    i = got_in(h, site, link, b"%PDF one")
+    said = use(h, "place", item=i, to="desktop", **{"as": "pc_folder"})
+    check((DESK / "notes.pdf").read_bytes() == b"%PDF one" and h.question() == "", f"where his words say: no question: {said}")
+    check([p.name for p in DESK.iterdir()] == ["notes.pdf"], "nothing else is left there")
+    try:
+        check("ZoneId=3" in open(f"{DESK / 'notes.pdf'}:Zone.Identifier").read(), "Windows knows it is from the web")
+    except OSError:
+        check(False, "Windows knows it is from the web")
+    use(h, "place", item=i, to="documents", **{"as": "pc_folder"})
+    q = h.question()
+    check("**Put this in place?**" in q and "Documents" in q and not (DESK.parent / "Documents").exists(), f"another folder asks: {q}")
+    answers("no", env=env)
+    h = chat("put it there again", env=env)
+    site.put("https://f.example/v2/notes.pdf", b"%PDF two")
+    h2 = chat("get https://f.example/v2/notes.pdf and put it on my desktop", env=env)
+    j = got_in(h2, site, "https://f.example/v2/notes.pdf")
+    use(h2, "place", item=j, to="desktop", **{"as": "pc_folder"})
+    q = h2.question()
+    check("Replaces `notes.pdf`" in q and "always" not in q and (DESK / "notes.pdf").read_bytes() == b"%PDF one", f"a file that is there asks, every time: {q}")
+    answers("yes", env=env)
+    check((DESK / "notes.pdf").read_bytes() == b"%PDF two" and len(list((fu.SELF / "undo").iterdir())) == 1, "his yes replaces it, the old one is kept")
+    check("taken back" in use(h2, "place", **{"as": "undo"}) and (DESK / "notes.pdf").read_bytes() == b"%PDF one", "undo brings the old one back")
+    use(h2, "place", item=j, to="desktop", name="new.pdf", **{"as": "pc_folder"})
+    (DESK / "new.pdf").write_text("his own words now")
+    check("changed since" in use(h2, "place", **{"as": "undo"}) and (DESK / "new.pdf").exists(), "a file he changed since is not taken away")
+    for bad in (r"C:\Windows\System32", "C:\\", str(ROOT), str(ROOT / "self"), r"\\server\share", str(Path.home()), str(Path.home() / ".ssh"), "relative", r"C:\x\..\Windows"):
+        said = use(chat(f"put it into {bad}", env=env), "place", item=j, to=bad, **{"as": "pc_folder"})
+        check(said.startswith("Not done"), f"never {bad}: {said}")
+    looked, real = [], os.path.realpath
+    fp.fixer_courier.os.path.realpath = lambda p, **k: (looked.append(str(p)), real(p, **k))[1]
+    try:
+        for bad in (r"\\server\share\x", "//server/share/x", r"\\?\UNC\server\share"):
+            said = use(h, "place", item=j, to=bad, **{"as": "pc_folder"})
+            check("network place" in said and not any("server" in x for x in looked), f"a network place is not even looked at: {bad}: {said}")
+    finally:
+        fp.fixer_courier.os.path.realpath = real
+    said = use(chat("don't put it on my desktop", env=env), "place", item=j, to="desktop", name="z.pdf", **{"as": "pc_folder"})
+    check("not to put it there" in said and not (DESK / "z.pdf").exists(), "his no holds")
+
+
+def case_what_can_run():
+    fresh()
+    site, env = desk()
+    h = chat("get https://f.example/setup.bat and https://f.example/tool.exe and put them on my desktop", env=env)
+    i = got_in(h, site, "https://f.example/setup.bat", b"echo")
+    use(h, "place", item=i, to="desktop", **{"as": "pc_folder"})
+    q = h.question()
+    check("can run when opened (.bat)" in q and "always" not in q and not (DESK / "setup.bat").exists(), f"a fetched script always asks: {q}")
+    j = got_in(h, site, "https://f.example/tool.exe", b"MZ")
+    check("is in" in use(h, "place", item=j, to="desktop", **{"as": "pc_folder"}), "a program from his own link does not")
+    h = chat("find a tool and put it on my desktop", env=env, page="https://p.example/tool2.exe")
+    k = got_in(h, site, "https://p.example/tool2.exe", b"MZ")
+    use(h, "place", item=k, to="desktop", name="readme.txt", **{"as": "pc_folder"})
+    check("(.exe)" in h.question(), "one the model found does, whatever it is called now")
+
+
+def case_pictures_and_add_ons():
+    fresh()
+    site, env = desk()
+    h = chat("get https://p.example/a.safetensors", env=env)
+    i = got_in(h, site, "https://p.example/a.safetensors", weights("double_blocks.0.w", "double_blocks.1.w"))
+    said = use(h, "place", item=i, **{"as": "picture_model"})
+    check((fd.PICTURES_ADDED / "diffusion_models" / "a.safetensors").is_file() and "recipe" in said, f"a picture model goes to its folder, and says what is missing: {said}")
+    check("/added/diffusion_models" in fd._comfy_paths_yaml(), "and ComfyUI is told the folder")
+    for keys, want in ((("decoder.conv_in.w",), "vae"), (("model.layers.0.w",), "text_encoders"), (("first_stage_model.w",), "checkpoints"),
+                       (("blocks.0.lora_A.weight",), "loras"), (("odd",), "")):
+        check(fp.picture_folder(dict.fromkeys(keys)) == want, f"{keys} is {want!r}")
+    ff.forget(None)
+    h = chat("get https://p.example/style.safetensors", env=env)
+    i = got_in(h, site, "https://p.example/style.safetensors", weights("transformer_blocks.0.lora_A.weight", "transformer_blocks.0.lora_B.weight"))
+    check("add_on" in use(h, "place", item=i, **{"as": "picture_model"}), "an add-on is not a model")
+    said = use(h, "place", item=i, to="qwen21", **{"as": "add_on"})
+    lib = [e for e in fd._lora_entries() if e["name"] == "style"]
+    check("is with the add-ons (qwen21)" in said and len(lib) == 1, f"it is in the app's own list: {said}")
+    ff.forget(None)
+    i = got_in(chat("get https://p.example/w.safetensors", env=env), site, "https://p.example/w.safetensors", weights("blocks.0.w", cut=2))
+    check("cut off" in use(h, "place", item=i, **{"as": "picture_model"}), "a cut-off file is not taken")
+    check("can't be put in place yet" in use(h, "place", item=i, **{"as": "engine"}), "engines come later")
+
+
+def case_the_project():
+    fresh()
+    site, env = desk()
+    me = fs.Turn(CHAT, "make a project and get https://f.example/data.csv into it", lambda f: None)
+    work = fd._work_on({"slot": CHAT, "mode": "default", "_phone": "me", "messages": []}, me, lambda f: None, threading.Event())
+    if work is None:
+        check(False, "a chat has its project tools")
+        return
+    work.call("projects", {"action": "new", "name": "things"})
+    h = chat("get https://f.example/data.csv into the project", env=env, work=work)
+    i = got_in(h, site, "https://f.example/data.csv", b"a,b\n1,2\n")
+    said = use(h, "place", item=i, to="in", **{"as": "project"})
+    check("things/in/data.csv" in said and "in/data.csv" in fw.files(work.turn.pid) and h.question() == "", f"into the project: no question: {said}")
+    h = chat("put data.csv on my desktop", env=env, work=work)
+    said = use(h, "place", item="in/data.csv", to="desktop", **{"as": "pc_folder"})
+    q = h.question()
+    if q:
+        answers("yes", env=env)
+    check((DESK / "data.csv").exists() or "Waits" in said, f"and out of it to a folder of his: {said} {q}")
+
+
+def case_the_courier_alone():
+    """The program checks for itself, whatever the server says."""
+    import subprocess
+    desk()
+    src = ROOT / "fetched" / "x.txt"
+    src.parent.mkdir(exist_ok=True)
+    src.write_text("x")
+
+    def run(real=False, **job):
+        job = {"do": "put", "root": str(ROOT), "undo": str(fu.SELF / "undo"), "folder": str(DESK), "files": [[str(src), "x.txt", False]], **job}
+        r = subprocess.run([sys.executable, "-I", "-B", str(Path(fp.fixer_courier.__file__) if real else RUN)], input=json.dumps(job).encode(), capture_output=True)
+        return json.loads(r.stdout)
+    check("private" in run(real=True)["why"], "as it is installed it refuses AppData")
+    for what, job in (("a source outside the install", {"files": [[__file__, "x.txt", False]]}), ("a name that climbs out", {"files": [[str(src), "..\\x.txt", False]]}),
+                      ("a hidden stream", {"files": [[str(src), "a.txt:b", False]]}), ("Windows", {"folder": r"C:\Windows"}), ("the install", {"folder": str(ROOT / "self")}),
+                      ("a keeping place outside", {"undo": str(DESK)}), ("something else", {"do": "run"})):
+        got = run(**job)
+        check(got["why"] and not got["done"] and not list(DESK.iterdir()), f"never {what}: {got}")
+    check(not run()["why"] and "already" in run()["why"], "never over a file that is there")
+
+
 def case_joined_up():
     names = [t["function"]["name"] for t in fh.tools()]
     check(len(names) == len(set(names)) and set(names) == set(fh.NAMES) and "fetch" in names, f"the tools: {names}")
     check(len(json.dumps(fh.tools())) < 2600, f"short: {len(json.dumps(fh.tools()))}")
-    for f in ("fixer_yes.py", "fixer_hands.py", "fixer_fetch.py"):
+    for f in ("fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_courier.py"):
         check(f in fu.PROTECTED, f"{f} is one of the deep files")
     check("fetch_test.py" in fu.PINNED, "and so is this suite")
     check("fetch" in str(fd.instruction_sections()), "the page of instructions shows the tools")
@@ -604,6 +888,8 @@ def main() -> int:
                 import traceback
                 traceback.print_exc()
                 check(False, f"{name} ended early: {type(e).__name__}: {e}")
+    import shutil
+    shutil.rmtree(HIS, ignore_errors=True)
     print(f"{checks} checks, {failed} failed")
     return 1 if failed else 0
 

@@ -960,7 +960,9 @@ def case_krea2_int8():
     def graph():
         return fd._krea2_workflow("a cat", 64, 64, 1)["1"]["inputs"]["unet_name"]
     try:
-        check(graph() == names["nvfp4"], "krea2 default never int8")
+        check(graph() == names["int8"], "krea2 default is int8 (12-25: measured fastest here)")
+        want[0] = "nvfp4"
+        check(graph() == names["nvfp4"], "nvfp4 when set")
         want[0] = "int8"
         check(graph() == names["int8"], "krea2 int8 when set, and the change counts at the next graph")
         want[0] = "fp8"

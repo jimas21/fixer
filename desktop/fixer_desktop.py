@@ -8919,9 +8919,9 @@ def _moss_edit_ready() -> bool:
 
 
 def _krea2_unet() -> str | None:
-    """local.json "krea2_precision", read at every picture: "nvfp4" (the default; needs a ComfyUI built for CUDA 13),
+    """local.json "krea2_precision", read at every picture: "int8" (the default), "nvfp4" (needs a ComfyUI built for CUDA 13),
     "fp8" or "int8". A file that is not here gives way to the next one."""
-    want = _tune_text("krea2_precision", "nvfp4")
+    want = _tune_text("krea2_precision", "int8")      # 12-25: measured here, 7.7 s a picture against 8.6 (nvfp4) and 9.7 (fp8)
     four = ["nvfp4"] if _comfy_version() >= (0, 49, 0) else []
     order = {"nvfp4": [*four, "fp8"], "int8": ["int8", *four, "fp8"]}.get(want, ["fp8"])
     for k in order:

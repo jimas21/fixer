@@ -99,7 +99,7 @@ def answer(chat: str, does) -> tuple[threading.Event, dict, list]:
 
 
 def lines() -> list[str]:
-    return [x.split(" ", 2)[2] for x in fu.LOG.read_text(encoding="utf-8").splitlines() if " erase: " in x]
+    return [x.split(" ", 2)[2] for x in fd.sec.read_log(fu.LOG, 1 << 30).splitlines() if " erase: " in x]      # (its lines are sealed)
 
 
 def over() -> bool:

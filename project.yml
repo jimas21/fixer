@@ -6,18 +6,6 @@ options:
     iOS: "18.0"
   createIntermediateGroups: true
 packages:
-  MLXSwiftLM:
-    url: https://github.com/ml-explore/mlx-swift-lm
-    exactVersion: 3.32.3
-  MLXSwift:
-    url: https://github.com/ml-explore/mlx-swift
-    from: 0.32.3
-  SwiftHuggingFace:
-    url: https://github.com/huggingface/swift-huggingface
-    from: 0.9.0
-  SwiftTransformers:
-    url: https://github.com/huggingface/swift-transformers
-    from: 1.3.0
   StableDiffusion:
     url: https://github.com/apple/ml-stable-diffusion
     exactVersion: 1.1.1
@@ -31,18 +19,6 @@ targets:
     sources:
       - path: Fixer
     dependencies:
-      - package: MLXSwiftLM
-        product: MLXVLM
-      - package: MLXSwiftLM
-        product: MLXLMCommon
-      - package: MLXSwiftLM
-        product: MLXHuggingFace
-      - package: MLXSwift
-        product: MLX
-      - package: SwiftHuggingFace
-        product: HuggingFace
-      - package: SwiftTransformers
-        product: Tokenizers
       - package: StableDiffusion
         product: StableDiffusion
       - package: ZIPFoundation

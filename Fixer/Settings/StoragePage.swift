@@ -5,7 +5,6 @@ import SwiftUI
 struct StoragePage: View {
     @ObservedObject private var rules = Rules.shared
     @ObservedObject private var store = ModelStore.shared
-    @ObservedObject private var brain = Brain.shared
     @State private var error: String?
 
     var body: some View {
@@ -28,7 +27,6 @@ struct StoragePage: View {
 
     private var onPhone: some View {
         FxGroup("On This iPhone") {
-            FxLinkRow("Chat Model", value: name(.phoneChat)) { ModelPicker(slot: .phoneChat) }
             FxLinkRow("Picture Model", value: name(.phoneImage)) { ModelPicker(slot: .phoneImage) }
             FxNumberRow("Steps", value: steps, in: 8...50, step: 1, show: { String(Int($0.rounded())) })
             FxNumberRow("Prompt Strength", value: $rules.guidance, in: 1...15, step: 0.5,
@@ -38,7 +36,6 @@ struct StoragePage: View {
 
     private var downloads: some View {
         FxGroup("Downloads") {
-            chatDownload
             ForEach(CoreModel.allCases) { m in row(m) }
             FxRow("Available Memory", value: Self.availableMemory)
         }
@@ -46,23 +43,6 @@ struct StoragePage: View {
 
     private static var availableMemory: String {
         ByteCountFormatter.string(fromByteCount: Int64(os_proc_available_memory()), countStyle: .memory)
-    }
-
-    @ViewBuilder private var chatDownload: some View {
-        switch brain.state {
-        case .downloading(let p):
-            progress("Chat Model", p)
-        case .loading:
-            FxRow("Chat Model", value: "Loading…")
-        case .ready:
-            FxRow("Chat Model", value: "Ready")
-        case .failed:
-            FxRow("Chat Model", value: "Failed", tint: Fx.danger)
-        case .idle:
-            FxButtonRow("Chat Model", value: "Download") {
-                Task { do { try await brain.load() } catch { self.error = error.localizedDescription } }
-            }
-        }
     }
 
     private func progress(_ title: String, _ value: Double) -> some View {

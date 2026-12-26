@@ -458,7 +458,7 @@ final class Desktop: ObservableObject {
         }
         // 12-23: "agent": the computer's model has real tools and decides for itself (desktop/brain_agent.py), so it gets
         // my personality alone, never the phone's tool rules. An older computer ignores the cap and reads "instructions".
-        if let i = Brain.fullInstructions() { payload["instructions"] = i }
+        payload["instructions"] = ChatTexts.fullInstructions()
         payload["personality"] = rules.instructions
         if let plain { payload["agent_text"] = plain }   // absent (a scan's findings, say) = answer in words, no tools
         payload["scan"] = scanning

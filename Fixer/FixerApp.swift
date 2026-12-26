@@ -15,6 +15,7 @@ struct FixerApp: App {
         SealedFiles.removeTempCopies()            // decrypted copies a player needed; none may outlive the app run
         // Seals what an older build left in the clear (conversations, their pictures and videos). Never deletes.
         Task.detached(priority: .utility) { History.sealLegacy() }
+        Task.detached(priority: .utility) { ModelStore.removeOldChatModel() }
         AudioFocus.mix()                          // 11-20: never silence the music or podcast already playing
         _ = Modes.shared                          // the mode, and with it the 18+ flag, before any screen reads it
     }

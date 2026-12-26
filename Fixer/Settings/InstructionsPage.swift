@@ -22,12 +22,7 @@ struct InstructionsPage: View {
 
     private var all: [InstructionText] {
         [InstructionText(group: "Chat", title: Self.mine, note: "", text: rules.instructions)]
-            + (texts.isEmpty ? onPhone : texts)
-    }
-    /// Without the computer: what this iPhone's own model is given.
-    private var onPhone: [InstructionText] {
-        [InstructionText(group: "This iPhone", title: "Basic Instructions", note: "", text: Brain.baseInstructions),
-         InstructionText(group: "This iPhone", title: "Photo Tools", note: "", text: Brain.photoTools)]
+            + texts
     }
     private var shown: [InstructionText] {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -71,7 +66,7 @@ struct InstructionsPage: View {
     }
 
     private func load() async {
-        guard desktop.isOn else { problem = "Computer off. Showing this iPhone’s instructions."; return }
+        guard desktop.isOn else { problem = "Computer not connected."; return }
         loading = texts.isEmpty
         defer { loading = false }
         do {

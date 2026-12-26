@@ -42,7 +42,7 @@ struct ChatScreen: View {
     @ObservedObject private var chatModels = ChatModels.shared     // the header's "changed" dot follows Options
     @ObservedObject private var store = ModelStore.shared
     @ObservedObject private var desktop = Desktop.shared
-    @ObservedObject private var rules = Rules.shared
+    @ObservedObject private var rules = Rules.shared        // `desktop.isOn` goes by its switch
     @State private var input = ""
     @State private var attachments: [UIImage] = []      // 12-23: up to ten photos for one message
     @State private var picks: [PhotosPickerItem] = []
@@ -312,10 +312,7 @@ struct ChatScreen: View {
     @ViewBuilder private var dock: some View {
         if !hidden {
             FxDock {
-                VStack(spacing: Space.tight) {
-                    BrainStatusBar()
-                    composer
-                }
+                composer
             }
             .opacity(draftRoom == modes.room ? 1 : 0)       // another mode's words are never shown, not for a frame
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { composerTop = $0 }
@@ -499,8 +496,8 @@ struct ChatScreen: View {
         if words.isEmpty, picture == nil { return nil }
         var writer = group.compactMap(\.writer).last
         if writer == nil, group.contains(where: { $0.onPhone == true }) {
-            let id = rules.brainID
-            writer = ModelSlot.phoneChat.builtIn.first { $0.id == id }?.name ?? ModelEntry.displayName(id)
+            // the phone model of older builds: the one chosen then, or the one they started with
+            writer = UserDefaults.standard.string(forKey: "rules.brainID").map { ModelEntry.displayName($0) } ?? "Qwen3-VL 4B Uncensored"
         }
         return QuietInfo(words: words, picture: picture, writer: writer)
     }
@@ -740,30 +737,6 @@ struct ChatMediaViewer: View {
     var body: some View {
         MediaViewer(items: items, current: $current, actions: actions,
                     busy: chat.busy ?? (chat.phoneWork ? "Drawing on this iPhone…" : nil))
-    }
-}
-
-/// Download/loading state of the on-device chat model, when it isn't simply ready.
-struct BrainStatusBar: View {
-    @ObservedObject private var brain = Brain.shared
-    var body: some View {
-        switch brain.state {
-        case .downloading(let p):
-            VStack(alignment: .leading, spacing: Space.half) {
-                Text("Downloading \(Int(p * 100))%").font(FxFont.small).foregroundStyle(Fx.text3)
-                FxProgressBar(p)
-            }
-        case .loading:
-            HStack(spacing: Space.tight) {
-                FxSpinner()
-                Text("Loading Chat Model").font(FxFont.small).foregroundStyle(Fx.text3)
-                Spacer(minLength: 0)
-            }
-        case .failed(let message):
-            FxErrorRow("Couldn’t load the chat model: \(message)")
-        default:
-            EmptyView()
-        }
     }
 }
 

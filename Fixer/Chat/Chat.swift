@@ -2132,7 +2132,7 @@ final class Chat: ObservableObject {
                     || Plan.asksForAnother(text, after: conversation.messages)
                 thinkingLabel = photoTurn ? "Writing the prompt…" : "Thinking…"
                 busy = thinkingLabel
-                var words = (photoTurn ? Brain.photoTools + "\n\nMy message: " : "") + text
+                var words = (photoTurn ? ChatTexts.photoTools + "\n\nMy message: " : "") + text
                 if painted { words += "\n(I painted an area of the photo.)" }
                 if image != nil { words += "\n(This is the current photo.)" }
                 if let note = scanNote() { words += "\n\n" + note }     // 12-20: a scan is running: the brain may steer it

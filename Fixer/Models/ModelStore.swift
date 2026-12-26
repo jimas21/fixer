@@ -3,7 +3,7 @@ import Foundation
 import ZIPFoundation
 
 /// The Core ML models Fixer downloads on first use. They're kept in Application Support (excluded from
-/// iCloud backup) and can be deleted from the Models screen. The brain (MLX) downloads separately in Brain.swift.
+/// iCloud backup) and can be deleted from the Models screen.
 enum CoreModel: String, CaseIterable, Identifiable {
     case remover, upscaler, generator
     var id: String { rawValue }
@@ -53,6 +53,21 @@ final class ModelStore: ObservableObject {
     func delete(_ m: CoreModel) {
         try? FileManager.default.removeItem(at: Self.folder(m))
         refresh()
+    }
+
+    /// Builds before 12-25 kept a chat model of about 3 GB on the phone, in the Hugging Face library's own folder. That
+    /// is in Caches; the other two are where the library puts it when it is set up differently. Nothing of Fixer's own
+    /// is ever kept in them. They are deleted once.
+    nonisolated static func removeOldChatModel() {
+        let key = "models.oldChatRemoved"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        let fm = FileManager.default
+        var folders = [URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".cache/huggingface", isDirectory: true)]
+        for place in [FileManager.SearchPathDirectory.cachesDirectory, .documentDirectory] {
+            folders += fm.urls(for: place, in: .userDomainMask).map { $0.appendingPathComponent("huggingface", isDirectory: true) }
+        }
+        for folder in folders { try? fm.removeItem(at: folder) }
+        if !folders.contains(where: { fm.fileExists(atPath: $0.path) }) { UserDefaults.standard.set(true, forKey: key) }
     }
 
     /// Downloads and prepares a model if it isn't there yet. Safe to call repeatedly.

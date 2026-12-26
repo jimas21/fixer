@@ -135,7 +135,6 @@ struct RemoveEverywhereView: View {
         chat.wipeSession()
         CreateStore.shared.clear()
         History.deleteAll()
-        Brain.shared.forget()
         Desktop.shared.unpair()
         await LibraryStore.shared.flush()          // a picture still being sealed would write its files and keys after the wipe
         AppWipe.everything()

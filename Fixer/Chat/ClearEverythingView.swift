@@ -71,7 +71,6 @@ struct ClearEverythingView: View {
             }
             FxRow("Temporary Files", icon: "doc")
             if MemoryStore.count > 0 { count("Memories", MemoryStore.count, "bookmark") }
-            FxRow("On-Phone AI Memory", icon: "brain")
             FxRow("Total Size", value: sizeText(inventory.bytes + library.bytes))
         }
     }
@@ -185,7 +184,6 @@ struct ClearEverythingView: View {
             Step(id: "songs", title: "Songs"),
             Step(id: "scratch", title: "Temporary Files"),
             Step(id: "memory", title: "Memories"),
-            Step(id: "brain", title: "On-Phone AI Memory"),
             Step(id: "check", title: "Check"),
         ]
         if desktop.isPaired {
@@ -236,7 +234,6 @@ struct ClearEverythingView: View {
             RoomKeys.forget()                              // what the computer still has can't be opened after this
             return "\(MemoryStore.shared.deleteAll())"
         }
-        await step("brain") { Brain.shared.forget(); return nil }
 
         set("check", .working)
         try? await Task.sleep(nanoseconds: 350_000_000)

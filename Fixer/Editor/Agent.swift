@@ -447,7 +447,6 @@ enum Agent {
             }
         }
         return try await phone(chat, job) { () async throws -> CGImage in
-            Brain.shared.unload()                               // make room for the image model
             r.status(needsDownload(.generator) ? "Downloading image model (1 GB)…" : label)
             try await ModelStore.shared.ensure(.generator)
             r.status(label)

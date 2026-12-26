@@ -8,22 +8,6 @@ import SwiftUI
 final class Rules: ObservableObject {
     static let shared = Rules()
 
-    struct BrainChoice: Identifiable, Hashable {
-        let id: String        // Hugging Face repo id (MLX format)
-        let label: String
-        let note: String
-    }
-
-    /// Presets; the owner can also paste any MLX vision model id.
-    static let presets: [BrainChoice] = [
-        BrainChoice(id: "EZCon/Huihui-Qwen3-VL-4B-Instruct-abliterated-4bit-mlx", label: "Qwen3-VL 4B, unrestricted",
-                    note: "Default. Community build with refusals removed. Sees photos, finds things, reasons. 3.1 GB."),
-        BrainChoice(id: "mlx-community/Qwen3-VL-4B-Instruct-4bit", label: "Qwen3-VL 4B, stock",
-                    note: "The original model. 3.1 GB."),
-        BrainChoice(id: "mlx-community/Qwen3-VL-2B-Instruct-4bit", label: "Qwen3-VL 2B, fast",
-                    note: "Quicker and lighter, a little less clever. 1.8 GB."),
-    ]
-
     /// Highest the nudity threshold goes when the generator edits an existing photo (never fully off).
     static let editExplicitCap = 1.00
 
@@ -53,8 +37,6 @@ final class Rules: ObservableObject {
     /// 12-24: the computer's model may look at a picture it made and carry on by itself (on at first).
     @Published var lookAtResults: Bool = Rules.d.object(forKey: "rules.lookAtResults") as? Bool ?? true {
         didSet { Self.d.set(lookAtResults, forKey: "rules.lookAtResults") } }
-    @Published var brainID: String = Rules.d.string(forKey: "rules.brainID") ?? Rules.presets[0].id {
-        didSet { Self.d.set(brainID, forKey: "rules.brainID") } }
     /// Any Core ML Stable Diffusion 1.x/2.x repo on Hugging Face.
     @Published var generatorID: String = Rules.d.string(forKey: "rules.generatorID") ?? ModelStore.defaultGenerator {
         didSet {

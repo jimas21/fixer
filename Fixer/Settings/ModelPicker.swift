@@ -3,7 +3,7 @@ import SwiftUI
 /// The model choices picked from a list. The computer's chat models are not among them: they are whatever the
 /// computer reports, chosen by mode (ModesPage).
 enum ModelSlot: String, CaseIterable, Identifiable {
-    case phoneChat, phoneImage, desktopImage, desktopVideo
+    case phoneImage, desktopImage, desktopVideo
     var id: String { rawValue }
 
     /// Runs on Fixer Desktop (its models live on the computer).
@@ -11,7 +11,6 @@ enum ModelSlot: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .phoneChat: "Chat Model"
         case .phoneImage, .desktopImage: "Picture Model"
         case .desktopVideo: "Video Model"
         }
@@ -20,7 +19,6 @@ enum ModelSlot: String, CaseIterable, Identifiable {
     /// Hugging Face list query for models this slot can run.
     var query: [URLQueryItem] {
         switch self {
-        case .phoneChat: [.init(name: "filter", value: "mlx"), .init(name: "pipeline_tag", value: "image-text-to-text")]
         case .phoneImage: [.init(name: "filter", value: "coreml"), .init(name: "pipeline_tag", value: "text-to-image")]
         case .desktopImage: [.init(name: "library", value: "diffusers"), .init(name: "pipeline_tag", value: "text-to-image")]
         case .desktopVideo: [.init(name: "library", value: "diffusers"), .init(name: "pipeline_tag", value: "text-to-video")]
@@ -30,7 +28,6 @@ enum ModelSlot: String, CaseIterable, Identifiable {
     /// Largest download that runs comfortably where this slot runs.
     var fitLimit: Double {
         switch self {
-        case .phoneChat: 4.5e9
         case .phoneImage: 2.5e9
         case .desktopImage: 40e9
         case .desktopVideo: 60e9
@@ -39,10 +36,6 @@ enum ModelSlot: String, CaseIterable, Identifiable {
 
     var builtIn: [ModelEntry] {
         switch self {
-        case .phoneChat: [
-            ModelEntry(id: "EZCon/Huihui-Qwen3-VL-4B-Instruct-abliterated-4bit-mlx", name: "Qwen3-VL 4B Uncensored", size: 3.1e9, note: "Answers on this iPhone when the computer isn't reachable. Sees photos. Won't refuse or water things down."),
-            ModelEntry(id: "mlx-community/Qwen3-VL-4B-Instruct-4bit", name: "Qwen3-VL 4B", size: 3.1e9, note: "The same size, standard version: may refuse or soften adult requests."),
-            ModelEntry(id: "mlx-community/Qwen3-VL-2B-Instruct-4bit", name: "Qwen3-VL 2B", size: 1.8e9, note: "Half the size: starts and answers faster, but noticeably less clever.")]
         case .phoneImage: [
             ModelEntry(id: ModelStore.defaultGenerator, name: "Stable Diffusion 1.5", size: 1.0e9, note: "Draws pictures on this iPhone when the computer isn't reachable. Small and simple; the computer's models are far better.")]
         case .desktopImage: [
@@ -62,7 +55,6 @@ enum ModelSlot: String, CaseIterable, Identifiable {
         get {
             let r = Rules.shared
             switch self {
-            case .phoneChat: return r.brainID
             case .phoneImage: return r.generatorID
             case .desktopImage: return r.pcImageID
             case .desktopVideo: return r.pcVideoID
@@ -71,7 +63,6 @@ enum ModelSlot: String, CaseIterable, Identifiable {
         nonmutating set {
             let r = Rules.shared
             switch self {
-            case .phoneChat: r.brainID = newValue
             case .phoneImage: r.generatorID = newValue
             case .desktopImage: r.pcImageID = newValue
             case .desktopVideo: r.pcVideoID = newValue
@@ -203,7 +194,7 @@ enum HubCatalog {
         }
     }
 
-    /// Rough download size from Hugging Face's safetensors summary. MLX quantised weights are reported as full
+    /// Rough download size from Hugging Face's safetensors summary. Quantised weights are reported as full
     /// parameter counts, so the bit width in the name decides (4-bit ≈ 0.55 bytes a parameter with scales).
     static func estimatedBytes(id: String, safetensors: [String: Any]?) -> Double? {
         guard let st = safetensors, let total = (st["total"] as? NSNumber)?.doubleValue, total > 0 else { return nil }

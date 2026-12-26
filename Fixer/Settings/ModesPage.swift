@@ -113,11 +113,9 @@ struct ModesPage: View {
         .accessibilityLabel("\(mode.title) Options")
     }
 
-    /// The computer's model for this mode; with the phone's own two modes, the iPhone's chat model.
+    /// The computer's model for this mode. No row until the computer has said which modes it has.
     @ViewBuilder private func modelRow(_ mode: AppMode) -> some View {
-        if modes.isLocal {
-            FxLinkRow("Model", value: ModelSlot.phoneChat.currentName) { ModelPicker(slot: .phoneChat) }
-        } else {
+        if !modes.isLocal {
             NavigationLink {
                 ModeModelPage(name: mode.name)
             } label: {

@@ -470,7 +470,7 @@ finally:
 now = {n: (HERE / n).read_text(encoding="utf-8") for n in ("brain_agent.py", "fixer_desktop.py")}
 check("wording.json" in sec.SETTINGS and all(f'"{key}"' in now[file] for file, _, key, _ in fx.WORDING), "sealed with the settings, and every text has its reader")
 
-# ---- which file his word is read from, and by what, is owner-only too: no other line of that file decides it
+# ---- which file his word is read from, and by what, is deep too: a change of it, on whatever line, always asks
 import brain_agent as ba  # noqa: E402
 import fixer_update as fu  # noqa: E402
 
@@ -479,15 +479,15 @@ held = fu._top(agent.encode("utf-8"))
 
 
 def refused(old_text: str, new_text: str) -> bool:
-    """Whether the gate would see this change to brain_agent.py in an owner-only part."""
+    """Whether the gate would see this change to brain_agent.py in a deep part."""
     assert agent.count(old_text) == 1, old_text
     new_ = fu._top(agent.replace(old_text, new_text).encode("utf-8"))
     return any(name in held and held[name] != new_.get(name) for name in fu.STATIC["brain_agent.py"])
 
 
-check(refused('/ "wording.json"', '/ "other.json"'), "another file for his word: refused")
-check(refused("    import fixer_secure\n", "    import brain_skills as fixer_secure\n"), "another reader: refused")
-check(refused("said = _read_wording().get(key)", "said = OTHER.get(key)"), "another source: refused")
+check(refused('/ "wording.json"', '/ "other.json"'), "another file for his word: seen")
+check(refused("    import fixer_secure\n", "    import brain_skills as fixer_secure\n"), "another reader: seen")
+check(refused("said = _read_wording().get(key)", "said = OTHER.get(key)"), "another source: seen")
 h = home("wording-read")
 (h / "wording.json").write_text('{"my_word": "his"}', encoding="utf-8")
 with mock.patch.dict(os.environ, {"FIXER_HOME": str(h)}), mock.patch.multiple(ba, create=True, os=None, Path=None, sec=None, WORDING=None, _WORDING={}):

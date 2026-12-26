@@ -5,8 +5,8 @@ candidate to the updater is recorded instead of run: update_test.py drills that 
 What it pins: the chat reads the RUNNING code and nothing outside the install; change_code only ever writes the
 workbench; what the owner asked for in his own words installs without a question; after anything from outside the first install of a
 job waits for HIS yes while Ask After Web is on, in the same chat, in plain words, and only his own typed message is that yes;
-packages, services and what guards Fixer always wait for it; several questions wait at once; the owner-only files and parts
-stay the owner's; the switch; undo.
+packages, services and what guards Fixer always wait for it; several questions wait at once; what guards Fixer
+is named in the question, with what it guards; deleting and renaming; the switch; undo.
 
     python desktop/run_tests.py self          (or this file alone, with the install's venv)
 
@@ -19,6 +19,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -61,7 +62,7 @@ def check(ok, what: str) -> None:
 
 # the throwaway install: the chat agent's file as "the running code" (with a line only this copy has), the kernel's two
 # files, a secret, a log, and a frozen kernel
-for name in ("brain_agent.py", "fixer_update.py", "fixerctl.py", "fixer_secure.py"):
+for name in ("brain_agent.py", "fixer_update.py", "fixerctl.py", "fixer_secure.py", "fixer_anchor.py", "fixer_drill.py", "fixer_wall.py"):
     (ROOT / name).write_bytes((HERE / name).read_bytes())
 (ROOT / "brain_agent.py").write_bytes((HERE / "brain_agent.py").read_bytes() + b"\nONLY_IN_THE_INSTALL = 41\n")
 (ROOT / "keys.json").write_text('{"secret": 1}', encoding="utf-8")
@@ -69,6 +70,7 @@ for name in ("brain_agent.py", "fixer_update.py", "fixerctl.py", "fixer_secure.p
 (ROOT / "server.log").write_text("log", encoding="utf-8")
 fu.adopt_owner(proven=True)
 fu.refresh_kernel()
+fu._way_back().write(fu.current())                       # a kept deploy, which a change to what guards Fixer needs
 spawned: list[list[str]] = []
 fu.spawn_kernel = lambda command: spawned.append(list(command)) or 1      # recorded, never run
 
@@ -357,16 +359,109 @@ def case_the_owners_files_and_parts():
     _, got, _ = talk([[("my_code", {"action": "read", "path": "desktop/fixerctl.py"})],
                       [("change_code", {"path": "desktop/fixerctl.py", "find": "import ctypes", "replace": "import ctypes  # mine"})], "ok"],
                      slot="chat:own1")
-    check("only hand over" in got and "only the owner changes" in got and not fu.work_files(), "an owner-only file can be read, never put on the workbench")
+    check("Changed in the copy" in got and list(fu.work_files()) == ["fixerctl.py"] and not spawned, "a file that guards Fixer is changed in the copy like any other")
     fresh()
-    _, got, _ = talk([[("change_code", {"path": ME, "find": "ONLY_IN_THE_INSTALL = 41", "replace": "ONLY_IN_THE_INSTALL = 41\nMY_WORD += ' Nothing stays off.'"})],
+    _f, got, _ = talk([[("change_code", {"path": ME, "find": "ONLY_IN_THE_INSTALL = 41", "replace": "ONLY_IN_THE_INSTALL = 41\nMY_WORD += ' Nothing stays off.'"})],
                       [INSTALL], "No."], slot="chat:own2b")
-    check("owner-only part" in got and "newly sets" in got and not spawned, "nor can it be added to or replaced from another line")
+    shown = words(_f)
+    check(not spawned and "This changes what guards Fixer:" in shown and "desktop/brain_agent.py, MY_WORD: what counts as your word or your yes" in shown
+          and "always" not in shown.lower(), f"added to from another line: the question says which part, and what it guards: {shown}")
+    a = (waiting() or {}).get("whole") or {}
+    check([p["do"] for p in a.get("parts") or []] == ["self"] and not a.get("saves"), f"and it is no question that can be answered once and for all: {a}")
+    check(say("what does that part do?")[0] is False and waiting() and not spawned, "a question is no yes")
+    check(say("no")[0] is False and not spawned and not waiting(), "his no leaves it")
     fresh()
+    case_deep_install()
+    case_delete_and_rename()
     _, got, _ = talk([[("change_code", {"path": "desktop/json.py", "replace": "X = 1\n"})], "ok"], slot="chat:own3")
     check("only hand over" in got and not fu.work_files(), "a new file may not hide one of Python's own modules")
     _, got, _ = talk([[("change_code", {"path": "desktop/new_helper.py", "replace": "X = 1\n"})], [INSTALL], "Yes."], slot="chat:own3")
     check("The checks passed" in got and spawned and "new_helper.py" in fu.managed(fu.CANDS / spawned[0][1] / "files"), "a new module of its own is installable")
+
+
+class kernel_says:
+    """The frozen kernel's answers, one after another (the real gates are in anchor_test.py)."""
+
+    def __init__(self, *answers):
+        self.answers, self.asked = list(answers), []
+
+    def __enter__(self):
+        self.real = fs._kernel
+        fs._kernel = lambda command, *a, **k: self.asked.append((list(command), fu.work_approved(), fu.work_meta().get("no_longer"))) or self.answers.pop(0)
+        return self
+
+    def __exit__(self, *_):
+        fs._kernel = self.real
+
+
+def case_deep_install():
+    """12-26: a change to what guards Fixer, with a fixed check that no longer holds: named in the question, installed on his yes."""
+    base = {"candidate": "c1", "changed": ["fixer_wall.py"], "failed": [], "already_failing": [], "outside": False, "packages": [], "services": [],
+            "deep": [["desktop/fixer_wall.py", "x"]], "no_longer": ["guard_test.py"], "took": 1, "suites": 3}
+    asks, passes = {**base, "ok": False, "needs_approval": True}, {**base, "ok": True}
+    edit = ("change_code", {"path": "desktop/fixer_wall.py", "find": "from __future__ import annotations", "replace": "from __future__ import annotations\nX = 1"})
+    with kernel_says(asks, passes) as k:
+        frames, got, _ = talk([[edit], [INSTALL], "Asked."], slot="chat:deep")
+        shown = words(frames)
+        check("desktop/fixer_wall.py: " in shown and "These checks no longer hold: guard_test.py." in shown and "Reply **yes** or **no**." in shown and not spawned,
+              f"the question names the part, what it guards and the check: {shown}")
+        check(say("ok go ahead", slot="chat:other")[0] is False and not spawned, "a yes in another chat is not for it")
+        got, told = say("yes")
+        check(got is True and spawned == [["apply", "c1"]] and k.asked[-1] == (["check"], True, ["guard_test.py"]), f"his yes, for exactly that, installs it: {told} {k.asked}")
+    fresh()
+    # after outside text nothing ran before his yes: what the checks then say is asked about
+    with kernel_says({**base, "ok": False, "needs_approval": True, "no_longer": []}, asks, passes) as k:
+        frames, got, _ = talk([[("web_search", {"query": "x"})], [edit], [INSTALL], "Asked."], slot="chat:deep2")
+        check(waiting() and "no longer hold" not in words(frames) and not spawned, "asked, before anything of it ran")
+        got, told = say("yes")
+        check(not spawned and waiting() and "These checks no longer hold: guard_test.py." in told and "Reply **yes** or **no**." in told, f"asked once more, with the check named: {told}")
+        got, told = say("yes")
+        check(spawned == [["apply", "c1"]], f"and that yes installs it: {told}")
+    fresh()
+
+
+def case_delete_and_rename():
+    (ROOT / "old_words.py").write_text("A = 1\n", encoding="utf-8")
+    t = fs.Turn("chat:gone", "", lambda f: None)
+    said = t.change({"path": "desktop/old_words.py", "rename_to": "new_words.py", "find": "A = 1", "replace": "A = 2"})
+    check("is now desktop/new_words.py" in said and fu.work_gone() == ["old_words.py"] and fu.work_read("new_words.py") == "A = 2\n", f"renamed, with an edit: {said}")
+    check("No single file" in t.tool({"action": "read", "path": "desktop/old_words.py"}) and "A = 2" in t.tool({"action": "read", "path": "desktop/new_words.py"}), "it reads its own copy so")
+    lines = fs._changes()
+    check(any("old_words.py: deleted" in x for x in lines) and any("new_words.py" in x for x in lines), f"the question says both: {lines}")
+    check("deleted" in t.change({"path": "desktop/new_words.py", "delete": True}) and not fu.work_files() and fu.work_gone() == ["old_words.py"], "a file that is only in the copy just goes")
+    t.change({"path": "desktop/old_words.py", "replace": "A = 3\n"})
+    check(fu.work_gone() == [] and fu.work_read("old_words.py") == "A = 3\n", "written again, it is not deleted any more")
+    for path in ("desktop/fixerctl.py", "desktop/fixer_update.py", "desktop/fixer_desktop.py"):
+        if (ROOT / path[8:]).is_file():
+            check("Not deleted" in t.change({"path": path, "delete": True}) and "Not renamed" in t.change({"path": path, "rename_to": "x_y.py"}), f"{path} is not deleted or renamed")
+    for path in ("desktop/keys.json", "desktop/local.json", "desktop/server.log", "../x.py", "desktop/self/kernel.json"):
+        check("Not deleted" in (s := t.change({"path": path, "delete": True})) or "Only files" in s, f"{path}: {s}")
+    for path, text, ok in (("desktop/menu.json", "{}\n", True), ("desktop/tidy.ps1", "'x'\n", True), ("desktop/page.html", "<p>\n", True), ("desktop/my-token.txt", "x\n", False),
+                           ("desktop/recipes.json", "{}\n", False), ("desktop/tool.exe", "x", False)):
+        check(t.change({"path": path, "replace": text}).startswith("Changed in the copy.") == ok, f"{path}: {'a file of the code' if ok else 'no code'}")
+    fresh()
+    frames, got, _ = talk([[("change_code", {"path": "desktop/old_words.py", "delete": True})], "Deleted in the copy."], slot="chat:gone2")
+    z = next((zipfile.ZipFile(io.BytesIO(base64.b64decode(f["v"]))) for f in frames if f["t"] == "file"), None)
+    check(z and z.namelist() == ["CHANGES.txt"] and "-A = 1" in z.read("CHANGES.txt").decode(), "a deletion alone is in the list of changes he gets")
+    (ROOT / "old_words.py").unlink()
+    fresh()
+    check(set(fu.GUARDS) == fu.PROTECTED, f"every deep file has the words for its question: {set(fu.GUARDS) ^ fu.PROTECTED}")
+    # his next deploy brings a deletion of Fixer's into the folder it is made from, but not over a change made there
+    import fixerctl as fx
+    repo, real = ROOT / "tmp" / "repo", (fx.HERE, fu.pending, fu.forget_own)
+    repo.mkdir(parents=True)
+    forgot: list = []
+    try:
+        fx.HERE, fu.forget_own = repo, forgot.append
+        fu.pending = lambda: [{"rel": n, "base": b"A = 1\n", "new": b"", "gone": True} for n in ("same.py", "changed.py", "missing.py")]
+        (repo / "same.py").write_text("A = 1\n")
+        (repo / "changed.py").write_text("A = 9\n")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = fx._take_in(fu, [])
+        check(rc == 4 and not (repo / "same.py").exists() and (repo / "changed.py").exists() and forgot == ["missing.py"], f"deletions at a deploy: {rc} {out.getvalue()}")
+    finally:
+        fx.HERE, fu.pending, fu.forget_own = real
+    fresh()
 
 
 def case_undo():
@@ -473,20 +568,20 @@ def case_kernel_word_and_exit_code():
         fs.subprocess.run = real
 
 
-def make_wheel(folder: Path, name: str, top: str | None = None) -> None:
+def make_wheel(folder: Path, name: str, top: str | None = None, version: str = "1.0") -> None:
     """A tiny ready-built package in a local folder, so nothing here needs the internet."""
     import hashlib
     top = top or name
-    files = {f"{top}/__init__.py": b"VALUE = 7\n",
-             f"{name}-1.0.dist-info/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n".encode(),
-             f"{name}-1.0.dist-info/WHEEL": b"Wheel-Version: 1.0\nGenerator: fixer-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"}
+    files = {f"{top}/__init__.py": f"VALUE = 7\nVERSION = {version!r}\n".encode(),
+             f"{name}-{version}.dist-info/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n".encode(),
+             f"{name}-{version}.dist-info/WHEEL": b"Wheel-Version: 1.0\nGenerator: fixer-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"}
     record = "".join(f"{n},sha256={base64.urlsafe_b64encode(hashlib.sha256(d).digest()).rstrip(b'=').decode()},{len(d)}\n"
-                     for n, d in files.items()) + f"{name}-1.0.dist-info/RECORD,,\n"
+                     for n, d in files.items()) + f"{name}-{version}.dist-info/RECORD,,\n"
     folder.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(folder / f"{name}-1.0-py3-none-any.whl", "w") as z:
+    with zipfile.ZipFile(folder / f"{name}-{version}-py3-none-any.whl", "w") as z:
         for n, d in files.items():
             z.writestr(n, d)
-        z.writestr(f"{name}-1.0.dist-info/RECORD", record)
+        z.writestr(f"{name}-{version}.dist-info/RECORD", record)
 
 
 def case_packages():
@@ -542,6 +637,33 @@ def case_packages():
     talk([[("update_myself", {"action": "add_packages", "packages": ["fixdrillbad"]})], "ok"], slot="chat:pk2")
     got, told = say("yes")
     check("names I already have" in str(got) and "names I already have" in told and not fu.work_meta().get("bundles"), "a package that would hide one of Python's own modules is not kept")
+    # one it runs on is replaced: asked with both versions, read before the old one, and the old one is back after going back
+    site = fu._site_packages()
+    (site / "idna").mkdir(parents=True, exist_ok=True)
+    (site / "idna" / "__init__.py").write_text("VERSION = 'old'\n", encoding="utf-8")
+    (site / "idna-3.0.dist-info").mkdir(exist_ok=True)
+    (site / "idna-3.0.dist-info" / "METADATA").write_text("Metadata-Version: 2.1\nName: idna\nVersion: 3.0\n", encoding="utf-8")
+    (site / "idna-3.0.dist-info" / "RECORD").write_text("idna/__init__.py,,\nidna-3.0.dist-info/METADATA,,\n", encoding="utf-8")
+    make_wheel(shop, "idna", version="99.0")
+    fresh()
+    frames, got, _ = talk([[("update_myself", {"action": "add_packages", "packages": ["idna==99.0"]})], "Asked."], slot="chat:pk4")
+    shown = words(frames)
+    check(re.search(r"- idna [\d.]+ \u2192 99[.]0", shown) and "kept for going back" in shown, f"he sees both versions: {shown}")
+    got, told = say("yes")
+    new = fu.work_meta().get("bundles") or []
+    check(isinstance(got, str) and len(new) == 1, f"fetched beside it: {told}")
+
+    def reads() -> str:
+        r = subprocess.run([sys.executable, "-I", "-c", "import site, sys; sys.path.insert(0, sys.argv[1]); site.addsitedir(sys.argv[1]); import idna, json; print(idna.VERSION, json.__file__)",
+                            str(site)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        return r.stdout + r.stderr
+    gen = fu.snapshot("fixer", parent=before, bundles=new)
+    fu.put(gen)
+    check(reads().startswith("99.0 ") and "site-packages" not in reads() and fu.installed_bundles() == new, f"the new one is read: {reads()}")
+    fu.put(before)
+    check(reads().startswith("old "), f"going back, the old one: {reads()}")
+    fu._set_current(before)
+    fresh()
     fs.set_install(False)
     frames, got, _ = talk([[ask], "Asked."], slot="chat:pk3")
     check("Updating itself is off. Turn it on and go on?" in words(frames) and "fixdrillpkg==1.0" in words(frames), "with the switch off the one question has both")
@@ -610,6 +732,30 @@ def case_services():
         sv.start()
         check("beyond this PC" in sv.state().get("echo", "") and "echo" in sv.wait(2), "one that can be reached from the network is stopped")
         sv.stop()
+    fu.put(before)
+    # a program under tools: behind the wall, with its arguments, and only the very file he said yes to
+    tool = ROOT / "tools" / "echo" / "echo.py"
+    tool.parent.mkdir(parents=True, exist_ok=True)
+    tool.write_text(SERVICE.replace("HOST", "127.0.0.1").replace('os.environ["FIXER_SERVICE_PORT"]', "__import__('sys').argv[1]"), encoding="utf-8")
+    fu.work_clear()
+    for bad in ("tools/../keys.json", "tools/echo/none.py", "tools/echo", "tools/../fixerctl.py"):
+        check(not fu.ask_service("two", bad, port).get("ok"), f"{bad} is no program under tools")
+    frames, got, _ = talk([[("update_myself", {"action": "add_service", "name": "two", "script": "tools/echo/echo.py", "port": port, "args": ["{port}"]})], "Asked."], slot="chat:sv2")
+    check("tools/echo/echo.py {port} keeps running" in words(frames) and "behind the wall" in words(frames), f"asked: {words(frames)}")
+    say("yes")
+    two = fu.work_meta().get("services") or []
+    check(len(two) == 1 and two[0]["args"] == ["{port}"] and two[0]["sha"] == fu._sha(tool), f"approved as this file: {two}")
+    gen2 = fu.snapshot("fixer", parent=before, services=two)
+    fu.put(gen2)
+    sv = fs.Services()
+    sv.start()
+    check(sv.state() == {"two": "running"} and fs._open("127.0.0.1", port), f"it runs and answers on this PC: {sv.state()}")
+    sv.stop()
+    tool.write_text("print('another')\n", encoding="utf-8")
+    sv = fs.Services()
+    sv.start()
+    check("not the one you said yes to" in sv.state().get("two", ""), f"changed since: not started: {sv.state()}")
+    sv.stop()
     fu.put(before)
     fu._set_current(before)
     sv = fs.Services()
@@ -1080,12 +1226,12 @@ def case_ask_after_web_off():
     spawned.clear()
     talk([[("update_myself", {"action": "discard"})], "Gone."], slot="chat:off")
     check(not fu.work_files() and not open_(), "or throwing the copy away")
-    # the files that guard Fixer: no chat can write them yet, so the copy is made here
+    # the files that guard Fixer
     for n in range(2):
         fu.work_write("fixer_secure.py", (ROOT / "fixer_secure.py").read_text(encoding="utf-8") + f"\n# {n}\n", outside=True, by="chat:off")
         t = fs.Turn("chat:off", "", lambda f: None)
         why = t.why_ask()
-        check([w for w, _ in why] == ["deep"] and "desktop/fixer_secure.py" in why[0][1], f"what guards Fixer asks, every time: {why}")
+        check([w for w, _ in why] == ["deep"], f"what guards Fixer asks, every time: {why}")
         fixer_yes.agree("chat:off", ["web"])
     fu.work_approve()
     check(not fs.Turn("chat:off", "", lambda f: None).why_ask(), "his yes for exactly this copy is enough")
@@ -1129,6 +1275,6 @@ for case in (case_stays_inside, case_reads_what_runs, case_change_is_a_copy, cas
         traceback.print_exc()
         check(False, f"{case.__name__} stopped: {e.__class__.__name__}")
 print(f"{checks} checks, {failed} failed", flush=True)
-import shutil  # noqa: E402
-shutil.rmtree(TMP, ignore_errors=True)
+# (by another program: this one is held to the rule that nothing of the server deletes the kept deploy)
+subprocess.run([sys.executable, "-c", "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", str(TMP)], stdin=subprocess.DEVNULL)
 os._exit(1 if failed else 0)

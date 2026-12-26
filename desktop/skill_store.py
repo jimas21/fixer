@@ -2,8 +2,8 @@
 
 The list is Hermes's catalogue, downloaded to this computer and searched here, so what I search for goes nowhere. A skill
 is read from GitHub at one commit, checked, shown to me whole, and only then saved into my skills folder (brain_skills.py).
-Nothing fetched is ever run, and only plain text files are saved. A file of its own, so that what Fixer changes about
-itself never includes its own check (fixer_update.PROTECTED).
+Nothing fetched is ever run, and only plain text files are saved. A file of its own, so that a
+change of Fixer's to its own check always asks (fixer_update.PROTECTED).
 
 The check's patterns are taken from Hermes Agent's tools/skills_guard.py, version skills-guard-v19, without its finer
 exceptions (so it warns more often than Hermes does). Its notice:

@@ -1,4 +1,4 @@
-"""fixer_wall: programs that run for real, and what they may write (12-25). Only the owner changes this file.
+"""fixer_wall: programs that run for real, and what they may write (12-25). A change to this file always asks the owner.
 
 A program started here is the owner's own user, with his network, any language and windows on his screen. It has one rank
 less than everything else he runs: Windows lets nothing of a lower rank write to, delete, rename or change the rights of

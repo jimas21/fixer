@@ -48,6 +48,7 @@ ROOT = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
 PORT = int(os.environ.get("FIXER_PORT", "8765"))
 TRAY_MUTEX = os.environ.get("FIXER_TRAY_MUTEX", r"Global\FixerDesktopTray")
 NO_WINDOW = 0x08000000
+TALKS = ""
 DEPLOY_FILES = ["fixer_desktop.py", "brain_agent.py", "brain_files.py", "brain_memory.py", "brain_skills.py", "skill_store.py", "capabilities.py", "browser_service.py", "video_scan.py", "fixer_secure.py", "comfy_guard.py", "tray.py", "taehv.py", "pair.py", "fixerctl.py", "client_test.py", "uninstall.ps1",
                 "trace_test.py", "browser_test.py", "fixer_update.py", "fixer_self.py", "fixer_box.py", "fixer_work.py", "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_knobs.py", "fixer_learn.py", "fixer_links.py", "fixer_courier.py", "fixer_wall.py", "fixer_term.py", "fixer_code.py", "fixer_tools.py", "fixer_engines.py", "tool_starters.py", "fixer_probe.py", "fixer_anchor.py", "fixer_drill.py"]
 SHELLS = {"powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "bash.exe", "sh.exe"}
@@ -299,6 +300,14 @@ def _sec():
 
 def local_headers() -> dict:
     """12-24: what the server's this-PC-only pages ask for. {} when the key can't be read: it then shows as not answering."""
+    if TALKS:                                            # a server whose key only its own version of the code can read (fixer_update._talk_as)
+        try:
+            r = subprocess.run([sys.executable, "-I", "-c", "import json, sys; sys.path.insert(0, sys.argv[1]); import fixer_secure; "
+                                "print(json.dumps(fixer_secure.local_headers(sys.argv[2])))", TALKS, str(ROOT)], capture_output=True, timeout=20,
+                               creationflags=NO_WINDOW)
+            return json.loads(r.stdout.decode().strip().splitlines()[-1])
+        except Exception:                                # noqa: BLE001
+            return {}
     return _sec().local_headers(ROOT)
 
 
@@ -729,6 +738,15 @@ def _take_in(fu, args) -> int:
             print(f"dropping Fixer's own change to {name}")
             fu.forget_own(ch["rel"])
             continue
+        if ch.get("gone"):                              # Fixer deleted (or renamed) it
+            if cur is None:
+                fu.forget_own(ch["rel"])
+            elif fu._lf(cur) == fu._lf(ch["base"]):
+                here.unlink()
+                took.append(name + " (deleted: take it out of DEPLOY_FILES and install.ps1 too)")
+            else:
+                stuck.append(name + " (deleted there, changed here)")
+            continue
         merged = fu._merge3(cur or b"", ch["base"], ch["new"])
         if merged is None:
             stuck.append(name)
@@ -773,7 +791,7 @@ def _after_deploy(fu, args, seen: bool) -> None:
     chat message has been answered by it: tested in the background), the checks and the readable source go with it."""
     gen = fu.adopt_owner(suites_from=HERE, repo=HERE.parent, proven=False)
     k = fu.kernel_dir()
-    if k is None or "--kernel" in args:
+    if k is None or "--kernel" in args or "--drop-fixer-changes" in args:        # (those may be in the recovery code too)
         name, changed = fu.refresh_kernel(suites_from=HERE)
         print(f"recovery code frozen as {name}: " + (", ".join(changed) if changed else "nothing changed"))
         _point_startup()

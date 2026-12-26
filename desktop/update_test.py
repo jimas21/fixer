@@ -203,7 +203,7 @@ class Sandbox:
         self.first = self.json("self/current.json")["gen"]
 
     # ---- driving the kernel
-    def run(self, args: list, limit: float = 150) -> tuple[int, str]:
+    def run(self, args: list, limit: float = 600) -> tuple[int, str]:
         """To a file, not a pipe: what the kernel leaves running must never keep us waiting."""
         with tempfile.TemporaryFile(dir=TMP) as out:
             r = subprocess.run(args, env=self.env, cwd=str(self.root), stdin=subprocess.DEVNULL, stdout=out,
@@ -215,7 +215,10 @@ class Sandbox:
         """Runs code with the sandbox's fixer_update as fu; returns what it put in `out`."""
         head = (f"import sys, json\nsys.path.insert(0, {str(self.kernel_dir)!r})\nimport fixer_update as fu\n"
                 f"fu.configure({str(self.root)!r}, {self.port}, {self.mutex!r})\nout = None\n")
-        rc, text = self.run([sys.executable, "-c", head + textwrap.dedent(code) + "\nprint('\\nOUT ' + json.dumps(out))"])
+        with tempfile.TemporaryDirectory(dir=TMP) as d:  # (a file: a whole module is too long for a command line)
+            it = Path(d) / "it.py"
+            it.write_text(head + textwrap.dedent(code) + "\nprint('\\nOUT ' + json.dumps(out))", encoding="utf-8")
+            rc, text = self.run([sys.executable, str(it)])
         if rc:
             raise RuntimeError(f"{self.name}: helper failed:\n{text[-1500:]}")
         return json.loads(text.rsplit("\nOUT ", 1)[1])
@@ -281,7 +284,8 @@ class Sandbox:
         return out
 
     def hashes(self) -> dict:
-        return {rel: hashlib.sha256((self.root / rel).read_bytes()).hexdigest() for rel in fu.managed(self.root)}
+        made = {rel for m in self.gens().values() for rel in m["files"]}         # (beside the code lie settings and records of the same kinds)
+        return {rel: hashlib.sha256((self.root / rel).read_bytes()).hexdigest() for rel in fu.managed(self.root) if rel.endswith(".py") or rel in made}
 
     def whole(self, gen: str | None = None) -> None:
         """Every managed file is one generation's, never a mix; with `gen`, that one."""
@@ -557,15 +561,18 @@ def drill_11_12_13() -> None:
     res = sb.kernel("check")[1]
     check(not res.get("ok") and gates(res) == [("current", "fixer_desktop.py")], f"a stale workbench: {res}")
     (sb.root / "fixer_desktop.py").write_bytes(server(1).encode())
-    # 12: not Fixer's to change
-    for rel, gate in (("fixerctl.py", "mine to change"), ("json.py", "mine to change"),
-                      ("checks/guard_test.py", "mine to change")):
+    # 12: no code at all
+    for rel in ("json.py", "keys.json", "server.log", "my_token.txt", "recipes.json", "local.json"):
         sb.py("fu.work_clear()")
-        res = sb.check({rel: "X = 1\n"})
-        check(not res.get("ok") and gates(res) == [(gate, rel)], f"{rel} is refused: {res}")
-    sb.py("fu.work_clear()")
-    res = sb.check({"brain_agent.py": BRAIN.replace("only the owner says so", "anyone says so")})
-    check(not res.get("ok") and gates(res) == [("owner-only part", "brain_agent.py: MY_WORD")], f"MY_WORD: {res}")
+        res = sb.check({rel: "{}\n"})
+        check(not res.get("ok") and gates(res) == [("mine to change", rel)], f"{rel} is refused: {res}")
+    # what guards Fixer: not without a kept deploy to go back to
+    for rel, text, part in (("fixerctl.py", "X = 1\n", ["desktop/fixerctl.py", "starting, stopping and deploying"]),
+                            ("checks/guard_test.py", "X = 1\n", ["desktop/guard_test.py", "a check that every change has to pass"]),
+                            ("brain_agent.py", BRAIN.replace("only the owner says so", "anyone says so"), ["desktop/brain_agent.py, MY_WORD", "what counts as your word or your yes"])):
+        sb.py("fu.work_clear()")
+        res = sb.check({rel: text})
+        check(not res.get("ok") and gates(res) == [("ready", "the way back")] and res.get("deep") == [part], f"{rel} needs a way back: {res}")
     sb.py("fu.work_clear()")
     res = sb.check({"brain_agent.py": BRAIN.replace("hello", "good day")})
     check(res.get("ok") and res.get("changed") == ["brain_agent.py"], f"the rest of that file may change: {res}")
@@ -784,7 +791,7 @@ def drill_23() -> None:
 
 
 def drill_24() -> None:
-    """12-25: an owner-only part is not replaced in a roundabout way either."""
+    """12-25: what guards Fixer is not replaced in a roundabout way unseen either: it is deep, whichever line does it."""
     sb = Sandbox("rebind")
     own = {'globals()["_blocked"] = print': 1, "_blocked.__code__ = greeting.__code__": 1, "globals().update(_blocked=print)": 1,
            "from builtins import print as _blocked": 1, "from helper_x import *": 1, "if True:\n    MY_WORD = ()": 1,
@@ -798,11 +805,11 @@ def drill_24() -> None:
             for way in ways:
                 fu.work_clear()
                 fu.work_write(rel, base + "\\n\\n" + way + "\\n", outside=True)       # read, not run
-                out.append([f["gate"] for f in fu.check()["failed"]])
+                out.append(len([w for w, _ in fu.deep_parts() if ", " in w]))
         fu.work_clear()
         """)
     for (way, no), got in zip({**own, **other}.items(), found):
-        check(got == ["owner-only part"] * no, f"{way!r} is {'refused' if no else 'fine'}: {got}")
+        check(bool(got) == bool(no), f"{way!r} is {'deep' if no else 'fine'}: {got}")
     # the count cannot be evened out by dropping a harmless use of the same name
     was, now = "class M:\n    def handle(self):\n        pass\n", "import __main__ as m\nm.handle = print\n"
     count = lambda text: fu._rebinds(text.encode(), {"handle"})  # noqa: E731

@@ -4,7 +4,7 @@
                  workbench laid over it, and the rest of the project (the phone app, the notes) from the copy kept
                  inside the install (self/source). Nothing outside the install folder is read.
   change_code    changes a copy on the workbench (self/work). Nothing that runs is touched. A file Fixer cannot install
-                 by itself (the phone app, the few owner-only files) is changed in a copy that is only handed over.
+                 by itself (the phone app) is changed in a copy that is only handed over.
   update_myself  check / test / install / undo / history / discard / add_packages. All of it but test is done by the frozen kernel
                  (fixer_update.py), the only thing that swaps files and goes back. add_packages only ASKS: the owner is
                  shown the exact list and says yes himself, which no model can do for him.
@@ -23,7 +23,8 @@ keeps what was read (never the text) and the model's working notes, sealed in se
 answer. A "job" names what must be read in full: the computer counts the lines, and while some are unread the answer
 goes on in fresh parts (brain_agent.run, fixer_desktop._agent_run), each starting from that record and the notes.
 
-This file is one of the few a self-update cannot change (fixer_update.PROTECTED).
+Every file may be changed, this one too (12-26). What guards Fixer (fixer_update.deep_parts) is asked about every time, in a question
+that names each part and what it guards, written here (_guarded).
 """
 from __future__ import annotations
 
@@ -61,9 +62,6 @@ SKILL_YES = {"get it", "yes get it", "add it", "yes add it"}
 YES_WORDS |= {"yes please", "yeah"}
 NO_WORDS = {"no", "nope", "cancel", "cancel it", "don't", "dont", "drop it", "leave it", "no thanks", "stop"}
 NO_WINDOW = 0x08000000
-# Owner-only like fixer_update.PROTECTED and PINNED, until those name them too: what shuts a project's code in, and what says how it went.
-OWNERS = {"fixer_box.py", "fixer_work.py", "box_test.py", "work_test.py", "work_session_test.py", "fixer_wall.py", "fixer_term.py", "wall_test.py", "term_test.py"}
-
 # ---- reading its own code with a small memory (12-25)
 READ_CHARS = 14000            # of one my_code result
 NOTE_CHARS = 1200             # of one note
@@ -608,7 +606,8 @@ class Turn:
         "rest": the read-only copy of the rest of the project."""
         if self._seen is None:
             out: dict[str, tuple[str, object]] = {}
-            for rel in [*fu.managed(), *fu.work_files()]:
+            gone = set(fu.work_gone())
+            for rel in [r for r in [*fu.managed(), *fu.work_files()] if r not in gone]:
                 name = "desktop/" + rel.rsplit("/", 1)[-1]
                 if out.get(name, ("mine", rel))[1] != rel:
                     name = "desktop/" + rel                 # a second file of the same name keeps its folder in its name
@@ -1229,14 +1228,61 @@ class Turn:
             return (f"part={self.part} files={len(self.now)} lines={sum(_count(e['r']) for e in self.now.values())} "
                     f"notes={len(self._my().get('notes') or [])} left={self._left()}")
 
+    def _drop(self, want: str) -> str:
+        """The next version is without this file."""
+        if want in self.draft and want not in self.view():
+            del self.draft[want]
+            return "Changed in the copy. That file is not made."
+        kind, rel = self.view().get(want, ("", None))
+        if kind != "mine":
+            return "Only files of the code on this PC can be deleted or renamed; give the path exactly as my_code gives it."
+        if no := fu.usable(rel):
+            return f"Not deleted: {no}."
+        try:
+            fu.work_drop(rel, outside=not self.clean, by=self.slot)
+        except fu.Trouble as e:
+            return f"Not deleted: {e}."
+        self.touched.add(rel)
+        self._seen, self.tests_old, self.moved = None, True, True
+        return f"Changed in the copy. {want} is deleted there; whatever still uses it has to change too."
+
+    def _rename(self, want: str, to: str, args: dict) -> str:
+        """The same file under another name, with an edit in the same call if there is one."""
+        to = to.lstrip("/")
+        to = to if "/" in to else want.rsplit("/", 1)[0] + "/" + to
+        if self.view().get(want, ("",))[0] != "mine":
+            return "Only files of the code on this PC can be deleted or renamed; give the path exactly as my_code gives it."
+        if to in self.view() or to in self.draft:
+            return f"There is a {to} already."
+        if want.rsplit("/", 1)[-1] in fu.NEEDED:
+            return f"Not renamed: without {want.rsplit('/', 1)[-1]} nothing would start, or go back; it can be changed."
+        text = self.text(want).replace("\r\n", "\n")
+        if args.get("find"):
+            text, why, _ = put_in(text, str(args["find"]), str(args.get("replace") or ""), args.get("line"))
+            if text is None:
+                return why
+        got = self.change({"path": to, "replace": text})
+        if not got.startswith("Changed in the copy."):
+            return got
+        return f"Changed in the copy. {want} is now {to}; whatever still uses the old name has to change too." if self._drop(want).startswith("Changed") else "Not renamed."
+
     def change(self, args: dict) -> str:
         want = str(args.get("path") or "").strip().lstrip("/")
+        if args.get("delete") is True:
+            return self._drop(want)
+        if str(args.get("rename_to") or "").strip():
+            return self._rename(want, str(args["rename_to"]).strip(), args)
+        if args.get("replace") is None and not args.get("find"):
+            return "Give the new text in replace, or delete or rename_to."
         find, new = str(args.get("find") or ""), str(args.get("replace") or "")
+        if want.rsplit("/", 1)[-1].lower() in sec.SETTINGS:
+            return f"Not changed: {fu.usable(want.rsplit('/', 1)[-1])}."
         known = want in self.view() or want in self.draft
         rel = None                                       # the name inside the install, when it is code I can install
         if known and want not in self.draft and self.view()[want][0] == "mine":
             rel = self.view()[want][1]
-        elif not known and re.fullmatch(r"desktop/[a-z][a-z0-9_]{0,40}[.]py", want):
+        elif not known and (re.fullmatch(r"desktop/[a-z][a-z0-9_]{0,40}[.]py", want) or
+                            re.fullmatch(r"desktop/[a-z][a-z0-9_-]{0,40}[.](json|ps1|cmd|txt|html)", want) and not NEVER.search(want)):
             name = want.split("/", 1)[1]
             rel = (fu.SUITES + "/" + name) if name.endswith("_test.py") or name.startswith("test_") else name
         was, at = None, 0
@@ -1256,8 +1302,7 @@ class Turn:
                 return why
         broken = parses(want, text)
         self.tests_old = True
-        no = ("only the owner changes this one (it shuts in the code of projects, or says how it went)"
-              if want.rsplit("/", 1)[-1] in OWNERS else fu.usable(rel)) if rel else "it is not code that runs on this computer (the phone app needs a build, notes are notes)"
+        no = fu.usable(rel) if rel else "it is not code that runs on this computer (the phone app needs a build, notes are notes)"
         if no:                                           # a copy to hand over; nothing I can install
             self.draft[want] = text
             self._edited(want, was, find, new, at)
@@ -1278,13 +1323,13 @@ class Turn:
             why.append(("deep", ""))
         if fu.work_approved():
             return why
-        if deep := [r for r in fu.work_files() if r.rsplit("/", 1)[-1] in fu.PROTECTED | fu.PINNED]:
-            why.append(("deep", f"Changes what guards Fixer: {names(deep)}."))
+        if fu.deep_parts():                              # (which parts, and what they guard: describe says it)
+            why.append(("deep", ""))
         if self.approved and not self.took_in:
             return why
         if self._web(bool(meta.get("outside"))):
             why.append(("web", ""))
-        if other := [r for r in fu.work_files() if meta.get("by", {}).get(r) != self.slot]:
+        if other := [r for r in fu.work_rels() if meta.get("by", {}).get(r) != self.slot]:
             why.append(("other", f"Includes changes from another chat: {names(other)}."))
         return why
 
@@ -1294,7 +1339,7 @@ class Turn:
             return _history()
         meta = fu.work_meta()
         if act == "discard":
-            if not (fu.work_files() or meta.get("bundles") or meta.get("services")):
+            if not (fu.work_rels() or meta.get("bundles") or meta.get("services")):
                 return ("There is no working copy: nothing to throw away." +
                         (" The question about it is closed." if _close(("install", "packages", "service"), self.slot) else ""))
             # 12-25: words on a page could otherwise make it drop a change the owner had me build
@@ -1331,7 +1376,8 @@ class Turn:
                     "and stop. On his yes they are fetched and you carry on. This is the only way a package is ever "
                     "added: never install one from code or from a check.")
         if act == "add_service":
-            res, a = _request(["ask-service", "--slot=" + self.slot, str(args.get("name") or ""),
+            more = [str(x) for x in args.get("args") or []] if isinstance(args.get("args"), list) else []
+            res, a = _request(["ask-service", "--slot=" + self.slot, "--args=" + json.dumps(more), str(args.get("name") or ""),
                                str(args.get("script") or "").replace("desktop/", ""), str(args.get("port") or "")], 120)
             if not a:
                 return "Not asked: " + str(res.get("why") or "it could not be worked out") + "."
@@ -1342,7 +1388,7 @@ class Turn:
                     "next install starts it; if it does not come up, the version before returns.")
         if act not in ("check", "install", "test"):
             return "The actions are check, test, install, undo, history, discard, add_packages and add_service."
-        if not fu.work_files() and not meta.get("bundles") and not meta.get("services"):
+        if not fu.work_rels() and not meta.get("bundles") and not meta.get("services"):
             return "There is nothing to " + act + ": change something with change_code first."
         if act == "test":
             return self._test(args.get("only"))
@@ -1361,9 +1407,9 @@ class Turn:
                     "\nFix the copy with change_code and check again, or discard it.")
         if why or res.get("needs_approval"):             # it reads right; whether it goes in is the owner's to say
             if act == "check":
-                return ("The copy reads right (it parses and the owner-only parts are untouched); test runs its tests. Call update_myself "
-                        "install now: the computer shows the owner what would go in and asks him, and his yes installs it.")
-            self._need(_install_part(), why or [("web", "")])
+                return ("The copy reads right" + (", and its checks passed" if res.get("suites") else "; test runs its tests") + _no_longer(res)
+                        + ". Call update_myself install now: the computer shows the owner what would go in and asks him, and his yes installs it.")
+            self._need(_install_part(res.get("no_longer")), why or [("deep" if res.get("deep") else "web", "")])
             return ("The computer shows the owner what would be installed and asks for his yes. Don't ask it yourself "
                     "and don't say it is installed: tell him in plain words what you changed and why, and stop. It is ready "
                     "and only waits for that yes, so never say you can't install it, and don't give him steps to do himself. "
@@ -1426,16 +1472,18 @@ class Turn:
         changes, out = [], {}
         named = {ref: name for name, (kind, ref) in self.view().items() if kind == "mine"}   # as view() names them
         mine = {r: named.get(r, "desktop/" + r.rsplit("/", 1)[-1]) for r in self.touched}
+        gone = {p: r for r, p in mine.items() if r in fu.work_gone()}
         for path, new in [*self.draft.items(), *((p, fu.work_read(r) or "") for r, p in mine.items())]:
             kind, ref = self.view().get(path, ("new", None))
-            src = (fu.ROOT / ref) if kind == "mine" else ref
+            src = (fu.ROOT / gone.get(path, ref)) if kind == "mine" or path in gone else ref
             raw = src.read_bytes().decode("utf-8", "replace") if src is not None and src.is_file() else ""
             old, new = raw.replace("\r\n", "\n"), new.replace("\r\n", "\n")
             if new == old:
                 continue
             changes += difflib.unified_diff(old.splitlines(), new.splitlines(), "before/" + path, "after/" + path, lineterm="")
-            out[path] = (new.replace("\n", "\r\n") if "\r\n" in raw else new).encode("utf-8")
-        if not out:
+            if path not in gone:
+                out[path] = (new.replace("\n", "\r\n") if "\r\n" in raw else new).encode("utf-8")
+        if not out and not changes:
             return
         out["CHANGES.txt"] = (("Not installed yet: it waits for your yes.\n\n" if asked else "Not installed and not tested.\n\n") + "\n".join(changes) + "\n").encode("utf-8")
         stamp = f"{datetime.datetime.now():%Y-%m-%d %H.%M.%S}"
@@ -1461,11 +1509,29 @@ SERVICE_START = ("import runpy, sys; script, root = sys.argv[1:3]; sys.path.inse
                  "s.temp_inside(root); s.confine(root); sys.argv = [script]; runpy.run_path(script, run_name='__main__')")
 
 
+class _Walled:
+    """A program under tools/ that runs behind the wall, with what Services asks of a process."""
+
+    def __init__(self, s: dict, port: int):
+        import fixer_wall as wall
+        exe = fu.tool_file(str(s["script"]))
+        if exe is None or fu._sha(exe) != s.get("sha"):
+            raise fu.Trouble("the program is gone, or not the one you said yes to")
+        args = [str(x).replace("{port}", str(port)) for x in s.get("args") or []]
+        wall.open_places()
+        self.run = wall.start([*([sys.executable, "-u"] if exe.suffix.lower() == ".py" else []), str(exe), *args], exe.parent,
+                              wall.environment(PORT=str(port), HOST="127.0.0.1", FIXER_SERVICE_PORT=str(port), FIXER_SERVICE_HOST="127.0.0.1"))
+        self.kill = self.run.stop
+
+    def poll(self):
+        return self.run.wait(0)
+
+
 class Services:
-    """The owner-approved programs of Fixer's own that run beside the server (self/services.json: the list of the
-    generation that runs, written only by the kernel). Each is one of Fixer's own scripts, started as a child of the
-    server (so it ends with it), told its port in FIXER_SERVICE_PORT, and must listen on this PC only: one that can be
-    reached from the home network is stopped at once."""
+    """The owner-approved programs that run beside the server (self/services.json: the list of the generation that runs, written only
+    by the kernel). Each is one of Fixer's own scripts, started as a child of the server (so it ends with it), or a program under
+    tools/ behind the wall, exactly the file he said yes to. It is told its port in FIXER_SERVICE_PORT, and must listen on this PC
+    only: one that can be reached from the home network is stopped at once."""
 
     def __init__(self):
         self.procs: dict[str, subprocess.Popen] = {}
@@ -1476,16 +1542,19 @@ class Services:
         for s in fu.running_services():
             try:
                 self._start(s)
+            except fu.Trouble as e:
+                self.said[str(s.get("name"))] = f"failed: {e}"
             except Exception as e:                       # noqa: BLE001 - one failing never stops the server or the others
                 self.said[str(s.get("name"))] = f"failed: {type(e).__name__}"
 
     def _start(self, s: dict) -> None:
         name, script, port = str(s.get("name")), str(s.get("script")), int(s.get("port") or 0)
-        if script not in fu.managed() or not 3001 <= port <= 3999:
+        tool = script.startswith("tools/")
+        if not (tool or script in fu.managed()) or not 3001 <= port <= 3999:
             self.said[name] = "failed: not one of my scripts, or not a port of mine"
             return
         self.said[name] = "starting"
-        p = subprocess.Popen([sys.executable, "-u", "-c", SERVICE_START, str(fu.ROOT / script), str(fu.ROOT)], cwd=str(fu.ROOT), stdin=subprocess.DEVNULL,
+        p = _Walled(s, port) if tool else subprocess.Popen([sys.executable, "-u", "-c", SERVICE_START, str(fu.ROOT / script), str(fu.ROOT)], cwd=str(fu.ROOT), stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env={**os.environ, "FIXER_SERVICE_PORT": str(port), "FIXER_SERVICE_HOST": "127.0.0.1"},
                              creationflags=NO_WINDOW if sys.platform == "win32" else 0)
@@ -1572,7 +1641,7 @@ def _kernel(command: list[str], limit: float = 2400) -> dict:
 
 def run_tests(only: list[str]) -> dict:
     """{"suites": [{"name", "ok", "secs", "out", "already"}]} or {"why"}. What fixer_update.check does with the workbench, without a
-    candidate: the same files refused, the same owner-only parts left alone, the pinned suites from the frozen kernel, each run in
+    candidate: the same files refused, the fixed suites from the frozen kernel (one that was changed as it is now), each run in
     a folder of its own, and what must not be touched looked at afterwards (the kernel is put back). These runs are not shut in:
     they are kept to a throwaway folder only by what they are given (fixer_box is for projects, and has none of my packages)."""
     kernel, pins = fu.kernel_dir(), fu.pins_dir()
@@ -1580,20 +1649,21 @@ def run_tests(only: list[str]) -> dict:
         return {"why": "the checks are not set up on this computer yet."}
     installed = {rel: (fu.ROOT / rel).read_bytes() for rel in fu.managed()}
     pinned = {p.name: p.read_bytes() for p in pins.iterdir() if p.is_file()}
-    code, every = dict(installed), {n for names in fu.STATIC.values() for n in names}
+    code = dict(installed)
+    for rel in fu.work_gone():
+        code.pop(rel, None)
+        pinned.pop(rel.rsplit("/", 1)[-1], None)
     for rel, p in fu.work_files().items():
-        data, was = p.read_bytes(), installed.get(rel)
+        data = p.read_bytes()
         if no := fu.usable(rel):
             return {"why": f"{rel}: {no}."}
-        if data != was and rel.endswith(".py"):
+        if data != installed.get(rel) and rel.endswith(".py"):
             try:
-                new, old, own = fu._top(data), fu._top(was or b""), fu.STATIC.get(rel, ())
-                more = fu._rebinds(data, every, own)
-                had = fu._rebinds(was or b"", every, own)
+                fu._top(data)
             except (SyntaxError, ValueError) as e:
                 return {"why": f"{rel} does not parse: line {getattr(e, 'lineno', '?')}: {getattr(e, 'msg', e)}."}
-            if any(n in old and old[n] != new.get(n) for n in own) or any(v > had.get(k, 0) for k, v in more.items()):
-                return {"why": f"{rel} changes a part only the owner changes (update_myself check names it)."}
+            if rel.rsplit("/", 1)[-1] in fu.PINNED:
+                pinned[rel.rsplit("/", 1)[-1]] = data
         code[rel] = data
     names = sorted(n for n in {rel.rsplit("/", 1)[-1] for rel in code} | set(pinned)
                    if re.fullmatch(r".*_test[.]py|test_.*[.]py", n) and n not in fu.NOT_SUITES)
@@ -1630,7 +1700,7 @@ def _history() -> str:
                    f"  {m.get('state')}{'  ' + files if files else ''}{'  (' + str(m.get('why'))[:120] + ')' if m.get('why') else ''}")
     o = fu.outcome() or {}
     last = f"\nLast time: {o.get('result')}" + (f" ({o.get('why')})" if o.get("why") else "") if o.get("result") else ""
-    work = ", ".join(sorted(fu.work_files()) + fu.bundle_packages(fu.work_meta().get("bundles")))
+    work = ", ".join(fu.work_rels() + fu.bundle_packages(fu.work_meta().get("bundles")))
     mine = ", ".join(fu.bundle_packages(fu.installed_bundles()))
     runs = SERVICES.state()
     if runs:
@@ -1650,16 +1720,20 @@ def outcome_note(slot=None) -> str:
     fu._save(fu.OUTCOME, {**o, "seen": True})
     when = time.strftime("%H:%M", time.localtime(o.get("at", 0)))
     files = ", ".join(o.get("files") or [])
+    left = f" But {o['records']}; say that too." if o.get("records") else ""
     if o.get("result") == "installed":
         files = ", ".join(x for x in (files, ", ".join(o.get("packages") or [])) if x)
         what = ("went back to the version before your last update" if o.get("undo") else
                 f"installed the change to your own code ({files})")
+        kept = str(o.get("recovery") or "")
+        kept = "" if not kept else (" Its new recovery code passed its trial and is in charge." if kept == "new" else
+                                    f" Its new recovery code did not pass its trial ({kept}), so the one from before stays in charge; say that too.")
         return (f"(Added automatically: at {when} you {what}. It restarted, passed its checks and answered a real test "
-                "message, so it is what is running now. Tell me so in a sentence, once.)")
+                f"message, so it is what is running now.{kept}{left} Tell me so in a sentence, once.)")
     if o.get("result") == "went_back":
         mark_outside(str(slot or "chat"))                # the piece of the log below is not the owner's words
         return (f"(Added automatically: the change to your own code that you installed at {when} did NOT stay. Why: "
-                f"{o.get('why')}. The version before is running again and nothing else was lost"
+                f"{o.get('why')}. The version before is running again{left or ' and nothing else was lost'}"
                 + ("; it had to be the last version the owner deployed" if o.get("last_resort") else "") + ". The end of "
                 f"the server's log:\n{fu._fx()._sec().open_str(str(o.get('log') or ''))[-1500:]}\nTell me plainly what happened; fix the copy only if I ask.)")
     if o.get("result") == "not_installed":
@@ -1674,8 +1748,12 @@ def outcome_note(slot=None) -> str:
 # A part: {"do": "self", "path": one for each thing asked about, "kind": install, packages, service, undo or discard, and
 # "digest": the working copy he is asked about, or "request": what the kernel worked out}.
 
-def _install_part() -> dict:
-    return {"do": "self", "path": "install", "kind": "install", "digest": fu.work_digest()}
+def _install_part(no_longer=None) -> dict:
+    return {"do": "self", "path": "install", "kind": "install", "digest": fu.work_digest(), "no_longer": sorted(no_longer or [])}
+
+
+def _no_longer(res: dict) -> str:
+    return "; these fixed checks no longer hold: " + ", ".join(res["no_longer"]) if res.get("no_longer") else ""
 
 
 def _changes() -> list[str]:
@@ -1687,8 +1765,22 @@ def _changes() -> list[str]:
         old = src.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").splitlines() if src.is_file() else None
         n = sum(1 for x in difflib.ndiff(old or [], new) if x[:1] in "+-")
         out.append(f"- desktop/{rel.rsplit('/', 1)[-1]}: " + ("a new file" if old is None else f"{n} lines changed"))
+    out += [f"- desktop/{rel.rsplit('/', 1)[-1]}: deleted" for rel in fu.work_gone()]
     out += [f"- the package {x}" for x in fu.bundle_packages(meta.get("bundles"))]
     out += [f"- the service {x.get('name')} ({x.get('script')}, port {x.get('port')}, this PC only)" for x in meta.get("services") or []]
+    return out
+
+
+def _guarded(part: dict) -> list[str]:
+    """The lines about what guards Fixer: which part, and what it guards."""
+    deep = fu.deep_parts()
+    if not deep:
+        return []
+    out = ["This changes what guards Fixer:", *(f"- {what}: {guards}" for what, guards in deep)]
+    if part.get("no_longer"):
+        out.append("These checks no longer hold: " + ", ".join(part["no_longer"]) + ".")
+    if any(r in fu.KERNEL_FILES for r in fu.work_rels()):
+        out.append("New recovery code is tried on throwaway copies before it takes over.")
     return out
 
 
@@ -1753,11 +1845,16 @@ def describe(part: dict, ctx) -> list[str]:
     """The computer's lines about it in a question."""
     kind, a = part["kind"], part.get("request") or {}
     if kind == "install":
-        return [*_changes(), "Checked and tested first. If anything fails, the version before comes back."]
+        return [*_changes(), *_guarded(part), "Checked and tested first. If anything fails, the version before comes back."]
     if kind == "packages":
-        return ["Exactly these, from the package index:", *("- " + x for x in a["packages"])]
+        was = a.get("replaces") or {}
+        rows = [(x, was.get(fu._norm(x))) for x in a["packages"]]
+        return ["Exactly these, from the package index:", *("- " + (x.replace("==", f" {old} → ") if old else x) for x, old in rows),
+                *(["The versions of now are kept for going back."] if was else [])]
     if kind == "service":
         x = a["service"]
+        if x["script"].startswith("tools/"):
+            return [f"{' '.join([x['script'], *(x.get('args') or [])])} keeps running as \"{x['name']}\" on port {x['port']}, on this PC only, behind the wall."]
         return [f"desktop/{x['script']} keeps running as \"{x['name']}\" on port {x['port']}, on this PC only."]
     return ["The version before it comes back."] if kind == "undo" else [*_changes(), "Nothing of it is kept."]
 
@@ -1774,7 +1871,7 @@ def renewed(part: dict, parts: list[dict]) -> list[dict]:
     import fixer_knobs
     if part["kind"] in ("install", "discard"):
         meta = fu.work_meta()
-        if not (fu.work_files() or meta.get("bundles") or meta.get("services")):
+        if not (fu.work_rels() or meta.get("bundles") or meta.get("services")):
             return []
         part = {**part, "digest": fu.work_digest()}
     off = part["kind"] in ("install", "packages", "service") and not may_install() and not any(p["do"] == "set" for p in parts)
@@ -1807,9 +1904,14 @@ def approved(part: dict, ctx) -> str:
         emit({"t": "text", "v": got + ".\n\n"})
         return got + (". Your checks can use them." if kind == "packages" else ". The next install starts it.") + " Carry on and install it; that yes covers it."
     # an install: his yes is for exactly what is on the workbench (changed). Checked now, then installed, without any model.
-    fu.work_approve()
+    fu.work_approve(part.get("no_longer"))
     emit({"t": "status", "v": "Checking the change…"})
     chk = _kernel(["check"])
+    if chk.get("needs_approval"):                        # nothing of it ran before his yes, so only now is it known which checks no longer hold
+        ctx.needs = []
+        ctx.need(_install_part(chk.get("no_longer")), "deep")
+        emit({"t": "text", "v": "Not installed yet: some checks no longer hold with it.\n\n" + ctx.written() + "\n\n"})
+        return fixer_hands.Done("He is asked once more: fixed checks no longer hold with this change.")
     if not chk.get("ok"):
         bad = "\n".join(f"- {f.get('name')}: {str(f.get('why'))[:400]}" for f in chk.get("failed") or []) or "- no reason was given"
         said = "Not installed. The checks did not pass:\n" + bad[:1800]

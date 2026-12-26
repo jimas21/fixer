@@ -204,6 +204,8 @@ def put_back(ident: str, settings: bool = False, start: bool = True, say=print) 
             say("Settings put back: " + ", ".join(mended) + ".")
         fu._note("reverted", now=gen)
         fu._outcome("went_back", "Put Fixer Back was used", now=gen, last_resort=True)
+        if (fu.outcome() or {}).get("records"):
+            say("Some records could not be turned back. A copy of them is in self\\records.")
         if not start:
             say("Done. Fixer is off.")
             return True

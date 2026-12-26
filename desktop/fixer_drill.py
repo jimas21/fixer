@@ -376,10 +376,15 @@ def sealing(new: dict[str, bytes], old: dict[str, bytes], bundles=(), old_bundle
         if "seal_back.py" not in new:
             return {"why": "after this change, the version before can't open what the new one writes. It must bring desktop/seal_back.py: run as "
                     "\"python seal_back.py <Fixer's folder>\", it turns every record there back into what the version before reads, ends with 0 "
-                    "when all of it is done, and can be run again after it was cut off. It can import the new fixer_secure beside it; "
+                    "when all of it is done, and can be run again after it was cut off. self/update.lock is in use meanwhile and is no record. It can import the new fixer_secure beside it; "
                     "the folders in its HIDDEN list nothing until asked for with at()"}
         for turn in ("", " when it is run a second time"):
-            ok, out = fu._run_scratch(["-B", "seal_back.py", str(home)], bed / "new", 300, bundles)
+            with open(home / "self" / "update.lock", "a+b") as held:      # as the updater holds it while it goes back
+                if sys.platform == "win32":
+                    import msvcrt
+                    held.seek(0)
+                    msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
+                ok, out = fu._run_scratch(["-B", "seal_back.py", str(home)], bed / "new", 300, bundles)
             if not ok:
                 return {"why": f"seal_back.py fails{turn}: " + fu._why(out)[-400:]}
             ok, out = go("old", "read", old_bundles)

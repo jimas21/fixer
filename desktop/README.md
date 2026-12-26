@@ -196,8 +196,15 @@ itself in `self\kernels`.
   going back, and a power cut at each step. **A change to how records are sealed** must bring `seal_back.py`, which turns
   today's records back into what the version before reads; it is tried on made-up records, and going back runs it.
 
-A self-update cannot change the files in `PROTECTED` or the parts named in `STATIC` (both in `fixer_update.py`): the
-installer and recovery, pairing and sealing, the request door and local guards, and the rules on who may install.
+- **Changing what guards Fixer.** Every file of the code may be changed, deleted or renamed from a chat (`.py`, and `.json`,
+  `.ps1`, `.cmd`, `.txt` and `.html` that belong to it; never keys, tokens, settings, logs or records). The files in `PROTECTED`, the
+  suites in `PINNED` and the parts named in `STATIC` (all in `fixer_update.py`) are deep: each time one yes, never "always", to a
+  question the PC writes, which names each part and what it guards. That needs a kept deploy to go back to. A fixed suite that is
+  changed runs as it was and as it is; what no longer holds is named in the question. New recovery code takes over after its trial, else
+  the one before stays in charge. The copies in `self\anchor`, the start file and the recovery folder are never written by a chat.
+- **Packages and services.** A package Fixer runs on can be replaced by another version: it comes as a new bundle that is read before the
+  old one, and going back drops it. A service is a script of the code, or a program under `tools\`, which runs behind the wall.
+
 Installed code runs as the owner's Windows user, so these gates are not a sandbox. Fixer writes only inside its
 install; `deploy` brings its changes back into the repo.
 

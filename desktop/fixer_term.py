@@ -1,5 +1,5 @@
 """The terminal of the chat (12-25): programs of a project run for real, as the owner's own user, behind the wall of fixer_wall.py.
-Only the owner changes this file.
+A change to this file always asks the owner.
 
 Every program starts through fixer_wall.start; there is no other way here. Its place is the project's folder
 (Projects/<name>, or the hidden folder of a sealed mode's project). Its environment is built from nothing: no key or token of

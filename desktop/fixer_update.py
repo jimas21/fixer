@@ -18,10 +18,11 @@ WHAT IS HERE
                  is saved before anything changes, so there is always a known-good set to put back.
   the workbench  self/work/: the copies the chat changes (change_code). Nothing in it runs.
   check          builds a candidate (the install with the workbench laid over it) and puts it through the gates: only
-                 files Fixer may change, made from the code that is running now, everything parses, the owner-only parts
-                 (STATIC) are untouched, the server boots in a scratch folder (--selfcheck), the test suites pass. The
-                 suites in PINNED come from the frozen kernel, which the chat cannot change. What failed goes back to
-                 the chat, so it can fix its own change. A workbench that was written after the chat read anything from
+                 files of its code, made from the code that is running now, everything parses, the server boots in a scratch
+                 folder (--selfcheck), the test suites pass. The suites in PINNED come from the frozen kernel; one that the
+                 change changes runs both as frozen and as changed. What failed goes back to the chat, so it can fix its own
+                 change. A change to what guards Fixer (deep_parts) passes only with the owner's yes to exactly it. A
+                 workbench that was written after the chat read anything from
                  outside (the web, a file, a picture) is only parsed: it is run and installed once the OWNER has said
                  yes to exactly that workbench (work_approve; his plain yes in the chat, fixer_self.approved).
   apply          a separate process, outside the tray's job object: proves the running version first (if that already
@@ -41,21 +42,22 @@ WHAT IS HERE
                  before anything else happens.
 
   packages       (12-23: every addition is asked for by the owner and needs his approval) Fixer may add Python
-                 packages to itself. ask_packages works out exactly what would be added (uv, against what is installed:
-                 additions only, ready-built wheels only, each with its fingerprint) and saves that list as a request;
+                 packages to itself, or put another version in place of one it has. ask_packages works out exactly what would come
+                 (uv, against what is installed: ready-built wheels only, each with its fingerprint) and saves that list;
                  the owner approves it in the chat; approve() then fetches exactly those into a bundle folder
                  (self/site/<id>). Nothing in the venv is ever changed. A generation lists its bundles, and one file in
                  the venv (fixer_bundles.pth) names the bundles of the generation that runs: going back drops them too.
-  services       the same way, a generation lists the programs of Fixer's own that may run beside the server (a script
-                 of its own code and a port on this PC only), each approved by the owner's code. self/services.json is
+  services       the same way, a generation lists the programs that may run beside the server (a script of its own code, or a
+                 program under tools/ behind the wall, on a port of this PC only), each approved by the owner. self/services.json is
                  the list of the generation that runs; the server starts those and nothing else (fixer_self.Services).
 
 THE RULES THAT MAKE IT SAFE
   1. All of this runs from self/kernels/<hash>/, a copy made when the OWNER refreshes it (fixerctl deploy --kernel),
-     never by an update Fixer made itself.
-  2. The files in PROTECTED (this one, fixerctl, the probe, the pairing and sealing code, the host guard, what decides
-     which chat may install) and the parts named in STATIC (the door, the filter, the owner's word) are not changed by a
-     self-update at all. Everything else Fixer runs, it may rewrite.
+     or when an update that changed it stayed, and the new copy passed every drill of fixer_drill on throwaway installs,
+     run and judged by the copy in charge (_promote). No recovery code ever judges itself; the one before stays behind it.
+  2. Everything Fixer runs, it may rewrite (12-26). The files in PROTECTED, the suites in PINNED and the parts named in STATIC are
+     deep: always one yes, to a question written here that names each part and what it guards, and never without a kept deploy
+     (the anchor) to go back to.
   3. Nothing here writes outside the install folder. The repo takes Fixer's changes in when it next deploys (pending(),
      fixerctl deploy); Fixer never pushes them out.
   The gates catch mistakes and anything that comes through the chat's tools. They are not a cage: code that is already
@@ -89,25 +91,45 @@ DEFAULT_PORT, DEFAULT_MUTEX = "8765", r"Global\FixerDesktopTray"
 NO_WINDOW, BELOW_NORMAL = 0x08000000, 0x00004000
 
 SUITES = "checks"                # the test suites, beside the code in the install
-# only the owner changes these: what goes back, what proves, what holds the door, what decides which chat may install
+# 12-26: every file may be changed. These are the deep ones: a change to one of them is always asked about, with what it guards
 PROTECTED = {"fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_self.py", "fixer_secure.py", "pair.py",
              "comfy_guard.py", "uninstall.ps1", "run_tests.py", "skill_store.py", "fixer_box.py", "fixer_work.py",
              "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_courier.py",
              "fixer_wall.py", "fixer_tools.py", "fixer_engines.py", "fixer_knobs.py", "fixer_term.py", "fixer_code.py", "fixer_learn.py", "fixer_links.py", "fixer_anchor.py", "fixer_drill.py"}     # 12-25: his yes, and what it lets out
 KERNEL_FILES = ("fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_secure.py", "pair.py", "fixer_anchor.py", "fixer_drill.py",
                 "fixer_wall.py")
-# suites the chat cannot change: the safety behaviour and the going-back itself (run from the frozen kernel's copies)
+GUARDS = {"fixer_update.py": "installing changes and going back", "fixerctl.py": "starting, stopping and deploying", "fixer_probe.py": "the test message after an install",
+          "fixer_self.py": "how Fixer changes its own code", "fixer_secure.py": "how files are sealed, and where Fixer may write", "pair.py": "pairing a phone",
+          "comfy_guard.py": "the lock on the picture engine", "uninstall.ps1": "uninstalling", "run_tests.py": "running the tests",
+          "skill_store.py": "which skills come in", "fixer_box.py": "shutting in the code of projects", "fixer_work.py": "what a long piece of work may do",
+          "fixer_yes.py": "what counts as your yes", "fixer_hands.py": "when you are asked", "fixer_fetch.py": "what is fetched from the web",
+          "fixer_place.py": "where fetched files go", "fixer_courier.py": "files outside Fixer", "fixer_wall.py": "the wall around programs",
+          "fixer_tools.py": "which programs are installed", "fixer_knobs.py": "which settings ask", "fixer_term.py": "what the terminal may do",
+          "fixer_learn.py": "which skills are kept", "fixer_engines.py": "how the chat engine is started",
+          "fixer_links.py": "connections, and their keys", "fixer_code.py": "the page for coding", "fixer_anchor.py": "Put Fixer Back", "fixer_drill.py": "the trial of new recovery code"}
+NEEDED = {"fixer_desktop.py", "tray.py", "fixer_self.py", *KERNEL_FILES}      # without one of these nothing starts, or nothing goes back
+# suites that guard: the safety behaviour and the going-back itself. The frozen kernel's copies run on every change, also on one that
+# changes them; what no longer holds is listed in the question
 PINNED = {"explicit_safe_test.py", "guard_test.py", "session_test.py", "lookup_test.py", "tray_test.py", "uninstall_test.py",
           "update_test.py", "anchor_test.py", "self_test.py", "probe_test.py", "song_test.py", "browser_test.py",
           "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py", "work_session_test.py", "fetch_test.py", "knobs_test.py", "learn_test.py", "links_test.py", "tools_test.py", "engines_test.py", "wall_test.py", "term_test.py", "code_mode_test.py"}     # 12-25: alone in testing _blocked
 NOT_SUITES = {"client_test.py", "trace_test.py", "video_scan_e2e.py"}      # tools that need the live server
-# parts of otherwise changeable files that stay exactly as the owner left them (compared without running anything)
+# the deep parts of the other files (compared without running anything)
 STATIC = {"brain_agent.py": ("MY_WORD", "owner_text", "_read_wording", "_blocked", "Links"),
           "fixer_desktop.py": ("handle", "_deny", "seal", "unseal", "Keys", "ReplayGuard", "confirm_pairing", "_from_this_pc", "_local_ok",
                                "_local_host_ok", "_url_host_local", "local_quit", "_safe_payload", "_words_explicit", "_explicit_rule",
                                "_song_host_public", "_SongNetGuard", "_install_song_net_guard", "_seal_configs_at_rest",
                                "_ip_not_public", "_checked_peer", "_PrivatePeer",
                                "_open_checked", "_his_links", "_HandsEnv", "_hands", "_yes_sources")}
+_WHO, _KEY, _RULE, _NET, _ASK = ("who may talk to Fixer", "the lock between the phone and Fixer", "the rule about explicit content", "what on your network it may reach", "what counts as your word or your yes")
+PART_GUARDS = {"MY_WORD": _ASK, "owner_text": _ASK, "_read_wording": _ASK, "_yes_sources": _ASK, "_hands": _ASK, "_HandsEnv": _ASK, "_blocked": "which links it may open",
+               "Links": "which links it may open", "_his_links": "which links it may open", "seal": _KEY, "unseal": _KEY, "Keys": _KEY, "ReplayGuard": _KEY, "confirm_pairing": "pairing a phone",
+               "_safe_payload": _RULE, "_words_explicit": _RULE, "_explicit_rule": _RULE, "_seal_configs_at_rest": "sealing settings", "_song_host_public": _NET, "_SongNetGuard": _NET,
+               "_install_song_net_guard": _NET, "_ip_not_public": _NET, "_checked_peer": _NET, "_PrivatePeer": _NET, "_open_checked": _NET}       # (any other: _WHO)
+DOOR = {"handle", "_deny", "seal", "unseal", "Keys", "ReplayGuard", "confirm_pairing", "_from_this_pc", "_local_ok", "_local_host_ok", "local_quit"}
+KINDS = (".json", ".ps1", ".cmd", ".txt", ".html")       # 12-26: what else may belong to its code: the shipped ones, and what Fixer makes
+SHIPPED = {"uninstall.ps1", "requirements.txt", "requirements-lock.txt", "comfyui-lock.txt", "local.example.json"}
+KEPT_BY_IT = {"keys.json", "macros.json", "tray.json", "hidden.json", "jobs.json", "names.json", "library.json"}      # what Fixer writes while it runs
 SEALED = ("keys.json", "macros.json", ".fixer-private/library.json", "civitai_token", "hf_token")
 NOT_OURS = re.compile(r"(token|secret|credential|[.]bak|[.]new$|[.]old$)", re.I)
 IN_FLIGHT = {"swapping", "probing", "reverting"}
@@ -286,18 +308,24 @@ def _save(p: Path, obj) -> None:
     _write(p, json.dumps(obj, indent=1, ensure_ascii=False).encode("utf-8"))
 
 
-def _ours(name: str) -> bool:
-    low = name.lower()
-    return (low.endswith(".py") or low == "uninstall.ps1") and not NOT_OURS.search(low)
+def _made_by_it() -> set[str]:
+    """The files that are not Python and belong to the code only because Fixer made them: what the version in use (or on its way in)
+    lists. Beside them lie Fixer's settings and records, which never count as code."""
+    return {r for g in {current(), journal().get("gen")} for r in (manifest(g) or {}).get("files", {}) if not r.endswith(".py")}
 
 
 def managed(root: Path | None = None) -> list[str]:
-    """The install's own code, as relative names with forward slashes: the scripts at the top level and the test suites
-    in checks/. Never wording or settings files (a going-back must not undo those), keys, tokens, logs, or self/."""
+    """The install's own code, as relative names with forward slashes: the scripts at the top level, the test suites in checks/, and
+    the data files, scripts and pages that belong to them. Never wording or settings files (a going-back must not undo those), keys,
+    tokens, logs, or self/."""
     root = ROOT if root is None else Path(root)
-    out: list[str] = []
+    made, out = _made_by_it() if root == ROOT else None, []
+
+    def ours(name: str) -> bool:
+        low = name.lower()
+        return not NOT_OURS.search(low) and (low.endswith(".py") or low in SHIPPED or (low.endswith(KINDS) if made is None else name in made))
     if root.is_dir():
-        out += [p.name for p in sorted(root.iterdir()) if p.is_file() and _ours(p.name)]
+        out += [p.name for p in sorted(root.iterdir()) if p.is_file() and ours(p.name)]
         if (root / SUITES).is_dir():
             out += [f"{SUITES}/{p.name}" for p in sorted((root / SUITES).iterdir()) if p.is_file() and p.suffix == ".py"]
     return out
@@ -312,28 +340,75 @@ def _taken(stem: str) -> bool:
 
 
 def usable(rel: str) -> str | None:
-    """Why the chat may not change (or make) this file; None when it may."""
+    """Why this can't be a file of the install's code; None when it can. What is deep is another matter (deep_parts)."""
     rel = rel.replace("\\", "/")
     name = rel.rsplit("/", 1)[-1]
-    if name.lower() in PROTECTED:
-        return f"{name} is one of the few files only the owner changes (what installs, goes back, proves and holds the door)"
-    if name in PINNED:
-        return f"{name} is one of the checks only the owner changes"
-    if rel.startswith(SUITES + "/") and ((ROOT / name).is_file() or _taken(name[:-3])):
+    low = name.lower()
+    if NOT_OURS.search(low) or low in KEPT_BY_IT or low.endswith((".log", ".sealed")):
+        return f"{name} is a key, a token, a log or a record, and no code"
+    if low in _fx()._sec().SETTINGS:
+        return f"{name} holds settings: change those with settings"
+    if rel.startswith(SUITES + "/") and ((ROOT / name).is_file() or _taken(name.rsplit(".", 1)[0])):
         return f"{rel} would stand in for {name} while the checks run; pick another name"
     if rel in managed():
         return None
-    if not re.fullmatch(rf"({SUITES}/)?[a-z][a-z0-9_]{{0,40}}[.]py", rel) or NOT_OURS.search(name):
-        return "a new file of mine is a short lowercase name ending in .py"
-    if "/" not in rel and _taken(name[:-3]):
+    if not re.fullmatch(rf"({SUITES}/)?[a-z][a-z0-9_]{{0,40}}[.]py", rel) and not re.fullmatch(r"[a-z][a-z0-9_-]{0,40}[.](json|ps1|cmd|txt|html)", rel):
+        return "a new file has a short lowercase name ending in .py, .json, .ps1, .cmd, .txt or .html"
+    if (ROOT / rel).exists():
+        return f"{name} is no part of the code: Fixer keeps it for itself"
+    if "/" not in rel and low.endswith(".py") and _taken(name[:-3]):
         return f"the name {name} would hide a module Python or an installed package already has; pick another"
     return None
 
 
-def _digest(folder: Path) -> str:
-    """One hash for a folder's managed files: their names and contents."""
+def _const(source: bytes, name: str, default=None):
+    """The value of a plain constant at the top of a file, without running it (sets and frozensets of words too)."""
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and [getattr(t, "id", "") for t in node.targets] == [name]:
+            try:
+                return ast.literal_eval(node.value)
+            except ValueError:
+                return default
+    return default
+
+
+def part_changes(rel: str, new: bytes, old: bytes | None) -> tuple[list[str], list[str]]:
+    """(the deep parts of this file that are not as they were, the names of deep parts it newly sets from another line or file)."""
+    own, every = STATIC.get(rel, ()), {n for names in STATIC.values() for n in names}
+    was, now = _top(old or b""), _top(new)
+    had = _rebinds(old or b"", every, own)
+    more = sorted({k[0] for k, v in _rebinds(new, every, own).items() if v > had.get(k, 0)})
+    parts = [n for n in own if n in was and was[n] != now.get(n)]
+    return parts, [n for n in more if n not in parts]
+
+
+def deep_parts() -> list[list[str]]:
+    """What the workbench changes of what guards Fixer: [[which part, what it guards]], for the question. [] = nothing deep."""
+    out, gone = [], work_gone()
+    for rel, p in [*work_files().items(), *((r, None) for r in gone)]:
+        name, new, old = rel.rsplit("/", 1)[-1], p.read_bytes() if p else None, (ROOT / rel).read_bytes() if (ROOT / rel).is_file() else None
+        if new == old:
+            continue
+        if name.lower() in PROTECTED:
+            out.append([f"desktop/{name}", GUARDS.get(name.lower(), "what guards Fixer")])
+        elif name in PINNED:
+            out.append([f"desktop/{name}", "a check that every change has to pass"])
+        if rel.endswith(".py") and (new is not None or rel in STATIC):
+            try:
+                parts, more = part_changes(rel, new or b"", old)
+            except (SyntaxError, ValueError):
+                continue                                 # (the gates say so)
+            out += [[f"desktop/{name}, {n}", PART_GUARDS.get(n, _WHO)] for n in [*parts, *more]]
+    return out
+
+
+def _digest(folder: Path, laid: list[str] | None = None) -> str:
+    """One hash for a folder's managed files: their names and contents. `laid`: of the files that are not Python only these (a
+    check may write data of its own beside the code)."""
     h = hashlib.sha256()
     for rel in managed(folder):
+        if laid is not None and not rel.endswith(".py") and rel not in laid:
+            continue
         h.update(rel.encode() + b"\0" + _sha(folder / rel).encode() + b"\n")
     return h.hexdigest()
 
@@ -385,6 +460,9 @@ def snapshot(by: str, ask: str = "", parent: str | None = None, state: str = "go
     bundles = installed_bundles() if bundles is None else list(bundles)
     services = running_services() if services is None else list(services)
     source = ROOT if source is None else Path(source)
+    kernel = kernel_dir()
+    more.setdefault("kernel", kernel.name if kernel else None)
+    more["kinds"] = True                                 # it lists more than Python (one from before 12-26 says nothing about the rest)
     gen, files = new_id(), {}
     for rel in managed(source):
         data = (source / rel).read_bytes()
@@ -424,13 +502,21 @@ def differs(gen: str | None) -> list[str]:
     if not m:
         return managed()
     out = [rel for rel, sha in m["files"].items() if not (ROOT / rel).is_file() or _sha(ROOT / rel) != sha]
-    return out + [rel for rel in managed() if rel not in m["files"]] + (
+    return out + _extra(m) + (
         ["(packages)"] if installed_bundles() != list(m.get("bundles") or []) else []) + (
         ["(services)"] if running_services() != list(m.get("services") or []) else [])
 
 
+def _extra(m: dict) -> list[str]:
+    """Files of the install's code that this generation does not have. One from before 12-26 lists only Python (and the uninstaller),
+    so the others that were shipped with it are no reason to touch them."""
+    return [rel for rel in managed() if rel not in m["files"] and (m.get("kinds") or rel.endswith(".py") or rel not in SHIPPED)]
+
+
 def changed_between(a: str | None, b: str | None) -> list[str]:
     fa, fb = (manifest(a) or {}).get("files", {}), (manifest(b) or {}).get("files", {})
+    if not all((manifest(g) or {}).get("kinds") for g in (a, b)):
+        fa, fb = ({r: s for r, s in f.items() if r not in SHIPPED - {"uninstall.ps1"}} for f in (fa, fb))
     return sorted(rel for rel in {*fa, *fb} if fa.get(rel) != fb.get(rel))
 
 
@@ -446,9 +532,8 @@ def put(gen: str) -> None:
         if not dst.is_file() or _sha(dst) != sha:
             _write(dst, (GENS / gen / "files" / rel).read_bytes())
             _cut("put")
-    for rel in managed():
-        if rel not in m["files"]:
-            (ROOT / rel).unlink(missing_ok=True)
+    for rel in _extra(m):
+        (ROOT / rel).unlink(missing_ok=True)
     _use_bundles(list(m.get("bundles") or []))
     if running_services() != list(m.get("services") or []):
         _save(SELF / "services.json", list(m.get("services") or []))
@@ -457,6 +542,7 @@ def put(gen: str) -> None:
     if left:
         raise Trouble("these files did not take: " + ", ".join(left[:8]))
     _lay_open(gen)
+    _talk_as(m)
 
 
 def _lay_open(gen: str) -> None:
@@ -506,11 +592,11 @@ def _convert_to(want: str) -> None:
             r = subprocess.run([_python(), "-B", str(d / "files" / "seal_back.py"), str(ROOT)], cwd=str(d / "files"), timeout=_knob("CONVERT_S", 900),
                                stdin=subprocess.DEVNULL, capture_output=True, creationflags=NO_WINDOW if sys.platform == "win32" else 0,
                                env={**os.environ, "FIXER_HOME": str(ROOT), "PYTHONPATH": os.pathsep.join(str(SITE / b) for b in info.get("bundles") or [])})
-            ok = r.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            ok = False
+            ok, said = r.returncode == 0, r.stderr.decode("utf-8", "replace").strip().splitlines()[-1:]
+        except (OSError, subprocess.SubprocessError) as e:
+            ok, said = False, [type(e).__name__]
         if not ok:
-            _log(f"the records could not all be brought back from {seal}; a copy of them as they were is in self/records")
+            _log(f"the records could not all be brought back from {seal} ({''.join(said)[:200]}); a copy of them as they were is in self/records")
             return
         _save(SELF / "seal.json", {"now": str(info.get("before") or "")})
         _log(f"records brought back from {seal}")
@@ -550,6 +636,16 @@ def prune() -> None:
     back = _way_back()
     kept = [back.read(a) or {} for a in back.listed()] if back else []
     used = {b for m in [*generations(), *kept] for b in m.get("bundles") or []} | set(work_meta().get("bundles") or []) | set(installed_bundles())
+    chain, at = [], sealed_as()                          # the ways back from how records are sealed now, one after another
+    while at and at not in chain:
+        chain.append(at)
+        at = str((_load(SELF / "converters" / at / "info.json", {}) or {}).get("before") or "")
+    seals = {*chain, *(str(m.get("seal") or "") for m in [*generations(), *kept])}
+    for d in (SELF / "converters").iterdir() if (SELF / "converters").is_dir() else []:
+        if d.name not in seals:
+            shutil.rmtree(d, ignore_errors=True)
+        else:
+            used |= set((_load(d / "info.json", {}) or {}).get("bundles") or [])
     for d in SITE.iterdir() if SITE.is_dir() else []:    # a bundle no kept generation runs with, and nothing waits for
         if d.is_dir() and d.name not in used and time.time() - d.stat().st_mtime > 3600:
             shutil.rmtree(d, ignore_errors=True)
@@ -564,21 +660,27 @@ def _site_packages() -> Path:
 def installed_bundles() -> list[str]:
     """The package bundles the running generation uses: what the one file in the venv names."""
     try:
-        return [Path(x.strip()).name for x in (_site_packages() / PTH).read_text(encoding="utf-8").splitlines() if x.strip()]
+        return [Path(x.strip()).name for x in (_site_packages() / PTH).read_text(encoding="utf-8").splitlines() if x.strip() and not x.startswith("import ")]
     except OSError:
         return []
 
 
 def _use_bundles(ids: list[str]) -> None:
-    """Points Python at exactly these bundles (they come after everything in the venv, so they can add modules but
-    never replace one). No bundles: the file goes."""
+    """Points Python at exactly these bundles. They come after everything in the venv, so they can add modules but never replace one,
+    unless one of them was approved to replace a package: then they come right before the venv's packages (never before Python's own
+    modules), the newest first. No bundles: the file goes."""
     if installed_bundles() == ids:
         return
     for b in ids:
         if not (SITE / b / "bundle.json").is_file():
             raise Trouble(f"the package bundle {b} is no longer there")
     if ids:
-        _write(_site_packages() / PTH, ("\n".join(str(SITE / b) for b in ids) + "\n").encode("utf-8"))
+        rows = [str(SITE / b) for b in ids]
+        if any((_load(SITE / b / "bundle.json", {}) or {}).get("replaces") for b in ids):
+            order = {os.path.normcase(x): -i for i, x in enumerate(rows)}
+            rows.append(f"import os, sys; sys.path.sort(key=lambda p, own={order!r}, low=os.path.normcase: (1, own[low(p)]) if low(p) in own else "
+                        "(2, 0) if 'site-packages' in p.lower() else (0, 0))")
+        _write(_site_packages() / PTH, ("\n".join(rows) + "\n").encode("utf-8"))
     else:
         (_site_packages() / PTH).unlink(missing_ok=True)
 
@@ -589,23 +691,38 @@ def running_services() -> list[dict]:
     return got if isinstance(got, list) else []
 
 
-def ask_service(name: str, script: str, port, slot: str = "") -> dict:
-    """Saves a request to run one of Fixer's own scripts as a service, for the owner to approve by code. The script is
-    code of its own (installed, or on the workbench and installed with it); the port is on this PC only.
-    {"ok", "code", "service", "why"}"""
-    name, script = str(name or "").strip().lower(), str(script or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+def tool_file(script: str) -> Path | None:
+    """The program under tools/ a service names (tools/<name>/.../x.exe or .py), or None."""
+    p = (ROOT / script).resolve()
+    top = (ROOT / "tools").resolve()
+    return p if script.startswith("tools/") and ".." not in script and top in p.parents and p.suffix.lower() in (".exe", ".py") and p.is_file() else None
+
+
+def ask_service(name: str, script: str, port, slot: str = "", args=()) -> dict:
+    """Saves a request to run a program as a service, for the owner to approve. Either one of Fixer's own scripts (installed, or on the
+    workbench and installed with it), or (12-26) a program under tools/, with its arguments and its print: it runs behind the wall,
+    and not at all once the file is another one. The port is on this PC only. {"ok", "service", "why"}"""
+    name, script = str(name or "").strip().lower(), str(script or "").strip().replace("\\", "/")
+    tool = tool_file(script)
+    script = script if script.startswith("tools/") else script.rsplit("/", 1)[-1]
+    args = [str(x) for x in args or []]
     try:
         port = int(port)
     except (TypeError, ValueError):
         port = 0
     if not re.fullmatch(r"[a-z][a-z0-9_]{1,30}", name):
         return {"ok": False, "why": "a service has a short lowercase name"}
-    if usable(script) or not (script in managed() or script in work_files()):
-        return {"ok": False, "why": "its script must be a file of my own code that I may change: write it with change_code first"}
+    if script.startswith("tools/"):
+        if tool is None:
+            return {"ok": False, "why": "there is no such program (.exe or .py) under tools"}
+        if len(args) > 20 or any(len(x) > 300 or "\n" in x for x in args):
+            return {"ok": False, "why": "those are too many arguments, or too long ones"}
+    elif script.lower() in PROTECTED or not script.endswith(".py") or usable(script) or not (script in managed() or script in work_files()):
+        return {"ok": False, "why": "its script is a file of my own code (write it with change_code first) or a program under tools"}
     taken = {int(s.get("port") or 0) for s in [*running_services(), *(work_meta().get("services") or [])] if s.get("name") != name}
     if not 3001 <= port <= 3999 or port in taken:
         return {"ok": False, "why": "its port is a free one between 3001 and 3999"}
-    service = {"name": name, "script": script, "port": port}
+    service = {"name": name, "script": script, "port": port, **({"args": args, "sha": _sha(tool)} if tool else {})}
     _save(SELF / "ask.json", {"kind": "service", "service": service, "at": time.time(), "slot": slot})
     _log(f"asked for the service {name} ({script}, port {port})")
     return {"ok": True, "service": service}
@@ -635,8 +752,14 @@ def drop_request() -> None:
     (SELF / "ask.json").unlink(missing_ok=True)
 
 
+def _norm(package: str) -> str:
+    return re.sub(r"[-_.]+", "-", package.split("==")[0]).lower()
+
+
 def bundle_packages(ids) -> list[str]:
-    return [p for b in ids or [] for p in (_load(SITE / b / "bundle.json", {}) or {}).get("packages", [])]
+    """The packages in these bundles, each as name==version; of one that was replaced only the last."""
+    last = {_norm(p): p for b in ids or [] for p in (_load(SITE / b / "bundle.json", {}) or {}).get("packages", [])}
+    return list(last.values())
 
 
 def _uv(args: list[str], limit: float = 300, index: bool = False) -> tuple[int, str]:
@@ -651,10 +774,10 @@ def _uv(args: list[str], limit: float = 300, index: bool = False) -> tuple[int, 
 
 
 def ask_packages(specs: list[str], slot: str = "") -> dict:
-    """Works out exactly what these packages would add, and saves that list for the owner to approve. Nothing is
-    installed and nothing of theirs is run. Only additions: a request that would replace or remove anything Fixer
-    already runs on is refused. Only ready-built wheels from the package index, each pinned by its fingerprint.
-    {"ok", "code", "packages", "why"}"""
+    """Works out exactly what these packages would add or replace, and saves that list for the owner to approve. Nothing is
+    installed and nothing of theirs is run. A package that is named may take the place of the version Fixer runs on (12-26); the old
+    one stays where it is, for going back. Only ready-built wheels from the package index, each pinned by its fingerprint.
+    {"ok", "packages", "replaces": {name: the version now}, "why"}"""
     specs = [str(x).strip() for x in specs or []]
     bad = [x for x in specs if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,60}(==[A-Za-z0-9._!+]{1,40})?", x)]
     if bad or not specs or len(specs) > 12:
@@ -664,16 +787,17 @@ def ask_packages(specs: list[str], slot: str = "") -> dict:
     have = bundle_packages(counted)
     tmp = _tmp("fixer-ask-")
     try:
-        (tmp / "have.txt").write_text("\n".join(have) + "\n", encoding="utf-8")
+        named = {_norm(x) for x in specs}
+        (tmp / "have.txt").write_text("\n".join(x for x in have if _norm(x) not in named) + "\n", encoding="utf-8")
         rc, out = _uv(["pip", "install", "--dry-run", "--python", _python(), "--only-binary", ":all:", "--constraint",
-                       str(tmp / "have.txt"), *specs], index=True)
+                       str(tmp / "have.txt"), *(x for s in specs for x in ("--upgrade-package", s.split("==")[0])), *specs], index=True)
         if rc:
             return {"ok": False, "why": "the package tool could not work it out: " + _why(out)[:600]}
-        gone = re.findall(r"^\s*-\s+([A-Za-z0-9._-]+==\S+)", out, re.M)
-        if gone:
-            return {"ok": False, "why": "it would replace packages I already run on (" + ", ".join(gone)[:300] + "). That is "
-                    "not done from here: adding is, replacing is not"}
         adds = [x for x in re.findall(r"^\s*\+\s+([A-Za-z0-9._-]+==\S+)", out, re.M) if x not in have]
+        was = {_norm(x): x.split("==")[1] for x in [*re.findall(r"^\s*-\s+([A-Za-z0-9._-]+==\S+)", out, re.M), *have]}
+        if lost := [x for x in re.findall(r"^\s*-\s+([A-Za-z0-9._-]+==\S+)", out, re.M) if _norm(x) not in {_norm(y) for y in [*adds, *have]}]:
+            return {"ok": False, "why": "it would take away packages I run on: " + ", ".join(lost)[:300]}
+        replaces = {_norm(x): was[_norm(x)] for x in adds if _norm(x) in was}
         if not adds:
             return {"ok": False, "nothing": True, "why": "nothing new would be installed: I have that already"}
         (tmp / "in.txt").write_text("\n".join(adds) + "\n", encoding="utf-8")
@@ -683,12 +807,24 @@ def ask_packages(specs: list[str], slot: str = "") -> dict:
         # every package must come with its fingerprint (a folder of wheels in the tests has none to give)
         if not req or (req.count("--hash=") < len(adds) and not os.environ.get("FIXER_UV_ARGS")):
             return {"ok": False, "why": "the packages' fingerprints could not be fetched: " + _why(out)[:600]}
-        _save(SELF / "ask.json", {"kind": "packages", "specs": specs, "packages": adds, "at": time.time(), "slot": slot,
+        _save(SELF / "ask.json", {"kind": "packages", "specs": specs, "packages": adds, "replaces": replaces, "at": time.time(), "slot": slot,
                                   "counted": counted, "req": req})
         _log(f"asked for packages: {', '.join(adds)}")
-        return {"ok": True, "packages": adds}
+        return {"ok": True, "packages": adds, "replaces": replaces}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _modules_of(names: set[str]) -> set[str]:
+    """The top names that these packages of the venv brought."""
+    out: set[str] = set()
+    if names:
+        import importlib.metadata as im
+        for d in im.distributions(path=[str(_site_packages())]):
+            if _norm(d.metadata["Name"] or "") in names:
+                tops = {f.parts[0] for f in d.files or [] if f.parts and f.parts[0] not in ("..", "__pycache__")}
+                out |= {t if (_site_packages() / t).is_dir() else t.split(".")[0] for t in tops if not t.endswith((".dist-info", ".data"))}
+    return out
 
 
 def approve() -> dict:
@@ -733,7 +869,9 @@ def approve() -> dict:
         tops = sorted({p.name if p.is_dir() else p.name.split(".")[0] for p in d.iterdir()
                        if not p.name.endswith((".dist-info", ".data")) and p.name not in ("bin", "__pycache__", "Scripts")
                        and (p.is_dir() or p.suffix in (".py", ".pyd"))})
-        clash = [t for t in tops if _taken(t) or (ROOT / (t + ".py")).is_file()]
+        replaces = a.get("replaces") if isinstance(a.get("replaces"), dict) else {}
+        old = _modules_of(set(replaces))                 # those names may be hidden: it is the same package, in another version
+        clash = [t for t in tops if (_taken(t) and (t not in old or t in sys.stdlib_module_names)) or (ROOT / (t + ".py")).is_file()]
         # these two names are run by Python itself at every start of anything in this venv, the recovery code included
         clash += [p.name for p in d.iterdir() if p.name.split(".")[0].lower() in ("sitecustomize", "usercustomize")]
         if clash:
@@ -741,7 +879,7 @@ def approve() -> dict:
             return {"ok": False, "why": "it brings modules with names I already have (" + ", ".join(clash)[:200] + "), which "
                     "it must not hide; nothing was kept"}
         _save(d / "bundle.json", {"id": bid, "packages": a.get("packages") or [], "specs": a.get("specs") or [],
-                                  "tops": tops, "at": time.time()})
+                                  "tops": tops, "replaces": replaces, "at": time.time()})
         m = work_meta()
         m.setdefault("bundles", []).append(bid)
         _save(WORK / "meta.json", m)
@@ -782,16 +920,17 @@ def refresh_kernel(suites_from: Path | None = None) -> tuple[str, list[str]]:
     suites_from = Path(suites_from) if suites_from else ROOT / SUITES
     files = {n: (ROOT / n).read_bytes() for n in KERNEL_FILES if (ROOT / n).is_file()}
     files.update({"pins/" + n: (suites_from / n).read_bytes() for n in sorted(PINNED) if (suites_from / n).is_file()})
+    return _freeze(files)
+
+
+def _lay_kernel(files: dict[str, bytes]) -> Path:
+    """These files as a kernel folder that starts; nothing uses it yet."""
     if "fixer_update.py" not in files or "fixerctl.py" not in files:
         raise Trouble("the install has no fixer_update.py and fixerctl.py to freeze")
     h = hashlib.sha256()
     for n in sorted(files):
         h.update(n.encode() + b"\0" + files[n] + b"\0")
-    name = h.hexdigest()[:16]
-    old = (_load(SELF / "kernel.json", {}) or {}).get("now")
-    was = SELF / "kernels" / str(old)
-    changed = sorted(n for n in files if not (was / n).is_file() or (was / n).read_bytes() != files[n])
-    new = SELF / "kernels" / name
+    new = SELF / "kernels" / h.hexdigest()[:16]
     fresh = not new.is_dir()
     for n, data in files.items():
         _write(new / n, data)
@@ -802,18 +941,109 @@ def refresh_kernel(suites_from: Path | None = None) -> tuple[str, list[str]]:
         if fresh:
             shutil.rmtree(new, ignore_errors=True)
         raise Trouble("the new kernel does not start: " + r.stderr.decode("utf-8", "replace")[-400:])
-    if name != old:
-        # the one before is only kept if it, too, can open what this version seals and hides (fixer_secure.recovery_knows)
-        _save(SELF / "kernel.json", {"now": name, "before": old if _fx()._sec().knows_style(was, _fx()._sec().STYLE) else None, "at": time.time()})
+    return new
+
+
+def _use_kernel(new: Path, before: str | None) -> None:
+    """This one is the recovery code from here on, with the start file that belongs to it."""
+    _save(SELF / "kernel.json", {"now": new.name, "before": before, "at": time.time()})
     text = start_text(new).encode("utf-8")
     if not (SELF / "start.pyw").is_file() or (SELF / "start.pyw").read_bytes() != text:
         _write(SELF / "start.pyw", text)
-    kept = _load(SELF / "kernel.json", {}) or {}
+
+
+def _freeze(files: dict[str, bytes]) -> tuple[str, list[str]]:
+    new, k = _lay_kernel(files), _load(SELF / "kernel.json", {}) or {}
+    name, old, before = new.name, k.get("now"), k.get("before")
+    was = SELF / "kernels" / str(old)
+    changed = sorted(n for n in files if not (was / n).is_file() or (was / n).read_bytes() != files[n])
+    if name != old:
+        # the one before is only kept if it, too, can open what this version seals and hides (fixer_secure.recovery_knows)
+        style = max(_fx()._sec().STYLE, _const(files.get("fixer_secure.py", b""), "STYLE") or 0)
+        before = old if _fx()._sec().knows_style(was, style) else None
+    _use_kernel(new, before)
+    keep = {name, old, before, *(m.get("kernel") for m in generations())}        # (a going-back takes its own recovery code back)
     for d in (SELF / "kernels").iterdir():
-        if d.is_dir() and d.name not in (name, old, kept.get("now"), kept.get("before")):
+        if d.is_dir() and d.name not in keep:
             shutil.rmtree(d, ignore_errors=True)
     _log(f"kernel {name} frozen (was {old}); changed: {', '.join(changed) or 'nothing'}")
     return name, changed
+
+
+def _new_kernel(gen: str, code: bool = True) -> dict[str, bytes]:
+    """The recovery files as they are in this generation, with the fixed checks: the frozen ones, and those the generation changed
+    (he was told). code=False: only those checks are new, the recovery code is the one in charge."""
+    now, files = kernel_dir(), GENS / gen / "files"
+    m = manifest(gen) or {}
+    names = _const((files / "fixer_update.py").read_bytes(), "KERNEL_FILES", KERNEL_FILES) if code and (files / "fixer_update.py").is_file() else ()
+    out = {n: (files / n).read_bytes() for n in names if (files / n).is_file()} if code else {n.name: n.read_bytes() for n in now.iterdir() if n.is_file()}
+    pins = {p.name: p.read_bytes() for p in (now / "pins").iterdir() if p.is_file()}
+    for rel in (m.get("promote") or {}).get("pins") or []:
+        name = rel.rsplit("/", 1)[-1]
+        pins.pop(name, None)
+        if (files / rel).is_file():
+            pins[name] = (files / rel).read_bytes()
+    return {**out, **{"pins/" + n: data for n, data in pins.items()}}
+
+
+def _promote(gen: str) -> str:
+    """After an update that changed the recovery code or the fixed checks stayed: the new recovery code goes through the drills, run and
+    judged by the one in charge, and only then takes its place; the old one stays behind it. "" = done, else why the old one
+    stays in charge (with the fixed checks he approved)."""
+    m = manifest(gen) or {}
+    todo = m.get("promote")
+    if not todo:
+        return ""
+    why = ""
+    if todo.get("code") and not todo.get("tried"):
+        try:
+            got = _drill().prove({n: d for n, d in _new_kernel(gen).items() if "/" not in n})
+            why = "" if got["ok"] else str(got["why"] or "a drill failed")
+        except Exception as e:                           # noqa: BLE001
+            why = f"it could not be tried ({type(e).__name__}: {e})"
+    if todo.get("code") and not why:
+        try:
+            name, _ = _freeze(_new_kernel(gen))
+        except Exception as e:                           # noqa: BLE001
+            why = f"it could not be put in charge ({type(e).__name__}: {e})"
+    if (why or not todo.get("code")) and todo.get("pins"):
+        name, _ = _freeze(_new_kernel(gen, code=False))
+    m.pop("promote")
+    k = _load(SELF / "kernel.json", {}) or {}
+    m.update(promoted=k.get("now") != m.get("kernel"), kernel=k.get("now"), kernel_why=why[:500])
+    _save(GENS / gen / "manifest.json", m)
+    if why:
+        _log("the recovery code from before stays in charge: " + why)
+    return why
+
+
+def _finish_promoting() -> None:
+    """What a power cut right after an install left undone."""
+    if not (manifest(current()) or {}).get("promote"):
+        return
+    lock = Lock("trying the new recovery code")
+    if lock.take(wait=5):
+        try:
+            if journal().get("state") not in IN_FLIGHT and (manifest(current()) or {}).get("state") == "good":
+                _promote(current())
+        finally:
+            lock.release()
+
+
+def _kernel_back(here: str, to: str) -> None:
+    """An update that put new recovery code in charge was undone: that goes back too."""
+    want = str((manifest(to) or {}).get("kernel") or "")
+    d = SELF / "kernels" / want
+    if (manifest(here) or {}).get("promoted") and want and (d / "fixer_update.py").is_file() and want != (_load(SELF / "kernel.json", {}) or {}).get("now"):
+        _use_kernel(d, None)
+        _log(f"the recovery code of before is in charge again ({want})")
+
+
+def _talk_as(m: dict) -> None:
+    """Which recovery code speaks to the server of this generation: its own, when the one in charge could not (_new_words)."""
+    d = SELF / "kernels" / str(m.get("talks") or "")
+    other = bool(m.get("talks")) and d.name != HERE.name and (d / "fixer_secure.py").is_file()
+    _fx().TALKS = str(d) if other else ""
 
 
 # ------------------------------------------------------------------ the lock, the journal, the outcome
@@ -892,6 +1122,8 @@ def outcome() -> dict | None:
 def _outcome(result: str, why: str = "", **more) -> dict:
     """What the chat tells the owner next. result: installed | went_back | not_installed | stuck."""
     o = {"result": result, "why": why, "at": time.time(), "seen": False, **more}
+    if result in ("installed", "went_back") and sealed_as() != str((manifest(current()) or {}).get("seal") or ""):
+        o["records"] = "some records could not be turned back into what this version reads; a copy of them is in self/records"
     _save(OUTCOME, o)
     _log(f"outcome {result}: {why}")
     return o
@@ -927,18 +1159,50 @@ def work_write(rel: str, text: str, outside: bool = False, ask: str = "", by: st
     """A changed copy. Remembers the hash of the running file it started from (a copy made from code that has since
     been replaced is refused at check time), and whether the chat had read anything from outside by then: that mark is
     never taken off again, only the whole workbench can be thrown away."""
-    if ".." in rel or not re.fullmatch(rf"({SUITES}/)?[\w .-]+", rel):
-        raise Trouble(f"{rel} is no file of the install's own code")
-    m = work_meta()
-    base = m.setdefault("base", {})
-    if rel not in base:
-        base[rel] = _sha(ROOT / rel) if (ROOT / rel).is_file() else None
+    m = _work_on(rel)
+    m["gone"] = [r for r in m.get("gone") or [] if r != rel]
     m["outside"] = bool(m.get("outside")) or bool(outside)
     m.setdefault("by", {})[rel] = by                     # which chat wrote it: another chat does not install it unasked
     if ask:
         m["ask"] = ask[:2000]
     _write(WORK / "files" / rel, text.encode("utf-8"))
     _save(WORK / "meta.json", m)
+
+
+def _work_on(rel: str) -> dict:
+    if ".." in rel or not re.fullmatch(rf"({SUITES}/)?[\w .-]+", rel):
+        raise Trouble(f"{rel} is no file of the install's own code")
+    m = work_meta()
+    base = m.setdefault("base", {})
+    if rel not in base:
+        base[rel] = _sha(ROOT / rel) if (ROOT / rel).is_file() else None
+    return m
+
+
+def work_drop(rel: str, outside: bool = False, by: str = "") -> None:
+    """The next version is without this file (12-26). One that is only on the workbench just goes from there."""
+    if rel in NEEDED:
+        raise Trouble(f"without {rel} nothing would start, or go back; it can be changed, not deleted")
+    m = _work_on(rel)
+    (WORK / "files" / rel).unlink(missing_ok=True)
+    there = (ROOT / rel).is_file()
+    m["gone"] = [*(r for r in m.get("gone") or [] if r != rel), *([rel] if there else [])]
+    if there:
+        m["outside"] = bool(m.get("outside")) or bool(outside)
+        m.setdefault("by", {})[rel] = by
+    else:
+        m["base"].pop(rel, None)
+        (m.get("by") or {}).pop(rel, None)
+    _save(WORK / "meta.json", m)
+
+
+def work_gone() -> list[str]:
+    return sorted(work_meta().get("gone") or [])
+
+
+def work_rels() -> list[str]:
+    """Every file the workbench changes, the deleted ones too."""
+    return sorted({*work_files(), *work_gone()})
 
 
 def work_clear() -> None:
@@ -952,14 +1216,14 @@ def work_digest() -> str:
     for rel, f in work_files().items():
         h.update(rel.encode() + b"\0" + _sha(f).encode() + b"\n")
     m = work_meta()
-    h.update(json.dumps([m.get("bundles") or [], m.get("services") or []], sort_keys=True).encode())
+    h.update(json.dumps([m.get("bundles") or [], m.get("services") or [], *([work_gone()] if m.get("gone") else [])], sort_keys=True).encode())
     return h.hexdigest()
 
 
-def work_approve() -> None:
-    """The owner said yes to the workbench as it is now."""
+def work_approve(no_longer=()) -> None:
+    """The owner said yes to the workbench as it is now. `no_longer`: the fixed checks he was told no longer hold."""
     m = work_meta()
-    m["approved"] = work_digest()
+    m["approved"], m["no_longer"] = work_digest(), sorted(no_longer or [])
     _save(WORK / "meta.json", m)
 
 
@@ -1011,7 +1275,7 @@ def _run_scratch(args: list[str], cwd: Path, limit: float, bundles=()) -> tuple[
     home = str(_tmp("fixer-gate-"))
     env = _scratch_env(home)
     if bundles:
-        env["PYTHONPATH"] = os.pathsep.join(str(SITE / b) for b in bundles)
+        env["PYTHONPATH"] = os.pathsep.join(str(SITE / b) for b in reversed(list(bundles)))      # (the newest first, as in _use_bundles)
     job, p, late = fx.Job(), None, ""
     try:
         with tempfile.TemporaryFile(dir=SELF / "tmp") as out:
@@ -1112,9 +1376,10 @@ def _in_bed(code: dict, pins: dict, args: list[str], limit: float, bundles=()) -
     bed = _tmp("fixer-bed-")
     try:
         _run_bed(code, pins, bed)
-        laid = _digest(bed)
+        names = managed(bed)
+        laid = _digest(bed, names)
         ok, out = _run_scratch(args, bed, limit, bundles)
-        return (ok, out) if _digest(bed) == laid else (False, "FAIL: the code it ran on was changed while it ran\n" + out)
+        return (ok, out) if _digest(bed, names) == laid else (False, "FAIL: the code it ran on was changed while it ran\n" + out)
     finally:
         shutil.rmtree(bed, ignore_errors=True)
 
@@ -1169,15 +1434,38 @@ def put_fixed_back(touched, held: dict[str, bytes]) -> None:
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _reads(rel: str, data: bytes) -> str:
+    """"" or what is wrong with a file that is not Python, looked at without running it."""
+    try:
+        text = data.decode("utf-8-sig")
+        if rel.lower().endswith(".json"):
+            json.loads(text)
+        elif rel.lower().endswith(".ps1"):
+            tmp = _tmp("fixer-ps1-")
+            try:
+                (tmp / "it.ps1").write_bytes(data)
+                r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", "$e=$null;$t=$null;[void][Management.Automation.Language.Parser]::"
+                                    "ParseFile($env:FIXER_PARSE,[ref]$t,[ref]$e);$e|%{\"line $($_.Extent.StartLineNumber): $($_.Message)\"}"],
+                                   capture_output=True, timeout=60, env={**os.environ, "FIXER_PARSE": str(tmp / "it.ps1")}, creationflags=NO_WINDOW)
+                return r.stdout.decode("utf-8", "replace").strip()[:300]
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        return f"{type(e).__name__}: {e}"[:300]
+    return ""
+
+
 def check() -> dict:
     """The workbench through the gates. {"ok", "candidate", "changed", "failed": [{"gate", "name", "why"}], "took", ...}.
     Installs nothing; a candidate that passes can be handed to apply. A workbench marked "outside" is parsed and
-    compared but never run, and never passes."""
+    compared but never run, and never passes, until he said yes to it. One that changes what guards Fixer runs, and then waits for his
+    yes as well: "needs_approval", with "deep" (deep_parts) and "no_longer" (the fixed checks it changes and that no longer hold)."""
     t0 = time.time()
+    _finish_promoting()
     work, meta = work_files(), work_meta()
     cand = new_id()
-    cdir, failed, changed, already, seal = CANDS / cand, [], [], [], ""
-    outside = bool(meta.get("outside"))
+    cdir, failed, changed, already, seal, talks = CANDS / cand, [], [], [], "", False
+    outside, deep, no_longer = bool(meta.get("outside")), deep_parts(), []
     fresh = [b for b in meta.get("bundles") or [] if (SITE / b / "bundle.json").is_file()]   # approved, not yet in use
     bundles = [*installed_bundles(), *(b for b in fresh if b not in installed_bundles())]
     added = [s for s in meta.get("services") or [] if isinstance(s, dict)]                   # approved, not yet running
@@ -1186,11 +1474,11 @@ def check() -> dict:
     def done(ok: bool, **more) -> dict:
         res = {"ok": ok, "candidate": cand, "changed": changed, "failed": failed, "already_failing": already,
                "outside": outside, "packages": bundle_packages(fresh), "services": [s.get("name") for s in added],
-               "took": round(time.time() - t0, 1), **more}
+               "deep": deep, "no_longer": no_longer, "took": round(time.time() - t0, 1), **more}
         if ok:
             _save(cdir / "checked.json", {"digest": digest, "base": base, "changed": changed,
                                           "bundles": bundles, "base_bundles": base_bundles, "services": services,
-                                          "new_services": [s.get("name") for s in added], "seal": seal,
+                                          "new_services": [s.get("name") for s in added], "seal": seal, "talks": talks,
                                           "packages": bundle_packages(fresh), "ask": str(meta.get("ask") or ""), "at": time.time()})
         else:
             shutil.rmtree(cdir, ignore_errors=True)
@@ -1204,7 +1492,7 @@ def check() -> dict:
     files = cdir / "files"
     for rel in managed():
         _write(files / rel, (ROOT / rel).read_bytes())
-    for rel, src in work.items():
+    for rel, src in [*work.items(), *((r, None) for r in work_gone())]:
         no = usable(rel)
         if no:
             failed.append({"gate": "mine to change", "name": rel, "why": no})
@@ -1214,6 +1502,10 @@ def check() -> dict:
             failed.append({"gate": "current", "name": rel, "why": "the running file was replaced after this copy was made "
                            "from it; read it again and make the change again"})
             continue
+        if src is None:
+            (files / rel).unlink(missing_ok=True)
+            changed.append(rel)
+            continue
         data = src.read_bytes()
         if not (files / rel).is_file() or (files / rel).read_bytes() != data:
             _write(files / rel, data)
@@ -1222,32 +1514,30 @@ def check() -> dict:
         return done(False)
     if not changed and not fresh and not added:
         return done(False, nothing=True)
+    if deep and not _anchored():
+        failed.append({"gate": "ready", "name": "the way back", "why": "a change to what guards Fixer needs a kept deploy to go back to, and there is none "
+                       "yet: he deploys once with the server on (fixerctl deploy --kernel)"})
+        return done(False)
     for s_ in services:                                  # a service's script is part of the code that is installed
-        if s_.get("script") not in managed(files):
-            failed.append({"gate": "service", "name": str(s_.get("name")), "why": f"its script {s_.get('script')} is not part of my code"})
+        script = str(s_.get("script"))
+        if script.startswith("tools/"):
+            tool = tool_file(script)
+            if s_ in added and (tool is None or _sha(tool) != s_.get("sha")):
+                failed.append({"gate": "service", "name": str(s_.get("name")), "why": f"{script} is gone, or another file than the one he said yes to; ask again"})
+        elif script not in managed(files):
+            failed.append({"gate": "service", "name": str(s_.get("name")), "why": f"its script {script} is not part of my code"})
     if failed:
         return done(False)
-    for rel in changed:                                  # it parses, and the owner-only parts are as they were
+    for rel in changed:                                  # it reads right
+        if not (files / rel).is_file():
+            continue
         try:
-            new = _top((files / rel).read_bytes())
+            if rel.endswith(".py"):
+                _top((files / rel).read_bytes())
+            elif why := _reads(rel, (files / rel).read_bytes()):
+                failed.append({"gate": "parses", "name": rel, "why": why})
         except (SyntaxError, ValueError) as e:
             failed.append({"gate": "parses", "name": rel, "why": f"line {getattr(e, 'lineno', '?')}: {getattr(e, 'msg', e)}"})
-            continue
-        if rel in STATIC and (ROOT / rel).is_file():
-            old = _top((ROOT / rel).read_bytes())
-            for name in STATIC[rel]:
-                if name in old and old[name] != new.get(name):
-                    failed.append({"gate": "owner-only part", "name": f"{rel}: {name}", "why": "this part stays exactly as "
-                                   "it is (the door, the filter, the owner's word); a change to it is the owner's to make"})
-    every = {n for names in STATIC.values() for n in names}
-    for rel in changed:                                  # ...and are not replaced from somewhere else in a changed file
-        if rel.endswith(".py") and not failed:
-            own = STATIC.get(rel, ())
-            was = _rebinds((ROOT / rel).read_bytes(), every, own) if (ROOT / rel).is_file() else {}
-            more = sorted({k[0] for k, v in _rebinds((files / rel).read_bytes(), every, own).items() if v > was.get(k, 0)})
-            if more:
-                failed.append({"gate": "owner-only part", "name": rel, "why": "it newly sets or defines " + ", ".join(more)
-                               + ": that name belongs to a part only the owner changes, so use another name for yours"})
     if failed:
         return done(False)
     if outside and not work_approved():                  # written after outside text: not run or installed without his yes
@@ -1288,6 +1578,10 @@ def check() -> dict:
             return done(False)
     names = {rel.rsplit("/", 1)[-1] for rel in code} | set(pinned)
     suites = sorted(n for n in names if re.fullmatch(r".*_test[.]py|test_.*[.]py", n) and n not in NOT_SUITES)
+    # a fixed check that is changed runs as it was frozen, and as it is now
+    touched = {r.rsplit("/", 1)[-1] for r in changed} & PINNED
+    mine = {n: code[f"{SUITES}/{n}"] for n in touched if f"{SUITES}/{n}" in code}
+    about = lambda n: n in touched or any(re.search(rf"\b{t[:-3]}\b", pinned.get(n, b"").decode("utf-8", "replace")) for t in touched)  # noqa: E731
     limit, at_once = _knob("SUITE_S", 900), int(_knob("AT_ONCE", 4))
     bad = []
     with ThreadPoolExecutor(at_once) as ex:              # the checks still pass, each in a folder of its own
@@ -1297,6 +1591,12 @@ def check() -> dict:
             bad += [(n, out) for n, (ok, out) in zip(group, ran) if not ok]
             if left_alone():
                 break
+        again = [n for n in suites if n in PINNED and about(n) and (n in mine or n not in touched)] if not any(f["gate"] == "left alone" for f in failed) else []
+        for n, (ok, out) in zip(again, ex.map(lambda n: _in_bed(code, {**{k: v for k, v in pinned.items() if k not in touched}, **mine}, [n], limit, bundles), again)):
+            if not ok:
+                failed.append({"gate": "check", "name": n, "why": "as you changed it: " + _why(out)})
+    no_longer = sorted(n for n, _ in bad if n in PINNED and about(n))
+    bad = [(n, out) for n, out in bad if n not in no_longer]
     here = {rel.rsplit("/", 1)[-1] for rel in installed}
     for name, out in bad:                                # was it failing before the change too? then it is not this change
         too = name in here and not _in_bed(installed, pinned, [name], limit, base_bundles)[0]
@@ -1304,7 +1604,9 @@ def check() -> dict:
             already.append(name)
         else:                                            # (a pinned check is never excused: it could hide what the change broke)
             failed.append({"gate": "pinned check" if name in PINNED else "check", "name": name, "why": _why(out) + (
-                "\nIt fails on the version that is running too, and this check must pass: tell the owner exactly this" if too else "")})
+                "\nIt fails on the version that is running too, and this check must pass: tell the owner exactly this" if too else
+                "\nIf the change means that this check no longer fits, change the check too: he is then told that it no longer holds, and asked"
+                if name in PINNED and deep else "")})
     if not any(f["gate"] == "left alone" for f in failed):
         left_alone()
     moved = sorted(venv_before ^ _dists())
@@ -1312,7 +1614,25 @@ def check() -> dict:
         failed.append({"gate": "packages", "name": "the venv", "why": "running the checks changed what is installed in my "
                        "Python (" + ", ".join(moved)[:300] + "). Packages are only ever added with add_packages, which the "
                        "owner approves; tell him exactly this"})
+    talks = _new_words(set(changed), installed, code, seal)
+    if not failed and (deep or no_longer) and not (work_approved() and set(no_longer) <= set(work_meta().get("no_longer") or [])):
+        return done(False, needs_approval=True, suites=len(suites))
     return done(not failed, suites=len(suites))
+
+
+def _anchored() -> bool:
+    back = _way_back()
+    return bool(back) and any(back.whole(a) for a in back.listed())
+
+
+def _new_words(changed: set, installed: dict, code: dict, seal: str) -> bool:
+    """May the recovery code in use no longer be able to open the door of the new version, or read its key? Then the new recovery code
+    is tried before anything is installed, and only talks for the old one (apply)."""
+    if not {"fixer_probe.py", "pair.py", "fixer_secure.py"} & changed:
+        return False
+    if seal or _const(code.get("fixer_secure.py", b""), "STYLE") != _const(installed.get("fixer_secure.py", b""), "STYLE"):
+        return True
+    return "fixer_desktop.py" in changed and bool(DOOR & set(part_changes("fixer_desktop.py", code["fixer_desktop.py"], installed.get("fixer_desktop.py"))[0]))
 
 
 # ------------------------------------------------------------------ stopping, starting, proving
@@ -1416,7 +1736,7 @@ def _start(on: bool | None = None, extra=()) -> bool:
 
 def _probe() -> tuple[bool, str]:
     """The real proof, from frozen code: a sealed chat through /v1, the way the phone sends it (fixer_probe.py)."""
-    k = kernel_dir()
+    k = Path(_fx().TALKS) if getattr(_fx(), "TALKS", "") else kernel_dir()
     probe = (k / "fixer_probe.py") if k else None
     if not probe or not probe.is_file():                 # only a test install goes without one
         return (False, "the frozen recovery code has no probe (deploy --kernel)") if _plain() else (True, "")
@@ -1526,6 +1846,8 @@ def _go(to: str, frm: str | None, was: dict, deep: bool) -> tuple[bool, str]:
     _note("swapping", gen=to, prev=frm, was=was)
     if not _stop_all():
         return False, "not everything could be stopped"
+    if was.get("pid") and not _fx().pid_alive(was["pid"]):
+        was = {**was, "pid": None}                       # (it is gone: Windows may give the new server its number)
     put(to)
     _set_current(to)
     _note("probing")
@@ -1656,7 +1978,23 @@ def apply(cand: str) -> dict:
                 _write(SELF / "converters" / new / "files" / rel, (GENS / new / "files" / rel).read_bytes())
             _save(SELF / "converters" / new / "info.json", {"before": sealed_as(), "bundles": list(chk.get("bundles") or []), "at": time.time()})
             _save(GENS / new / "manifest.json", {**(manifest(new) or {}), "seal": new})
+        did = set(chk.get("changed") or [])
+        code, pins = bool(did & set(KERNEL_FILES)), sorted(r for r in did if r.rsplit("/", 1)[-1] in PINNED)
+        if code or pins:                                 # after it stayed: _promote
+            _save(GENS / new / "manifest.json", {**(manifest(new) or {}), "promote": {"code": code, "pins": pins}})
         _note("staged", gen=new, prev=prev, was=was)
+        if chk.get("talks"):                             # the one in charge may not be able to speak to it: the new one is tried first
+            files = _new_kernel(new)
+            got = _drill().prove({n: d for n, d in files.items() if "/" not in n})
+            if not got["ok"]:
+                _mark(new, "skipped", got["why"])
+                _note("idle")
+                return _outcome("not_installed", "it changes the door or how records are sealed, and its own recovery code did not pass its trial: "
+                                + got["why"], gen=new)
+            m = manifest(new)
+            m.update(talks=_lay_kernel(files).name)
+            m["promote"]["tried"] = True
+            _save(GENS / new / "manifest.json", m)
         time.sleep(_knob("SETTLE_S", 4))                 # the answer that asked for this is still on its way out
         idle = _knob("IDLE_S", 900)
         if not _wait_idle(idle):
@@ -1688,13 +2026,17 @@ def apply(cand: str) -> dict:
         _mark(new, "good")
         _note("confirmed", gen=new)
         _remember_own(prev, new)
+        try:
+            stays = _promote(new)
+        except Exception as e:                           # noqa: BLE001 - it is installed and works; the next check goes on with this
+            stays = f"it could not be put in charge ({type(e).__name__})"
         late = {"bundles": [b for b in work_meta().get("bundles") or [] if b not in (chk.get("bundles") or [])],
                 "services": [x for x in work_meta().get("services") or [] if x not in (chk.get("services") or [])]}
         work_clear()
         if late["bundles"] or late["services"]:          # approved while this install was running: for the next one
             _save(WORK / "meta.json", late)
         res = _outcome("installed", gen=new, prev=prev, files=chk.get("changed") or [], packages=chk.get("packages") or [],
-                       services=chk.get("new_services") or [])
+                       services=chk.get("new_services") or [], **({"recovery": stays or "new"} if code else {}))
         prune()
         return res
     except Exception as e:                               # noqa: BLE001 - never leave it half done
@@ -1738,6 +2080,7 @@ def back(target: str | None = None) -> dict:
             return _retreat(None, _chain(here), was, "going back did not work, so I stayed where I was: " + why)
         _mark(here, "undone")
         _note("confirmed", gen=to)
+        _kernel_back(here, to)
         _remember_own(here, to)
         return _outcome("installed", gen=to, prev=here, undo=True, files=changed_between(here, to))
     finally:
@@ -1827,29 +2170,31 @@ def _remember_own(frm: str | None, to: str | None) -> None:
                 carried = _merge3(np.read_bytes(), base, new)
                 if carried is not None:
                     first, whole = bp.read_bytes(), carried
-            if _lf(first) == _lf(whole):
-                bp.unlink(missing_ok=True)
-                np.unlink(missing_ok=True)
+            gone = rel not in fb and bool(first)         # Fixer deleted it
+            if _lf(first) == _lf(whole) and not gone:
+                forget_own(rel)
             else:
                 _write(bp, first)
                 _write(np, whole)
+                mark = OWN / (rel.replace("/", "@") + ".gone")
+                _write(mark, b"") if gone else mark.unlink(missing_ok=True)
     except Exception as e:                               # noqa: BLE001
         _log(f"remembering own changes failed: {type(e).__name__}: {e}")
 
 
 def pending() -> list[dict]:
-    """What Fixer changed itself that no deploy folder has been seen to hold yet: [{"rel", "base", "new"}] (bytes), for
+    """What Fixer changed itself that no deploy folder has been seen to hold yet: [{"rel", "base", "new", "gone"}] (bytes), for
     the repo to take in before it deploys over them (fixerctl deploy: a three-way merge per file)."""
     out = []
     for bp in sorted(OWN.glob("*.base")) if OWN.is_dir() else []:
         np = bp.with_suffix(".new")
         if np.is_file():
-            out.append({"rel": bp.name[:-5].replace("@", "/"), "base": bp.read_bytes(), "new": np.read_bytes()})
+            out.append({"rel": bp.name[:-5].replace("@", "/"), "base": bp.read_bytes(), "new": np.read_bytes(), "gone": bp.with_suffix(".gone").is_file()})
     return out
 
 
 def forget_own(rel: str) -> None:
-    for end in (".base", ".new"):
+    for end in (".base", ".new", ".gone"):
         (OWN / (rel.replace("/", "@") + end)).unlink(missing_ok=True)
 
 
@@ -1861,7 +2206,7 @@ def status() -> dict:
     k = kernel_dir()
     back = _way_back()
     return {"install": str(ROOT), "generation": cur, "made_by": m.get("by"), "matches_install": bool(cur) and not differs(cur),
-            "owner_generation": owner_gen(), "kept_deploys": back.listed() if back else [], "journal": j.get("state"), "workbench": sorted(work_files()),
+            "owner_generation": owner_gen(), "kept_deploys": back.listed() if back else [], "journal": j.get("state"), "workbench": work_rels(),
             "workbench_outside": bool(work_meta().get("outside")), "kernel": k.name if k else None,
             "packages": bundle_packages(installed_bundles()), "services": running_services(),
             "waiting_for_approval": _asked(),
@@ -1912,8 +2257,9 @@ def cmd_ask(args) -> int:
 
 
 def cmd_ask_service(args) -> int:
-    plain = [a for a in args if not a.startswith("--slot=")]
-    res = ask_service(*(plain + ["", "", ""])[:3], slot=next((a[7:] for a in args if a.startswith("--slot=")), ""))
+    plain = [a for a in args if not a.startswith(("--slot=", "--args="))]
+    more = next((json.loads(a[7:]) for a in args if a.startswith("--args=")), [])
+    res = ask_service(*(plain + ["", "", ""])[:3], slot=next((a[7:] for a in args if a.startswith("--slot=")), ""), args=more)
     print(json.dumps(res))
     return 0 if res.get("ok") else 1
 

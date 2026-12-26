@@ -102,7 +102,7 @@ def _unprotect(data: bytes) -> bytes:
 # ---- staying inside (12-24: Fixer is confined, secure and encrypted)
 # The install folder is encrypted by Windows (EFS) and closed to other accounts; the Windows Temp folder, Documents and the
 # rest of the disk are not. So temporary files go to a folder inside the install, and Fixer's own code cannot write anywhere
-# else. This file is one a self-update cannot change, and fixer_self.health() fails an update that runs without the guard.
+# else. A change to this file always asks the owner, and fixer_self.health() fails an update that runs without the guard.
 _OUTER: Path | None = None                 # the Windows Temp folder, remembered when temp_inside() moves away from it
 _INSIDE: str | None = None                # the folder this process may write in, once confine() has run
 _UNINSTALLER = re.compile(r"(fixer-uninstall|fxu)-[0-9a-f]{8}[.]ps1")   # must sit outside: it deletes the install

@@ -1,4 +1,4 @@
-"""fixer_code: the mode called Code, and what its page in the app shows (12-26). Only the owner changes this file.
+"""fixer_code: the mode called Code, and what its page in the app shows (12-26). A change to this file always asks the owner.
 
 Code is a slot with "kind": "code". It is Default for everything that is kept (chats, notes, casebook, projects, the line): the
 server maps its name to Default's room in one place (fixer_desktop._room_named). What is different in it: the project's own rules

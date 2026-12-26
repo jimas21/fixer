@@ -544,7 +544,7 @@ fu._save(fu.SELF / "ask.json", {"kind": "skill", "id": o_warn, "name": "official
 got_, text = say("yes", "s4")
 check(got_ is True and "Not added" in text and not waiting(), f"one asked before 12-26 is answered here too, and only its own text goes in: {text}")
 
-check("skill_store.py" in fu.PROTECTED, "Fixer cannot change its own check")
+check("skill_store.py" in fu.PROTECTED, "a change to its own check always asks")
 
 print(f"{checks} checks, {failed} failed", flush=True)
 shutil.rmtree(HOME, ignore_errors=True)

@@ -1,4 +1,4 @@
-"""fixer_box: where the code of a project runs (12-25). Only the owner changes this file.
+"""fixer_box: where the code of a project runs (12-25). A change to this file always asks the owner.
 
 A run is shut in by Windows itself: the process gets an identity of its own (an AppContainer, one for each project) and
 Windows refuses it every file that was not opened to that identity, and the network. A job around it ends everything it

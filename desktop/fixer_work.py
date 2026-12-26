@@ -1,4 +1,4 @@
-"""fixer_work: code projects that are not Fixer itself (12-25). Only the owner changes this file.
+"""fixer_work: code projects that are not Fixer itself (12-25). A change to this file always asks the owner.
 
 A project is a folder of ordinary files. In the ordinary mode it is one he can open himself, under its own name; what belongs to a
 sealed mode, and what is isolated, has a random name in a folder that cannot be listed. Which chat works on a project, which mode it
@@ -2551,7 +2551,7 @@ class Session:
         if not s["own"]:
             with _LOCK:
                 return snapshot(s["pid"], why, pin=True)
-        s["states"].append({r: _obj(s["id"], p.read_bytes()) for r, p in fu.work_files().items()} | {"_draft": _obj(s["id"], json.dumps(s["draft"]).encode())})
+        s["states"].append({r: _obj(s["id"], p.read_bytes()) for r, p in fu.work_files().items()} | {"_draft": _obj(s["id"], json.dumps(s["draft"]).encode()), "_gone": fu.work_gone()})
         return len(s["states"])
 
     def _back(self, n: int) -> None:
@@ -2562,9 +2562,17 @@ class Session:
             return
         then = dict(s["states"][n - 1])
         draft = json.loads(_get(s["id"], then.pop("_draft")))
+        gone = then.pop("_gone", [])
         s["draft"].clear()
         s["draft"].update(draft)
         m = fu.work_meta()
+        m["gone"] = gone
+        for rel, sha in then.items():                    # (a file deleted since)
+            if not (fu.WORK / "files" / rel).is_file():
+                fu._write(fu.WORK / "files" / rel, _get(s["id"], sha))
+        for rel in [r for r in m.get("base") or {} if r not in then and r not in gone and not (fu.WORK / "files" / r).is_file()]:
+            for k in ("base", "by"):
+                (m.get(k) or {}).pop(rel, None)
         for rel, p in fu.work_files().items():
             if rel not in then:
                 p.unlink(missing_ok=True)
@@ -2573,7 +2581,7 @@ class Session:
             elif then[rel] != hashlib.sha256(p.read_bytes()).hexdigest():
                 fu._write(p, _get(s["id"], then[rel]))
         fu._save(fu.WORK / "meta.json", m)
-        s["touched"] = sorted(r for r in s["touched"] if r in then)
+        s["touched"] = sorted(r for r in s["touched"] if r in then or r in gone)
 
     def _diff(self, a: int) -> list[dict]:
         s = self.s
@@ -2581,7 +2589,7 @@ class Session:
             with _LOCK:
                 return diff(s["pid"], a)
         then, out = s["states"][a - 1], []
-        now = {r: p.read_bytes() for r, p in fu.work_files().items()}
+        now = {**{r: b"" for r in fu.work_gone()}, **{r: p.read_bytes() for r, p in fu.work_files().items()}}
         old_draft = json.loads(_get(s["id"], then["_draft"]))
         for name, was, new in [*((("desktop/" + r.rsplit("/", 1)[-1]), _get(s["id"], then[r]) if r in then else (fu.ROOT / r).read_bytes() if (fu.ROOT / r).is_file() else None, d)
                                  for r, d in now.items()),
@@ -2664,7 +2672,7 @@ class Session:
         s = self.s
         self._fresh()
         me = self.me
-        me.touched = {r for r in s["touched"] if r in fu.work_files()}
+        me.touched = {r for r in s["touched"] if r in fu.work_rels()}
         whole = all(x["state"] == "done" for x in s["plan"])
         if me.touched and whole:
             said = me.update({"action": "install"})      # checks everything once more; asks him where the rule says so
@@ -2841,7 +2849,7 @@ def begin(work: "Work", args: dict, about: dict) -> dict:
     if own:
         if any(h["own"] and h["state"] in GOING for h in _heads().values()):
             raise Trouble("work on my own code is going on in another chat already")
-        if other := [r for r in fu.work_files() if (fu.work_meta().get("by") or {}).get(r) != slot]:
+        if other := [r for r in fu.work_rels() if (fu.work_meta().get("by") or {}).get(r) != slot]:
             raise Trouble(f"another chat has changes to my own code that are not installed ({', '.join(other[:5])}); install or discard those first")
         pid, title = "", "Fixer"
     else:

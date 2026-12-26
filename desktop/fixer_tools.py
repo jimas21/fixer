@@ -44,7 +44,7 @@ Trouble = ff.Trouble
 MOST_BYTES, MOST_FILES, MOST_TIMES = 10 * 10 ** 9, 250_000, 100       # one archive, unpacked: bytes, files, times its own size
 ANSWER_S = 60                                            # how long a program may take to say its version
 RUNS = (".exe", ".cmd", ".bat")
-# The makers' own addresses. What comes from one needs no yes, also after web reading. Only the owner changes this file.
+# The makers' own addresses. What comes from one needs no yes, also after web reading. A change to this file always asks the owner.
 OFFICIAL = {
     "git": ("https://github.com/git-for-windows/git/releases/download/",),
     "node": ("https://nodejs.org/dist/",),

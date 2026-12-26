@@ -39,7 +39,7 @@ WORDING_NOTES: list[str] = []            # what in it could not be used, by name
 
 
 def _read_wording() -> dict:
-    # Owner-only, with owner_text (fixer_update.STATIC). All it needs is named in here, and nothing read is kept in a
+    # Deep, with owner_text (fixer_update.STATIC): a change always asks. All it needs is named in here, and nothing read is kept in a
     # name of this file: either could be replaced from another line with these two parts left exactly as they are.
     import os
     from pathlib import Path
@@ -166,12 +166,15 @@ RESEARCH.append(_fn(
 RESEARCH.append(_fn(
     "change_code", "Change your own code when I ask for a change to how you work. It edits a working copy that is kept, "
     "never the running code; update_myself installs it. Read the code first, in this answer, make the smallest change that does the job, "
-    "check every place it touches, and read your result again. Then tell me in plain words what you changed, what to "
+    "check every place it touches, and read your result again. Every file may be changed, also those that guard you: then the computer "
+    "asks me, and when a check no longer fits the change, change the check as well. Then tell me in plain words what you changed, what to "
     "try, and what you're unsure of. Without update_myself nothing is installed: say so.", {
         "path": _s("the file, as my_code names it; a new name makes a new file"),
         "find": _s("the exact text to replace, copied without the line numbers, long enough to occur once; empty for a new file"),
         "replace": _s("the new text"),
-        "line": {"type": "integer", "description": "when that text occurs more than once: the one nearest this line"}}, ["path", "replace"]))
+        "line": {"type": "integer", "description": "when that text occurs more than once: the one nearest this line"},
+        "delete": {"type": "boolean", "description": "true: delete the file"},
+        "rename_to": _s("a new name for the file")}, ["path"]))
 RESEARCH.append(_fn(
     "update_myself", "Install the changes you made with change_code into yourself, or take the last one back. check: run "
     "my tests on the working copy and hear what fails, so you can fix it. test: only run tests, all or the ones named in only, "
@@ -179,8 +182,8 @@ RESEARCH.append(_fn(
     "when your answer ends: you restart, are tested with a real message, and the version before comes back by itself if "
     "anything fails. undo: go back to the version before your last install. history: what was installed when, and what "
     "became of it. discard: throw the working copy away. add_packages: when your change needs a Python package you "
-    "don't have, name it in packages; I am shown the exact list and approve it myself, then you go on and install. "
-    "add_service: when a script of your own (written with change_code) has to keep running beside you, name it, its "
+    "don't have, or a newer version of one you have, name it in packages; I am shown the exact list and approve it myself, then you go on and install. "
+    "add_service: when a script of your own (written with change_code) or a program under tools has to keep running beside you, name it, its "
     "script and a port from 3001 to 3999; it reads its port from FIXER_SERVICE_PORT and listens on 127.0.0.1 only; I "
     "approve it myself, and the next install starts it. "
     "Install when I asked for the change; if you are unsure it is what I meant, check it and ask me. When something "
@@ -190,7 +193,8 @@ RESEARCH.append(_fn(
     "you can't, and don't give me steps to do it by hand.", {
         "action": {"type": "string", "enum": ["check", "test", "install", "undo", "history", "discard", "add_packages", "add_service"]},
         "only": _list("test: words from the names of the tests to run, for example agent"),
-        "name": _s("add_service: a short lowercase name"), "script": _s("add_service: the file, as my_code names it"),
+        "name": _s("add_service: a short lowercase name"), "script": _s("add_service: the file, as my_code names it, or tools/..."),
+        "args": _list("add_service: what a program under tools is started with; {port} stands for its port"),
         "port": {"type": "integer", "description": "add_service: 3001 to 3999"},
         "packages": {"type": "array", "items": {"type": "string"}, "description": "add_packages: names on the Python package "
                      "index, with ==version only if a certain one is needed"},
@@ -807,8 +811,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 results[c["id"]] = f"There is no tool called {name} right now."
             elif c["id"] in refused:
                 results[c["id"]] = refused[c["id"]]
-            elif missing := [k for k in needed[name] if args.get(k) in (None, "", []) and (name, k) != ("change_code", "replace")
-                              and k != "explicit"]:
+            elif missing := [k for k in needed[name] if args.get(k) in (None, "", []) and k != "explicit"]:
                 results[c["id"]] = f"Missing: {', '.join(missing)}. Send the call again with it."
             # With my notes in the prompt, a file or picture could talk the model into an address that carries them away: then
             # only links I gave or a search found are opened, as after reading the web.

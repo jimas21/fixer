@@ -424,7 +424,9 @@ def case_own_tests():
     fu.work_clear()
     t = chat()
     said = t.change({"path": "desktop/fixer_work.py", "find": "", "replace": "x = 1\n"})
-    check("only hand over" in said and not fu.work_files(), f"what shuts projects in is the owner's: {said}")
+    check("Changed in the copy" in said and fu.deep_parts() == [["desktop/fixer_work.py", "what a long piece of work may do"]] and "deep" in [w for w, _ in t.why_ask()],
+          f"what shuts projects in can be changed, and always asks: {said} {fu.deep_parts()} {t.why_ask()}")
+    fu.work_clear()
 
 
 def case_the_server():

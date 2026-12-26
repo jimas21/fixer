@@ -6457,9 +6457,10 @@ class Speaker:
     def running(self) -> bool:
         return self.prog is not None and self.prog.proc.poll() is None
 
-    def warm(self, asked: bool = False) -> None:
-        """Loads it ahead of the first sentence: replies are spoken here, or one was just asked for."""
-        if self.available() and not self.running() and (asked or _speech()["on"]):
+    def warm(self) -> None:
+        """Loads it ahead of the first sentence. Only when a phone asked for speech (an empty text will do: voice mode opens
+        with one), never for the saved "on" by itself: only older apps still have that switch."""
+        if self.available() and not self.running():
             threading.Thread(target=lambda: _quietly(lambda: self._ask({"do": "ready"})), daemon=True, name="speaker").start()
 
     def _ask(self, ask: dict) -> list[dict]:
@@ -6823,7 +6824,8 @@ def job_voices(p: dict, emit, cancel):
         if not isinstance(p.get("on"), bool):
             raise UserFacing("Say whether replies should be spoken.")
         _save_speech(on=p["on"])
-        SPEAKER.warm()
+        if p["on"]:
+            SPEAKER.warm()
     elif action == "rename":
         with VOICE_LOCK:
             name = _voice_name(p.get("name"), rows, row["id"])
@@ -6944,7 +6946,7 @@ async def _op_speak(payload: dict, send, phone: str) -> bool:
             return False
     mine = SPEAKING[phone] = object()                    # the one before it ends
     try:
-        SPEAKER.warm(True)
+        SPEAKER.warm()
 
         def pick() -> tuple[str, dict]:
             rows = _voice_rows()
@@ -7271,7 +7273,7 @@ def _voices_tool(args: dict, p: dict, emit) -> str:
     now, here = _speech(), {v["id"] for v in rows}
     more = ", ".join(_stock_name(i) for i in STOCK_VOICES if i not in here)
     return ("Voices: " + ", ".join(v["name"] + (" (in use)" if v["id"] == now["voice"] else "") for v in rows)
-            + f". Replies are {'spoken' if now['on'] else 'not spoken by themselves'}. Renaming and removing are in Settings."
+            + ". Replies are read aloud in the chat's voice mode. Renaming and removing are in Settings."
             + (f" Built-in voices that can be added: {more}." if more else ""))
 
 
@@ -13474,7 +13476,6 @@ def job_brain_warm(p: dict, emit, cancel):
     phone = p.get("_phone")
     held = sum(1 for j in QUEUE.held() + [j for j in QUEUE.side if j.state == "running"] if j.state in ("ready", "running") and not j.hidden and (phone is None or j.phone == phone))
     emit({"t": "info", "brain_state": brain_state(), "config": _phone_config_for_send(), "held": held})
-    SPEAKER.warm()
     if choice is not None and not LLAMA.paused_for and (_is_moe(repo) or not VIDEO_BUSY.is_set()):
         try:
             LLAMA.ensure(repo, choice, lambda s: None)
@@ -16472,8 +16473,6 @@ def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | 
         TAKES.pop(k, None)                               # takes of a voice nobody picked
         VOICE_ASKED.pop(k, None)
     SPEAKER.stop()                                       # the speaker keeps no text, but its program has seen it
-    if LEFT_AT is None:
-        SPEAKER.warm()
     if not fixer_self.forget_chats(set(chats)):
         for i in chats.values():
             left.setdefault(i, []).append("the record of the code it read")

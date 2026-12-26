@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import io
 import json
 import os
@@ -239,6 +240,18 @@ check(got[0]["t"] == "speech" and got[0]["format"] == "pcm16" and got[0]["voice"
       f"a text, sentence by sentence: {[f['t'] for f in got]} {words(got)}")
 check(all(len(base64.b64decode(f["v"])) <= 48_000 for f in got if f["t"] == "sound"), "at most a second in a frame")
 check(words(listen({"sample": True}))[0].startswith("This is how a reply") and fd.SPEAKING == {}, "the sample; nobody is left speaking")
+fd.SPEAKER.stop()
+fd._save_speech(on=True)
+fd._phone_config_for_send()
+check(not fd.SPEAKER.running() and "SPEAKER.warm" not in inspect.getsource(fd.job_brain_warm) + inspect.getsource(fd._forget_chats),
+      "the saved switch of older apps loads nothing by itself")
+check([f["t"] for f in listen({"text": ""})] == ["speech"] and fd.SPEAKING == {}, "an empty text says nothing")
+for _ in range(100):
+    if fd.SPEAKER.running():
+        break
+    time.sleep(0.05)
+check(fd.SPEAKER.running(), "and has the speaker loaded for voice mode")
+fd._save_speech(on=False)
 
 job = fd.Job("chat", {"slot": "chat:a", "ack": True}, PHONE)
 job.state = "running"

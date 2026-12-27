@@ -6657,6 +6657,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
     try:
         # 12-25: big code, small memory: the answer goes on in fresh parts until the work is done or a cap is reached
         me.limits(int(_tune("code_parts", 16)), _tune("code_minutes", 45))
+        made_before = fixer_self.made_links()            # what make_file has delivered: an attached file's addresses that match are no address of his
         while True:
             more = brain_agent.run(msgs, tools, turn, search, read,
                                    lambda what: LOOKED + lookup_facts(_lookup_topics(what), p), told, cancel, room,
@@ -6671,7 +6672,8 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                    book=book,
                                    original=ctx.get("original"), sees=bool(LLAMA.vision), unseen=unseen,
                                    look_first=_tune("look_before_edit", 1) >= 1,      # 0 = off: one short round less a change
-                                   work_on=ctx.get("work_on"), steps=steps, hands=ctx.get("hands"), his=_his_links(p))
+                                   work_on=ctx.get("work_on"), steps=steps, hands=ctx.get("hands"), his=_his_links(p),
+                                   made=made_before, kept_made=fixer_self.mark_made)
             if not more or cancel.is_set() or broke[0]:
                 break
             note = me.next_part()

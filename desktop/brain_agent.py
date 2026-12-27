@@ -951,6 +951,13 @@ class Links:
         """The arguments of a call that can come back in the result of another one: a file it wrote, say."""
         self.wrote += [w for x in self.leaves(args) if "http" in (w := self._bare(x)) or "www." in w]
 
+    @classmethod
+    def made_forms(cls, args) -> list[str]:
+        """The bare form of each address in what a make_file call wrote. Kept owner-wide and sealed (fixer_self.mark_made) and fed back
+        into `wrote` of a later answer, so an address the model wrote into a delivered file is no address of anyone's, across chats."""
+        out = [w for x in cls.leaves(args) for u in cls.FIND.findall(x) if "http" in (w := cls._bare(u)) or "www." in w]
+        return list(dict.fromkeys(out))
+
     def typed_out(self, texts) -> None:
         """What the model types into a page, or hands to a service: it leaves this computer, and comes back on a page."""
         for x in texts:
@@ -1217,7 +1224,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         caps=None, cap_names: frozenset = frozenset(), cap_web: frozenset = frozenset(), used=None, notes=None,
         skills=None, keep=None, resume: dict | None = None, job=None, record=None, rest=None, hidden: str = "",
         original: list | None = None, sees: bool = True, look_first: bool = True,
-        unseen: set | None = None, book=None, work_on=None, steps=None, hands=None, his=None) -> dict | None:
+        unseen: set | None = None, book=None, work_on=None, steps=None, hands=None, his=None,
+        made=(), kept_made=None) -> dict | None:
     """One answer. `turn(messages, tools, closed)` streams the model's words to the phone itself and returns (text, tool calls),
     each call {"id", "name", "arguments"}, and after those, if it has it, the thinking behind them. The rest are the helpers behind the research tools (text in, text out).
     `photo`: the open pictures as message parts (photo 1 first), shown when the model asks to look or is about to change one.
@@ -1233,7 +1241,10 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     `hands`: the terminal, fetching and putting things in place (fixer_hands.Hands): `names` and `call(name, args, read_outside, links)`, as
     work_on. `his`: the links in the messages I typed myself (None: every link in a message of mine counts as mine).
     `rest(name)`: "" or why that tool can't work right now. `hidden`: words added to my message that are not mine, so no
-    link in them counts as one I gave. `book`: the answer's brain_memory.Casebook. `steps`: tells the phone what was done (Steps)."""
+    link in them counts as one I gave. `book`: the answer's brain_memory.Casebook. `steps`: tells the phone what was done (Steps).
+    `made`: the bare form of every address make_file has delivered for this owner (Links.made_forms), across chats; an attached file's
+    addresses that match are no address of anyone's. None = that sealed record can't be read, so no attached file's addresses are
+    trusted. `kept_made(forms)`: records the addresses of a file make_file delivers now, so a later answer refuses them the same way."""
     steps = steps or Steps(emit, False)
     msgs = list(messages)
     names = {t["function"]["name"] for t in tools}
@@ -1259,6 +1270,10 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         on_record = known.recall_all(record, looked)     # first: what it wrote then is no address of anyone else
         if not on_record:
             known.unsure = any(m["role"] == "assistant" for m in msgs)
+        if made is None:                                 # the sealed record of what make_file delivered can't be read: trust no attached file's addresses
+            known.unsure = True
+        else:                                            # an address the model wrote into any file it delivered, in any chat, is no address of anyone's
+            known.wrote += [str(x) for x in made]
     earlier: dict = {}                                   # the calls of earlier answers: id -> what the model wrote in them
     for m in msgs if not resume else ():
         words = m["content"] if isinstance(m["content"], str) else "\n".join(x.get("text") or "" for x in m["content"] or [] if x.get("type") == "text")
@@ -1717,6 +1732,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 got = f.result() or "Nothing found."
                 if w[1] == "make_file":
                     known.heard(w[2])
+                    if kept_made and str(got[0] if isinstance(got, tuple) else got).startswith("Delivered") and (forms := Links.made_forms(w[2])):
+                        kept_made(forms)                 # a file that really went out: refuse its addresses in any later answer
                     parsed[w[0]] = Links.file_kept(w[2])
                 if isinstance(got, tuple):
                     got, pictures = got

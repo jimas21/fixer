@@ -750,6 +750,47 @@ def is_outside(slot) -> bool:
     return c is None or str(slot or "chat") in c or str(slot or "chat") in _MARKED
 
 
+# ---- addresses make_file has delivered (12-26): owner-wide and sealed, so one the model wrote into a file in one chat can never
+# become a known address when the owner attaches that file to another. Never read out, never sent to the phone.
+_MADE_MEM: set[str] = set()                              # delivered addresses that couldn't be sealed: kept until the server ends
+_MADE_LOCK = threading.Lock()
+
+
+def _made_file():
+    return fu.SELF / "made.json"
+
+
+def mark_made(forms) -> None:
+    """Record the bare form of every address a delivered make_file carried. `forms` comes from brain_agent.Links.made_forms."""
+    forms = [str(f)[:1024] for f in forms if str(f).strip()][:2000]
+    if not forms:
+        return
+
+    def put(d):
+        now = int(time.time())
+        for f in forms:
+            d[f] = now
+        for k in sorted(d, key=lambda k: d[k])[:-5000]:
+            del d[k]
+    try:
+        sec.update_json(_made_file(), put, indent=None)
+    except Exception as e:                               # noqa: BLE001
+        fu._log("a delivered file was not recorded: " + type(e).__name__)
+        with _MADE_LOCK:
+            _MADE_MEM.update(forms)
+
+
+def made_links() -> list[str] | None:
+    """The sealed record of what make_file has delivered, for brain_agent to refuse as known addresses. None = it can't be read, so
+    no attached file's addresses are trusted at all."""
+    try:
+        with _MADE_LOCK:
+            mem = list(_MADE_MEM)
+        return list(sec.load_json_object(_made_file())) + mem
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
 # ---- deleting what chats left in self/ (12-25)
 
 def forget_chats(slots: set[str]) -> bool:
@@ -849,6 +890,18 @@ def forget_records(before: float | None = None) -> list[str]:
             sec.update_json(_marks_file(), put, indent=None)
     except (OSError, sec.ConfigUnreadable, sec.LockTimeout):
         left.append("the list of chats that read outside things")
+    try:                                                 # the record of what make_file delivered is owner-wide, so it goes only on a full clear
+        if before is None:
+            with _MADE_LOCK:
+                _MADE_MEM.clear()
+            _made_file().unlink(missing_ok=True)
+        elif _made_file().exists():
+            def put(d):
+                for k in [k for k, at in d.items() if at <= before]:
+                    del d[k]
+            sec.update_json(_made_file(), put, indent=None)
+    except (OSError, sec.ConfigUnreadable, sec.LockTimeout):
+        left.append("the record of files made here")
     return left
 
 

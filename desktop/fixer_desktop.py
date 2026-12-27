@@ -5521,6 +5521,58 @@ def _role_plan(p: dict, rec, card: dict, st: dict, n: int, got, repo) -> dict:
     return {"t": "plan", "v": v}
 
 
+def _role_settle(p: dict, rec, card: dict) -> dict:
+    """The character, with the face kept from the first photo of them that arrived."""
+    try:
+        photos = (rec.role or {}).get("photos") or {}
+        mine = [m for m in p.get("messages") or [] if isinstance(m, dict) and m.get("role") == "assistant"]
+        arrived = {m["photo"] for m in mine if isinstance(m.get("photo"), str)} | {
+            i for i, e in photos.items() if any(e["prompt"][:200] in str(m.get("text") or "") for m in mine)}
+        making = {(j.payload or {}).get("photo") for j in QUEUE.all() if _chat_of(j.slot).casefold() == rec.chat
+                  and j.state in ("waiting", "running", "ready") and isinstance(j.payload, dict)}
+        return fixer_role.settle(PEOPLE, rec.key, card, rec.chat, arrived, making)
+    except (OSError, ValueError, RuntimeError) as e:
+        log.warning("a character's face was not kept: %s", e.__class__.__name__)
+        return card
+
+
+def _role_photo(job, p):
+    """What a character's photo is drawn with: their own seed, the maker Auto began with, and once there is a photo of them, that photo
+    in the photo editor. One that doesn't show them stays as it is, and so does all of it when the character can't be read."""
+    if job.op != "image" or not isinstance(p, dict) or not p.get("photo") or p.get("image"):
+        return p
+    try:
+        chat = _chat_of(job.slot).casefold()
+        rec = brain_memory.RECORDS.chats.get(chat)
+        e = ((rec.role or {}).get("photos") or {}).get(p["photo"]) if rec and rec.key and not rec.dead else None
+        card = PEOPLE.of_chat(rec.key, chat) if e and e["camera"] != "thing" else None
+        if not card:
+            return p
+        job.of_them = rec, card
+        p = {**p, "seed": fixer_role.seed_of(card)}
+        if (face := fixer_role.face_from(card)) and COMFY.available() and _comfy_edits_ready():
+            n = int(p["photo"][1:]) if p["photo"][1:].isdigit() else 0
+            return {**p, "image": face, "prompt": fixer_role.SAME + str(p.get("prompt") or ""), "seed": (p["seed"] + n) % 2 ** 32 or 1}
+        if p.get("model_choice") in (None, "", "auto") and card.get("maker") in CREATE_RECIPES and _recipe_ready(CREATE_RECIPES[card["maker"]]):
+            p["model_choice"] = card["maker"]
+    except Exception as e:                               # noqa: BLE001 - it is drawn from its words then
+        log.warning("a character's photo is drawn without the face: %s", e.__class__.__name__)
+    return p
+
+
+def _role_drawn(job, f: dict) -> None:
+    """A photo that shows the character came out: the first is held as their face."""
+    rec, card = getattr(job, "of_them", None) or (None, None)
+    if not card or rec.dead or not rec.key or job.cancel.is_set() or sec.before_erase():
+        return
+    try:
+        choice = (job.payload or {}).get("model_choice")
+        maker = str(f.get("recipe") or "") if choice in (None, "", "auto") and not fixer_role.face_from(card) else ""
+        fixer_role.drawn(PEOPLE, rec.key, card, rec.chat, job.payload["photo"], f["v"], maker)
+    except Exception as e:                               # noqa: BLE001 - the photo itself goes out all the same
+        log.warning("a character's face was not kept: %s", e.__class__.__name__)
+
+
 def _role_chat(p: dict, rec, card: dict, emit, cancel) -> str:
     """The character's answer to his newest message. Returns "" when it is given, else how he stepped out: answer, change or end."""
     import datetime
@@ -5528,6 +5580,7 @@ def _role_chat(p: dict, rec, card: dict, emit, cancel) -> str:
     if shown:
         shown.over = True                                # stopped: nothing is added under it
     _carry_drop(str(p.get("slot") or "chat"))
+    card = _role_settle(p, rec, card)
     emit(fixer_role.frame(card))
     emit({"t": "agent"})
     rows = [dict(m) for m in p.get("messages") or [] if isinstance(m, dict) and (m.get("text") or m.get("image"))]
@@ -5602,14 +5655,14 @@ def _role_out(p: dict, rec, card: dict, st: dict, n: int, args: dict, port: int,
             fixer_role.judge({**card, **new}, _role_ask(port, cancel))
             if cancel.is_set() or sec.before_erase():
                 return ""
-            if "look" in new:
-                new["face"] = ""
 
             def put(rows):
                 x = next((x for x in rows if x["id"] == card["id"]), None)
                 if x is None:
                     raise fixer_role.No(fixer_role.NOT_HERE)
                 x.update(new)
+                if "look" in new:
+                    fixer_role.drop_face(x)
                 return dict(x)
             card = PEOPLE.change(rec.key, put)
             st["name"] = card["name"]
@@ -6251,7 +6304,9 @@ def _say_how(job, emit):
             f = {**f, "origin": f.get("origin") or ORIGINS.get(how) or ("edited" if photo else "made"),
                  "tool": f.get("tool") or _ran()}
             if p.get("photo"):                           # a character's: no maker's name
-                f = {k: v for k, v in f.items() if k != "tool"} | {"photo": p["photo"], "origin": "made"}
+                if f["t"] == "image":
+                    _role_drawn(job, f)
+                f = {k: v for k, v in f.items() if k != "tool"} | {"photo": p["photo"], "origin": "made", "words": job.words}
             if how in ORIGINS and (e := _call_behind(job.slot, job.words, "another_take" if how == "more" else "")):
                 e["became"] = DRAWN_ANEW[ORIGINS[how]]
         emit(f)
@@ -19838,7 +19893,7 @@ async def queue_runner(app):
                     QUEUE._announce()
                     job.publish({"t": "status", "v": "Starting…"})
                     LAST_USE = time.monotonic()
-                    payload = _safe_payload(job.op, job.payload)
+                    payload = _role_photo(job, _safe_payload(job.op, job.payload))
                     err = None
                     rec = _new_timing_record(job.kind)
                     base = _target(job.op, payload)

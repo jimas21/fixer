@@ -17,6 +17,8 @@ from __future__ import annotations
 import base64
 import binascii
 import datetime
+import hashlib
+import io
 import json
 import re
 import struct
@@ -485,6 +487,8 @@ def requests(p: dict, people: People, key: bytes | None, mode: str, room_of, mod
             if not (now := _by_id(rows, x["id"])):
                 raise No(NOT_HERE)
             now.update(new)
+            if "look" in new:
+                drop_face(now)
             return now
         out["one"] = whole(people.change(key, put))
     elif action == "open":
@@ -501,13 +505,15 @@ def requests(p: dict, people: People, key: bytes | None, mode: str, room_of, mod
         out["one"] = whole(people.change(key, bind))
     elif action == "face":
         x = one(p.get("id"))
-        out["picture"] = {"id": x["id"], "mark": x["face"]}
+        out["picture"] = {"id": x["id"], "mark": x["face"],
+                          **({"v": x["kept"]["square"]} if x["face"] and x.get("kept") and p.get("have") != x["face"] else {})}
     elif action == "new_face":
         x = one(p.get("id"))
 
         def drop(rows):
-            now = _by_id(rows, x["id"])
-            now["face"] = ""
+            if not (now := _by_id(rows, x["id"])):
+                raise No(NOT_HERE)
+            drop_face(now)
             return now
         out["one"] = whole(people.change(key, drop))
     elif action == "delete":
@@ -523,6 +529,84 @@ def requests(p: dict, people: People, key: bytes | None, mode: str, room_of, mod
 
 def whole(x: dict) -> dict:
     return {**{k: x[k] for k in (*ROW, *TEXTS)}, "remembers": []}
+
+
+# ---------------------------------------------------------------- the same person in every photo
+# In the character's own row, so it is sealed, deleted, erased and moved with it: "face" (the mark), "kept" {"photo", "square"}: the first
+# photo of them that reached him, "coming": one that was drawn and isn't known to have arrived ("chat", "id", "at" and the same two),
+# "faces": how often the face was dropped, "maker": the picture model Auto keeps for them.
+
+SAME = ("A new photo of the person in photo 1. It is exactly the same person: the same face, eyes, nose, mouth, skin, hair, marks, age and build. "
+        "Only the person comes from photo 1; the place, pose, expression, framing, light and clothes are new, as described here. ")
+
+
+def drop_face(row: dict) -> None:
+    """The next photo of them sets a new face."""
+    row["face"], row["faces"] = "", row.get("faces", 0) + 1
+    row.pop("kept", None)
+    row.pop("coming", None)
+
+
+def seed_of(card: dict) -> int:
+    """The character's own seed, until the face is dropped."""
+    return int.from_bytes(hashlib.sha256(f"{card['id']}|{card.get('faces', 0)}".encode()).digest()[:4], "big") or 1
+
+
+def face_from(card: dict) -> str:
+    """The photo later ones are drawn from (base64), "" when there is none yet."""
+    return (card.get("kept") or card.get("coming") or {}).get("photo", "")
+
+
+def _sizes(picture: str) -> dict:
+    """A drawn photo as it is kept: whole, and the square the phone shows."""
+    from PIL import Image
+    img = Image.open(io.BytesIO(base64.b64decode(picture))).convert("RGB")
+    img.thumbnail((1168, 1168))
+    w, h = img.size
+    side = min(w, h)
+    x, y = (w - side) // 2, min(int(h * 0.04), h - side)     # an upright photo has the head near its top
+
+    def jpeg(im, q):
+        out = io.BytesIO()
+        im.save(out, "JPEG", quality=q)
+        return base64.b64encode(out.getvalue()).decode()
+    small = img.crop((x, y, x + side, y + side)).resize((512, 512))
+    square = next((j for q in (88, 75, 55, 30) if len(j := jpeg(small, q)) <= 266_000), "")
+    return {"photo": jpeg(img, 92), "square": square}
+
+
+def drawn(people: People, key: bytes, card: dict, chat: str, photo: str, picture: str, maker: str) -> None:
+    """A photo of them was drawn. The first is held until it is known to have arrived. `card`: as it was when the drawing began."""
+    held = None if face_from(card) else _sizes(picture)
+
+    def put(rows):
+        now = _by_id(rows, card["id"])
+        if not now or now.get("faces", 0) != card.get("faces", 0) or now["look"] != card["look"]:
+            return
+        if maker:
+            now.setdefault("maker", maker)
+        if held and not face_from(now):
+            now["coming"] = {**held, "chat": chat, "id": photo, "at": time.time()}
+    people.change(key, put)
+
+
+def settle(people: People, key: bytes, card: dict, chat: str, arrived: set[str], making: set) -> dict:
+    """Before an answer: the held photo becomes the face once it stands in the chat, and goes when it never arrived. The character."""
+    if not (c := card.get("coming")):
+        return card
+
+    def put(rows):
+        now = _by_id(rows, card["id"])
+        if not now or now.get("coming") != c:
+            return now or card
+        if _same(c["chat"], chat) and c["id"] in arrived:
+            now["kept"] = {k: c[k] for k in ("photo", "square")}
+            now["face"] = hashlib.sha256(c["square"].encode()).hexdigest()[:12]
+            del now["coming"]
+        elif not _same(c["chat"], chat) or c["id"] not in making and time.time() - c["at"] > 20:
+            del now["coming"]
+        return now
+    return dict(people.change(key, put))
 
 
 # ---------------------------------------------------------------- what the model reads in a role chat

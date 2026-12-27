@@ -160,6 +160,68 @@ check(c.error == fr.NO_KEY and not SAW, "without the key an error, never the ass
 f = c.say("ok stop the roleplay", [("step_out", {"why": "end"})], "Done.", role=i)
 check(roles(f)[-1] == {"on": False} and characters("get", id=i)[0]["one"]["chat"] is None, "it ends; the character stays")
 
+# ---- the same person in every photo
+def png(colour):
+    import io
+    from PIL import Image
+    b = io.BytesIO()
+    Image.new("RGB", (880, 1168), colour).save(b, "PNG")
+    return base64.b64encode(b.getvalue()).decode()
+
+
+def draw(photo, prompt, colour, recipe="maker-a"):
+    """The payload the photo is drawn with, once it was drawn."""
+    j = fd.Job("image", {"slot": f"chat:{e.id}", "prompt": prompt, "photo": photo, "mode": "open", "model_choice": "auto"}, "")
+    used = fd._role_photo(j, dict(j.payload))
+    fd._say_how(j, lambda f: None)({"t": "image", "v": png(colour), "recipe": recipe, "tool": "x"})
+    return used
+
+
+def ask(text, scene, camera="selfie"):
+    f = e.say(text, [("send_photo", {"scene": scene, "camera": camera, "text": "here", "explicit": False})], role=i)
+    return f, next(x["v"] for x in f if x["t"] == "plan")["actions"][0]
+
+
+arrive = lambda a: e.rows.append({"role": "assistant", "text": "(a picture)", "photo": a["photo"], "id": str(uuid.uuid4())})  # noqa: E731
+face = lambda **k: characters("face", id=i, **k)[0]["picture"]  # noqa: E731
+real_ready, real_up, real_recipe = fd._comfy_edits_ready, fd.COMFY.available, fd._recipe_ready
+fd._comfy_edits_ready, fd.COMFY.available, fd._recipe_ready = lambda: True, lambda: True, lambda r: True
+maker = next(iter(fd.CREATE_RECIPES))
+e = Chat()
+characters("open", id=i, chat=e.id)
+_, bowl = ask("the bowl?", "A blue bowl", "thing")
+u = draw(bowl["photo"], bowl["prompt"], "blue")
+check("image" not in u and "Red hair" not in bowl["prompt"] and face()["mark"] == "", "a photo without her is drawn plainly, and is no face")
+arrive(bowl)
+_, a1 = ask("and you?", "In the kitchen")
+u1 = draw(a1["photo"], a1["prompt"], "red", maker)
+check("image" not in u1 and u1["seed"] == fr.seed_of({"id": i}) and characters("get", id=i)[0]["one"]["face"] == "", "the first of her is drawn from words with her seed, and is no face before it arrived")
+fd._comfy_edits_ready = lambda: False
+_, a2 = ask("another", "On the stairs")
+check("image" not in draw(a2["photo"], a2["prompt"], "green") and characters("get", id=i)[0]["one"]["face"] == "", "without an editor it is drawn plainly")
+fd._comfy_edits_ready = lambda: True
+arrive(a1)
+f, a3 = ask("one more", "At the beach", "someone_else")
+mark = roles(f)[0]["face"]
+check(len(mark) == 12 and face()["mark"] == mark and face()["v"] and "v" not in face(have=mark), "arrived: it is her face, in the frame and for the phone")
+u3 = draw(a3["photo"], a3["prompt"], "green")
+check(u3.get("image") and fr.SAME in u3["prompt"] and "Red hair, freckles" in u3["prompt"] and "At the beach" in u3["prompt"] and fd._target("image", u3) is fd.job_comfy_edit, "the next is drawn from it by the photo editor, with the look word for word")
+arrive(a3)
+e.say("nice", "ty", role=i)
+check(face()["mark"] == mark, "and the face stays")
+check(b"kept" not in b"".join(x.read_bytes() for x in bm.RECORDS.disk.folder.rglob("*") if x.is_file()), "sealed")
+check(characters("save", id=i, fields={"texts_like": "dry"})[0]["one"]["face"] == mark and characters("save", id=i, fields={"look": "Black hair"})[0]["one"]["face"] == "", "a changed look drops it, nothing else does")
+_, a4 = ask("show me", "At home")
+u4 = draw(a4["photo"], a4["prompt"], "black")
+check("image" not in u4 and "Black hair" in u4["prompt"] and u4["seed"] != u1["seed"], "and the next one sets it anew")
+check(characters("get", id=i)[0]["one"]["name"] == "Mara Lind" and next(x for x in fd.PEOPLE.rows(base64.urlsafe_b64decode(KEY["open"] + "=")) if x["id"] == i)["maker"] == maker and u4["model_choice"] == maker, "Auto keeps her maker")
+arrive(a4)
+e.say("wow", "ty", role=i)
+f = e.say("you have green eyes", [("step_out", {"why": "change", "look": "Black hair, green eyes"})], role=i)
+check(roles(f)[0]["face"] and roles(f)[-1]["face"] == "" and characters("get", id=i)[0]["one"]["look"] == "Black hair, green eyes", "a look changed in the chat too")
+fd._comfy_edits_ready, fd.COMFY.available, fd._recipe_ready = real_ready, real_up, real_recipe
+e.say("stop", [("step_out", {"why": "end"})], "Done.", role=i)
+
 # ---- starting in a chat, and an ordinary one
 d = Chat()
 d.say("hi", "Hello.")

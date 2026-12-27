@@ -300,6 +300,7 @@ def places() -> list[tuple[str, str]]:
         ("civitai_token, hf_token, hand", "sealed: keys, never shown"),
         ("*.log", "the logs: numbers and fixed words, no chats"),
         (s + "memory/", "sealed: chat records and casebooks"),
+        (s + "blind/", "sealed: a blind comparison of picture makers, when the owner runs one"),
         (s + "projects.json, " + s + "projects/, " + s + "sessions/", "sealed: the list of projects, their earlier states, work that goes on by itself"),
         (s + fu.WORK.name + "/, " + s + fu.CANDS.name + "/, " + s + fu.GENS.name + "/", "the working copy of its code; checked copies; the versions installed before"),
         (s + fu.SOURCE.name + "/, " + s + fu.OWN.name + "/", "a copy of the phone app's code and notes to read; its own changes, kept for the owner's next deploy"),

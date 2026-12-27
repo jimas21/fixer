@@ -292,7 +292,7 @@ LEFT_OUT = {
     "brain_mtp": "the engine before this one", "brain_opts": "the engine before this one", "brain_pins": "the engine before this one",
     "glimmer_ctx": "Conversation Memory of the model is this", "describe_system_extra": "a text of his",
     "qwen21_explicit_lora": "the name of an add-on", "qwen21_explicit_repo": "the name of an add-on",
-    "trial_makers": "a test's switch",
+    "trial_makers": "a test's switch", "blind_test": "a test's switch", "blind_idle_s": "a test's timing",
 }
 IN_APP = ("Think", "Enhance Prompt", "Match Prompt", "Sharpen Faces", "Picture Model", "Auto-Fix Pictures", "Exact Wording", "Ask Before Making",
           "Choose Videos", "Use in Chats", "Save Automatically", "18+", "Keep Songs When Erasing", "Free Up Computer")

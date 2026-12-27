@@ -348,7 +348,7 @@ def knows_style(folder: str | os.PathLike, need: int = 2) -> bool:
 # 12-26: until then it was only taken for granted that the install is encrypted. The folder's mark is what counts: a new file in it is
 # encrypted. Left out are models, venv and comfyui (programs and weights, nothing of his). What is in a folder already stays as it is,
 # a folder in it too: so those inside that he or the web can put something in are named as well.
-ENCRYPTED = ("", "fetched", "Projects", "work", "run", "tmp", "self", "self/undo", "self/handover", "skills", ".fixer-private",
+ENCRYPTED = ("", "fetched", "Projects", "work", "run", "tmp", "self", "self/undo", "self/handover", "self/blind", "skills", ".fixer-private",
              ".fixer-private/skill-store", "voice", "voice/voices", "tools", "basalt", "browser", "helpers")
 _MARKED: set[str] = set()                                  # the folders encrypt() has seen to in this run
 

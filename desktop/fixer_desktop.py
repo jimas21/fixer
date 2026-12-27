@@ -237,6 +237,7 @@ import fixer_self  # noqa: E402
 import fixer_work  # noqa: E402
 import fixer_yes  # noqa: E402
 import fixer_engines as fe  # noqa: E402
+import fixer_blind  # noqa: E402
 import fixer_fetch  # noqa: E402
 import fixer_hands  # noqa: E402
 import fixer_knobs  # noqa: E402
@@ -5010,7 +5011,12 @@ def _answer_begins(chat: str, cancel, phone: str) -> dict:
     return entry
 
 
+ANSWERED_AT = 0.0                                        # when an answer last ended (the blind test's runner waits on)
+
+
 def _answer_ends(chat: str, entry: dict) -> None:
+    global ANSWERED_AT
+    ANSWERED_AT = time.monotonic()
     with ANSWERS_LOCK:
         running = ANSWERS.get(chat, [])
         if entry in running:
@@ -7556,7 +7562,7 @@ fixer_hands.ASKERS += ("capabilities",)                # its question before som
 # port, a command line, the log or the disk. Nothing spoken is kept; only voices are, sealed.
 VOICE_DIR = ROOT / "voice"
 VOICES = VOICE_DIR / "voices"                          # one sealed file per made voice: its numbers, its masters and their words
-sec.NAMELESS[:] = [VOICES, fixer_update.SELF / "handover"]      # what an answer saves there names no chat
+sec.NAMELESS[:] = [VOICES, fixer_update.SELF / "handover", fixer_update.SELF / "blind"]   # what is saved there names no chat
 STOCK_VOICE = "af_heart"
 SPEECH_RATE = 24_000                                   # Kokoro's; 16-bit mono, 48,000 bytes a second
 SPEAK_AHEAD_S = 30                                     # how far the sound may run ahead of the listener
@@ -13925,6 +13931,7 @@ def _phone_config_for_send() -> dict:
         cfg["casebook"] = 1                              # and shows a mode's casebook ("casebook" 0 stops only the chats' use of it)
     if _tune("code_projects", 1) >= 1:
         cfg["code"] = 1                                  # 12-26: knows a slot of kind code, and the page's op "code"
+    cfg["compare"] = BLIND.there()                       # 12-26: a blind test exists: the Compare row shows
     return cfg
 
 
@@ -15351,6 +15358,7 @@ ERASE_STEPS = {
     "skills": (lambda now, s, again: KEPT.forget_chats(now["slots"] if again else None), True),
     "scans": (lambda now, s, again: _erase_scans(now, again), True),
     "folders": (lambda now, s, again: fixer_wall.shut_rest(), True),
+    "blind": (lambda now, s, again: _erase_blind(now, again), True),
     "answers": (lambda now, s, again: _erase_answers(now, s), True),
     "log": (lambda now, s, again: _clear_log(), True),
 }
@@ -15367,6 +15375,14 @@ def _erase_scans(now: dict, again: bool) -> bool:
         except OSError:
             fine = False
     return fine
+
+
+def _erase_blind(now: dict, again: bool) -> bool:
+    """The blind test, its words, pictures and picks."""
+    if again:
+        return _erase_old(BLIND.folder, now["at"])
+    now["blind"] = BLIND.folder.is_dir() and any(BLIND.folder.iterdir())    # (said only when there was one)
+    return BLIND.erase()
 
 
 def _erase_begin(now: dict, names, until: float, again: bool = False, came: list | None = None) -> list[threading.Thread]:
@@ -15512,6 +15528,8 @@ def _erase_said(now: dict, done: dict) -> dict:
     told(done.get("folders"), still="a folder that is still open to programs")
     told(done.get("voices"), "voices you made, with their recordings")
     told(done.get("skills"), "skills saved in your other modes")
+    if now.get("blind") or not done.get("blind"):
+        told(done.get("blind"), "the picture comparison, with its pictures", still="files of the picture comparison")
     told(done.get("fetched"), "files fetched from the web that were not put anywhere yet")
     if done.get("projects") and now["stay"]:             # (not "left": he deletes a project by name)
         erased.append(f"code projects of your other modes ({now['stay']} in Default stay)")
@@ -17105,12 +17123,97 @@ JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job
         "voices": job_voices, "voice": job_voice, "speak": _no_job, "casebook": job_casebook, "code": job_code,
         "stop_all": _no_job, "queue": _no_job, "free_memory": _no_job, "forget_chat": _no_job,   # these answer on the event loop
         "leave": _no_job, "uninstall": job_uninstall}
+
+
+# ---- Compare: the blind test of picture makers and editors (12-26, fixer_blind.py). Off unless local.json "blind_test".
+
+class _BlindHost:
+    """What the blind test asks of the server."""
+
+    def on(self) -> bool:
+        return _tune("blind_test", 0) >= 1
+
+    def trials_on(self) -> bool:
+        return _trials_on()
+
+    def makers(self) -> list[str]:
+        return list(TRIAL_RECIPES)
+
+    def ready(self, rid: str) -> bool:
+        return _recipe_ready(TRIAL_RECIPES[rid])
+
+    def name(self, rid: str) -> str:
+        return (TRIAL_RECIPES.get(rid) or {}).get("name") or rid
+
+    def editor_ready(self, editor: str) -> bool:
+        return COMFY.available() and (_moss_edit_ready() if editor == "moss" else _qwen_edit_ready(editor == "qwen-explicit"))
+
+    def edit_recipe(self) -> str | None:
+        """The recipe an edit job is filed under (the editor draws, not it): an everyday one that is ready."""
+        r = _first_ready([x for x in _auto_models().get("picture_safe") or [] if x not in _adult_models()])
+        return _recipe_id(r) if r else None
+
+    def paired(self, phone: str) -> bool:
+        return KEYSTORE.get(phone) is not None
+
+    def erasing(self) -> bool:
+        return fixer_wall.ERASING.is_set()
+
+    def quitting(self) -> bool:
+        return _QUITTING.is_set()
+
+    def idle(self) -> bool:
+        """Nothing of the owner's is waiting or being made, and no answer for a while. (Not LAST_CHAT: every request
+        sets it, so judging would stall the drawing.)"""
+        return not (any(j.state in ("waiting", "running") and not j.hidden for j in QUEUE.jobs)
+                    or any(j.state == "running" and j.op in ("chat", "hunt") for j in QUEUE.side)
+                    or ANSWERS or fixer_work.active()) and time.monotonic() - ANSWERED_AT >= _tune("blind_idle_s", 20)
+
+    def submit(self, op: str, payload: dict):
+        """An ordinary job of no phone ("" collects nothing), on the event loop."""
+        loop = asyncio.get_running_loop()
+        job = Job(op, payload, "")
+        QUEUE.submit(job, loop)
+        if job.enhance:
+            _start_words(job, loop)
+        return job
+
+    def ack(self, job) -> None:
+        QUEUE.ack(job)
+
+    def cancel(self, job) -> None:                       # from any thread
+        if job.loop is not None:
+            job.loop.call_soon_threadsafe(QUEUE.cancel, job)
+
+
+BLIND = fixer_blind.Blind(fixer_update.SELF / "blind", _BlindHost())
+
+
+def job_compare(p: dict, emit, cancel):
+    """The phone's Compare screen (op `compare`)."""
+    mode = _mode_of(p)
+    level = 0 if mode == brain_memory.DEFAULT else 2 if p.get("mode_level") == 2 else 1
+    try:
+        BLIND.op(p, str(p.get("_phone") or ""), mode, level, emit)
+    except fixer_blind.Refused as e:
+        raise UserFacing(str(e)) from None
+
+
+JOBS["compare"] = job_compare
+
+
+async def blind_runner(app):
+    """Draws the blind test's pictures, one at a time, while nothing else is wanted."""
+    task = asyncio.create_task(BLIND.run())
+    yield
+    task.cancel()
 # 11-17: never wait for the line, stream as before. (comfy_recipes never needed the card: it waited behind videos and
 # left Make on "Asking your computer..." for minutes.)
 IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_recipes", "chat", "installed", "model_settings", "chat_slots", "skills",
              "skills_search", "skills_inspect", "skills_get", "skills_update", "skills_options",
              "song_write", "uninstall", "macros_get", "voices", "casebook", "code",
              "lora_search", "lora_thumb", "lora_inspect",   # 11-21: read-only lookups, never queue behind a job
+             "compare",                                     # 12-26: the blind test's sheets and picks
              "describe_photo", "analyze_macro", "recommend_macros"}   # brain prompt slot, like chat
 ASYNC_OPS = {"queue", "stop_all", "free_memory", "leave", "forget_chat", "speak"}
 
@@ -17354,6 +17457,9 @@ class JobQueue:
                 d["keep_s"] = max(0, int(j.finished + keep - now))
             if j.state == "failed":
                 d["error"] = j.error
+            if phone is not None and j.phone == "" and j.slot == "blind":   # (how fast it draws would hint at the maker)
+                d.update(progress=None, age_s=0)
+                d.pop("eta_s", None)
             if phone is None:
                 d.update(phone=j.phone, mode=j.mode)
             else:
@@ -18575,6 +18681,7 @@ def _sweep() -> None:
         if time.monotonic() - _FETCHED_LOOKED[0] > FETCHED_LOOK_S:
             _FETCHED_LOOKED[0] = time.monotonic()
             fixer_fetch.age(_tune("fetch_media_hours", 24) * 3600, _chat_works, _tune("fetch_keep_days", 30))
+        BLIND.sweep()                                    # 12-26: a blind test untouched for a week
     except Exception as e:                               # noqa: BLE001
         log.warning("sweep: %s", e.__class__.__name__)
 
@@ -18849,7 +18956,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 payload.pop("_queue", None)            # private keys: never taken from the phone
                 payload.pop("_slot", None)
                 payload.pop("_loop", None)
-            if op == "code" and isinstance(payload, dict):
+            if op in ("code", "compare") and isinstance(payload, dict):
                 payload = {**{k: v for k, v in payload.items() if not k.startswith("_")}, "_phone": phone}
             if op == "warm" and isinstance(payload, dict):
                 payload["_phone"] = phone              # 11-19: whose held results to count (never from the phone)
@@ -19166,6 +19273,7 @@ def app() -> web.Application:
     a = web.Application(client_max_size=MAX_BODY, middlewares=[_say_why])
     a.cleanup_ctx.append(idle_unloader)
     a.cleanup_ctx.append(queue_runner)
+    a.cleanup_ctx.append(blind_runner)
     if COMFY.available():
         threading.Thread(target=lambda: _quietly(COMFY.ensure), daemon=True, name="comfy-start").start()
     a.router.add_post("/v1/{op}", handle)

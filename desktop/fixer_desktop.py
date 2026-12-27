@@ -5984,7 +5984,7 @@ def _chat_turn(p: dict, emit, cancel):
     # 12-25: whatever asked, it is the question he was shown last that a yes or no answers, and only that one
     asked_by = _yes_sources(as_sent, emit, cancel)
     heard = lambda s: [a["at"] for a in s.open() if fixer_yes.heard(a, p.get("_came"))]  # noqa: E731
-    voice_last = bool(heard(asked_by[1])) and max(heard(asked_by[1])) >= max(x for s in asked_by for x in heard(s))
+    voice_last = bool(heard(asked_by[1])) and max(heard(asked_by[1])) >= max(a["at"] for s in asked_by for a in s.open() if a.get("again") or a["at"] in heard(s))
     word = "undo" if fixer_self.undo_words(mine) else fixer_yes.answers(mine)
     asks = sorted((a for s in asked_by for a in s.open()), key=lambda a: -a["at"]) if word else []
     answering, about = time.monotonic() if word == "undo" or asks else None, "itself" if word == "undo" else _asked_kind(asks[0]) if asks else ""

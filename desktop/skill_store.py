@@ -1235,7 +1235,7 @@ class Store:
             self._keep(d)
         for a in fixer_yes.open_asks():
             if [(p["do"], p.get("item")) for p in a["parts"]] == [("skill", ident)]:
-                fixer_yes.close(a["id"])
+                fixer_yes.withdraw(a["id"])          # (it may be the last he was shown)
         return {"installed": {"name": name, "on": True}}
 
     def decline(self, ident: str) -> None:
@@ -1519,7 +1519,8 @@ class Store:
         return card["verdict"] in ("dangerous", "caution") and card["why_not"] == self._policy(card["verdict"], card["trust"], True, "")
 
     def _ask_dangerous(self, kept: dict, request: dict, have: str | None, slot: str, emit) -> str:
-        """The short question about a dangerous one: the card says the same words, and no line of a stranger's is in it. Those are its "details"."""
+        """The short question about a dangerous one, with no line of a stranger's in it: those are its "details". Words only, no card: the app's
+        card says "Added" as soon as it is tapped, and this yes may not add anything."""
         card, every = kept["card"], kept["flagged"]
         mine = digest_of(self.local_files(have)) if have else ""
         edited = bool(have) and mine != self.records_by_name()[have].get("digest")
@@ -1532,8 +1533,8 @@ class Store:
         fixer_self.passed(slot, "suggest_skill", {"id": request["id"]})
         if emit:
             emit({"t": "text", "v": f"\n\n{head}\n{text}\n\n{ASK_TAIL}\n\n"})
-            emit({"t": "skill_request", "reason": "", "skill": {**card, "name": request["name"], "source": "", "description": "", "findings": [], "needs": [],
-                                                                "says": re.sub(r"\*\*|`", "", text)}})
+            if fixer_yes.card_here(slot):                # (the app would hide this question under the card of the one before it: that card goes)
+                emit({"t": "skill_request", "skill": {}, "reason": ""})
             fixer_yes.show(emit, asked["id"])
         return ("He has been shown the dangerous signs and asked for his yes, by me, the computer. Only he decides: don't say "
                 "it is safe, don't repeat it and don't ask again. Stop.")

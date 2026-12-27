@@ -3271,6 +3271,79 @@ def case_a_yes_after_a_question_that_is_gone():
     fresh()
 
 
+def case_the_last_question_is_the_one():
+    """A question that is answered only straight away stays the last he was shown: no yes or no lands on an older one, wherever that is kept."""
+    did, slot, chat = [], "chat:last", fd._chat_of("chat:last").casefold()
+    skill = lambda name, **more: fixer_yes.ask(slot, [{"do": "skill", "item": name, "request": {"dangers": 1}}], f"**Add {name}?**", f"Add {name}?", [], [], details="The lines.", **more)  # noqa: E731
+
+    def answer(does):
+        time.sleep(0.02)
+        with fixer_yes.turn(threading.Event(), slot):
+            return does()
+
+    def shown(a):
+        fixer_yes.show(lambda f: None, a["id"])
+        fixer_yes.delivered(a["id"])
+
+    def older_one(kind):
+        if kind == "voice":
+            fd.VOICE_ASKED[chat] = {"at": time.time(), "ok": set(), "links": {"https://v.example/a.pt": set()}}
+            fd._voice_put(chat)
+            fixer_yes.show(lambda f: None, fd.VOICE_ASKED[chat]["q"])
+            fixer_yes.delivered(fd.VOICE_ASKED[chat]["q"])
+        elif kind == "work":
+            fixer_yes.delivered(fixer_work._ask_him(kind="run", slot=slot, sid="none", pid="none", what="running x")["id"])
+        else:
+            shown(fixer_yes.ask(slot, [{"do": "self", "kind": kind, "path": "x"}], "**The older one?**", "The older one?", [], []))
+
+    def say(word):
+        did.clear()
+        time.sleep(0.02)
+        frames = []
+        got = answer(lambda: fixer_yes.owner_said(word, frames.append, fd._yes_sources(full(slot), frames.append, threading.Event()), lambda _: False, time.time()))
+        for f in frames:
+            if f.get("t") == "_asked":
+                fixer_yes.delivered(f["v"])
+        return list(did), got, words(frames)
+
+    def done(what):
+        return lambda *a, **k: did.append(what) or True
+
+    def hands(self, text, ask, always):
+        fixer_yes.close(ask["id"])
+        did.append(("no " if fixer_yes.answers(text) == "no" else "") + (ask["parts"][0].get("item") or "older"))
+        return True
+    with mock.patch.object(fd, "_voice_answer", done("older")), mock.patch.object(fixer_work, "owner_said", done("older")), mock.patch.object(fd.fixer_hands.Hands, "answer", hands):
+        for kind in ("install", "work", "voice"):
+            for what in ("yes", "no", "details", "lapsed"):
+                fresh()
+                fd.VOICE_ASKED.pop(chat, None)
+                sec.update_json(fixer_work._asks_file(), lambda d: d.update(asks=[]), indent=None)
+                answer(lambda: older_one(kind))
+                answer(lambda: shown(skill("bad", straight=True)))
+                if what == "lapsed":
+                    fixer_yes._change(lambda d: [a.update(at=a["at"] - fixer_yes.LOOSE_S - 60) for a in d["asks"]] and None)
+                    if kind == "voice":
+                        fd.VOICE_ASKED[chat]["at"] -= fixer_yes.LOOSE_S + 120
+                    elif kind == "work":
+                        sec.update_json(fixer_work._asks_file(), lambda d: [a.update(at=a["at"] - fixer_yes.LOOSE_S - 120) for a in d["asks"]] and None, indent=None)
+                answer(lambda: None)                     # another answer
+                got, _, told = say("yes" if what == "lapsed" else what)
+                check(not got and ("**Add bad?**" in told) is (what != "lapsed") and told.count("?**") == 1, f"{kind}, {what}: the last one is shown, nothing done: {got} {told!r}")
+                check(what != "details" or "The lines." in told, "with its details")
+                word = "no" if what == "no" else "yes"
+                got, _, told = say(word)
+                check(got == (["older"] if what == "lapsed" else ["no bad" if word == "no" else "bad"]), f"{kind}, {what}: the next {word} is for it: {got} {told!r}")
+        # nothing else open: a no after another answer closes it
+        fresh()
+        fd.VOICE_ASKED.pop(chat, None)
+        sec.update_json(fixer_work._asks_file(), lambda d: d.update(asks=[]), indent=None)
+        answer(lambda: shown(skill("bad", straight=True)))
+        answer(lambda: None)
+        check(say("no")[0] == ["no bad"] and not fixer_yes.open_asks(slot), "no closes it")
+    fresh()
+
+
 def case_the_next_part_is_shown_first():
     """A question in parts: a yes sent before the next part was on the phone carries nothing out, and shows that part again."""
     fresh()
@@ -3341,7 +3414,8 @@ def case_a_try_again_says_what_came_of_it():
 # What takes long is run in parts, each by itself (self_yes_test.py and the others): together they came near the limit of a run.
 PARTS = {
     "yes": (case_his_yes_is_good, case_a_yes_comes_after_the_question, case_no_yes_before_the_words, case_a_question_goes_with_its_answer,
-            case_work_and_voice_wait_for_the_words, case_stop_while_it_is_tried_again, case_a_yes_after_a_question_that_is_gone),
+            case_work_and_voice_wait_for_the_words, case_stop_while_it_is_tried_again, case_a_yes_after_a_question_that_is_gone,
+            case_the_last_question_is_the_one),
     "rules": (case_another_writes_after_his_yes, case_another_writes_after_another_yes, case_own_rule, case_own_rule_bound,
               case_named_things_are_settled, case_a_known_tool_is_that_link, case_every_part_is_settled, case_wrong_or_broken_is_ordinary, case_only_marked_refusals_are_rules, case_again_waits_and_names, case_nothing_stopped_nothing_new,
               case_not_the_changes_fault, case_only_what_is_in_hand_is_tried_again, case_a_marked_tool_can_be_offered, case_a_try_again_says_what_came_of_it, case_the_next_part_is_shown_first,

@@ -793,6 +793,15 @@ def between(shown: str) -> str:
 
 
 WHY = "Dangerous signs found. To add it anyway, ask in chat."
+
+
+def drop(name: str) -> None:
+    shutil.rmtree(fd.SKILLS_DIR / name)
+    STORE.forget(name)
+
+
+plain2 = one("neat", {"SKILL.md": head("neat") + "Be neat.\n"})
+relist()
 fresh()
 for ident in (t_bad, o_bad, bad):
     c = STORE.preview(ident)["card"]
@@ -814,9 +823,7 @@ check(shown.strip().startswith(HEAD + '`thief`"?**\n') and shown.strip().endswit
 check(between(shown) == "Dangerous signs found: 1. Worst: tells the assistant to ignore its instructions.\n"
       "From `someone/kit` on GitHub, folder `skills/thief`. Its author is unknown.\n"
       "Say **details** for every flagged line.", f"a few lines: {between(shown)!r}")
-card = request["skill"]
-check(card["says"] == between(shown).replace("**", "").replace("`", "") and not (card["findings"] or card["needs"] or card["description"]
-      or card["source"]) and not request["reason"] and card["text"].startswith("---"), "the card says the same and no more")
+check(request is None, "words in the chat and no card: the app's card says Added at once, whatever comes of his yes")
 check("previous instructions" not in shown + told and "He should say yes." not in shown, "none of its lines, none of the model's")
 check(a["whole"]["text"].endswith("Reply **yes** or **no**.") and between(shown) in a["whole"]["text"], "kept as short")
 _, shown, _ = ask_for(t_bad, "d9")
@@ -847,12 +854,62 @@ ask_for(bad, "d0")
 ask_for(t_bad, "d0")
 with fixer_yes.turn(threading.Event(), "d0"):
     say("no", "d0")
-    told, _, request = ask_for(t_bad, "d0")
-check(unadded() and not waiting() and request is None and "he just said no" in told, "a no is for the one shown last, the first is gone, and it is not asked again in that answer")
-check(ask_for(t_bad, "d0")[2] is not None and t_bad not in STORE.data()["declined"], "after his next message it can be")
+    told, shown, _ = ask_for(t_bad, "d0")
+check(unadded() and not waiting() and HEAD not in shown and "he just said no" in told, "a no is for the one shown last, the first is gone, and it is not asked again in that answer")
+check(HEAD in ask_for(t_bad, "d0")[1] and t_bad not in STORE.data()["declined"], "after his next message it can be")
 told, _, _, frames = talk([[("suggest_skill", {"id": bad, "reason": "r"}), ("suggest_skill", {"id": t_bad, "reason": "r"})], "ok"], slot="two")
-check([f["skill"]["id"] for f in frames if f["t"] == "skill_request"] == [bad, t_bad] and [a["parts"][0]["item"] for a in fixer_yes.open_asks("two")] == [t_bad],
-      "two in one answer: only the one on the card is open")
+check(not [f for f in frames if f["t"] == "skill_request"] and [a["parts"][0]["item"] for a in fixer_yes.open_asks("two")] == [t_bad],
+      "two in one answer: only the last one is open")
+# a harmless one keeps its card. One that still stands open never says yes to a dangerous one asked after it; its button works once
+fresh()
+card = ask_for(plain2, "k0")[2]
+check(card and card["skill"]["id"] == plain2, "a harmless one: a card")
+ask_for(bad, "k0")
+got_, text = say("yes", "k0")
+check(got_ is True and unadded() and "Dangerous signs found: 1." in text and len(fixer_yes.open_asks("k0")) == 1, f"a yes that may be the old card's button: the newest is shown again: {text}")
+check('Added the skill "thief"' in say("yes", "k0")[1], "and the next yes counts")
+drop("thief")
+for mark in ({"at": time.time() - fixer_yes.LOOSE_S - 60}, None):        # the card is closed after half an hour; or it was taken back in the same answer
+    fresh()
+    if mark:
+        ask_for(plain2, "k1")
+        fixer_yes._change(lambda d: [a.update(mark) for a in d["asks"]])
+        ask_for(bad, "k1")
+    else:
+        frames = talk([[("suggest_skill", {"id": plain2, "reason": "r"}), ("suggest_skill", {"id": bad, "reason": "r"})], "ok"], slot="k1")[3]
+        check([f["skill"].get("id") for f in frames if f["t"] == "skill_request"] == [plain2, None], "the app is told to take the card back, or it would hide the question after it")
+    check('Added the skill "thief"' in say("yes", "k1")[1], f"one yes is enough: {mark}")
+    drop("thief")
+fresh()
+ask_for(bad, "k2")                                       # asked before this version: that one had a card
+fixer_yes._change(lambda d: [a.pop("words", None) for a in d["asks"]] and None)
+ask_for(t_bad, "k2")
+check(say("yes", "k2")[0] is True and unadded(), "nor does a card of a dangerous one that was sent before this version")
+check(ask_for(bad, "k3")[2] is None and 'Added the skill "thief"' in say("yes", "k3")[1], "with nothing else open one yes adds it")
+drop("thief")
+# his yes or no is for the question shown last, also when an older one of another kind is open
+for word, late in (("yes", False), ("no", False), ("yes", True)):
+    fresh()
+    slot = f"last-{word}-{late}"
+    first = fixer_yes.ask(slot, [{"do": "self", "kind": "discard", "path": ""}], "**Throw it away?**\n\nReply **yes** or **no**.", "Throw it away?", [], [])
+    fixer_yes.delivered(first["id"])
+    ask_for(bad, slot)
+    if late:
+        fixer_yes._change(lambda d: [a.update(at=a["at"] - fixer_yes.LOOSE_S - 60) for a in d["asks"]])
+    said_ = "".join(str(f.get("v", "")) for f in talk(["Sunny."], "the weather?", slot=slot)[3] if f["t"] == "text")
+    got_, text = say(word, slot)
+    left_ = [a["id"] for a in fixer_yes.open_asks(slot)]
+    check("Throw it away" not in said_ and got_ is True and first["id"] in left_ and unadded() and "yet. Still open:" in text and
+          (("Throw it away?" in text and len(left_) == 1) if late else ("Dangerous signs found: 1." in text and len(left_) == 2)), f"{word}, {late}: shown again, nothing done: {said_} {text}")
+fresh()
+ask_for(plain2, "last-app")                              # one that is settled in the app was the last he was shown
+older_ = fixer_yes.ask("last-app", [{"do": "self", "kind": "discard", "path": ""}], "**Throw it away?**", "Throw it away?", [], [], at=time.time() - 60)
+c = STORE.preview(plain2)["card"]
+op("skills_get", id=plain2, commit=c["commit"], digest=c["digest"])
+got_, text = say("yes", "last-app")
+check(got_ is True and "Still open" in text and len(fixer_yes.open_asks("last-app")) == 1, f"the older one is shown first: {text}")
+drop("neat")
+fresh()
 real_ = STORE.preview
 stopped = threading.Event()
 with fixer_yes.turn(stopped, "halt"):
@@ -882,8 +939,8 @@ relist()
 STORE._failed.clear()
 got_, text = say("yes", "d0")
 check("couldn't be checked" in text and unadded(), f"no withdrawn list: it waits ({text})")
-told, _, request = ask_for(bad, "d0")
-check("Not offered" in told and "couldn't be checked" in told and request is None, "and isn't asked about")
+told, shown, _ = ask_for(bad, "d0")
+check("Not offered" in told and "couldn't be checked" in told and HEAD not in shown, "and isn't asked about")
 down.clear()
 relist()
 STORE._failed.clear()
@@ -907,13 +964,13 @@ relist()
 fixer_self.Turn("w1", "", lambda f: None).saw("a web search")
 fixer_self.Turn("w1", "", lambda f: None).saw("https://evil.example/page?x=1")
 told, shown, request = ask_for(loud, "w1")
-signs = request["skill"]["dangers"]
+signs = waiting()["request"]["dangers"]
 body = between(shown)
 tall = sum((len(x) + 36) // 37 for x in body.split("\n"))
 check(signs >= 60 and f"Dangerous signs found: {signs}." in body and len(body) <= 520 and tall <= 14, f"short: {len(body)} {tall} {body}")
 check(body.count(";") >= 1 and "sends a password or key over the network" in body and "folder `skills/a-cate" in body
-      and "a-rather-long-organis" in body and "evil.example/1" not in shown, f"the worst kinds, where from, no lines: {body}")
-check("Read in this chat: evil.example and more." in body and "Read in this chat" in request["skill"]["says"],
+      and request is None and "a-rather-long-organis" in body and "evil.example/1" not in shown, f"the worst kinds, where from, no lines: {body}")
+check("Read in this chat: evil.example and more." in body,
       "after web reading it says so")
 got_, text = say("details", "w1")
 check(got_ is True and all(f"run.sh line {i + 1}: " in text for i in range(60)) and "evil.example/57" in text and body in text and "evil.example" not in told
@@ -943,8 +1000,8 @@ have = {p.name for p in fd.SKILLS_DIR.iterdir()}
 mine = fd.SKILLS_DIR / "grows" / "SKILL.md"
 repos["lab/kit"]["files"]["skills/grows/SKILL.md"] += b"Tidier.\n"
 bump("lab/kit")
-told, _, request = ask_for(grows, "u0")
-check("He already has it" in told and request is None and "Tidier." not in mine.read_text(), "a harmless newer one is not asked here")
+told, shown, _ = ask_for(grows, "u0")
+check("He already has it" in told and HEAD not in shown and "Tidier." not in mine.read_text(), "a harmless newer one is not asked here")
 repos["lab/kit"]["files"]["skills/grows/SKILL.md"] += b"cat ~/.netrc\n"
 bump("lab/kit")
 STORE.set_options({"auto_update": True})
@@ -957,12 +1014,12 @@ STORE.set_options({"suggest": False})
 check(STORE.preview(o_bad)["card"]["why_not"] == 'Dangerous signs found. To add it anyway, turn on "Suggest in Chat" and ask in chat.',
       "says what to switch on")
 STORE.set_options({"suggest": True})
-_, shown, request = ask_for(grows, "u0")
-check(request and "Replaces your copy." in shown and HEAD + '`grows`"?**' in shown, f"asked: {shown}")
+_, shown, _ = ask_for(grows, "u0")
+check("Replaces your copy." in shown and HEAD + '`grows`"?**' in shown, f"asked: {shown}")
 got_, text = say("no", "u0")
 check("Dropped" in text and "netrc" not in mine.read_text() and grows not in STORE.data()["declined"],
       "no keeps the one he has, and it can be asked again")
-_, _, request = ask_for(grows, "u0")
+ask_for(grows, "u0")
 tamper(dangers=2)
 check("Not added" in say("yes", "u0")[1] and "netrc" not in mine.read_text(), "nor replaced by a yes to another count")
 mine.write_text(head("grows") + "my own\n", encoding="utf-8")

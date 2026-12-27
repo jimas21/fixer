@@ -8,15 +8,10 @@ struct PicturesPage: View {
     @State private var workflows = false         // the computer can run my saved workflows
     @State private var workflowsOn = false
 
-    /// Standard: what the chosen picture model (or this iPhone) starts with.
+    /// Standard: the usual size on the computer, or what this iPhone starts with.
     private var quality: String {
+        if desktop.isOn { return rules.pcSize == 1024 ? "Standard" : "Custom" }
         let usual = abs(rules.editStrength - 0.6) < 0.001
-        if desktop.isOn {
-            let preset = Rules.pcImagePresets.first { $0.id == rules.pcImageID }
-            let steps = preset.map { $0.steps == rules.pcSteps } ?? true
-            let guidance = preset.map { abs($0.guidance - rules.pcGuidance) < 0.001 } ?? true
-            return usual && steps && guidance && rules.pcSize == 1024 ? "Standard" : "Custom"
-        }
         return usual && rules.steps == 20 && abs(rules.guidance - 7.5) < 0.001 ? "Standard" : "Custom"
     }
 
@@ -56,9 +51,6 @@ struct ImageSettings: View {
     @ObservedObject private var rules = Rules.shared
     @ObservedObject private var desktop = Desktop.shared
 
-    private var pcSteps: Binding<Double> {
-        Binding(get: { Double(rules.pcSteps) }, set: { rules.pcSteps = Int($0.rounded()) })
-    }
     private var steps: Binding<Double> {
         Binding(get: { Double(rules.steps) }, set: { rules.steps = Int($0.rounded()) })
     }
@@ -66,19 +58,17 @@ struct ImageSettings: View {
     var body: some View {
         FxPage("Image Quality") {
             FxGroup {
+                // The computer draws at each model's own settings; the three sliders act only when this iPhone draws.
                 if desktop.isOn {
-                    FxNumberRow("Steps", value: pcSteps, in: 1...60, step: 1, show: { "\(Int($0.rounded()))" })
-                    FxNumberRow("Prompt Strength", value: $rules.pcGuidance, in: 0...10, step: 0.5,
-                                show: { String(format: "%.1f", $0) })
                     FxChoiceRow("Size", options: [FxOption(768, "Small"), FxOption(1024, "Standard"), FxOption(1536, "Large")],
                                 selection: $rules.pcSize)
                 } else {
                     FxNumberRow("Steps", value: steps, in: 8...50, step: 1, show: { "\(Int($0.rounded()))" })
                     FxNumberRow("Prompt Strength", value: $rules.guidance, in: 1...15, step: 0.5,
                                 show: { String(format: "%.1f", $0) })
+                    FxNumberRow("Edit Strength", value: $rules.editStrength, in: 0.1...1, step: 0.05,
+                                show: { "\(Int(($0 * 100).rounded()))%" })
                 }
-                FxNumberRow("Edit Strength", value: $rules.editStrength, in: 0.1...1, step: 0.05,
-                            show: { "\(Int(($0 * 100).rounded()))%" })
             }
         }
     }

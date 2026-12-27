@@ -869,14 +869,20 @@ struct CreateScreen: View {
         mode = "picture"
         target = .new
         stylePrefix = ""; styleSuffix = ""; applied = nil
-        if recipes.contains(where: { $0.id == res.recipeID }) { recipeID = res.recipeID }
-        texts = res.texts
+        // Its own settings and seed come back only on its own model. Without it, the form's model keeps its own.
+        if recipes.contains(where: { $0.id == res.recipeID }) {
+            recipeID = res.recipeID
+            texts = res.texts
+            numbers = res.numbers
+            menus = res.menus
+            fixedSeed = res.seed
+        } else {
+            resetSettings()
+            numbers = res.numbers.filter { $0.key == "count" }
+        }
         texts["prompt"] = res.drawnWords        // 12-17: the exact words it was drawn from, so the same seed redraws it
-        numbers = res.numbers
-        menus = res.menus
         shape = res.shape
         chosen = Set(res.toggles)
-        fixedSeed = res.seed
         restoreLoras(res.loras)
         photo = nil
         morePhotos = []
@@ -914,16 +920,23 @@ struct CreateScreen: View {
         stylePrefix = ""; styleSuffix = ""; applied = nil
         let id = meta.recipeID.flatMap { rid in recipes.contains(where: { $0.id == rid }) ? rid : nil }
             ?? recipes.first(where: { $0.model != nil && $0.model == meta.model })?.id
-        if let id { recipeID = id }
-        texts = meta.texts ?? ["prompt": meta.words ?? ""]
+        // Its own settings and seed come back only on its own model (as above).
+        if let id {
+            recipeID = id
+            texts = meta.texts ?? ["prompt": meta.words ?? ""]
+            numbers = meta.numbers ?? [:]
+            menus = meta.menus ?? [:]
+            fixedSeed = meta.seed
+        } else {
+            resetSettings()
+            texts = meta.texts?.filter { $0.key == "prompt" } ?? [:]
+            numbers = (meta.numbers ?? [:]).filter { $0.key == "count" }
+        }
         if texts["prompt"] == nil { texts["prompt"] = meta.words ?? "" }
         if let drawn = meta.enhanced, !drawn.isEmpty { texts["prompt"] = drawn }       // 12-17: the exact words
-        numbers = meta.numbers ?? [:]
-        menus = meta.menus ?? [:]
         shape = meta.shape ?? "square"
         chosen = Set(meta.toggles ?? [])
         restoreLoras(meta.loras ?? [])
-        fixedSeed = meta.seed
         photo = nil
         morePhotos = []
     }
@@ -956,7 +969,7 @@ struct CreateScreen: View {
         Binding(get: { photoMode == "start" ? "recipe:" + recipeID : editor },
                 set: { v in
                     if v.hasPrefix("recipe:") {
-                        recipeID = String(v.dropFirst("recipe:".count))
+                        modelChoice.wrappedValue = String(v.dropFirst("recipe:".count))
                         photoMode = "start"
                     } else {
                         editor = v
@@ -1066,7 +1079,7 @@ struct CreateScreen: View {
         loraFiles = r.loras
         loraLibrary = r.library
         videoLoraFamily = r.videoFamily
-        if recipe == nil { recipeID = shownRecipes.first?.id ?? "" }
+        if recipe == nil { swapModel(to: shownRecipes.first?.id ?? "") }
         alignModelToExplicit(turnedOn: false)
         if editor == "qwen21", !hasQwen21 { editor = "auto" }      // this computer doesn't have it
         if editor == "moss", !hasMossEdit { editor = "auto" }
@@ -1074,12 +1087,13 @@ struct CreateScreen: View {
 
     func generate(_ r: CreateRecipe) {
         var values: [String: Any] = ["shape": shape]
+        // Only what was changed is sent: the computer fills the rest from the model's own recipe.
         for c in r.controls {
             switch c.kind {
-            case "text": values[c.key] = texts[c.key] ?? ""
-            case "menu": values[c.key] = menus[c.key] ?? c.defaultText ?? ""
-            case "int": values[c.key] = Int(numbers[c.key] ?? c.defaultNumber ?? c.min)
-            case "float": values[c.key] = numbers[c.key] ?? c.defaultNumber ?? c.min
+            case "text": if let t = texts[c.key] { values[c.key] = t }
+            case "menu": if let m = menus[c.key] { values[c.key] = m }
+            case "int": if let n = numbers[c.key] { values[c.key] = Int(n) }
+            case "float": if let n = numbers[c.key] { values[c.key] = n }
             default: break
             }
         }

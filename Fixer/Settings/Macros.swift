@@ -219,13 +219,20 @@ struct MacroEditor: View {
 
     private var settings: some View {
         FxGroup("Settings") {
-            OptionalSlider(title: "Guidance", value: $macro.cfg, range: 1...15, step: 0.5, start: 5)
-            OptionalSlider(title: "Steps", value: $macro.steps, range: 5...80, step: 1, start: 30)
+            OptionalSlider(title: "Guidance", value: $macro.cfg, range: 1...15, step: 0.5, start: own("cfg") ?? 1)
+            OptionalSlider(title: "Steps", value: $macro.steps, range: 1...80, step: 1, start: own("steps") ?? 8)
             FxChoiceRow("Model",
                         options: [FxOption("", "Current")] + modelChoices.map { FxOption($0.id, $0.label) },
                         selection: Binding(get: { macro.model ?? "" }, set: { macro.model = $0.isEmpty ? nil : $0 }))
             FxToggleRow("18+", isOn: $macro.explicit, adult: true)
         }
+    }
+
+    /// The chosen model's own number (on "Current", the model Make is on): where a setting starts when switched on.
+    private func own(_ key: String) -> Double? {
+        let id = macro.model ?? CreateStore.shared.fallbackRecipeID
+        let chosen = recipes.first { $0.id == id } ?? (macro.model == nil ? recipes.first : nil)
+        return chosen?.controls.first { $0.key == key }?.defaultNumber
     }
 
     private var endRows: some View {

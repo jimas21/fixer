@@ -88,7 +88,7 @@ final class Rules: ObservableObject {
     // MARK: My PC (Fixer Desktop)
 
     struct PCImageChoice: Identifiable, Hashable {
-        let id: String, label: String, note: String, steps: Int, guidance: Double
+        let id: String, label: String, note: String
     }
     static let defaultPCBrain = "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF"     // 12-19: Qwen4 replaced Qwen3.6
     static let densePCBrain = "llmfan46/Qwen3.6-27B-uncensored-heretic-v2-GGUF"
@@ -114,7 +114,7 @@ final class Rules: ObservableObject {
     }
     static let pcImagePresets: [PCImageChoice] = [
         PCImageChoice(id: "lodestones/Kromoss", label: "Kromoss",       // 12-19: Juggernaut and Chroma were removed
-                      note: "Photo-real people and scenes, natural detail, explicit-capable. 8 steps.", steps: 8, guidance: 1.0),
+                      note: "Photo-real people and scenes, natural detail, explicit-capable. 8 steps."),
     ]
     /// Picture models the computer no longer keeps (11-17: FLUX.2 klein and bigASP were removed): a saved one moves
     /// to the first preset.
@@ -124,21 +124,9 @@ final class Rules: ObservableObject {
             || l.contains("z-image") || l.contains("z_image")
             || l.contains("juggernaut") || l.contains("chroma1-hd")     // 12-19: replaced by the new models
     }
-    /// The saved picture model, moved off a removed one. The saved steps and guidance move with it (they belong to
-    /// the model); this runs before those two are read, as stored properties start in the order they are written.
+    /// The saved picture model, moved off a removed one.
     private static func migratedPCImage(_ stored: String?) -> String {
-        let first = pcImagePresets[0]
-        if stored == nil, d.object(forKey: "rules.pcSteps") == nil {
-            d.set(first.steps, forKey: "rules.pcSteps")
-            d.set(first.guidance, forKey: "rules.pcGuidance")
-        }
-        guard let stored, !isRemovedPCImage(stored) else {
-            if stored != nil {
-                d.set(first.steps, forKey: "rules.pcSteps")
-                d.set(first.guidance, forKey: "rules.pcGuidance")
-            }
-            return first.id
-        }
+        guard let stored, !isRemovedPCImage(stored) else { return pcImagePresets[0].id }
         return stored
     }
 
@@ -149,10 +137,7 @@ final class Rules: ObservableObject {
     @Published var pcBrainID: String = Rules.migratedPCBrain(Rules.d.string(forKey: "rules.pcBrainID")) {
         didSet { Self.d.set(pcBrainID, forKey: "rules.pcBrainID") } }
     @Published var pcImageID: String = Rules.migratedPCImage(Rules.d.string(forKey: "rules.pcImageID")) {
-        didSet {
-            Self.d.set(pcImageID, forKey: "rules.pcImageID")
-            if let p = Self.pcImagePresets.first(where: { $0.id == pcImageID }) { pcSteps = p.steps; pcGuidance = p.guidance }
-        } }
+        didSet { Self.d.set(pcImageID, forKey: "rules.pcImageID") } }
     /// Wan 2.2 image-to-video 14B in ComfyUI on the computer (11-17). Older choices (the 5B models, LTX) are gone
     /// from the computer, so any saved one moves to it.
     static let defaultPCVideo = "Comfy-Org/Wan_2.2_ComfyUI_Repackaged"
@@ -188,10 +173,6 @@ final class Rules: ObservableObject {
         Self.d.set("Off", forKey: "make.explicitAddon")
         if Self.d.string(forKey: "make.editor") == "qwen-explicit" { Self.d.set("auto", forKey: "make.editor") }
     }
-    @Published var pcSteps: Int = Rules.d.object(forKey: "rules.pcSteps") as? Int ?? 4 {
-        didSet { Self.d.set(pcSteps, forKey: "rules.pcSteps") } }
-    @Published var pcGuidance: Double = Rules.double("rules.pcGuidance", 1.0) {
-        didSet { Self.d.set(pcGuidance, forKey: "rules.pcGuidance") } }
     @Published var pcSize: Int = Rules.d.object(forKey: "rules.pcSize") as? Int ?? 1024 {
         didSet { Self.d.set(pcSize, forKey: "rules.pcSize") } }
 

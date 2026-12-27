@@ -107,16 +107,15 @@ extension CreateScreen {
 
     // MARK: models
 
-    /// The model the Model tile picks. Picking one makes the dock a "new picture" form again.
+    /// The model the Model tile picks. Picking one makes the dock a "new picture" form again, and another model starts
+    /// at its own recommended settings.
     var modelChoice: Binding<String> {
         Binding(get: { recipeID }, set: { id in
             // 11-20: a style stays across a model switch (its words fit any model), re-based on the new model; an
             // 18+ style goes when the new model is an everyday one.
-            let changed = id != recipeID
-            if changed, let a = applied, a.kind != "video", isExplicitStyle(a.id),
+            if id != recipeID, let a = applied, a.kind != "video", isExplicitStyle(a.id),
                recipes.first(where: { $0.id == id })?.adult != true { removeStyle() }
-            recipeID = id
-            if changed { rebaseStyle() }
+            swapModel(to: id)
             target = .new
         })
     }
@@ -206,8 +205,8 @@ extension CreateScreen {
         return currentSnapshot(a) != a.snapshot
     }
 
-    /// Taps a recipe: sets the model, shape, steps, guidance, sampler, schedule, shift, add-on, "leave out" and the
-    /// opening and closing words. It never touches the owner's own words.
+    /// Taps a recipe: sets the shape, steps, guidance, sampler, schedule, shift, add-on, "leave out" and the opening and
+    /// closing words. What it doesn't name goes to the model's recommended value. It never touches the owner's own words.
     func applyStyle(_ s: StyleRecipe) {
         if s.explicit, !makeExplicit {
             guard needAdultMode() else { return }
@@ -224,6 +223,7 @@ extension CreateScreen {
             if let ev = s.explicitVideo { rules.explicitVideo = ev }
         } else {
             mode = "picture"
+            resetSettings()                       // a style is the whole set: nothing is left from before
             // 11-20: the model stays as it is. A style made for this model also sets its steps, guidance, sampler and
             // "leave out"; on another model it brings only its words, quick-pick rows and shape (another model's
             // numbers would be wrong here).
@@ -231,12 +231,12 @@ extension CreateScreen {
             if let r = recipe, s.model == recipeID {
                 for (k, v) in s.numbers {
                     guard let c = r.controls.first(where: { $0.key == k }), c.kind == "int" || c.kind == "float" else { continue }
-                    numbers[k] = Swift.min(c.max, Swift.max(c.min, v))
+                    setNumber(c, Swift.min(c.max, Swift.max(c.min, v)))
                     numberKeys.append(k)
                 }
                 for (k, v) in s.menus {
                     guard let c = r.controls.first(where: { $0.key == k }), c.kind == "menu", c.options.contains(v) else { continue }
-                    menus[k] = v
+                    setMenu(c, v)
                     menuKeys.append(k)
                 }
                 if let neg = s.negative, !neg.isEmpty, r.controls.contains(where: { $0.key == "negative" }) {
@@ -294,15 +294,30 @@ extension CreateScreen {
         }
     }
 
-    /// A quiet model swap starts from the new model's own settings (one model's guidance or steps are wrong for
-    /// another); how many pictures and the shape stay. A recipe in use that was for another model is let go.
-    private func swapModel(to id: String) {
-        guard id != recipeID else { return }
-        let count = numbers["count"]
-        numbers = [:]
-        if let count { numbers["count"] = count }
+    /// Back to the model's recommended settings: steps, guidance, sampler, schedule, shift, Realism, seed and
+    /// "Leave out". The words, the shape, how many and the add-ons stay.
+    func resetSettings() {
+        numbers = numbers.filter { $0.key == "count" }
         menus = [:]
         texts["negative"] = nil
+        fixedSeed = nil
+    }
+
+    /// Only what differs from the model's recommended value is kept: it is what shows as changed and what is sent.
+    func setNumber(_ c: CreateControl, _ v: Double) {
+        numbers[c.key] = abs(v - (c.defaultNumber ?? c.min)) < 0.001 ? nil : v
+    }
+
+    func setMenu(_ c: CreateControl, _ v: String) {
+        let own = c.defaultText ?? c.options.first ?? ""
+        menus[c.key] = v == own ? nil : v
+    }
+
+    /// Another model starts from its own settings (one model's guidance or steps are wrong for another). A style in use
+    /// stays, without the settings it had set for the model before.
+    func swapModel(to id: String) {
+        guard id != recipeID else { return }
+        resetSettings()
         if let a = applied, a.kind != "video", a.numberKeys.count + a.menuKeys.count > 0 {
             applied = AppliedStyle(id: a.id, kind: a.kind, numberKeys: [], menuKeys: [], snapshot: a.snapshot)
         }
@@ -395,28 +410,34 @@ extension CreateScreen {
         router.useMacro = nil
         mode = "picture"
         target = .new
-        var missingModel = false
         var unfitAddons = 0
         let turnedExplicitOn = m.explicit && !makeExplicit
         if turnedExplicitOn, !needAdultMode() { return }          // no 18+ mode: the macro is left unloaded
         macroModelKept = nil
-        if let id = m.model, !id.isEmpty {
-            if shownRecipes.contains(where: { $0.id == id }) {
-                modelChoice.wrappedValue = id
-                // 18+ coming on would swap an everyday model for Chroma (wiping the macro's settings): keep this one.
-                if turnedExplicitOn { macroModelKept = id }
-            }
-            else { missingModel = true }
+        let wanted = m.model ?? ""
+        let found = shownRecipes.contains(where: { $0.id == wanted })
+        let missingModel = !wanted.isEmpty && !found
+        if found {
+            modelChoice.wrappedValue = wanted
+        } else if turnedExplicitOn {
+            alignModelToExplicit(turnedOn: true)      // the 18+ swap comes first, so it can't wipe what follows
         }
+        // Nothing swaps the model again after this (that would wipe the macro's settings).
+        if turnedExplicitOn { macroModelKept = recipeID }
         applied = nil                 // a macro is its own recipe, not a style layered over the model
         chosen.removeAll()
+        resetSettings()               // and the whole set: what it doesn't name is the model's own
         texts["prompt"] = m.promptAdd.trimmingCharacters(in: .whitespacesAndNewlines)
-        if recipe?.controls.contains(where: { $0.key == "negative" }) == true {
-            texts["negative"] = m.negativeAdd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let leaveOut = m.negativeAdd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !leaveOut.isEmpty, recipe?.controls.contains(where: { $0.key == "negative" }) == true {
+            texts["negative"] = leaveOut
         }
-        for (key, value) in [("cfg", m.cfg), ("steps", m.steps)] {
-            guard let c = recipe?.controls.first(where: { $0.key == key }) else { continue }
-            numbers[key] = value.map { Swift.min(c.max, Swift.max(c.min, $0)) }   // nil -> the recipe's own default
+        // Its numbers belong to its model: without that model they are not used.
+        if !missingModel {
+            for (key, value) in [("cfg", m.cfg), ("steps", m.steps)] {
+                guard let value, let c = recipe?.controls.first(where: { $0.key == key }) else { continue }
+                setNumber(c, Swift.min(c.max, Swift.max(c.min, value)))
+            }
         }
         let fitting = Set(fittingLoras.map(\.file))
         var picks: [LoraPick] = []
@@ -427,8 +448,12 @@ extension CreateScreen {
         loras = picks                 // the macro's add-ons ARE the stack now, replacing whatever was on
         appliedMacroID = m.macroID.isEmpty ? nil : m.macroID   // so "Update this macro" knows which one to overwrite
         let name = m.name.isEmpty ? "Macro" : m.name
+        styleNote = nil
+        noteDismissed = nil
+        if missingModel {
+            styleNote = m.cfg == nil && m.steps == nil ? "Model Not Installed" : "Model Not Installed, Settings Not Used"
+        }
         var notes: [String] = []
-        if missingModel { notes.append("Model Not Installed") }
         if unfitAddons > 0 {
             notes.append(unfitAddons == 1 ? "1 Add-on Not Used" : "\(unfitAddons) Add-ons Not Used")
         }

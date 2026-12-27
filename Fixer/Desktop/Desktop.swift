@@ -779,8 +779,8 @@ final class Desktop: ObservableObject {
         // "model" stays for older computers: the chosen recipe's own model, otherwise the saved picture model.
         let legacyModel = choice == "auto" ? rules.pcImageID
             : (recipeCache?.first { $0.id == choice }?.model ?? rules.pcImageID)
-        var payload: [String: Any] = ["prompt": prompt, "steps": rules.pcSteps, "guidance": rules.pcGuidance,
-                                      "strength": rules.editStrength, "model": legacyModel, "model_choice": choice,
+        // No steps, guidance or strength: the computer draws at the model's own.
+        var payload: [String: Any] = ["prompt": prompt, "model": legacyModel, "model_choice": choice,
                                       "longest": rules.pcSize, "width": rules.pcSize, "height": rules.pcSize]
         if let explicit { payload["explicit"] = explicit }
         // 11-19: Explicit off this session -> the computer uses no explicit model, editor or add-on, whatever the words.

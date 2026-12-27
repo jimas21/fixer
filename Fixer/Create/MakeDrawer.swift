@@ -44,9 +44,25 @@ extension CreateScreen {
 
     private func textSetting(_ c: CreateControl) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(c.label).font(FxFont.sub).foregroundStyle(Fx.text3).padding(.top, 8)
-            FxFieldRow(c.label, text: Binding(get: { texts[c.key] ?? "" }, set: { texts[c.key] = $0 }), lines: 2...5)
+            HStack(spacing: 0) {
+                Text(c.label).font(FxFont.sub).foregroundStyle(Fx.text3)
+                Spacer(minLength: 0)
+                if !(texts[c.key] ?? "").isEmpty { settingReset(c.label) { texts[c.key] = nil } }
+            }
+            .padding(.top, 8)
+            FxFieldRow(c.label, text: Binding(get: { texts[c.key] ?? "" }, set: { texts[c.key] = $0.isEmpty ? nil : $0 }),
+                       lines: 2...5)
         }
+    }
+
+    /// The arrow beside a changed setting (as on the number rows): back to the model's recommended value.
+    private func settingReset(_ label: String, _ run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            FxIcon("arrow.uturn.backward", .s).foregroundStyle(Fx.accentText).iconButton()
+        }
+        .buttonStyle(FxPressStyle())
+        .padding(.trailing, -12)
+        .accessibilityLabel("Reset \(label)")
     }
 
     private var seedSetting: some View {
@@ -58,22 +74,26 @@ extension CreateScreen {
     }
 
     private func menuSetting(_ c: CreateControl) -> some View {
-        let current = Binding(get: { menus[c.key] ?? c.defaultText ?? c.options.first ?? "" },
-                              set: { menus[c.key] = $0 })
-        return Menu {
-            Picker(c.label, selection: current) {
-                ForEach(c.options, id: \.self) { Text($0).tag($0) }
+        let current = Binding<String>(get: { menus[c.key] ?? c.defaultText ?? c.options.first ?? "" },
+                                      set: { setMenu(c, $0) })
+        return HStack(spacing: 0) {
+            Menu {
+                Picker(c.label, selection: current) {
+                    ForEach(c.options, id: \.self) { Text($0).tag($0) }
+                }
+            } label: {
+                FxRow(c.label, value: current.wrappedValue, chevron: true)
             }
-        } label: {
-            FxRow(c.label, value: current.wrappedValue, chevron: true)
+            if menus[c.key] != nil { settingReset(c.label) { menus[c.key] = nil } }
         }
     }
 
     private func numberSetting(_ c: CreateControl) -> some View {
-        let value = Binding(get: { numbers[c.key] ?? c.defaultNumber ?? c.min }, set: { numbers[c.key] = $0 })
+        let value = Binding<Double>(get: { numbers[c.key] ?? c.defaultNumber ?? c.min }, set: { setNumber(c, $0) })
         let whole = c.kind == "int"
+        let undo: (() -> Void)? = numbers[c.key] == nil ? nil : { numbers[c.key] = nil }
         return FxNumberRow(c.label, value: value, in: c.min...c.max, step: c.step,
-                           show: { v in whole ? String(Int(v)) : String(format: "%.1f", v) })
+                           show: { v in whole ? String(Int(v)) : String(format: "%.1f", v) }, onReset: undo)
     }
 
     // MARK: the photo
@@ -608,20 +628,15 @@ extension CreateScreen {
 
     func advancedSection(_ r: CreateRecipe) -> some View {
         let advanced = r.controls.filter { $0.advanced && (makeExplicit || $0.key != "explicit") }
-        let untouched = numbers.isEmpty && menus.isEmpty && fixedSeed == nil && texts.keys.allSatisfy { $0 == "prompt" }
+        let untouched = numbers.keys.allSatisfy { $0 == "count" } && menus.isEmpty && fixedSeed == nil
+            && texts.keys.allSatisfy { $0 == "prompt" }
         return VStack(alignment: .leading, spacing: Space.compact) {
             if !advanced.isEmpty {
                 MakeDisclosure(title: "Advanced") {
                     ForEach(advanced) { c in settingRow(c) }
                 }
             }
-            FxButton("Reset to Recommended", icon: "arrow.uturn.backward", kind: .quiet) {
-                let prompt = texts["prompt"]
-                numbers = [:]
-                menus = [:]
-                texts = prompt.map { ["prompt": $0] } ?? [:]
-                fixedSeed = nil
-            }
+            FxButton("Reset to Recommended", icon: "arrow.uturn.backward", kind: .quiet) { resetSettings() }
             .disabled(untouched)
         }
         .padding(.top, Space.compact)

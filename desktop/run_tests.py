@@ -21,6 +21,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE if (HERE / "fixer_secure.py").is_file() else HERE.parent))      # (in the install the suites are in checks/)
 import fixer_secure as sec  # noqa: E402
+from fixerctl import Job  # noqa: E402  # reuse the KILL_ON_JOB_CLOSE job helper (its handle closing tears the tree down)
 
 # what suites leave in Windows Temp when they are run by themselves or cut off
 LEFT = re.compile(r"fixer-tests-.+|fixer_deploy_test_.+|fixer_session_test_.+|fixer_tray_test_.+|fixer-speech-test-.+|fixer-store-test-.+|"
@@ -34,16 +35,25 @@ AT_ONCE, LIMIT_S, MANY_S = 5, 240, 480                  # (MANY_S: for those of 
 MANY = {"update_test.py", "anchor_test.py", "recovery_test.py", "recovery_cuts_test.py", "resealed_test.py"}
 
 
-def run(suite: Path) -> tuple[str, bool, float, str]:
+def run(suite: Path, job: Job) -> tuple[str, bool, float, str]:
     home = tempfile.mkdtemp(prefix="fixer-tests-")
     env = {**os.environ, "FIXER_HOME": home, "TEMP": home, "TMP": home, "FIXER_COMFY": "0", "FIXER_GPU_VIDEO": "0", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
     t, limit = time.time(), MANY_S if suite.name in MANY else LIMIT_S
     try:
-        r = subprocess.run([str(VENV if VENV.is_file() else sys.executable), str(suite)], cwd=HERE, env=env, timeout=limit,
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        ok, out = r.returncode == 0, r.stdout + r.stderr
-    except subprocess.TimeoutExpired as e:
-        ok, out = False, f"{e.stdout or ''}\nstill running after {limit} s: stopped"
+        # Popen (not subprocess.run) so the suite can be put in the job BEFORE it spawns any fake servers / stand-ins;
+        # the job has no breakaway flag, so a child's CREATE_BREAKAWAY_FROM_JOB cannot escape it. When run_tests exits
+        # for any reason the job's handle closes and Windows tears down the whole tree (see fixerctl.Job).
+        p = subprocess.Popen([str(VENV if VENV.is_file() else sys.executable), str(suite)], cwd=HERE, env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, encoding="utf-8", errors="replace")
+        job.add(p)                                       # contain it (and its descendants) immediately, before it works
+        try:
+            so, se = p.communicate(timeout=limit)
+            ok, out = p.returncode == 0, so + se
+        except subprocess.TimeoutExpired:
+            p.kill()                                     # the suite; its descendants go when the job's handle closes
+            so, se = p.communicate()
+            ok, out = False, f"{so or ''}\nstill running after {limit} s: stopped"
     except Exception as e:                               # noqa: BLE001 - one suite that can't be started is one failure,
         ok, out = False, f"FAIL: could not be run: {type(e).__name__}: {e}"   # not the end of the whole run
     finally:
@@ -81,6 +91,7 @@ def main() -> int:
     bad = 0
     many, rest, busy, lock = [s for s in suites if s.name in MANY], [s for s in suites if s.name not in MANY], [0], threading.Lock()
     got = {s: Future() for s in suites}
+    job = Job()                                          # one job for the whole run; closing it reaps every suite's tree
 
     def work() -> None:
         while True:
@@ -90,19 +101,22 @@ def main() -> int:
                     return                               # (what is left of MANY is taken by those that run one)
                 s = (many if heavy else rest).pop(0)
                 busy[0] += heavy
-            got[s].set_result(run(s))
+            got[s].set_result(run(s, job))
             with lock:
                 busy[0] -= heavy
-    with ThreadPoolExecutor(AT_ONCE) as ex:
-        for _ in range(AT_ONCE):
-            ex.submit(work)
-        for name, ok, took, out in (got[s].result() for s in suites):
-            lines = [x for x in out.splitlines() if x.strip()]
-            print(f"{'ok  ' if ok else 'FAIL'} {name:24} {took:5.1f} s  {next((x for x in reversed(lines) if re.search(r'\d+ failed|passed|^ok$', x)), '')[:90]}", flush=True)
-            if not ok:
-                bad += 1
-                for x in ([x for x in lines if re.search(r"FAIL|Error|stopped", x)] or lines[-6:])[:12]:
-                    print("       ", x[:220])
+    try:
+        with ThreadPoolExecutor(AT_ONCE) as ex:
+            for _ in range(AT_ONCE):
+                ex.submit(work)
+            for name, ok, took, out in (got[s].result() for s in suites):
+                lines = [x for x in out.splitlines() if x.strip()]
+                print(f"{'ok  ' if ok else 'FAIL'} {name:24} {took:5.1f} s  {next((x for x in reversed(lines) if re.search(r'\d+ failed|passed|^ok$', x)), '')[:90]}", flush=True)
+                if not ok:
+                    bad += 1
+                    for x in ([x for x in lines if re.search(r"FAIL|Error|stopped", x)] or lines[-6:])[:12]:
+                        print("       ", x[:220])
+    finally:
+        job.close()                                      # tears down any descendant a timed-out suite left behind
     gone, left = sweep(Path(tempfile.gettempdir()))
     if gone or left or STAYED:
         print(f"\ntest folders in Temp: {gone} of earlier runs removed, {left + len(STAYED)} could not be removed")

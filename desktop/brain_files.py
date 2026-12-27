@@ -1187,23 +1187,27 @@ class Desk:
 
 
 def delivered_words(name: str, data: bytes, same: dict | None = None) -> tuple[list[str], bool]:
-    """What a file gives when it comes back attached, read as a chat reads it (Desk._contents): its name and its words, and for a zip
-    the name and words of each file in it. A file in the zip that is byte for byte the one of that name in `same` is named only.
-    False = some of it can have words and could not be read here, so it is not known what it holds."""
+    """What a file gives when it comes back: its name, for a zip the name of each file in it, and the words of each, read in both ways
+    there are. With no zero byte at its start a file is taken as the text it is, whatever its name says, as a project reads it
+    (fixer_work._text); and it is read as a chat reads an attached one (Desk._contents). A file in the zip that is byte for byte the
+    one of that name in `same` is named only. False = one with a zero byte at its start can have words and could not be read here,
+    so it is not known what it holds."""
     words, whole = [str(name)], True
 
     def read(n: str, d: bytes) -> None:
         nonlocal whole
-        if Path(n).suffix.lower() in PICTURE_KINDS:      # a picture comes back as a picture: it has no words
+        ext, plain = Path(n).suffix.lower(), b"\0" not in d[:4096]
+        if plain:
+            words.append(d.decode("utf-8", "replace"))
+        if ext in PICTURE_KINDS:                         # as a picture it has no words
             return
         try:
             words.append(Desk._contents(n, d)[0])
         except Exception:                                # noqa: BLE001
-            ext = Path(n).suffix.lower()
-            if ext in TEXT_KINDS or ext in (".pdf", ".docx", ".xlsx", ".xlsm", ".zip") or b"\0" not in d[:4096]:
+            if not plain and ext in TEXT_KINDS | {".pdf", ".docx", ".xlsx", ".xlsm", ".zip"}:
                 whole = False
     read(name, data)
-    if Path(name).suffix.lower() == ".zip":
+    if Path(name).suffix.lower() == ".zip" and zipfile.is_zipfile(io.BytesIO(data)):   # (what is none was judged above)
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as z:
                 for i in z.infolist():

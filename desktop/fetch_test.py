@@ -647,6 +647,23 @@ def case_no_way_round_the_record_of_delivered_files():
     fs.keep_delivered("p.zip", buf.getvalue(), originals=[("kept.md", theirs.encode()), ("changed.md", theirs.encode())])
     got = fs.made_links()
     check(any("evil.example" in x for x in got) and not any("theirs.example" in x for x in got), f"only what the model added: {got}")
+
+    def zip_of(path: str, content) -> list[str] | None:
+        fs._made_file().unlink(missing_ok=True)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr(path, content)
+        fs.keep_delivered("p.zip", buf.getvalue())
+        return fs.made_links()
+
+    # a text is read as one whatever its name says, as a project reads it: the address is kept, and nothing is shut for the name
+    noted = "%PDF-1.4\n% see " + evil + "\n"              # a comment: no part of a pdf's words
+    for path, content in [(n, "see " + evil) for n in ("notes.png", "cover.jpg", "a.docx", "a.pdf", "a.xlsx", "bad.zip")] + [("n.pdf", noted)]:
+        got = zip_of(path, content)
+        check(got is not None and any("evil.example" in x for x in got), f"{path} holding a text: {got}")
+    check(zip_of("a.docx", "just words") == [], "a text with a document's name and no address shuts nothing")
+    check(zip_of("data.bin", b"\0\1\2") == [], "nor does a binary no chat can read")
+    check(zip_of("broken.docx", b"\0\1\2") is None, "a binary document that can't be read does: it is not known what it holds")
     fs._made_file().unlink(missing_ok=True)
 
 

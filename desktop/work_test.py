@@ -132,6 +132,12 @@ def case_what_the_model_wrote_in_a_zip_is_kept():
     got = fs.made_links()
     check(c.zip() and any("model.example" in x for x in got) and not any("theirs.example" in x for x in got), f"the model's, not his: {got}")
     fs._made_file().unlink(missing_ok=True)
+    c.do("change_file", path="report.docx", replace="just words\n")    # a text under a document's name
+    c.do("change_file", path="cover.jpg", replace="see www.cover.example/x\n")
+    c.do("projects", "hand_over")
+    got = fs.made_links()
+    check(got is not None and any("cover.example" in x for x in got), f"read as the texts they are, and nothing is shut: {got}")
+    fs._made_file().unlink(missing_ok=True)
 
 
 def case_names():

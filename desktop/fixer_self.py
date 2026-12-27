@@ -790,8 +790,9 @@ def mark_made(forms) -> None:
 
 def keep_delivered(name: str, data: bytes, wrote=(), originals=(), keep=None) -> list[str]:
     """Before a file the model wrote leaves this computer: the addresses in it are kept (mark_made), read out of the delivered bytes
-    the way a chat reads them when the file comes back. `wrote`: what the model gave for it. `originals`: [(name, bytes)] of the files
-    as they were before the model touched them: what stood there is not the model's. Returns what was kept; raises when it can't be."""
+    every way a chat can read them when the file comes back. `wrote`: what the model gave for it. `originals`: [(name, bytes)] of
+    the files as they were before the model touched them: what stood there is not the model's. Returns what was kept; raises when
+    it can't be."""
     import brain_agent                                   # (they import this file)
     import brain_files
     was = dict(originals)

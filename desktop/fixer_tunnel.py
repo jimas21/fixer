@@ -92,7 +92,6 @@ def why(e: BaseException) -> str:
 _REAL: dict = {}                       # Windows' functions (or what stood there before the hook)
 _ROOT: list = []
 _CARRIER: list = [None]                # what has need() and look_up(); None: refused
-_HOME_NAME: list = [""]                # the search server for the VPN, asked of Windows when every answer is a home address
 _NOTED: dict[int, tuple] = {}          # handle -> peer of the public connections made direct, for the switch turned on
 _NOTED_LOCK = threading.Lock()
 
@@ -110,10 +109,6 @@ def carry_with(carrier) -> None:
     _CARRIER[0] = carrier
 
 
-def home_name(name: str) -> None:
-    _HOME_NAME[0] = sec.resolver_name(name or "")
-
-
 def install(root: str | os.PathLike | None = None) -> None:
     """Puts the hook on socket.socket and the name lookups. A second call does nothing."""
     if _REAL:
@@ -121,6 +116,7 @@ def install(root: str | os.PathLike | None = None) -> None:
     if getattr(socket.socket.connect, "_fixer_song_guard", False):
         raise RuntimeError("the VPN hook goes in before the link guard, not above it")
     _ROOT[:] = [os.fspath(root or os.environ.get("FIXER_HOME", r"D:\FixerDesktop"))]
+    sec.wall_sockets(_ROOT[0])                           # under the hook: what is not carried is judged again there
     _REAL.update(connect=socket.socket.connect, connect_ex=socket.socket.connect_ex, sendto=socket.socket.sendto,
                  getaddrinfo=socket.getaddrinfo, gethostbyname=socket.gethostbyname)
     socket.socket.connect, socket.socket.connect_ex, socket.socket.sendto = _connect, _connect_ex, _sendto
@@ -137,11 +133,13 @@ def _target(sock, address):
         if not host.isascii():
             return None, bytes(host)
         host = host.decode()
-    return sec.literal_address(host), str(host)
+    if not isinstance(host, str):                        # no name at all: the socket says what is wrong with it
+        return None
+    return sec.literal_address(host), host
 
 
 def _public(ip) -> bool:
-    return ip is not None and not sec.address_inside(str(ip))
+    return ip is not None and not sec.stays_direct(str(ip))
 
 
 def _note(sock, peer) -> None:
@@ -174,11 +172,11 @@ def _connect(self, address):
         if host in ("", "<broadcast>"):
             return real(self, address)
         if not on():
-            return real(self, address) if sec.local_name(host) else _direct(self, address, real)
+            return real(self, address) if sec.stays_direct(host) else _direct(self, address, real)
         # on: the name is looked up here, once (a home name by Windows, any other through the tunnel), and what was looked up is used
         family = socket.AF_INET if self.family == socket.AF_INET else 0
         found = socket.getaddrinfo(host, address[1], family, socket.SOCK_STREAM)
-        if sec.local_name(host) and any(not sec.address_inside(a[4][0]) for a in found):
+        if sec.stays_direct(host) and any(not sec.stays_direct(a[4][0]) for a in found):
             raise down()
         if found[0][0] != self.family:
             raise down()
@@ -220,8 +218,8 @@ def _sendto(self, *args):
     got = _target(self, args[-1]) if args else None
     if got is not None and on():
         ip, host = got
-        if _public(ip) or ip is None and host not in ("", "<broadcast>") and not sec.local_name(host):
-            raise down()
+        if _public(ip) or ip is None and not sec.stays_direct(host):
+            raise down()                                 # (a name of this network: the wall below judges what it is answered with)
     return _REAL["sendto"](self, *args)
 
 
@@ -274,17 +272,11 @@ def _getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
         return real(host, port, family, type, proto, flags)
     if (ip := sec.literal_address(name)) is not None:    # no lookup happens for a literal
         return real(name if "%" in name else str(ip), port, family, type, proto, flags)
-    if sec.local_name(name):
+    if sec.stays_direct(host):
         return real(host, port, family, type, proto, flags)
     clean = sec.resolver_name(host)
-    if not clean:                                        # no clean form: asked of nobody
+    if not clean or sec.literal_address(clean) is not None:    # no clean form, or a number written oddly: asked of nobody
         raise socket.gaierror(socket.EAI_NONAME, "getaddrinfo failed")
-    if clean == _HOME_NAME[0]:
-        with sec.home_lookup(name):
-            got = real(host, port, family, type, proto, flags)
-        if all(sec.address_inside(a[4][0]) for a in got):
-            return got
-        raise down()
     if family == socket.AF_INET6:
         raise socket.gaierror(socket.EAI_NONAME, "getaddrinfo failed")
     if _CARRIER[0] is None:
@@ -293,7 +285,7 @@ def _getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
 
 
 def _gethostbyname(name):
-    if not on() or sec.literal_address(name) is not None or sec.local_name(name):
+    if not on() or sec.literal_address(name) is not None or sec.stays_direct(name):
         return _REAL["gethostbyname"](name)
     return _getaddrinfo(name, None, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
 
@@ -1252,7 +1244,7 @@ def _connections() -> list:
     every = psutil.Process().net_connections(kind="tcp")
     ours = {c.laddr.port for c in every if c.status == psutil.CONN_LISTEN and c.laddr}
     return [(c.raddr.ip, c.raddr.port) for c in every
-            if c.raddr and c.laddr.port not in ours and sec.address_inside(c.raddr.ip) is False
+            if c.raddr and c.laddr.port not in ours and not sec.stays_direct(c.raddr.ip)
             and c.status in (psutil.CONN_ESTABLISHED, psutil.CONN_SYN_SENT, psutil.CONN_SYN_RECV)]
 
 
@@ -1272,7 +1264,7 @@ def cut_direct(restart=None, wait: float = 5.0, left=_connections) -> int:
                 continue
             try:
                 got = s.getpeername()
-                if str(got[0]) == peer[0] and got[1] == peer[1] and not sec.address_inside(peer[0]):
+                if str(got[0]) == peer[0] and got[1] == peer[1] and not sec.stays_direct(peer[0]):
                     s.shutdown(socket.SHUT_RDWR)
                     n += 1
             except OSError:
@@ -1310,7 +1302,7 @@ class Sentry:
         for p in psutil.Process().children(recursive=True):
             with contextlib.suppress(psutil.Error):
                 out.append((p, [c.raddr.ip for c in p.net_connections(kind="tcp")
-                                if c.raddr and sec.address_inside(c.raddr.ip) is False]))
+                                if c.raddr and not sec.stays_direct(c.raddr.ip)]))
         return out
 
     def tick(self) -> int:
@@ -1459,7 +1451,7 @@ class Gate:
 
     def connect(self, host: str, port: int) -> socket.socket:
         h = host.strip().strip("[]").rstrip(".").lower()
-        if not h or sec.literal_address(h) is None and sec.local_name(h):
+        if not h or sec.literal_address(h) is None and sec.stays_direct(h):
             raise Refused("inside")
         found = socket.getaddrinfo(h, port, 0, socket.SOCK_STREAM)
         if not found or any(sec.address_inside(a[4][0]) is not False for a in found):

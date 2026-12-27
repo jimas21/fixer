@@ -785,8 +785,10 @@ def _vpn_stop_programs() -> int:
         n += fixer_wall.stop_all()
     except Exception as e:                               # noqa: BLE001
         log.warning("a program could not be stopped for the VPN: %s", e.__class__.__name__)
-    step(lambda: sum(isinstance(p, subprocess.Popen) and p.poll() is None for p in list(fixer_self.SERVICES.procs.values())),
-         lambda: fixer_self.SERVICES.stop())
+    try:                                                 # each service with all it started, also what outlived it
+        n += fixer_self.SERVICES.stop() or 0
+    except Exception as e:                               # noqa: BLE001
+        log.warning("a program could not be stopped for the VPN: %s", e.__class__.__name__)
     for tidy in (fixer_term.kill, fixer_links._stop):    # what kept track of them lets go
         try:
             tidy()
@@ -9801,12 +9803,12 @@ def _search_door_shut() -> None:
 
 
 def _search_door(host: str) -> None:
-    """Opens the door for the search server at `host`: its address only, its own key, to public web ports only."""
+    """Opens the door for the search server at `host`: its address only, its own key, to public web ports only. `host` is an
+    address of this network or a plain name of one label; any other name is not asked of Windows."""
     import socket
-    fixer_tunnel.home_name(host)
     found = {a[4][0] for a in socket.getaddrinfo(host, None, socket.AF_INET)}
     home, port = fixer_self._lan(), int(_tune("search_door_port", 8767))
-    if not home or not found or not all(sec.address_inside(ip) for ip in found):
+    if not home or not found or not all(sec.stays_direct(ip) for ip in found):
         raise fixer_tunnel.down(said=fixer_tunnel.NO_SEARCH)
     with _GATE_LOCK:
         if _DOOR and (_DOOR[0].port, _DOOR[0].only_from) == (port, found):
@@ -18041,6 +18043,7 @@ class Job:
     def __init__(self, op, payload, phone):
         self.id = secrets.token_hex(3)                       # 6 hex; re-rolled on a clash in submit
         self.op, self.payload, self.phone = op, payload, phone
+        self.vpn_was = _vpn_on() if op == "chat" else None   # 12-27: the VPN's switch as this answer began
         self.slot = payload.get("slot") or (None if op in ("warm", "remove_model") else f"legacy:{phone}")
         # the room it was asked for in, or its chat's (a chat message's own _enter_room decides, and can refuse)
         self.mode = _mode_of(payload) if op == "chat" else _job_mode(payload, phone)
@@ -18954,6 +18957,8 @@ async def queue_runner(app):
 
 async def _watch(job: Job, send, phone: str, reattach: bool = False, after: int = 0):
     """Streams one job to one phone connection. The job never depends on this connection (11-17)."""
+    if job.vpn_was is not None:                          # 12-27: a chat answer, also one that is taken up again
+        send = _vpn_beside(send, job.vpn_was)
     q: asyncio.Queue = asyncio.Queue()
     job.subs.add(q)
     if after and job.op in ("hunt", *KEPT_OPS) and job.phone == phone:      # it has these: a long hunt needn't hold or send them again
@@ -19587,6 +19592,22 @@ def _deny() -> web.Response:
     return web.Response(status=401, text="no")
 
 
+def _vpn_beside(send, was: bool):
+    """Sends a chat answer's frames. Once the VPN's switch is not what it was as the answer began (the chat turned it on, or the
+    app was used meanwhile), every frame from then on says how it stands, so that the phone hears it at once. It is read as the
+    frame goes out, never kept with the frame: an old answer must not tell the phone an old position."""
+    changed = False
+
+    async def sent(obj: dict):
+        nonlocal changed
+        now = _vpn_on()
+        changed = changed or now != was
+        if changed and "vpn" not in obj and "config" not in obj:
+            obj = {**obj, "vpn": "on" if now else "off"}
+        await send(obj)
+    return sent
+
+
 async def handle(request: web.Request) -> web.StreamResponse:
     global LAST_CHAT, CHATS_ACTIVE, LAST_SEEN, LEFT_AT, FREE_AFTER_MIN, FREE_AFTER_SAVED
     op = request.match_info["op"]
@@ -19636,6 +19657,8 @@ async def handle(request: web.Request) -> web.StreamResponse:
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
     cancel = threading.Event()
+    if op == "chat":                                     # 12-27: the switch goes beside its frames once it changes
+        send = _vpn_beside(send, _vpn_on())
 
     def emit(obj: dict):
         loop.call_soon_threadsafe(queue.put_nowait, obj)

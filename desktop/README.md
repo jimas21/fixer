@@ -288,11 +288,15 @@ reconnecting or broken, a connection waits for it or fails and says why; there i
   service programs, `uv`, and the phone's own lookups (the computer makes them).
 - **Searches** need a second search server that has no route of its own: `python searxng/set_vpn_search.py` puts it on
   the NAS (it changes the NAS); then set **VPN Search Server**. It reaches the tunnel through the computer, which should
-  keep one home address. Without it, search is refused while the VPN is on.
-- **Services of its own, while on:** they start no other program, and are given a proxy that leads nowhere, so one that
-  reaches the internet through `urllib`, `requests` or the like finds none.
-- **Names of the home network** are those without a dot, and this PC's own. `.lan`, `.local` and `.internal` names go
-  the public way, so name a home server by its address.
+  keep one home address. Without it, search is refused while the VPN is on. Its address is an IP address of the home
+  network, or a name of one word.
+- **Services of its own, while on:** they start no other program, use no `ctypes`, `cffi` or pywin32 (one that needs
+  them does not run, and says so), and are given a proxy that leads nowhere, so one that reaches the internet through
+  `urllib`, `requests` or the like finds none. At switch-on each is ended with all it started.
+- **What goes direct** is an address of this PC or the home network (127/8, 10/8, 172.16/12, 192.168/16, 169.254/16,
+  `::1`, `fc00::/7`, `fe80::/10`), a name of one word (plain letters, digits and hyphens, a letter first) and this PC's
+  own name. Everything else is public: any name with a dot (also `.lan`, `.local` and `.internal`), so name a home server
+  by its address; and also 100.64/10, the range some mesh VPNs use.
 - **Refused while on:** the terminal and other programs behind the wall (so also tools that run as programs, local
   connections and changes to Fixer's own code), installers, the engine in Linux. Code of a project runs shut in, on a copy.
 - **Direct, by choice:** the phone's link to the computer (sealed, at home or through the away address), this PC and the

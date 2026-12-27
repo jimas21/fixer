@@ -602,13 +602,13 @@ def names() -> None:
 def case_cut() -> None:
     """A connection made direct while off is shut at switch-on, also one ssl moved into a new object."""
     fresh()
-    real = sec.address_inside
+    real = sec.stays_direct
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(5)
     port = listener.getsockname()[1]
     try:
-        sec.address_inside = lambda h: False if h == "127.0.0.1" else real(h)      # as if it were public
+        sec.stays_direct = lambda h: False if h == "127.0.0.1" else real(h)       # as if it were public
         ft._NOTED.clear()
         plain = socket.socket()
         plain.settimeout(5)
@@ -630,7 +630,7 @@ def case_cut() -> None:
         wrapped.close()
         a.close()
     finally:
-        sec.address_inside = real
+        sec.stays_direct = real
         listener.close()
         turn(False)
 

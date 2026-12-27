@@ -11,6 +11,7 @@ import base64
 import ipaddress
 import json
 import os
+import re
 import select
 import socket
 import socketserver
@@ -64,14 +65,20 @@ def number(host):
     return getattr(ip, "ipv4_mapped", None) or ip
 
 
+# This network's ranges and names, written here by the suites themselves
+OWN_NETS = tuple(ipaddress.ip_network(n) for n in ("0.0.0.0/32", "255.255.255.255/32", "127.0.0.0/8", "10." "0.0.0/8", "172.16.0.0/12",
+                                                   "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"))
+
+
 def home_number(ip) -> bool:
-    return ip.is_multicast or ip.is_reserved or not ip.is_global
+    return any(ip in n for n in OWN_NETS)
 
 
 def one_label(host) -> bool:
-    """A name that stays in the home network: one label of plain letters, or this PC's own name."""
-    name = sent(host).lower().rstrip(".")
-    return name == socket.gethostname().lower() or bool(name) and all(c.isascii() and (c.isalnum() or c in "-_") for c in name)
+    """A name that stays in the home network: one label of plain letters, digits and hyphens that begins with a letter, or this
+    PC's own name."""
+    name = sent(host)
+    return name.lower() == socket.gethostname().lower() or re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,62}", name) is not None
 
 
 def this_pc(host) -> bool:

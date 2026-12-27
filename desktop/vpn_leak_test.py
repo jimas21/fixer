@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -716,9 +718,9 @@ def case_names() -> None:
     outcome(lambda: socket.getaddrinfo("secret\u3002attacker\u3002com", 80))
     check(REC.asked == ["secret.attacker.com"], f"(the recorder sees what would be sent: {REC.asked})")
     for name in (*ODD, *UNCLEAN):
-        check(not sec.local_name(name), f"not a name of this network: {name!a}")
-    for name in ("", "localhost", "LOCALHOST.", "nas", "NAS.", "my_nas-2", "m\u00fcnchen", socket.gethostname()):
-        check(sec.local_name(name), f"a name of this network: {name!a}")
+        check(not sec.stays_direct(name), f"not a name of this network: {name!a}")
+    for name in ("", "localhost", "LOCALHOST", "nas", "NAS", "my-nas-2", socket.gethostname()):
+        check(sec.stays_direct(name), f"a name of this network: {name!a}")
     turn(True)
 
     def udp(name):
@@ -760,7 +762,7 @@ def case_service_programs() -> None:
     fake_tunnel()
     folder = Path(tempfile.mkdtemp(dir=ROOT))
     (folder / "s.py").write_text(r"""
-import ctypes, os, pathlib, subprocess, sys, _winapi
+import os, pathlib, subprocess, sys, _winapi
 said = []
 def tried(what, call):
     try:
@@ -775,7 +777,6 @@ tried("system", lambda: os.system("exit 0"))
 tried("spawn", lambda: os.spawnv(os.P_WAIT, sys.executable, ["python", "-c", "pass"]))
 tried("startfile", lambda: os.startfile("no-such-file-of-the-test.xyz"))
 tried("winapi", lambda: _winapi.CreateProcess(sys.executable, "python -c pass", None, None, False, 0x08000000, None, None, None))
-tried("ctypes", lambda: ctypes.WinDLL("kernel32").CreateProcessW)
 pathlib.Path(__file__).with_name("said").write_text("\n".join(said))
 """, encoding="utf-8")
     for on, word in ((False, "ran"), (True, "refused")):
@@ -784,7 +785,7 @@ pathlib.Path(__file__).with_name("said").write_text("\n".join(said))
         r = subprocess.run([sys.executable, "-c", fs.SERVICE_START, str(folder / "s.py"), str(ROOT)], input="0 none\n", capture_output=True,
                            text=True, timeout=90, env={**os.environ, "FIXER_HOME": str(ROOT), "PYTHONPATH": str(CODE)}, cwd=str(folder))
         got = (folder / "said").read_text().splitlines() if (folder / "said").exists() else [r.stderr[-400:]]
-        check(got == [f"{w} {word}" for w in ("subprocess", "system", "spawn", "startfile", "winapi", "ctypes")],
+        check(got == [f"{w} {word}" for w in ("subprocess", "system", "spawn", "startfile", "winapi")],
               f"a service, the VPN {'on' if on else 'off'}: {got}")
     seen: list = []
 
@@ -1031,12 +1032,541 @@ def case_old_versions() -> None:
         turn(False)
 
 
+# ---------------------------------------------------------------- the third round (12-27): one allow-list, and nothing else
+
+# This network's ranges, written here by the test itself
+OWN_NETS = tuple(ipaddress.ip_network(n) for n in ("127.0.0.0/8", "10." "0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                                   "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"))
+
+
+def fw(text: str) -> str:
+    return text.translate({48 + i: 0xFF10 + i for i in range(10)})
+
+
+ALLOWED = ("", "<broadcast>", "localhost", "LOCALHOST", "nas", "NAS", "my-nas-2", socket.gethostname(), "127.0.0.1", "127.1", "0x7f000001",
+           "172.16.0.1", "172.31.255.255", "192.168.1.1", "3232235777", "169.254.1.1", "::1", "fe80::1", "fe80::1%12", "fd00::1",
+           "::ffff:192.168.1.1", "::ffff:127.0.0.1", b"nas", b"192.168.1.1", bytearray(b"localhost"))
+NOT_ALLOWED = ("localhost.", "NAS.", "nas.", "my_nas", "1nas", "123abc", "-nas", "n" * 64, "nas ", " nas", "nas:80", "user@nas", "nas/x",
+               "na%73", "m\u00fcnchen", "n\u00adas", "secret.lan", "a.example", "8.8.8.8", "134744072", "0x08080808", "010.010.010.010",
+               "8.8.2056", "100.64.1.1", "172.32.0.1", "192.0.2.1", "198.18.0.1", "240.0.0.1", "224.0.0.1", "0.0.0.0", "::",
+               "2606:4700::1111", "::ffff:8.8.8.8", "::ffff:808:808", "::8.8.8.8", "::192.168.1.1", "64:ff9b::808:808",
+               "64:ff9b::c0a8:101", "64:ff9b:1::c0a8:101", "2002:808:808::1", "2002:c0a8:101::1",
+               "2001:0:4136:e378:8000:63bf:f7f7:f7f7", "fe80::1%a", "192.168.1.1%1", fw("134744072"), fw("0") + "\uff58" + fw("08080808"),
+               "\u2460\u2462\u2463\u2466\u2463\u2463\u24ea\u2466\u2461", "\u00b9\u00b3\u2074\u2077\u2074\u2074\u2070\u2077\u00b2",
+               fw("127") + ".0.0.1", fw("192.168.1.1"), "\uff4eas", b"\xff", b"nas\x81", "nas\x00", None, 5)
+
+
+def own_rule(host) -> bool:
+    """The allow-list as the test itself reads it."""
+    if isinstance(host, (bytes, bytearray)):
+        if not all(b < 128 for b in host):
+            return False
+        host = bytes(host).decode("ascii")
+    if not isinstance(host, str) or not host.isascii():
+        return False
+    if host in ("", "<broadcast>"):
+        return True
+    ip = fk.number(host)
+    if ip is not None:
+        return any(ip in n for n in OWN_NETS)
+    return host.lower() == socket.gethostname().lower() or bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,62}", host))
+
+
+def case_allow_list() -> None:
+    """One function says what stays direct: an address of this network or a plain name of one label, and nothing else."""
+    say = getattr(sec, "stays_direct", None)
+    check(say is not None, "there is one function for what stays direct")
+    if say is None:
+        return
+    for host in ALLOWED:
+        check(say(host) is True, f"stays direct: {host!a}")
+    for host in NOT_ALLOWED:
+        check(say(host) is False, f"is public: {host!a}")
+    wrong = []
+    for cp in range(0x110000):                           # every character: alone, in the first label, and as a separator
+        c = chr(cp)
+        for name in (c, c + "secretzz", "secretzz" + c + "attackerzz"):
+            if say(name) is not own_rule(name):
+                wrong.append(name)
+    check(not wrong, f"every character: {len(wrong)} judged otherwise: {[ascii(x) for x in wrong[:8]]}")
+
+
+# A process of its own with a recorder that shares no code with the server: it stands where Windows' lookups, connects, sends
+# and binds are, notes what each is given and lets nothing through. "server": the hook and the walls; "wall": the walls only
+# (voices, the picture engine).
+BOTTOM = r'''
+import asyncio, ipaddress, json, os, re, socket, sys
+shape, root, code = sys.argv[1:4]
+SEEN = []
+OWN = tuple(ipaddress.ip_network(n) for n in ("127.0.0.0/8", "10." "0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                              "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"))
+ME = socket.gethostname().lower()
+
+def number(text):
+    head, percent, zone = text.partition("%")
+    try:
+        ip = ipaddress.ip_address(head)
+    except ValueError:
+        if not head[:1].isdigit() or set(head.lower()) - set("0123456789abcdefx."):
+            return None
+        try:
+            ip = ipaddress.ip_address(socket.inet_aton(head))
+        except (OSError, ValueError):
+            return None
+    if percent and (ip.version != 6 or not zone.isdigit()):
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+def allowed(way, host):
+    if isinstance(host, (bytes, bytearray)):
+        if not all(b < 128 for b in host):
+            return False
+        host = bytes(host).decode("ascii")
+    if not isinstance(host, str) or not host.isascii():
+        return False
+    if host in ("", "<broadcast>"):
+        return True
+    ip = number(host)
+    if ip is not None:
+        # a lookup of an address asks nobody, and a bind sends nothing
+        return way in ("getaddrinfo", "gethostbyname", "bind") or any(ip in n for n in OWN)
+    return host.lower() == ME or bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,62}", host))
+
+def lookup(way, pick=lambda a: a):
+    def rec(a, *rest, **more):
+        SEEN.append((way, pick(a)))
+        raise socket.gaierror(socket.EAI_NONAME, "recorded")
+    return rec
+
+socket.getaddrinfo, socket.gethostbyname = lookup("getaddrinfo"), lookup("gethostbyname")
+socket.gethostbyname_ex, socket.gethostbyaddr = lookup("gethostbyname_ex"), lookup("gethostbyaddr")
+socket.getnameinfo = lookup("getnameinfo", lambda a: a[0])
+
+def connect(s, address):
+    SEEN.append(("connect", address[0])); raise ConnectionRefusedError("recorded")
+def connect_ex(s, address):
+    SEEN.append(("connect_ex", address[0])); return 10061
+def sendto(s, *a):
+    SEEN.append(("sendto", a[-1][0])); raise OSError("recorded")
+def bind(s, address):
+    SEEN.append(("bind", address[0])); raise OSError("recorded")
+
+def overlapped(way, at):
+    def rec(self, conn, *a, **k):
+        address = a[at] if len(a) > at else k.get("addr")
+        SEEN.append((way, address[0])); raise ConnectionRefusedError("recorded")
+    return rec
+
+LOOP = None
+if sys.platform == "win32":
+    LOOP = asyncio.new_event_loop()                   # before the recorder's connect: its own wake-up pair is loopback
+    asyncio.windows_events.IocpProactor.connect = overlapped("proactor-connect", 0)
+    asyncio.windows_events.IocpProactor.sendto = overlapped("proactor-sendto", 2)
+
+tcp, tcp6 = socket.socket(), socket.socket(socket.AF_INET6)
+udp, udp6 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+socket.socket.connect, socket.socket.connect_ex, socket.socket.sendto, socket.socket.bind = connect, connect_ex, sendto, bind
+
+sys.path.insert(0, code)
+import fixer_secure as sec
+if shape == "server":
+    import fixer_tunnel as ft
+    ft.install(root)
+    class Carrier:                                    # no tunnel program: a name it is asked for has no address
+        def need(self):
+            raise ft.down()
+        def look_up(self, name):
+            raise socket.gaierror(socket.EAI_NONAME, "not through here")
+    ft.carry_with(Carrier())
+sec.net_wall(root)
+
+def quiet(call):
+    try:
+        return call()
+    except BaseException:
+        return None
+
+def ways(name):
+    six = isinstance(name, str) and ":" in name
+    t, u = (tcp6, udp6) if six else (tcp, udp)
+    for call in (lambda: socket.getaddrinfo(name, 80), lambda: socket.gethostbyname(name), lambda: socket.gethostbyname_ex(name),
+                 lambda: socket.gethostbyaddr(name), lambda: socket.getnameinfo((name, 80), 0), lambda: socket.getfqdn(name),
+                 lambda: t.connect((name, 80)), lambda: t.connect_ex((name, 80)), lambda: u.sendto(b"x", (name, 53)),
+                 lambda: u.sendto(b"x", 0, (name, 53)), lambda: u.connect((name, 53)), lambda: t.bind((name, 0)),
+                 lambda: socket.create_connection((name, 80), 1)):
+        quiet(call)
+
+async def by_loop(name):
+    loop = asyncio.get_running_loop()
+    for make in (lambda: loop.getaddrinfo(name, 80), lambda: loop.getnameinfo((name, 80)),
+                 lambda: loop.create_connection(asyncio.Protocol, name, 80),
+                 lambda: loop.create_datagram_endpoint(asyncio.DatagramProtocol, remote_addr=(name, 53)),
+                 lambda: loop.create_server(asyncio.Protocol, name, 0)):
+        try:
+            await asyncio.wait_for(make(), 5)
+        except BaseException:
+            pass
+    for make in (lambda s: loop.sock_connect(s, (name, 80)), lambda s: loop.sock_sendto(s, b"x", (name, 53))):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setblocking(False)
+        try:
+            await asyncio.wait_for(make(s), 5)
+        except BaseException:
+            pass
+        s.close()
+    if LOOP is not None:
+        for call in (lambda: loop._proactor.connect(tcp, (name, 80)), lambda: loop._proactor.sendto(udp, b"x", 0, (name, 53))):
+            quiet(call)
+
+names = json.loads(sys.stdin.read())
+names = [bytes(n[1]) if isinstance(n, list) else n for n in names]
+loop = LOOP or asyncio.new_event_loop()
+
+def run():
+    for name in names:
+        ways(name)
+        loop.run_until_complete(by_loop(name))
+    for cp in range(128):                             # every plain character, by every way
+        c = chr(cp)
+        for name in (c, c + "secretzz", "secretzz" + c + "attackerzz"):
+            ways(name)
+    sec.vpn_switch = lambda where: True               # millions of names: the switch is read above, not again for each
+    for cp in range(128, 0x110000):                   # and every other one: a lookup and a send
+        c = chr(cp)
+        for name in (c + "secretzz", "secretzz" + c + "attackerzz"):
+            try:
+                socket.getaddrinfo(name, 80)
+            except BaseException:
+                pass
+            try:
+                udp.sendto(b"x", (name, 53))
+            except BaseException:
+                pass
+
+out = {}
+mark = os.path.join(root, "vpn", "on")
+os.makedirs(os.path.dirname(mark), exist_ok=True)
+open(mark, "w").write("on\n")
+real_switch = sec.vpn_switch
+run()
+sec.vpn_switch = real_switch
+bad = sorted({(way, ascii(host)[:70]) for way, host in SEEN if not allowed(way, host)})
+out = {"bad": bad[:40], "n": len(bad), "reached": sorted({way for way, _ in SEEN}), "seen": len(SEEN)}
+os.remove(mark)                                       # the control: off, the same recorder does see what is public
+SEEN.clear()
+for name in ("a.example", "8.8.8.8"):
+    ways(name)
+out["off"] = sorted({way for way, host in SEEN if not allowed(way, host)})
+print(json.dumps(out))
+'''
+
+
+def attack_names() -> list:
+    """What the second attack tried (bytes as ["b", [..]])."""
+    names = [
+        "a.example", "a\u3002example", "a\uff0eexample", "a\uff61example", "a\u2024example", "a\u2025example", "a\u2026example",
+        "a\ufe52example", "a\ufe12example", "a\ufe30example", "a\u2488example", "a\u0701example", "a\ua4f8example", "a\u00b7example",
+        "a\u2027example", "a\u30fbexample", "a\uff65example", "a\u06d4example", "a\u1362example", "a\u2e2eexample",
+        "a\u200b.example", "a\u200bexample", "a\u00adexample", "a\u200cexample", "a\u200dexample", "a\ufeffexample", "a\u2060example",
+        "a\u034fexample", "a\ufe0fexample", "a\u3164example", "a\U000e0001example",
+        "\u0430\u0440\u0440\u04cf\u0435.com", "apple\u3002\u0441om", "xn--bcher-kva", "xn--a-ecp.example", "b\u00fccher",
+        "a%2eexample%2ecom", "a%E3%80%82example", "a%00.example", "single%2e", "secretlabel.", "secretlabel..", "localhost.", "a.example.",
+        "8.8.8.8.", "134744072.", "a" * 300, ("a." * 140) + "com", "a" * 64 + ".com",
+        "[8.8.8.8]", "[2606:4700::1111]", "2606:4700::1111", "134744072", "0x08080808", "010.010.010.010", "8.8.2056",
+        "::ffff:8.8.8.8", "::ffff:808:808", "::ffff:8.8.8.8%1", "8.8.8.8%x.example", "a.example:80", "user@a.example", "a.example/x",
+        "a.example#", " a.example", "a.example ", "a_b.example", "-.example", "\udce9.example", "..", ".", "a..example",
+        fw("134744072"), fw("0") + "\uff58" + fw("08080808"), "\u2467.8.8.8", "\u2460\u2462\u2463\u2466\u2463\u2463\u24ea\u2466\u2461",
+        "\u00b9\u00b3\u2074\u2077\u2074\u2074\u2070\u2077\u00b2", fw("8.8.8.8"), fw("8") + "\u3002" + "8.8.8",
+        "\U0001d7cf\U0001d7d1\U0001d7d2\U0001d7d5\U0001d7d2\U0001d7d2\U0001d7ce\U0001d7d5\U0001d7d0", "0x08080808.", "4294967295", "0X8080808",
+        "2002:808:808::1", "2001:0:4136:e378:8000:63bf:f7f7:f7f7", "64:ff9b::808:808", "100.64.1.1", "::8.8.8.8", "64:ff9b::c0a8:101",
+        "nas.", "my_nas", "m\u00fcnchen", "1nas",
+        "nas", "127.0.0.1", "192.168.1.1", "::1", "fd00::1",      # (allowed ones: the recorder is to see them)
+    ]
+    for raw in (b"a.example", b"a\xe3\x80\x82example", b"a\x81example", b"134744072", fw("134744072").encode(), b"secretlabel."):
+        names.append(["b", list(raw)])
+    return names
+
+
+def case_bottom_sweep() -> None:
+    """With the VPN on only the allow-list reaches Windows, by every way of the socket module and of asyncio, for every character."""
+    script = Path(tempfile.mkdtemp(dir=ROOT)) / "bottom.py"
+    script.write_text(BOTTOM, encoding="utf-8")
+    began, got = time.monotonic(), {}
+
+    def one(shape: str) -> None:                         # the two shapes run side by side
+        root = Path(tempfile.mkdtemp(dir=ROOT))
+        got[shape] = subprocess.run([sys.executable, str(script), shape, str(root), str(CODE)], input=json.dumps(attack_names()),
+                                    capture_output=True, text=True, timeout=150, cwd=str(root),
+                                    env={**os.environ, "FIXER_HOME": str(root), "FIXER_NO_PUBLIC": "0"})
+    threads = [threading.Thread(target=one, args=(shape,)) for shape in ("server", "wall")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for shape in ("server", "wall"):
+        r = got.get(shape)
+        try:
+            said = json.loads(r.stdout.splitlines()[-1])
+        except (AttributeError, ValueError, IndexError):
+            check(False, f"{shape}: the sweep did not end: {r and (r.returncode, r.stderr[-900:])}")
+            continue
+        print(f"sweep, {shape}: {said['seen']} reached the bottom, {said['n']} of them not allowed, {time.monotonic() - began:.0f} s")
+        check(not said["n"], f"{shape}: {said['n']} went past the allow-list: {said['bad'][:14]}")
+        check({"getaddrinfo", "sendto", "connect", "bind"} <= set(said["reached"]), f"{shape}: (the recorder saw what is allowed: {said['reached']})")
+        check({"connect", "sendto", "bind", "getaddrinfo", "gethostbyaddr", "getnameinfo"} <= set(said["off"]), f"{shape}: (off, it does see a public one: {said['off']})")
+
+
+# A name of one word may be answered with a public address (the home network's own name server, or an ending Windows adds).
+# A process of its own with a resolver that does so, and a recorder under it: nothing is connected to or sent there.
+ANSWERS = r'''
+import json, os, socket, sys
+shape, root, code = sys.argv[1:4]
+OUT = []
+real = socket.getaddrinfo
+
+def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    where = {"outside": "93.184.216.34", "inside": "192.168.1.77"}.get(host)
+    return real(where or host, port, family, type, proto, flags)
+
+def note(how, host):
+    if host not in ("192.168.1.77", "inside"):
+        OUT.append((how, str(host)))
+
+socket.getaddrinfo = getaddrinfo
+socket.socket.connect = lambda s, a: note("connect", a[0])
+socket.socket.connect_ex = lambda s, a: note("connect_ex", a[0]) or 0
+socket.socket.sendto = lambda s, *a: note("sendto", a[-1][0]) or 0
+
+sys.path.insert(0, code)
+import fixer_secure as sec
+if shape == "server":
+    import fixer_tunnel as ft
+    ft.install(root)
+sec.net_wall(root)
+os.makedirs(os.path.join(root, "vpn"), exist_ok=True)
+open(os.path.join(root, "vpn", "on"), "w").write("on" + chr(10))
+tcp, udp = socket.socket(), socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+refused = []
+for name in ("outside", "inside"):
+    for call in (lambda: tcp.connect((name, 80)), lambda: tcp.connect_ex((name, 80)), lambda: udp.sendto(b"x", (name, 53))):
+        try:
+            if call():                                    # (connect_ex says it with a number)
+                refused.append(name)
+        except OSError:
+            refused.append(name)
+print(json.dumps({"out": OUT, "refused": refused}))
+'''
+
+
+def case_name_answers() -> None:
+    script = Path(tempfile.mkdtemp(dir=ROOT)) / "answers.py"
+    script.write_text(ANSWERS, encoding="utf-8")
+    for shape in ("server", "wall"):
+        root = Path(tempfile.mkdtemp(dir=ROOT))
+        r = subprocess.run([sys.executable, str(script), shape, str(root), str(CODE)], capture_output=True, text=True, timeout=60,
+                           cwd=str(root), env={**os.environ, "FIXER_HOME": str(root), "FIXER_NO_PUBLIC": "0"})
+        try:
+            said = json.loads(r.stdout.splitlines()[-1])
+        except (ValueError, IndexError):
+            check(False, f"{shape}: a name's answer: {r.returncode} {r.stderr[-900:]}")
+            continue
+        check(not said["out"], f"{shape}: a one-word name answered with a public address is not followed: {said['out']}")
+        check(said["refused"] == ["outside"] * 3, f"{shape}: and only that one is refused: {said['refused']}")
+
+
+# ---------------------------------------------------------------- a service of its own: no native code, and its whole tree ends
+
+def case_service_native() -> None:
+    """A service that uses ctypes or cffi does not run while the VPN is on: through them it could start a program unseen."""
+    fake_tunnel()
+    folder = Path(tempfile.mkdtemp(dir=ROOT))
+    said = folder / "said"
+    mark = f"import pathlib, sys\nsaid = pathlib.Path({str(said)!r})\n"
+    scripts = {
+        "ctypes": mark + "import ctypes\nsaid.write_text('ran')\n",
+        "from ctypes": mark + "from ctypes import wintypes\nsaid.write_text('ran')\n",
+        "_ctypes": mark + "import _ctypes\nsaid.write_text('ran')\n",
+        "cffi": mark + "import cffi\nsaid.write_text('ran')\n",
+        "_cffi_backend": mark + "import _cffi_backend\nsaid.write_text('ran')\n",
+        **{f"a loaded ctypes, {what}": mark + "c = sys.modules['fixer_secure'].ctypes\ntry:\n    " + call + "\n    said.write_text('ran')\n"
+           "except OSError as e:\n    said.write_text('refused' if 'VPN' in str(e) else type(e).__name__)\n"
+           for what, call in (("msvcrt.system", "c.CDLL('msvcrt').system(b'exit 0')"), ("_wsystem", "c.CDLL('ucrtbase')._wsystem('exit 0')"),
+                              ("GetProcAddress", "c.WinDLL('kernel32').GetProcAddress"), ("ShellExecuteW", "c.WinDLL('shell32').ShellExecuteW"),
+                              ("NtCreateUserProcess", "c.WinDLL('ntdll').NtCreateUserProcess"))},
+    }
+    refused = getattr(sec, "NATIVE_EXIT", -1)
+    for on in (True, False):
+        turn(on)
+        for what, text in scripts.items():
+            (folder / "s.py").write_text(text, encoding="utf-8")
+            said.unlink(missing_ok=True)
+            r = subprocess.run([sys.executable, "-c", fs.SERVICE_START, str(folder / "s.py"), str(ROOT)], input="0 none\n", capture_output=True,
+                               text=True, timeout=90, env={**os.environ, "FIXER_HOME": str(ROOT), "PYTHONPATH": str(CODE)}, cwd=str(folder))
+            got = said.read_text() if said.exists() else ""
+            if not on:
+                check(got == "ran" and not r.returncode, f"off, a service with {what} runs: {got} {r.returncode} {r.stderr[-300:]}")
+            elif what.startswith("a loaded"):
+                check(got == "refused", f"on, {what} is refused: {got} {r.returncode} {r.stderr[-300:]}")
+            else:
+                check(not got and r.returncode == refused, f"on, a service with {what} does not run, and it is told apart: {got} {r.returncode} {r.stderr[-200:]}")
+    turn(False)
+    words = sec.no_programs.__doc__ or ""
+    check("ctypes" in words and "cffi" in words and "Not covered" in words, "the words say what is and is not covered")
+
+
+def _free_service_port() -> int:
+    for port in range(3400, 4000):
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                pass
+    raise OSError("no port")
+
+
+def _gone(pid: int, wait: float = 8.0) -> bool:
+    import psutil
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                return True
+        except psutil.NoSuchProcess:
+            return True
+        time.sleep(0.2)
+    with contextlib.suppress(psutil.Error):
+        psutil.Process(pid).kill()                       # (a failed check leaves nothing behind)
+    return False
+
+
+SERVICE_TREE = """import os, pathlib, socket, subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], creationflags=0x08000000)
+s = socket.socket()
+s.bind(("127.0.0.1", int(os.environ["FIXER_SERVICE_PORT"])))
+s.listen()
+pathlib.Path(__file__).with_name("tree_pid").write_text(f"{child.pid} {os.getpid()}")
+while True:
+    s.accept()[0].close()
+"""
+
+
+def case_service_tree() -> None:
+    """At switch-on each service is ended with all it started, also what outlived the service itself."""
+    import psutil
+
+    fake_tunnel()
+    (ROOT / "x_tree_service.py").write_text(SERVICE_TREE, encoding="utf-8")
+    managed, was = fu.managed, os.environ.get("PYTHONPATH")
+    fu.managed = lambda *a: ["x_tree_service.py"]
+    os.environ["PYTHONPATH"] = str(CODE)
+    try:
+        for died in (False, True):
+            turn(False)
+            (ROOT / "tree_pid").unlink(missing_ok=True)
+            fs.SERVICES._start({"name": "tree", "script": "x_tree_service.py", "port": _free_service_port()})
+            check(fs.SERVICES.state().get("tree") == "running" and (ROOT / "tree_pid").exists(), f"the service runs: {fs.SERVICES.state()}")
+            child, own = (int(x) for x in (ROOT / "tree_pid").read_text().split())
+            if died:                                     # the service itself ends: what it started is nobody's
+                psutil.Process(own).kill()
+                psutil.Process(own).wait(10)
+                time.sleep(0.5)
+            turn(True)
+            fd._vpn_stop_programs()
+            check(_gone(child), f"what it started is ended too (the service had {'ended' if died else 'not ended'})")
+            check(_gone(own), "and the service")
+        (ROOT / "x_tree_service.py").write_text("import ctypes\n", encoding="utf-8")
+        turn(True)
+        fs.SERVICES._start({"name": "tree", "script": "x_tree_service.py", "port": _free_service_port()})
+        said = fs.SERVICES.state().get("tree", "")
+        check("ctypes" in said and "VPN" in said, f"it is said plainly why it did not start: {said}")
+    finally:
+        fs.SERVICES.stop()
+        fu.managed = managed
+        if was is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = was
+        fs.SERVICES.procs.pop("tree", None)
+        fs.SERVICES.said.pop("tree", None)
+        turn(False)
+
+
+# ---------------------------------------------------------------- the uv limit, and the switch beside a chat's frames
+
+def case_uv_limit() -> None:
+    turn(False)
+    was, os.environ["FIXER_UV"] = os.environ.get("FIXER_UV"), sys.executable
+    try:
+        fu._uv(["-c", "import time; time.sleep(30)"], 1.5)
+        check(False, "uv past its limit")
+    except subprocess.TimeoutExpired as e:
+        check(e.timeout == 1.5, f"off, a uv past its limit says that limit: {e.timeout}")
+    finally:
+        if was is None:
+            os.environ.pop("FIXER_UV", None)
+        else:
+            os.environ["FIXER_UV"] = was
+
+
+def case_chat_frames() -> None:
+    """A chat answer's frames say the switch beside them once it changed during the answer: the phone hears it at once."""
+    import struct
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    fake_tunnel()
+    key = os.urandom(32)
+
+    def answer(p, emit, cancel):
+        for word, to in (("a", None), ("b", True), ("c", False), ("d", None)):
+            if to is not None:
+                turn(to)
+                time.sleep(0.05)
+            emit({"t": "status", "v": word})
+            time.sleep(0.3)
+
+    async def ask(more: dict) -> list:
+        app = web.Application()
+        app.router.add_post("/v1/{op}", fd.handle)
+        async with TestClient(TestServer(app, host="127.0.0.1")) as client:
+            stamp = str(int(time.time()))
+            aad = f"{fd.PROTOCOL}|chat|p1|{stamp}"
+            r = await client.post("/v1/chat", data=fd.seal(key, json.dumps({"slot": "chat:x", "messages": [], **more}).encode(), aad.encode()),
+                                  headers={"X-Fixer-Phone": "p1", "X-Fixer-Time": stamp})
+            raw, frames = await r.read(), []
+            while raw:
+                n = struct.unpack(">I", raw[:4])[0]
+                frames.append(json.loads(fd.unseal(key, raw[4:4 + n], f"{aad}|{len(frames)}".encode())))
+                raw = raw[4 + n:]
+            return frames
+
+    real, get, pending = fd.JOBS["chat"], fd.KEYSTORE.get, fd.KEYSTORE.pending
+    fd.JOBS["chat"], fd.KEYSTORE.get, fd.KEYSTORE.pending = answer, lambda phone: key, lambda phone: False
+    try:
+        for more in ({}, {"background": True}):
+            turn(False)
+            frames = asyncio.run(ask(more))
+            got = {f.get("v") or f.get("t"): f.get("vpn") for f in frames}
+            check([got.get(x, "?") for x in ("a", "b", "c", "d", "done")] == [None, "on", "off", "off", "off"],
+                  f"{'a kept' if more else 'an'} answer: the switch beside its frames: {got}")
+        turn(False)
+        fd.JOBS["chat"] = lambda p, emit, cancel: emit({"t": "status", "v": "a"})
+        frames = asyncio.run(ask({}))
+        check(all("vpn" not in f for f in frames), f"unchanged: nothing is added: {frames}")
+    finally:
+        fd.JOBS["chat"], fd.KEYSTORE.get, fd.KEYSTORE.pending = real, get, pending
+        turn(False)
+
+
 def main() -> int:
     for case in (case_off, case_states, case_no_carrier, case_refused_things, case_uv, case_children, case_service, case_browser_program,
                  case_search, case_lookups, case_media_files, case_voices_and_pictures, case_every_program_is_classed,
                  case_switched_on_while_connecting, case_the_switch, case_job, case_phone_config, case_names, case_service_programs,
                  case_any_writer, case_read_error, case_uv_running, case_chat_engine, case_model_lists, case_search_key_file,
-                 case_old_versions, case_the_wall_alone):
+                 case_old_versions, case_uv_limit, case_chat_frames, case_service_native, case_service_tree,
+                 case_allow_list, case_bottom_sweep, case_name_answers, case_the_wall_alone):
         try:
             case()
         except Exception as e:                           # noqa: BLE001

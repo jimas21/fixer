@@ -220,9 +220,11 @@ VPN_MARK = ("vpn", "on")                   # beside local.json's "vpn": either o
 SETUP_HOSTS = ("serverlist.piaservers.net", "www.privateinternetaccess.com", "github.com", "objects.githubusercontent.com",
                "release-assets.githubusercontent.com")
 _NET_EVENTS = frozenset(("socket.connect", "socket.sendto", "socket.sendmsg", "socket.getaddrinfo", "socket.gethostbyname",
-                         "socket.gethostbyaddr"))
-_VPN = threading.local()                   # .setup: the marks of the thread that builds the tunnel; .home; .inside
+                         "socket.gethostbyaddr", "socket.getnameinfo"))
+_VPN = threading.local()                   # .setup: the marks of the thread that builds the tunnel; .inside
 _NET: list = []                            # [root] once net_wall has run
+_SOCKS: list = []                          # [root] once the socket functions are walled (wall_sockets)
+_PINNED: list = []                         # [True] in a service that was started with the VPN on (no_programs)
 
 
 class VpnDown(OSError):
@@ -239,6 +241,8 @@ class VpnDown(OSError):
 def vpn_switch(root: str | os.PathLike) -> bool | None:
     """What the switch says: the mark, or "vpn" in local.json. None: it can't be read (tried a few times: a file that is being
     written is soon whole). Only a missing file says nothing. No environment variable is asked."""
+    if _PINNED:                                            # a service started while on: it is stopped when the switch changes
+        return True
     for again in (0.02, 0.05, None):
         try:
             try:
@@ -283,12 +287,15 @@ def vpn_settled(root: str | os.PathLike) -> bool | None:
 _NUMERIC = re.compile(r"(0x[0-9a-f]+|[0-9]+)([.](0x[0-9a-f]+|[0-9]+)){0,3}", re.I)   # 2130706433, 127.1, 0x8080808 are addresses too
 
 
-_ZONE = re.compile(r"[0-9A-Za-z_-]{1,32}")
+_ZONE = re.compile(r"[0-9]{1,10}")                       # an interface's number: Windows asks a name server for other endings
 
 
 def literal_address(host: str):
-    """The address a text stands for without any lookup, or None: it is a name."""
-    host, percent, zone = str(host).partition("%")
+    """The address a text of plain letters stands for without any lookup, or None: it is a name."""
+    host = str(host)
+    if not host.isascii():                                 # full-width and circled digits are a number to the resolver, not here
+        return None
+    host, percent, zone = host.partition("%")
     if percent and (":" not in host or not _ZONE.fullmatch(zone)):   # only IPv6 has a zone: Windows asks for "1.2.3.4%a.example"
         return None
     try:
@@ -304,7 +311,8 @@ def literal_address(host: str):
 
 
 def address_inside(host: str) -> bool | None:
-    """Is this literal address one of this PC's or of the home network (not public)? None: it is no literal address."""
+    """Is this literal address one that is not public, so that nothing from outside may ask for it (a child at the gate, a page)?
+    None: it is no literal address. It says nothing about what goes direct: stays_direct does."""
     ip = literal_address(host)
     if ip is None:
         return None
@@ -313,13 +321,46 @@ def address_inside(host: str) -> bool | None:
             or ip.is_unspecified or not ip.is_global)
 
 
+# This PC and the home network. Nothing else: not the provider's shared range (100.64/10), no range kept for documents or tests.
+HOME_NETS = tuple(ipaddress.ip_network(n) for n in ("127.0.0.0/8", "10." "0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                                    "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"))
+# a name of this network is one label: plain letters, digits and hyphens, and no digit first (a resolver may read that as a number)
+_ONE_LABEL = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,62}")
+
+
+def stays_direct(host) -> bool:
+    """With the VPN on: may this be handed to Windows as it is, to look up, connect or send? THE one place that says yes, and only
+    for an allow-list, judged on the very text or bytes the resolver and the socket are given:
+      - "" and "<broadcast>" (the socket module's words for no address and for the home network's broadcast);
+      - an address of HOME_NETS, however a number is written; an IPv4 address inside ::ffff: is judged as itself. The other forms
+        that carry one inside (::a.b.c.d, NAT64, 6to4, Teredo) go out over the public IPv6 network whatever is inside, so none
+        of them is in HOME_NETS;
+      - a plain name of one label, or this PC's own name. No ending makes a name one of this network.
+    Everything else is public: a letter that is not plain, a dot, a port, a space, bytes that are not ASCII, or anything that
+    can't be judged. What is public is carried through the tunnel or refused."""
+    try:
+        if isinstance(host, (bytes, bytearray)):
+            host = bytes(host).decode("ascii")
+        if not isinstance(host, str) or not host.isascii():
+            return False
+        if host in ("", "<broadcast>"):
+            return True
+        ip = literal_address(host)
+        if ip is not None:
+            ip = getattr(ip, "ipv4_mapped", None) or ip
+            return any(ip in net for net in HOME_NETS)
+        return _ONE_LABEL.fullmatch(host) is not None or host.lower() == socket.gethostname().lower()
+    except Exception:                                      # noqa: BLE001 - what can't be judged is public
+        return False
+
+
 _LABELS = re.compile(r"[a-z0-9_-]+(?:[.][a-z0-9_-]+)*")
 
 
 def resolver_name(host) -> str:
-    """A name in the form the resolver is given it: what socket sends for a text (its idna form, in which the other full stops
-    are dots too), lower case, without the last dot. "": it has no clean form (a character that would be dropped or can't be
-    sent, or one no host name holds). Such a name counts as public: carried or refused, never asked of Windows."""
+    """A public name in the form the tunnel is asked for it: its idna form (in which the other full stops are dots too), lower
+    case, without the last dot. "": it has no clean form (a character that would be dropped or can't be sent, or one no host
+    name holds), and it is asked of nobody. This never says that anything goes direct."""
     try:
         if isinstance(host, (bytes, bytearray)):
             text = bytes(host).decode("ascii")             # bytes go to Windows as they are
@@ -335,15 +376,6 @@ def resolver_name(host) -> str:
     return text if _LABELS.fullmatch(text) else ""
 
 
-def local_name(host) -> bool:
-    """A name Windows answers from this PC or the home network: none at all, one without a dot, or this PC's own. No ending makes
-    a name one of this network: Windows may ask the outside for .lan, .internal and .local too."""
-    if not host:
-        return True
-    name = resolver_name(host)
-    return bool(name) and ("." not in name or name == resolver_name(socket.gethostname()))
-
-
 @contextlib.contextmanager
 def building_tunnel(allow=()):
     """While open, this thread may look up SETUP_HOSTS and connect to what they answered with (port 443), and to the (ip, port)
@@ -357,7 +389,8 @@ def building_tunnel(allow=()):
 
 
 def setup_name(host) -> bool:
-    return getattr(_VPN, "setup", None) is not None and resolver_name(host or "") in SETUP_HOSTS
+    """One of SETUP_HOSTS, exactly as written there, asked for by the thread that builds the tunnel."""
+    return getattr(_VPN, "setup", None) is not None and isinstance(host, str) and host in SETUP_HOSTS
 
 
 def setup_found(addresses, port: int = 443) -> None:
@@ -372,33 +405,23 @@ def setup_allows(host: str, port) -> bool:
     return marks is not None and (str(host), port) in marks
 
 
-@contextlib.contextmanager
-def home_lookup(name: str):
-    """While open, this thread may ask Windows for this one name (the search server for the VPN, which is at home)."""
-    was = getattr(_VPN, "home", None)
-    _VPN.home = resolver_name(name) or None
-    try:
-        yield
-    finally:
-        _VPN.home = was
+def _plain_text(name):
+    """Bytes of plain ASCII as text; anything else as it is."""
+    if isinstance(name, (bytes, bytearray)) and name.isascii():
+        return bytes(name).decode("ascii")
+    return name
 
 
 def _may_look_up(name) -> bool:
+    """A forward lookup: an address asks nobody, and of names only what stays direct and the tunnel's own."""
     if name is None:
         return True
-    text = name.decode("ascii", "replace") if isinstance(name, (bytes, bytearray)) else str(name)
-    home = getattr(_VPN, "home", None)
-    return address_inside(text) is not None or local_name(name) or setup_name(name) or home is not None and resolver_name(name) == home
+    name = _plain_text(name)
+    return isinstance(name, str) and literal_address(name) is not None or stays_direct(name) or setup_name(name)
 
 
 def _may_reach(host, port) -> bool:
-    text = host.decode("ascii", "replace") if isinstance(host, (bytes, bytearray)) else str(host)
-    if text in ("", "<broadcast>"):
-        return True
-    inside = address_inside(text)
-    if inside is None:
-        return local_name(host)
-    return inside or setup_allows(text, port)
+    return stays_direct(host) or setup_allows(_plain_text(host), port)
 
 
 def _net_refuse() -> None:
@@ -407,7 +430,7 @@ def _net_refuse() -> None:
 
 def _net_on() -> bool:
     """For the walls only: also on in a trial of code (FIXER_NO_PUBLIC, which can only add refusals)."""
-    return os.environ.get("FIXER_NO_PUBLIC") == "1" or vpn_on(_NET[0])
+    return os.environ.get("FIXER_NO_PUBLIC") == "1" or vpn_on((_NET or _SOCKS)[0])
 
 
 def _net_guard(event: str, args) -> None:
@@ -420,7 +443,10 @@ def _net_guard(event: str, args) -> None:
             if address is None or sock.family not in (socket.AF_INET, socket.AF_INET6) or _may_reach(address[0], address[1]):
                 return
         elif event == "socket.gethostbyaddr":              # a reverse lookup of a public address is a question to the outside too
-            if address_inside(args[0]) if address_inside(args[0]) is not None else _may_look_up(args[0]):
+            if stays_direct(args[0]):
+                return
+        elif event == "socket.getnameinfo":
+            if stays_direct(args[0][0]):
                 return
         elif _may_look_up(args[0]):
             return
@@ -428,6 +454,92 @@ def _net_guard(event: str, args) -> None:
             _net_refuse()
     finally:
         _VPN.inside = False
+
+
+def _handed(sock, address):
+    """An address a socket is about to be given, as it is handed down: a number of this network in its usual writing, and with
+    the VPN on a name of this network as the address it was answered with. With the VPN on anything that does not stay direct
+    is refused here, before the socket module can look a name up."""
+    if sock.family not in (socket.AF_INET, socket.AF_INET6) or not isinstance(address, tuple) or len(address) < 2:
+        return address
+    host = address[0]
+    if stays_direct(host):
+        text = _plain_text(host)
+        if text in ("", "<broadcast>"):
+            return address
+        ip = literal_address(text)
+        if ip is not None:
+            return (str(ip), *address[1:]) if "%" not in text else address
+        if not _net_on():
+            return address
+        # looked up here, so that an answer that leads outside (an ending Windows adds, the home name server) is not followed
+        found = socket.getaddrinfo(text, address[1], sock.family)
+        if found and all(stays_direct(a[4][0]) for a in found):
+            return found[0][4]
+        _net_refuse()
+    if not setup_allows(_plain_text(host), address[1]) and _net_on():
+        _net_refuse()
+    return address
+
+
+def wall_sockets(root: str | os.PathLike) -> None:
+    """Walls the socket module's own functions, under anything that carries (fixer_tunnel). The audit hook is not enough: connect,
+    send and bind look a name up in C before their event, gethostbyaddr's event shows another form than the text that was given,
+    and bind has no refusal there at all. It can be undone only on purpose."""
+    if _SOCKS:
+        return
+    _SOCKS.append(os.fspath(root))
+    kind = socket.socket
+    connect, connect_ex, sendto, bind = kind.connect, kind.connect_ex, kind.sendto, kind.bind
+
+    def walled_connect(self, address):
+        return connect(self, _handed(self, address))
+
+    def walled_connect_ex(self, address):
+        return connect_ex(self, _handed(self, address))
+
+    def walled_sendto(self, *args):
+        if args:
+            args = (*args[:-1], _handed(self, args[-1]))
+        return sendto(self, *args)
+
+    def walled_bind(self, address):
+        # a bind sends nothing: any number may be bound, only a name is looked up
+        if (self.family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple) and address
+                and not _may_look_up(address[0]) and _net_on()):
+            _net_refuse()
+        return bind(self, address)
+    walled_connect._fixer_vpn = True
+    kind.connect, kind.connect_ex, kind.sendto, kind.bind = walled_connect, walled_connect_ex, walled_sendto, walled_bind
+    if hasattr(kind, "sendmsg"):                           # (not on Windows)
+        sendmsg = kind.sendmsg
+
+        def walled_sendmsg(self, buffers, ancdata=(), flags=0, address=None):
+            if address is None:
+                return sendmsg(self, buffers, ancdata, flags)
+            return sendmsg(self, buffers, ancdata, flags, _handed(self, address))
+        kind.sendmsg = walled_sendmsg
+
+    def walled(name: str, may) -> None:
+        real = getattr(socket, name)
+
+        def call(first, *args, **more):
+            if not may(first) and _net_on():
+                _net_refuse()
+            return real(first, *args, **more)
+        setattr(socket, name, call)
+
+    getaddrinfo = socket.getaddrinfo
+
+    def walled_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        if not _may_look_up(host) and _net_on():
+            _net_refuse()
+        return getaddrinfo(host, port, family, type, proto, flags)
+    socket.getaddrinfo = walled_getaddrinfo                # (create_connection uses the module's name)
+    walled("gethostbyname", _may_look_up)
+    walled("gethostbyname_ex", stays_direct)               # these three also ask about an address (getfqdn uses gethostbyaddr)
+    walled("gethostbyaddr", stays_direct)
+    walled("getnameinfo", lambda a: not isinstance(a, tuple) or not a or stays_direct(a[0]))
 
 
 def _wall_asyncio() -> None:
@@ -458,21 +570,40 @@ def _wall_asyncio() -> None:
 
 _PROGRAM_EVENTS = ("subprocess.Popen", "_winapi.CreateProcess", "os.system", "os.start", "os.spawn", "os.exec", "os.posix_spawn",
                    "os.fork")                                             # (beginnings of audit events: a file opened by Windows too)
-_PROGRAM_CALLS = ("CreateProcess", "ShellExecute", "WinExec")            # the same asked of Windows through ctypes
+# modules that call Windows or C themselves: through one a program starts, or a connection is made, with no event to see
+_NATIVE = frozenset(("ctypes", "_ctypes", "cffi", "_cffi_backend", "win32api", "win32process", "win32com", "pythoncom", "pywintypes"))
+NATIVE_EXIT = 77                          # how a service ends that asked for one of them
+
+
+class NativeRefused(ImportError):
+    pass
 
 
 def no_programs(root: str | os.PathLike) -> None:
-    """For a service of Fixer's own: while the VPN is on it starts no other program, which would have its own way out. It can't
-    be taken off. It covers Python's ways and ctypes, not native code that starts one itself."""
+    """For a service of Fixer's own: while the VPN is on it starts no other program, which would have its own way out.
+
+    Covered: Python's own ways to start one (subprocess, os.system, spawn, exec, startfile, _winapi.CreateProcess and what is
+    built on them), each refused while the switch is on. A service started while it is on can also not import ctypes, cffi or
+    pywin32 (NativeRefused), and any ctypes call that is loaded or looked up is refused, so it can't reach the C runtime,
+    CreateProcess, ShellExecute or the like. Such a service does not run; one that was started while off is ended with all it
+    started when the switch goes on, and started again under these rules. The switch counts as on for its whole life.
+    Not covered: another extension module with native code that starts a program or opens a connection itself, and code that
+    works to get round this from inside (reaching a function by its address in memory). It can't be taken off."""
     root = os.fspath(root)
+    shut = vpn_on(root)
+    if shut:
+        _PINNED.append(True)
+        for name in [n for n in sys.modules if n.partition(".")[0] in _NATIVE]:
+            del sys.modules[name]                          # (so that asking for it again is an import, which is seen)
 
     def guard(event: str, args) -> None:
-        if event.startswith("ctypes.dlsym"):
-            if not str(args[1]).startswith(_PROGRAM_CALLS):
+        if shut and event == "import":
+            if _NATIVE.isdisjoint(str(args[0]).split(".")):
                 return
-        elif not event.startswith(_PROGRAM_EVENTS):
-            return
-        if vpn_on(root):
+            raise NativeRefused("The VPN is on, so a service uses no ctypes or cffi.")
+        if shut and event.startswith("ctypes."):
+            raise VpnDown("The VPN is on, so a service calls no native code.", "Not Connected")
+        if event.startswith(_PROGRAM_EVENTS) and vpn_on(root):
             raise VpnDown("The VPN is on, so a service starts no other program.", "Not Connected")
     sys.addaudithook(guard)
 
@@ -484,6 +615,7 @@ def net_wall(root: str | os.PathLike) -> None:
     if _NET:
         return
     _NET.append(os.fspath(root))
+    wall_sockets(root)
     _wall_asyncio()
     sys.addaudithook(_net_guard)
 

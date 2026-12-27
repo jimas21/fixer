@@ -2091,9 +2091,12 @@ class Turn:
 # a service is code of Fixer's own too: the same guard, on before its first line runs
 # 12-27: and it connects only as the server does: the VPN's door comes on stdin ("<port> <key>"); without that line it ends.
 # While the VPN is on it also starts no other program, and what reads a proxy from the environment is given one that leads nowhere
+# One that asks for ctypes or cffi while on ends with its own number, so that it can be said why it did not run
 SERVICE_START = ("import runpy, sys; script, root = sys.argv[1:3]; sys.path.insert(0, root); import fixer_secure as s; "
                  "s.temp_inside(root); s.confine(root); port, key = sys.stdin.readline(4096).split(); import fixer_tunnel as t; "
-                 "t.child(int(port), key, root); s.no_programs(root); sys.argv = [script]; runpy.run_path(script, run_name='__main__')")
+                 "t.child(int(port), key, root); s.no_programs(root); sys.argv = [script]\n"
+                 "try:\n    runpy.run_path(script, run_name='__main__')\n"
+                 "except s.NativeRefused:\n    sys.exit(s.NATIVE_EXIT)\n")
 GATE: list = []                  # set by the server: (port, key) of its VPN door
 
 
@@ -2123,6 +2126,7 @@ class Services:
 
     def __init__(self):
         self.procs: dict[str, subprocess.Popen] = {}
+        self.jobs: dict[str, object] = {}                # a service's own Windows job: all it starts is in it
         self.said: dict[str, str] = {}
         self.lock = threading.Lock()
 
@@ -2147,6 +2151,15 @@ class Services:
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env={**os.environ, "FIXER_SERVICE_PORT": str(port), "FIXER_SERVICE_HOST": "127.0.0.1", **dead},
                              creationflags=NO_WINDOW if sys.platform == "win32" else 0)
+        job = None
+        if not tool and sys.platform == "win32":         # (a tool's tree is the wall's own job)
+            job = fu._fx().Job()
+            job.add(p)                                   # before its script runs: it waits for the line below
+        with self.lock:                                  # listed at once: a stop that comes now ends it too
+            old, self.procs[name] = (self.procs.get(name), self.jobs.pop(name, None)), p
+            if job:
+                self.jobs[name] = job
+        _end_tree(*old)
         if not tool:
             port_, key = GATE[0]() if GATE else (0, "none")
             try:
@@ -2154,16 +2167,16 @@ class Services:
                 p.stdin.close()
             except OSError:
                 pass                                     # it ended already: seen below
-        with self.lock:
-            self.procs[name] = p
         end = time.monotonic() + 30
         while time.monotonic() < end and p.poll() is None and not _open("127.0.0.1", port):
             time.sleep(0.3)
         if p.poll() is not None or not _open("127.0.0.1", port):
-            p.kill()
-            self.said[name] = "failed: it did not start listening on its port"
+            native = not tool and p.poll() == sec.NATIVE_EXIT
+            _end_tree(p, job)
+            self.said[name] = ("failed: it uses ctypes or cffi, which a service can't while the VPN is on" if native
+                               else "failed: it did not start listening on its port")
         elif _lan() and _open(_lan(), port):
-            p.kill()
+            _end_tree(p, job)
             self.said[name] = "failed: it listens beyond this PC, so it was stopped"
         else:
             self.said[name] = "running"
@@ -2183,13 +2196,33 @@ class Services:
             time.sleep(0.5)
         return {n: self.state().get(n, "not started") for n in want if self.state().get(n) != "running"}
 
-    def stop(self) -> None:
+    def stop(self) -> int:
+        """Ends every service with everything it started, also what outlived the service itself. How many were running."""
         with self.lock:
-            for p in self.procs.values():
+            running = 0
+            for name, p in self.procs.items():
                 try:
-                    p.kill()
+                    running += p.poll() is None
                 except Exception:                        # noqa: BLE001
                     pass
+                _end_tree(p, self.jobs.pop(name, None))
+            return running
+
+
+def _end_tree(p, job) -> None:
+    """A service and all below it: by the parent links while it still runs, then by its job, which also holds what was left
+    behind by a program that ended. Never raises."""
+    try:
+        if p is not None and isinstance(getattr(p, "pid", None), int) and p.poll() is None:
+            fu._fx().kill_tree(p.pid)
+    except Exception:                                    # noqa: BLE001 - the job and the kill below still end it
+        pass
+    for end in (getattr(job, "terminate", None), getattr(job, "close", None), getattr(p, "kill", None)):
+        try:
+            if end:
+                end()
+        except Exception:                                # noqa: BLE001
+            pass
 
 
 def _open(host: str, port: int) -> bool:

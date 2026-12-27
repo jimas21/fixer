@@ -1112,7 +1112,7 @@ def _uv(args: list[str], limit: float = 300, index: bool = False) -> tuple[int, 
                     return p.returncode, out + err
                 except subprocess.TimeoutExpired:
                     if time.monotonic() >= end:
-                        raise
+                        raise subprocess.TimeoutExpired(p.args, limit) from None    # the limit, not the half second it was asked in
                     if _vpn_surely():
                         break
         finally:

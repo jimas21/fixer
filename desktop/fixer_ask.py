@@ -9,7 +9,7 @@
     Reply **yes**, **always**, **no** or **details**. Always: <what for>.
 
 Each hand sums its parts up as a Sum (its `summed`), and fixer_hands puts the question together here. What decides the answer is
-in the question and is never cut: a folder of his, that something is deleted or replaced, that nothing holds a program, words
+in the question and is never cut: a folder of his, that something is deleted or replaced (Warned), that nothing holds a program, words
 sent to a site. What does not fit is asked in parts, one after the other, and nothing is done before the last yes. Everything
 else is also in the details, which he reads by asking for them (fixer_yes.owner_said).
 
@@ -28,6 +28,11 @@ AFTER_WEB_ALWAYS = "Always turns Ask After Web off."
 
 class Exact(str):
     """A line that is never cut: it names a folder of his."""
+
+
+class Warned(str):
+    """A line that ends with what is never cut (`end`): where it is too long, the words before that are."""
+    end = ""
 
 
 @dataclass
@@ -69,6 +74,25 @@ def cut(text: str, most: int) -> str:
         return text
     out = text[:most - 1].rstrip() + "…"
     return text[:most - 2] + "…`" if out.count("`") % 2 else out
+
+
+def warned(line: str, says: list[str]) -> str:
+    """The line with a sentence of warnings behind it, in lower case ("deletes files"). It can be given more of them later."""
+    if not says:
+        return line
+    words = ", ".join(says)
+    end = f". {words[0].upper()}{words[1:]}"
+    out = Warned(line + end)
+    out.end = getattr(line, "end", "") + end
+    return out
+
+
+def fit(label: str, row: str) -> str:
+    """One line of a question: cut to LINE, but never a folder of his nor a warning."""
+    line, end = label + row, getattr(row, "end", "")
+    if isinstance(row, Exact) or len(line) <= LINE:
+        return line
+    return cut(line[:len(line) - len(end)], max(len(label) + 20, LINE - len(end))) + end
 
 
 def middle(text: str, most: int) -> str:
@@ -204,10 +228,8 @@ def _rows(s: Sum) -> tuple[list, bool]:
                 for i, r in enumerate(x for x in group if x)]
     out, trimmed = [], False
     for label, row in rows:
-        line = label + row
-        if not isinstance(row, Exact) and len(line) > LINE:
-            line, trimmed = cut(line, LINE), True
-        out.append(line)
+        out.append(fit(label, row))
+        trimmed = trimmed or out[-1] != label + row
     return out, trimmed
 
 
@@ -239,7 +261,7 @@ def together(sums: list[Sum], reason: str = "", saves: str = "") -> list[tuple] 
     if not 2 <= len(sums) <= 4 or any(s.must or not s.line for s in sums):
         return None
     head = f"Do these {len(sums)} things?"
-    rows = [cut(f"**{label}:** {words}", LINE) for label, words in (s.line for s in sums)]
+    rows = [fit(f"**{label}:** ", words) for label, words in (s.line for s in sums)]
     rows += [cut(f"**Why:** {reason}", LINE)] if reason and len(rows) < 4 else []                  # (four lines at most)
     return None if len(_render(head, rows, reply(saves, True))) > WHOLE else [(head, rows, any(s.more for s in sums))]
 

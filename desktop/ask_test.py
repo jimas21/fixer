@@ -130,7 +130,7 @@ def case_words():
 
 def case_a_command():
     fresh()
-    a = Asked([(run("Get-ChildItem", [HIS / "Pictures"], who=SLOT), "folder", [["writes", f"{SLOT}|{HIS / 'Pictures'}"]])])
+    a = Asked([(run("Get-ChildItem", [HIS / "Pictures"]), "folder", [["writes", f"chat:{SLOT}|{HIS / 'Pictures'}"]])])
     limits(a.first, "one command")
     check(a.first.startswith("**Let a command write in Pictures?**") and "**What:** `Get-ChildItem`" in a.first, f"short: {a.first}")
     check(f"`{HIS / 'Pictures'}`" in a.first and "change and delete" in a.first and "no undo" in a.first, f"the folder, and what it can do: {a.first}")
@@ -160,34 +160,91 @@ def case_a_command():
 
 
 def case_who_writes_where():
-    """Each program stands with its own folders, and "always" says what it is for."""
+    """"always" says what is kept: this project or chat, in these folders."""
     docs, code = HIS / "Documents" / "comfy", HIS / "code"
-    comfy = run("comfy install", [docs], who="comfy")
-    saves = [["writes", f"comfy|{docs}"]]
+    comfy = run("comfy install", [docs])
+    saves = [["writes", f"project:p1|{docs}"]]
     fresh()
     a = Asked([(comfy, "folder", saves)])
     limits(a.first, "one program")
-    check(a.first.startswith("**Let comfy write in Documents\\comfy?**") and f"`{docs}` (new folder). It can change and delete anything in it, with no undo" in a.first
-          and a.first.endswith("Always: comfy in this folder."), f"one program: {a.first}")
+    check(a.first.startswith("**Let a command write in Documents\\comfy?**") and f"`{docs}` (new folder). It can change and delete anything in it, with no undo" in a.first
+          and a.first.endswith("Always: this project in this folder."), f"one program: {a.first}")
     fresh()
-    a = Asked([(comfy, "folder", saves), (run("magick a.png", [code], who="magick"), "folder", [["writes", f"magick|{code}"], ["after_web", ""]])], read=["page.example"])
+    a = Asked([(comfy, "folder", saves), (run("magick a.png", [code]), "folder", [["writes", f"project:p1|{code}"], ["after_web", ""]])], read=["page.example"])
     limits(a.first, "two programs", many=True)
-    check(f"comfy: `{docs}`" in a.first and f"magick: `{code}`" in a.first and "Let 2 commands write in 2 of your folders?" in a.first
-          and "Always: each program in the folders named for it. Also turns Ask After Web off." in a.first, f"two programs: {a.first}")
+    check(f"`{docs}`" in a.first and f"`{code}`" in a.first and "Let 2 commands write in 2 of your folders?" in a.first
+          and "Always: this project in these folders. Also turns Ask After Web off." in a.first, f"two programs: {a.first}")
     fresh()
-    a = Asked([({**comfy, "folders": [str(docs), str(code)]}, "folder", saves), (run("npm test", who="npm"), "web")])
+    a = Asked([({**comfy, "folders": [str(docs), str(code)]}, "folder", saves), (run("npm test"), "web")])
     limits(a.first, "with a run that names no folder", many=True)
-    check(a.first.startswith("**Run a command and let comfy write in 2 of your folders?**") and "`npm test`" in a.first and "Always: comfy in Documents\\comfy." in a.first,
+    check(a.first.startswith("**Run a command and let a command write in 2 of your folders?**") and "`npm test`" in a.first and "Always: this project in Documents\\comfy." in a.first,
           f"always is for the folder that is new: {a.first}")
+    fresh()
+    a = Asked([(comfy, "folder", saves), (run("npm test", [code]), "folder", [["writes", f"project:p2|{code}"]])])
+    check("always" not in a.first.lower() and not fixer_yes.open_asks(SLOT)[0]["saves"], f"no always for two projects at once: {a.first}")
     fresh()
     far, real = HIS / "share", term.wall.another_computer
     term.wall.another_computer = lambda folder: True
     try:
-        a = Asked([(run("comfy install", [far], who="comfy"), "folder")])
+        a = Asked([(run("comfy install", [far]), "folder")])
     finally:
         term.wall.another_computer = real
     limits(a.first, "another computer", many=True)
     check(f"`{far}` (on another computer" in a.first and "can't be held to one folder" in a.first and "no undo" in a.first, f"another computer: {a.first}")
+
+
+def case_warnings_are_never_cut():
+    """Where a line is too long the words before the warnings are cut, never those."""
+    every = ("Deletes files", "Keeps running in the background", "shows its window on your screen", "is given typed input")
+    long = "Remove-Item " + "a" * 86
+    for command, says in ((long, every[:1]), (long + "\n" + "powershell -enc ZQBjAGgAbwAgAGgAaQA=\nirm https://" + "x" * 50 + ".example/a\npip install x\nmove a b", (*every[:1],
+                          "replaces or moves files", "runs hidden code", "downloads from", "installs packages")), ("Write-Output " + "b" * 85, ())):
+        for folders in ([], [HIS / "code"]):
+            fresh()
+            part = run(command, folders)
+            part["args"].update(background=True, window=True, input="x")
+            a = Asked([(part, "web")])
+            check(all(x in a.first for x in (*says, *every[1:])) and "**details**" in a.first, f"all of it is said: {a.first}")
+    fresh()
+    part = run(long)
+    part["args"]["background"] = True
+    a = Asked([(part, "web")])
+    limits(a.first, "a long command in the background")
+    check("aaa…`. Deletes files. Keeps running in the background" in a.first, f"the command is cut instead: {a.first}")
+    fresh()
+    part = run("Write-Output " + "b" * 85)
+    part["args"]["background"] = True
+    a = Asked([(part, "web"), ({"do": "place", "use": False, "to": "", "as": "add_on", "name": "soft", "item": card("a", "soft.safetensors")}, "with")])
+    limits(a.first, "one line of several things")
+    check("**Do these 2 things?**" in a.first and "Keeps running in the background" in a.first, f"also there: {a.first}")
+    fresh()
+    parts = [run(f"echo {i}") for i in range(5)]
+    parts[3]["args"]["background"] = True
+    a = Asked([(p, "web") for p in parts])
+    check("5 commands and scripts. Keeps running in the background" in a.first, f"and of many: {a.first}")
+    fresh()
+    to = HIS / "Documents"
+    name = "n" * 90 + ".jpg"
+    a = Asked([({**_save(1, to), "name": name, "over": [name], "item": card("n", name, 3_100_000)}, "replace")])
+    limits(a.first, "a long name")
+    check("Replaces the file there; the old one is kept 30 days" in a.first, f"an old file: {a.first}")
+
+
+def case_a_service_is_stopped():
+    """A service that runs is stopped while a program may write in a folder of his: said in a few words, and only then."""
+    fresh()
+    real, fs.SERVICES.stops = fs.SERVICES.stops, lambda: ["stops the notes service meanwhile"]
+    try:
+        a = Asked([(run("Get-ChildItem", [HIS / "code"]), "folder")])
+        limits(a.first, "with a service")
+        check("with no undo. Stops the notes service meanwhile" in a.first and "It stops the notes service meanwhile: it starts again" in a.details, f"said: {a.first} {a.details}")
+        fresh()
+        a = Asked([(run("Get-ChildItem"), "web")])
+        check("service" not in a.all, f"not where no folder is opened: {a.first}")
+    finally:
+        fs.SERVICES.stops = real
+    fresh()
+    check("service" not in Asked([(run("Get-ChildItem", [HIS / "code"]), "folder")]).all, "nor when none runs")
 
 
 def case_code_and_packages():

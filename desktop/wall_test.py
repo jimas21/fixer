@@ -300,8 +300,29 @@ def case_his_folders():
         check(busy(lambda: wall.Grant(BESIDE, run="one"), wall.STILL_RUNS), "not opened beside another run's program")
         with wall.Grant(HOME / "work" / "abc", run="one"):
             check(True, "a folder of Fixer's own is")
-    with start(run=wall.BESIDE_SERVER), wall.Grant(BESIDE, run="one"):
-        check(True, "a tool that runs beside the server is not waited for")
+    # a tool that runs beside the server could write there like any other program: it is ended first, with all it started
+    (PROJECT / "tree.py").write_text("import subprocess, sys, time\nprint(subprocess.Popen([sys.executable, 'wait.py']).pid, flush=True)\ntime.sleep(30)", encoding="utf-8")
+    r, w = os.pipe()
+    beside = wall.start([sys.executable, "tree.py"], PROJECT, stdout=w, run=wall.BESIDE_SERVER)
+    os.close(w)
+    child = int(os.read(r, 100))
+    os.close(r)
+    with start(run="two"):
+        check(busy(lambda: wall.Grant(BESIDE, run="one"), wall.STILL_RUNS) and beside.going(), "nothing is ended for a run that can't start")
+    with wall.Grant(PROJECT, run="one"):
+        check(beside.going(), "nor for a folder of Fixer's own")
+    real, wall.Running.stop = wall.Running.stop, lambda self: None
+    try:
+        check(busy(lambda: wall.Grant(BESIDE, run="one"), wall.SERVICE_STAYS) and bare(BESIDE), "one that can't be stopped: the folder is not opened")
+    finally:
+        wall.Running.stop = real
+    with wall.Grant(BESIDE, run="one"):
+        check(not beside.going() and beside.paused and not wall._born(child), "ended, and what it started too")
+        check(busy(lambda: start(run=wall.BESIDE_SERVER), wall.HELD_BY_ONE), "and none starts while the folder is open")
+        with start(run="one") as p:
+            check(p.going(), "the run itself does")
+    with start(run=wall.BESIDE_SERVER) as p:
+        check(p.going(), "after it they start again")
     waiting = start(rank=wall.ABOVE)
     wall.END_IDLE.append(waiting.stop)
     try:

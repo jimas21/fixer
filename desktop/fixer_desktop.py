@@ -827,7 +827,7 @@ def _vpn_follow(known: bool | None = None) -> int:
             return 0
         if turn_on:
             fixer_tunnel.cut_direct(restart=_restart_self)
-        had_services = bool(fixer_self.SERVICES.procs)
+        had_services = bool(fixer_self.SERVICES.procs or fixer_self.SERVICES.tools)
         stopped = _vpn_stop_programs()
         _VPN_ACTED[0] = turn_on                          # (only now: what failed above is tried again by the watcher)
         if turn_on:

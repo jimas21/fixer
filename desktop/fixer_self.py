@@ -2124,35 +2124,88 @@ class _Walled:
         wall.open_places()
         self.run = wall.start([*([sys.executable, "-u"] if exe.suffix.lower() == ".py" else []), str(exe), *args], exe.parent,
                               wall.environment(PORT=str(port), HOST="127.0.0.1", FIXER_SERVICE_PORT=str(port), FIXER_SERVICE_HOST="127.0.0.1"),
-                              run=wall.BESIDE_SERVER)     # (it runs as long as Fixer does: a folder of his does not wait for it)
+                              run=wall.BESIDE_SERVER)     # (it is ended while a folder of his is open for a run, see Services._keep)
         self.kill = self.run.stop
 
     def poll(self):
         return self.run.wait(0)
 
 
+PAUSED = "paused: a program has a folder of the owner's open"
+
+
 class Services:
     """The owner-approved programs that run beside the server (self/services.json: the list of the generation that runs, written only
     by the kernel). Each is one of Fixer's own scripts, started as a child of the server (so it ends with it), or a program under
     tools/ behind the wall, exactly the file he said yes to. It is told its port in FIXER_SERVICE_PORT, and must listen on this PC
-    only: one that can be reached from the home network is stopped at once."""
+    only: one that can be reached from the home network is stopped at once. A program under tools/ is ended by the wall before a folder of
+    his is opened for a run, and started again here once none is open (_keep)."""
 
     def __init__(self):
         self.procs: dict[str, subprocess.Popen] = {}
         self.jobs: dict[str, object] = {}                # a service's own Windows job: all it starts is in it
         self.said: dict[str, str] = {}
         self.lock = threading.Lock()
+        self.tools: dict[str, dict] = {}                 # the programs under tools/ that are to run, until stop()
+        self.turn = threading.Lock()                     # between "is it still to run" and its start: stop() misses none
+        self.keeper: threading.Thread | None = None
 
-    def start(self) -> None:
-        for s in fu.running_services():
+    def start(self, again: list[dict] | None = None) -> None:
+        for s in fu.running_services() if again is None else again:
             try:
-                self._start(s)
+                self._start(s, again is not None)
             except fu.Trouble as e:
                 self.said[str(s.get("name"))] = f"failed: {e}"
             except Exception as e:                       # noqa: BLE001 - one failing never stops the server or the others
                 self.said[str(s.get("name"))] = f"failed: {type(e).__name__}"
 
-    def _start(self, s: dict) -> None:
+    def _walled(self, s: dict, name: str, port: int, again: bool):
+        """Starts a program under tools/ and lists it. None: it is not to run any more, or it waits until a folder of his is shut."""
+        import fixer_wall as wall
+        with self.turn:
+            if again and name not in self.tools:
+                return None
+            p, held = None, False
+            try:
+                p = _Walled(s, port)
+            except wall.Busy as e:
+                if str(e) != wall.HELD_BY_ONE:
+                    raise
+                held = True
+            with self.lock:
+                old = (None, None) if held else (self.procs.get(name), self.jobs.pop(name, None))
+                self.tools[name], self.said[name] = s, PAUSED if held else "starting"
+                if p:
+                    self.procs[name] = p
+                if self.keeper is None:
+                    self.keeper = threading.Thread(target=self._keep, daemon=True, name="services paused")
+                    self.keeper.start()
+        _end_tree(*old)
+        return p
+
+    def _keep(self) -> None:
+        """Starts those again that were ended for a run, once no folder of his is open: however the run ended, the wall's list says so."""
+        import fixer_wall as wall
+        while True:
+            time.sleep(1)
+            said = self.state()
+            with self.lock:
+                if not self.tools:
+                    self.keeper = None
+                    return
+                due = [s for name, s in self.tools.items() if said.get(name) == PAUSED]
+            if due and not wall.ERASING.is_set() and not wall._held_by_another(wall.BESIDE_SERVER):
+                self.start(due)
+
+    def stops(self) -> list[str]:
+        """For a question about a folder of his: what is stopped while a program may write there ([] = no such service runs)."""
+        import fixer_ask
+        said = self.state()
+        with self.lock:
+            names = [name for name in self.tools if said.get(name) in ("running", "starting", PAUSED)]
+        return [] if not names else [f"stops the {fixer_ask.clean(names[0], 30)} service meanwhile" if len(names) == 1 else f"stops {len(names)} services meanwhile"]
+
+    def _start(self, s: dict, again: bool = False) -> None:
         name, script, port = str(s.get("name")), str(s.get("script")), int(s.get("port") or 0)
         tool = script.startswith("tools/")
         if not (tool or script in fu.managed()) or not 3001 <= port <= 3999:
@@ -2160,10 +2213,12 @@ class Services:
             return
         self.said[name] = "starting"
         dead = dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"), fu.DEAD_PROXY) | {"NO_PROXY": "127.0.0.1,localhost"} if fu._vpn_on() else {}
-        p = _Walled(s, port) if tool else subprocess.Popen([sys.executable, "-u", "-c", SERVICE_START, str(fu.ROOT / script), str(fu.ROOT)], cwd=str(fu.ROOT), stdin=subprocess.PIPE,
+        p = self._walled(s, name, port, again) if tool else subprocess.Popen([sys.executable, "-u", "-c", SERVICE_START, str(fu.ROOT / script), str(fu.ROOT)], cwd=str(fu.ROOT), stdin=subprocess.PIPE,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env={**os.environ, **_own_folders(name), "FIXER_SERVICE_PORT": str(port), "FIXER_SERVICE_HOST": "127.0.0.1", **dead},
                              creationflags=NO_WINDOW | 0x4 if sys.platform == "win32" else 0)      # 0x4: suspended
+        if p is None:
+            return
         job = None
         if not tool and sys.platform == "win32":         # (a tool's tree is the wall's own job)
             job = fu._fx().Job()
@@ -2172,12 +2227,12 @@ class Services:
                 _end_tree(p, job)
                 self.said[name] = "failed: it could not be started"
                 return
-        with self.lock:                                  # listed at once: a stop that comes now ends it too
-            old, self.procs[name] = (self.procs.get(name), self.jobs.pop(name, None)), p
-            if job:
-                self.jobs[name] = job
-        _end_tree(*old)
         if not tool:
+            with self.lock:                              # listed at once: a stop that comes now ends it too
+                old, self.procs[name] = (self.procs.get(name), self.jobs.pop(name, None)), p
+                if job:
+                    self.jobs[name] = job
+            _end_tree(*old)
             port_, key = GATE[0]() if GATE else (0, "none")
             try:
                 p.stdin.write(f"{port_} {key}\n".encode())
@@ -2187,21 +2242,27 @@ class Services:
         end = time.monotonic() + 30
         while time.monotonic() < end and p.poll() is None and not _open("127.0.0.1", port):
             time.sleep(0.3)
-        if p.poll() is not None or not _open("127.0.0.1", port):
+        up, now = p.poll() is None and _open("127.0.0.1", port), ""
+        if tool and (p.run.paused or self.procs.get(name) is not p):      # ended for a run meanwhile: _keep sees to it
+            return
+        if not up:
             native = not tool and p.poll() == sec.NATIVE_EXIT
             _end_tree(p, job)
-            self.said[name] = ("failed: it uses ctypes or cffi, which a service can't while the VPN is on" if native
-                               else "failed: it did not start listening on its port")
+            now = ("failed: it uses ctypes or cffi, which a service can't while the VPN is on" if native
+                   else "failed: it did not start listening on its port")
         elif _lan() and _open(_lan(), port):
             _end_tree(p, job)
-            self.said[name] = "failed: it listens beyond this PC, so it was stopped"
-        else:
-            self.said[name] = "running"
+            now = "failed: it listens beyond this PC, so it was stopped"
+        with self.lock:
+            if self.procs.get(name) is p:
+                self.said[name] = now or "running"
 
     def state(self) -> dict[str, str]:
         with self.lock:
             for name, p in self.procs.items():
-                if self.said.get(name) == "running" and p.poll() is not None:
+                if self.said.get(name) in ("starting", "running") and isinstance(p, _Walled) and p.run.paused:
+                    self.said[name] = PAUSED
+                elif self.said.get(name) == "running" and p.poll() is not None:
                     self.said[name] = "failed: it stopped"
         return dict(self.said)
 
@@ -2209,13 +2270,14 @@ class Services:
         """Waits until every approved service has started or failed. The ones that are not running."""
         want = {str(s.get("name")) for s in fu.running_services()}
         end = time.monotonic() + secs
-        while time.monotonic() < end and any(self.state().get(n, "starting") == "starting" for n in want):
+        while time.monotonic() < end and any(self.state().get(n, "starting") in ("starting", PAUSED) for n in want):
             time.sleep(0.5)
         return {n: self.state().get(n, "not started") for n in want if self.state().get(n) != "running"}
 
     def stop(self) -> int:
         """Ends every service with everything it started, also what outlived the service itself. How many were running."""
-        with self.lock:
+        with self.turn, self.lock:
+            self.tools.clear()                           # (none of them is started again)
             running = 0
             for name, p in self.procs.items():
                 try:

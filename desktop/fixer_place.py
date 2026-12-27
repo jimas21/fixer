@@ -34,6 +34,7 @@ import fixer_courier
 import fixer_engines as fe
 import fixer_fetch as ff
 import fixer_secure as sec
+import fixer_self as fs
 import fixer_tools as ft
 import fixer_update as fu
 import fixer_wall as wall
@@ -987,11 +988,11 @@ def _one(mine: list[dict], gets: set, ctx, words: str) -> "fixer_ask.Sum":
         runs = [p["runs"] for p in mine if p.get("runs")]
         first = f"{fixer_ask.code(files[0][0], 60)}, {amount}" if n == 1 else many
         if over:
-            first += (". Replaces the file there; the old one is kept 30 days" if n == 1 else
-                      f". {over} replace{'s' if over == 1 else ''} {'a file that is' if over == 1 else 'files that are'} there; the old "
-                      f"{'one is' if over == 1 else 'ones are'} kept 30 days")
+            first = fixer_ask.warned(first, ["replaces the file there; the old one is kept 30 days" if n == 1 else
+                      f"{over} replace{'s' if over == 1 else ''} {'a file that is' if over == 1 else 'files that are'} there; the old "
+                      f"{'one is' if over == 1 else 'ones are'} kept 30 days"])
         opens = ("It" if n == 1 else f"{len(runs)}") + f" can run when opened ({', '.join(sorted(set(runs)))})" if runs else ""
-        what = [f"{first}. {opens}"] if opens and len(first) + len(opens) <= 100 else [first, *([opens] if opens else [])]
+        what = [fixer_ask.warned(first, [opens])] if opens and len(first) + len(opens) <= 100 else [first, *([opens] if opens else [])]
         what += links
         loose = runs and any(not c.get("sha") for c in fetched)
         return fixer_ask.Sum(f"{head('Save', 'Download and save')} {name if n == 1 else fixer_ask.count(n, 0, noun)} in {fixer_ask.folder(part['to'])}?",
@@ -1046,7 +1047,7 @@ def _program(part: dict, card: dict, ctx, coming: bool, amount: str, links: list
                                  more=True)
         name, his = fixer_ask.code(ft.tool_name(part.get("tool") or "", file)), part.get("to")
         return fixer_ask.Sum(first, what=[f"an installer, {amount}. Its window opens on the PC. It can read your files and go online", *links],
-                             where=[_whole(his), "It can change and delete anything in it, with no undo", f"Else it writes only in Fixer's projects and tools, as {name}"] if his else
+                             where=[_whole(his), fixer_ask.warned("It can change and delete anything in it, with no undo", fs.SERVICES.stops()), f"Else it writes only in Fixer's projects and tools, as {name}"] if his else
                              [f"Fixer's tools, as {name}. It writes only in Fixer's projects and tools"],
                              source=f"{source}. {checked}", why=reason, must=True, more=True)
     try:
@@ -1059,7 +1060,7 @@ def _program(part: dict, card: dict, ctx, coming: bool, amount: str, links: list
     return fixer_ask.Sum(f"{title('Install', 'Download and install')} {tool}{' ' + version[1] if version else ''}?",
                          what=[f"a program, {amount}. It can read your files and go online", *links],
                          where=[f"{fixer_ask.code(str(ft._top() / tool), 60)}. It writes only in Fixer's projects and tools"],
-                         source=f"{source}{elsewhere}. {checked}", why=reason, must=True, more=True)
+                         source=fixer_ask.warned(f"{source}{elsewhere}", [checked]), why=reason, must=True, more=True)
 
 
 def approved(part: dict, ctx) -> str:

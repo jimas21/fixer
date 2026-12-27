@@ -655,9 +655,9 @@ def _line(r: Row, env) -> str:
 
 
 def _writer(key: str) -> str:
-    """"comfy in c:\\users\\sam\\documents\\comfy", for a kept "who|folder"."""
+    """"a project in c:\\users\\sam\\documents\\comfy", for a kept "who|folder"."""
     who, _, folder = key.partition("|")
-    return f"{'a project' if who.startswith('project:') else 'a chat' if ':' in who else who} in {folder}"
+    return f"{'a project' if who.startswith('project:') else 'a chat'} in {folder}"
 
 
 def _questions(mode: str) -> list[str]:

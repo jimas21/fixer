@@ -21,6 +21,7 @@ import io
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -1398,6 +1399,41 @@ def case_services():
     sv = fs.Services()
     sv.start()
     check(sv.state() == {"two": "running"} and fs._open("127.0.0.1", port), f"it runs and answers on this PC: {sv.state()}")
+    # it is down while a folder of his is open for a run, and comes back by itself, however the run went
+    import fixer_wall as wall
+    his = Path(tempfile.mkdtemp(prefix="fixer-self-test-his-", dir=ROOT.parent))       # (not in Fixer's own folder)
+
+    def until(good, secs=20):
+        end = time.monotonic() + secs
+        while not good() and time.monotonic() < end:
+            time.sleep(0.1)
+        return good()
+    try:
+        check(sv.stops() == ["stops the two service meanwhile"], f"a question says so: {sv.stops()}")
+        with wall.Grant(his, run="one"):
+            check(sv.state() == {"two": fs.PAUSED} and not fs._open("127.0.0.1", port), f"stopped first: {sv.state()}")
+            time.sleep(2.5)
+            check(sv.state() == {"two": fs.PAUSED} and not fs._open("127.0.0.1", port), "and it stays so")
+        check(until(lambda: sv.state() == {"two": "running"}) and fs._open("127.0.0.1", port), f"then it runs again: {sv.state()}")
+        real, wall._mark_tree = wall._mark_tree, lambda *a: False
+        try:
+            wall.Grant(his, run="one")
+            check(False, "it was opened")
+        except wall.Off:
+            pass
+        finally:
+            wall._mark_tree = real
+        check(sv.state() == {"two": fs.PAUSED} and until(lambda: sv.state() == {"two": "running"}), f"also when the folder could not be opened: {sv.state()}")
+        with wall.Grant(his, run="one"):
+            other = fs.Services()
+            other.start()
+            check(other.state() == {"two": fs.PAUSED}, f"one that is to start meanwhile waits: {other.state()}")
+            other.stop()
+            sv.stop()
+        time.sleep(2.5)
+        check(not fs._open("127.0.0.1", port) and sv.stops() == [] and sv.keeper is None, "what was stopped for good stays stopped")
+    finally:
+        shutil.rmtree(his, ignore_errors=True)
     sv.stop()
     tool.write_text("print('another')\n", encoding="utf-8")
     sv = fs.Services()

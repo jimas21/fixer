@@ -30,8 +30,9 @@ JOB_S = ASK_S = 24 * 3600        # how long a job lasts, and a question waits
 ALWAYS = {"always", "yes always", "always yes", "always allow", "yes always allow"}
 AFTER_WEB = "Ask After Web"
 # what an "always" can be for, besides Ask After Web: a site, new files in a folder, programs that change a folder, a copy of a
-# folder into a project, a kind of question by its name. "writes" (12-27): "who|folder", one program or project writing in one folder
+# folder into a project, a kind of question by its name. "writes" (12-27): "who|folder", what one project or chat runs writing in one folder
 KINDS = ("site", "folder", "run_folder", "copy_folder", "kind", "link", "writes")
+WRITERS = ("project:", "chat:")          # who that is (fixer_term.who_writes). One kept for a program's name does not count: any program can have it
 
 
 def _file():
@@ -63,7 +64,11 @@ def after_web() -> bool:
 def always(kind: str, what: str) -> bool:
     """Did he say "always" to exactly this? `kind`: one of KINDS."""
     kept = (_book().get("switches") or {}).get(kind)
-    return isinstance(kept, list) and what.casefold() in kept
+    return isinstance(kept, list) and what.casefold() in kept and _counts(kind, what.casefold())
+
+
+def _counts(kind: str, what: str) -> bool:
+    return kind != "writes" or what.startswith(WRITERS)
 
 
 def switches() -> dict:
@@ -71,7 +76,7 @@ def switches() -> dict:
     for each of KINDS; "link" is for connections (fixer_links.py), whose names end in "@" and what only the computer needs}."""
     s = _book().get("switches") or {}
     return {"after_web": s.get("after_web") is not False,
-            **{k: {x: (s.get("from") or {}).get(f"{k}:{x}", "") for x in s.get(k) or []} for k in KINDS}}
+            **{k: {x: (s.get("from") or {}).get(f"{k}:{x}", "") for x in s.get(k) or [] if _counts(k, x)} for k in KINDS}}
 
 
 def switch(kind: str, what="", mode: str = "") -> None:
@@ -81,7 +86,7 @@ def switch(kind: str, what="", mode: str = "") -> None:
         if kind == "after_web":
             s[kind] = bool(what)
         else:
-            s[kind] = [*[x for x in s.get(kind) or [] if x != what.casefold()], what.casefold()][-200:]
+            s[kind] = [*[x for x in s.get(kind) or [] if x != what.casefold() and _counts(kind, x)], what.casefold()][-200:]
             said = s.setdefault("from", {})
             said[f"{kind}:{what.casefold()}"] = mode
             s["from"] = {k: v for k, v in said.items() if k.split(":", 1)[1] in (s.get(k.split(":", 1)[0]) or [])}

@@ -10,7 +10,8 @@ cannot get its rank back, nor can what it starts. So it writes only in the folde
   a folder he said yes to    for as long as a Grant is held; the mark is taken off when the last one ends
 
 A folder of his is open to one run at a time (12-27): while a Grant for one is held no other run starts a program, and it is not
-given while another run's program is still there. Ranks can't tell two runs apart: a program takes the rank of the file it lies
+given while another run's program is still there. A program that runs beside the server (BESIDE_SERVER) is one like any other: it is
+ended before the folder is opened, and none starts until it is shut (fixer_self.Services starts it again then). Ranks can't tell two runs apart: a program takes the rank of the file it lies
 in when that is lower, so one from tools or a project could not be given a higher one. Folders in it whose content starts or signs
 in by itself (Startup, PowerShell profiles, keys, browser profiles) keep the ordinary rank and are held, so they can't be moved
 aside either (APART).
@@ -96,7 +97,8 @@ HELD_BY_ONE = "another program is writing in a folder of yours: stop it, or wait
 STILL_RUNS = "another program is still running, and a folder of yours opens to one program at a time: stop it, or wait"
 END_IDLE: list = []                                      # [f()] ends programs that only wait for more to do (fixer_links.py)
 _APART = threading.RLock()                               # between "is anything else there" and what follows from it
-# a tool that runs beside the server (fixer_self.Services) is not waited for: it runs as long as Fixer does, so waiting would be for ever
+SERVICE_STAYS = "a program that runs beside Fixer could not be stopped, and a folder of yours opens to one program at a time"
+# a tool that runs beside the server (fixer_self.Services) is not waited for, as it runs as long as Fixer does: Grant ends it
 BESIDE_SERVER = "service"
 HOME_FOLDERS = ("Documents", "Desktop", "Downloads", "Pictures")      # empty ones in the home of a program, so that one that expects them works
 
@@ -462,9 +464,17 @@ def _keep(folder: str) -> int:
     return h
 
 
-def _others(who: str) -> bool:
-    """Is a program there that another run started, and that could write in a folder that is opened now?"""
-    return any(r.who not in (None, who, BESIDE_SERVER) and r.rank >= RANK and r.going() for r in list(_LIVE))
+def _others(who: str) -> list:
+    """The programs that are there of other runs, and that could write in a folder that is opened now."""
+    return [r for r in list(_LIVE) if r.who not in (None, who) and r.rank >= RANK and r.going()]
+
+
+def _end_beside() -> bool:
+    """Ends the tools that run beside the server. Called with _APART held, so none starts meanwhile. True: none is there."""
+    for r in [r for r in list(_LIVE) if r.who == BESIDE_SERVER and r.going()]:
+        r.paused = True
+        r.stop()
+    return not any(r.who == BESIDE_SERVER and r.going() for r in list(_LIVE))
 
 
 def _held_by_another(who: str) -> bool:
@@ -627,7 +637,7 @@ def _shut(p: str, book: dict, stop=None) -> bool:
 class Grant:
     """His yes for one folder, held while the job runs: `with Grant(folder): ...`, or end() when the job is over. End the job first:
     a file that a program still has open stays open to it. A folder of his is open to one `run` at a time (as given to start()):
-    Busy while another run has one, or has a program going. `cancel`: an event that ends the wait for the list, and the marking.
+    Busy while another run has one, or has a program going. Tools beside the server are ended first, and Busy if one stays. `cancel`: an event that ends the wait for the list, and the marking.
     `appeared`: after end(), folders of the kind that is never opened that were not there before and are now."""
 
     def __init__(self, folder: str | Path, cancel=None, run: str | None = None):
@@ -654,7 +664,7 @@ class Grant:
             apart_held = True
             with _book(stop) as (book, save):
                 if self.out:
-                    if _others(self.run):
+                    if any(r.who != BESIDE_SERVER for r in _others(self.run)):
                         raise Busy(STILL_RUNS)
                     if any(e["by"] and e.get("run") not in (None, self.run) for e in book.values()):
                         raise Busy(HELD_BY_ONE)
@@ -663,6 +673,8 @@ class Grant:
                 mark, inside = _marked(p), any(_under(p, q) for q in book if q != p)
                 if p not in book and _low(mark) and not inside:
                     return                               # it is always open: nothing to give, nothing to take away
+                if self.out and not _end_beside():
+                    raise Busy(SERVICE_STAYS)
                 e = book.setdefault(p, {"was": "" if inside else mark, "by": [], **({"low": low} if fresh and not _ours(p) else {})})
                 already = bool(e["by"]) and not e.get("ending") and _low(mark)       # somebody holds it open: all of it is marked
                 e["by"].append(self.me)
@@ -912,6 +924,7 @@ class Running:
         self._job, self._proc, self.pid, self.code = job, proc, proc.pid, None
         self._lock = threading.Lock()
         self.who, self.rank = None, 0                    # which run it belongs to (start()); a proof has none
+        self.paused = False                              # ended only because a folder of his was opened for a run (_end_beside)
 
     def going(self) -> bool:
         """Is anything of it still there, also what its first program started?"""
@@ -928,7 +941,7 @@ class Running:
         return self.code
 
     def stop(self) -> None:
-        """Ends it and all it started; when this returns, they are gone."""
+        """Ends it and all it started; when this returns, they are gone. What Windows did not end in 20 s still counts as going()."""
         with self._lock:
             if self._job is None:
                 return
@@ -938,9 +951,13 @@ class Running:
             until = time.monotonic() + 10
             while _k.QueryInformationJobObject(P(self._job), 1, count, 48, None) and count[10] and time.monotonic() < until:
                 time.sleep(0.02)
+            if count[10]:
+                _STAYED.add(self)
+                return
             for h in (self._job, self._proc.process, self._proc.thread):
                 _k.CloseHandle(P(h))
             self._job = None
+            _STAYED.discard(self)
 
     def __enter__(self):
         return self
@@ -950,6 +967,7 @@ class Running:
 
 
 _LIVE: "weakref.WeakSet[Running]" = weakref.WeakSet()    # 12-27: the runs that have not been stopped, for the VPN switched on
+_STAYED: set = set()                                     # those that were not ended by stop(): held, so that they stay in _LIVE
 BY_HAND: list = []                                       # set by fixerctl's deploy, run by the owner's own hand: never by the server
 
 
@@ -1042,7 +1060,7 @@ def start(argv: list[str] | str, cwd: str | Path, env: dict[str, str] | None = N
     nul = os.open(os.devnull, os.O_RDWR)
     try:
         with _APART:
-            if rank >= RANK and who != BESIDE_SERVER and _held_by_another(who):
+            if rank >= RANK and _held_by_another(who):
                 raise Busy(HELD_BY_ONE)
             got = _launch(argv, cwd, environment() if env is None else env,
                           (nul if stdin is None else stdin, nul if stdout is None else stdout, (nul if stdout is None else stdout) if stderr is None else stderr), flags, rank, shown)

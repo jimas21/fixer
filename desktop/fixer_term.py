@@ -10,7 +10,7 @@ line numbers and can read any part. A job in the background lives over answers. 
 its chat, or with the server; the next message then says so.
 
 What asks him first (fixer_hands puts the question together): a folder of his that a command names or works in, once a job and for
-the one program it names (a folder that is not there is made for the run and taken away if it stays empty); the
+all that the project or the chat runs (a folder that is not there is made for the run and taken away if it stays empty); the
 first run after this chat read outside things (Ask After Web), once a job. Installs from the official indexes do not.
 What is refused outright is in REFUSED: a pattern catches mistakes, the wall is what holds."""
 from __future__ import annotations
@@ -728,25 +728,10 @@ def places(command: str, top: Path, cwd: Path, given=(), known=None, files: set 
     return out
 
 
-_RUNS_ANYTHING = {"python", "python3", "pythonw", "py", "node", "deno", "bun", "npx", "npm", "pnpm", "yarn", "pip", "pip3", "uv", "uvx", "powershell", "pwsh",
-                  "cmd", "bash", "sh", "wsl", "ruby", "perl", "java", "cscript", "wscript", "mshta", "rundll32", "regsvr32", "msiexec", "start", "call",
-                  "iex", "dotnet", "cargo", "go", "make", "git", "curl", "wget", "tar", "7z", "ls", "dir", "cp", "copy", "mv", "move", "rm", "del", "erase",
-                  "rd", "rmdir", "md", "mkdir", "cat", "type", "echo", "cd", "set", "sc", "ac", "ni", "ri", "ren", "xcopy", "robocopy", "where", "if",
-                  "for", "foreach", "icacls", "attrib", "findstr", "more", "tee", "gci", "gc", "sl", "pushd", "popd", "mklink"}
-_CMDLET = re.compile(r"(?:add|clear|compare|compress|convert\w*|copy|disable|enable|expand|export|find|for|format|get|group|import|install|invoke|join|measure|move|"
-                     r"new|out|read|register|remove|rename|resolve|save|select|send|set|show|sort|split|start|stop|tee|test|update|use|wait|where|write)-\w+")
-
-
-def who_writes(command: str, top: Path, cwd: Path, pid: str, slot: str) -> str:
-    """What a yes to write in a folder is for: the program, when the command is one program called by its name, else the project
-    (or the chat without one), so that a corrected script of it is not asked again."""
-    line = command.strip()
-    first = re.match(r"(?:&\s*)?([A-Za-z0-9][\w.+-]*)(?=\s|$)", line)
-    name = re.sub(r"\.(?:exe|cmd|bat)$", "", first[1].lower()) if first else ""
-    if name and name not in _RUNS_ANYTHING and not _CMDLET.fullmatch(name) and not re.search(r"[;&|\n`<>]|\$\(", line[first.end():]) \
-            and not any((d / (name + e)).is_file() for d in (cwd, top) for e in ("", ".exe", ".cmd", ".bat", ".ps1", ".py")):
-        return name
-    return f"project:{pid}" if pid else slot.lower()
+def who_writes(pid: str, slot: str) -> str:
+    """What a yes to write in a folder is for: all that this project runs, or this chat without one. Never a program by its name: a
+    name says neither what else the command does nor which file is run, and programs can write in folders that are looked in first."""
+    return f"project:{pid}" if pid else "chat:" + slot.lower()
 
 
 def _scratch(slot: str) -> Path:
@@ -837,7 +822,7 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
     appdata = os.path.join(os.environ.get("USERPROFILE") or str(Path.home()), "AppData")
     shut.update({p: "new folders are not made in AppData" for p in named if not os.path.isdir(p) and _under(p, appdata)})
     his = [p for p in named if p not in shut]
-    part = {"do": "terminal", "path": pid or "chat", "folders": his, "who": who_writes(command, top, cwd, pid, ctx.slot),
+    part = {"do": "terminal", "path": pid or "chat", "folders": his, "who": who_writes(pid, ctx.slot),
             "files": [p for p in his if p in files], "where": there, "shut": [[p, why] for p, why in shut.items() if os.path.isdir(p)],
             "args": {k: args[k] for k in ("command", "where", "shell", "minutes", "background", "input", "window") if args.get(k) not in (None, "")},
             **({"why": str(args["why"])[:300]} if args.get("why") else {})}
@@ -862,7 +847,7 @@ def _project(ctx) -> str:
 
 
 def _allowed_before(who: str, folder: str, ctx) -> bool:
-    """Did he say yes to this program writing in this very folder? (An answer given before 12-27 counts for the folder it names.)"""
+    """Did he say yes to this project or chat writing in this very folder? (An answer given before 12-27 counts for the folder it names.)"""
     key = f"{who}|{folder}"
     return fixer_yes.always("writes", key) or fixer_yes.agreed(ctx.slot, "write:" + key, ctx.pid) \
         or fixer_yes.always("run_folder", folder) or fixer_yes.agreed(ctx.slot, "run:" + folder, ctx.pid)
@@ -942,28 +927,21 @@ def _starts(command: str) -> list[str]:
     return out[:3]
 
 
-def _and_does(what: str, does: list[str]) -> str:
-    words = ", ".join(does)
-    return f"{what}. {words[0].upper()}{words[1:]}" if words else what
-
-
-def summed_command(command: str, shell: str = "") -> str:
-    """A command in one line: itself when it is one short line, else what kind, how long, and what the patterns find in it."""
+def summed_command(command: str, shell: str = "", more=()) -> str:
+    """A command in one line: itself when it is one short line, else what kind, how long, and what the patterns find in it. `more`: what
+    else is to be said of the run. What it does and `more` are never cut (fixer_ask.Warned)."""
+    warned = lambda what, does: fixer_ask.warned(fixer_ask.warned(what, does), list(more))  # noqa: E731
     one, does = command.strip(), _does(command)
     if "\n" not in one and len(one) <= 100:
-        return _and_does(fixer_ask.code(one), [x for x, _ in _DOES[:_NEVER_LEFT] if x in does and x != "replaces or moves files"])
+        said = warned(fixer_ask.code(one), [x for x, _ in _DOES[:_NEVER_LEFT] if x in does and x != "replaces or moves files"])
+        return said if len(said) <= 110 else warned(fixer_ask.code(one), does)      # (all it does, when the command itself is cut)
     lines = sum(bool(x.strip()) for x in command.splitlines())
     kind = {"bash": "bash", "cmd": "cmd"}.get(shell, "PowerShell")
     what = f"a {kind} script of {lines:,} lines" if lines > 1 else f"a long {kind} command of {len(one):,} characters"
     starts = _starts(command)                            # (named as far as the line has room)
-    while starts and len(_and_does(what, [*does, f"starts {', '.join(starts)}"])) > 110:
+    while starts and len(warned(what, [*does, f"starts {', '.join(starts)}"])) > 110:
         starts.pop()
-    return _and_does(what, [*does, *([f"starts {', '.join(starts)}"] if starts else [])])
-
-
-def writer(who: str) -> str:
-    """The program a yes to write in a folder is for; "" = it is for a project or a chat (who_writes)."""
-    return "" if ":" in who or who in ("", "chat") else fixer_ask.clean(who, 30)
+    return warned(what, [*does, *([f"starts {', '.join(starts)}"] if starts else [])])
 
 
 def _tagged(folder: str, part: dict) -> str:
@@ -975,30 +953,26 @@ def _tagged(folder: str, part: dict) -> str:
 
 def _writes(parts: list[dict], things: list[str]) -> tuple[str, list, str, str]:
     """(the first line, the lines of Where, what follows them, why it asks) for runs that may write in folders of his. `things`: what each
-    part is called. Every program is named with the folders that are its own."""
+    part is called."""
     mine = [(p, thing) for p, thing in zip(parts, things) if p.get("folders")]
     rest = [thing for p, thing in zip(parts, things) if not p.get("folders")]
-    groups: dict = {}                                    # who writes -> {folder: how it is said}
-    for p, _ in mine:
-        groups.setdefault(p.get("who") or "", {}).update({f: _tagged(f, p) for f in p["folders"]})
-    folders = list(dict.fromkeys(f for g in groups.values() for f in g))
-    who = (writer(next(iter(groups))) if len(groups) == 1 else "") or (mine[0][1] if len(mine) == 1 else f"{len(mine)} commands")
+    said = {f: _tagged(f, p) for p, _ in mine for f in p["folders"]}
+    folders = list(said)
+    who = mine[0][1] if len(mine) == 1 else f"{len(mine)} commands"
     lead = "Let" if not rest else f"Run {rest[0] if len(rest) == 1 else f'{len(rest)} commands'} and let"
     head = f"{lead} {who} write in " + (f"{len(folders)} of your folders?" if len(folders) > 1 else f"{fixer_ask.folder(folders[0])}?")
     if len(head) > fixer_ask.HEAD:
         head = f"{lead} {who} write in a folder of yours?"
     where: list = []
-    for w, own in groups.items():                        # as many on a line as fit, each in full
-        name, first = f"{writer(w) or 'a command'}: " if len(groups) > 1 else "", True
-        for said in own.values():
-            if not first and len(where[-1]) + 2 + len(said) <= 108:
-                where[-1] = fixer_ask.Exact(f"{where[-1]}, {said}")
-            else:
-                where.append(fixer_ask.Exact(name + said))
-            first = False
+    for x in said.values():                              # as many on a line as fit, each in full
+        if where and len(where[-1]) + 2 + len(x) <= 108:
+            where[-1] = fixer_ask.Exact(f"{where[-1]}, {x}")
+        else:
+            where.append(fixer_ask.Exact(x))
     if any(wall.another_computer(f) for f in folders):
         where.append("On another computer a program can't be held to one folder")
-    after = f"{'It' if len(mine) == 1 else 'They'} can change and delete anything {'in it' if len(folders) == 1 else 'there'}, with no undo"
+    after = fixer_ask.warned(f"{'It' if len(mine) == 1 else 'They'} can change and delete anything {'in it' if len(folders) == 1 else 'there'}, with no undo",
+                             fs.SERVICES.stops())
     soft = "it runs there" if all(p.get("where") for p, _ in mine) else "the command names " + ("it" if len(folders) == 1 else "them")
     return head, where, after, soft
 
@@ -1011,7 +985,7 @@ def _python(part: dict, ctx) -> tuple[str, str]:
         code = str(a.get("text") or "")
         lines = sum(bool(x.strip()) for x in code.splitlines())
         does = _does(code) + (["starts programs"] if re.search(r"\bsubprocess\b|\bos\.(?:system|startfile|popen)\b", code) else [])
-        return "a Python script", _and_does(f"Python code of {lines} line{'' if lines == 1 else 's'}", does)
+        return "a Python script", fixer_ask.warned(f"Python code of {lines} line{'' if lines == 1 else 's'}", does)
     if kind == "file":
         return "a Python script", f"the project's file {fixer_ask.code(path, 60)}"
     return "the project's tests", "the project's tests" + (f" in {fixer_ask.code(path, 60)}" if path else "")
@@ -1029,27 +1003,28 @@ def summed(parts: list[dict], ctx) -> "fixer_ask.Sum":
                              where=[f"only {project}"], source="the package index", why=fixer_ask.why(read, words=words),
                              more=len(", ".join(names)) > 100, line=("Add", f"{len(names)} packages to {project}"))
     folders = any(p.get("folders") for p in parts)
-    things, what, whole, does = [], [], True, []
+    things, what, whole, does, also = [], [], True, [], []
     for p in parts:
         a = p["args"]
+        more = [x for x, on in (("keeps running in the background", a.get("background") is True), ("shows its window on your screen", a.get("window") is True),
+                                ("is given typed input", bool(a.get("input")))) if on]
+        also += [x for x in more if x not in also]
         if p.get("kind") == "code":
             thing, line = _python(p, ctx)
-            whole = False
+            line, whole = fixer_ask.warned(line, more), False
         elif p.get("kind") == "packages":
-            thing, line = "a command", "installs " + ", ".join(fixer_ask.clean(x, 40) for x in a.get("packages") or [])
+            thing, line = "a command", fixer_ask.warned("installs " + ", ".join(fixer_ask.clean(x, 40) for x in a.get("packages") or []), more)
         else:
             command = str(a.get("command") or "")
             thing = "a script" if "\n" in command.strip() else "a command"
-            line = summed_command(command, str(a.get("shell") or ""))
+            line = summed_command(command, str(a.get("shell") or ""), more)
             whole = whole and "\n" not in command.strip() and len(command.strip()) <= 100
             does += _does(command)
-        more = [x for x, on in (("keeps running in the background", a.get("background") is True), ("shows its window on your screen", a.get("window") is True),
-                                ("is given typed input", bool(a.get("input")))) if on]
         whole = whole and not a.get("input")
         things.append(thing)
-        what.append(_and_does(line, more))
+        what.append(line)
     if len(parts) > 3:
-        what = [_and_does(f"{len(parts)} commands and scripts", [x for x, _ in _DOES if x in does])]
+        what = [fixer_ask.warned(fixer_ask.warned(f"{len(parts)} commands and scripts", [x for x, _ in _DOES if x in does]), also)]
         whole = False
     thing = things[0] if len(parts) == 1 else f"{len(parts)} commands"
     if not folders:
@@ -1082,6 +1057,7 @@ def describe(part: dict, ctx) -> list[str]:
     out += ["Its window shows on your screen."] if a.get("window") is True else []
     if part.get("folders"):
         out.append("Writes in: " + ", ".join(_tagged(f, part) for f in part["folders"]) + ". It can change and delete anything there, with no undo.")
+        out += [f"It {x}: {'it starts' if x.startswith('stops the') else 'they start'} again when no program has a folder of yours open." for x in fs.SERVICES.stops()]
     return [*out, "Programs can read your files and go online."]
 
 

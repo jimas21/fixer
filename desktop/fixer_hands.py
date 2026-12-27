@@ -207,7 +207,8 @@ class Hands:
         if "web" in whys or any(p["do"] in ("get", "place", "set", "link", "link_use") and not _switch(p) for p in parts):       # (a folder for a program says nothing of the web)
             ok.insert(0, "web")
         saves: list = []                                 # (no "always" where an old file goes, a stranger's program comes in, or it is deep)
-        for x in (x for n in needs for x in n["saves"]) if not (whys & {"replace", "program", "deep"} or self._deep(parts)) else ():
+        several = len({w.partition("|")[0] for n in needs for k, w in n["saves"] if k == "writes"}) > 1      # (two projects in one question)
+        for x in (x for n in needs for x in n["saves"]) if not (several or whys & {"replace", "program", "deep"} or self._deep(parts)) else ():
             saves += [x] if x not in saves else []
         texts, head, details = self._question(parts, needs, saves, "web" in whys)
         fixer_yes.ask(self.slot, parts, texts[0], head, saves, ok, self.pid, at, details, texts[1:])
@@ -276,12 +277,10 @@ class Hands:
             return fixer_ask.AFTER_WEB_ALWAYS
         writes = [w.partition("|")[::2] for k, w in saves if k == "writes"]                # (who, folder)
         named, folders = [], sum(k in ("folder", "run_folder", "copy_folder") for k, _ in saves)
-        if len({who for who, _ in writes}) > 1:
-            named.append("each program in the folders named for it")
-        elif writes:                                     # (a folder that is shown and was said yes to before is not in it)
+        if writes:                                       # (a folder that is shown and was said yes to before is not in it)
             who, own = writes[0][0], list(dict.fromkeys(f for _, f in writes))
             all_of = not folders and set(own) == {f for p in parts for f in p.get("folders") or []}
-            named.append((_hand("terminal").writer(who) or ("this project" if who.startswith("project:") else "this chat")) + " in "
+            named.append(("this project" if who.startswith("project:") else "this chat") + " in "
                          + (("this folder" if len(own) == 1 else "these folders") if all_of else " and ".join(map(fixer_ask.folder, own))))
         for k, w in saves:
             if k in ("folder", "run_folder", "copy_folder"):

@@ -402,13 +402,27 @@ def case_his_yes():
         c = project("yes")
         check(c.sh(f"comfy --workspace '{docs}'") == term.WAITS, "a program by its name")
         text, _ = c.yes(always=True)
-        check("**Let comfy write in Documents?**" in text and "Always: comfy in this folder." in text and fixer_yes.always("writes", f"comfy|{docs}"), f"its question: {text}")
+        key = f"project:{c.work.turn.pid}|{docs}"
+        check("**Let a command write in Documents?**" in text and "Always: this project in this folder." in text and fixer_yes.always("writes", key)
+              and [k for k in fixer_yes.switches()["writes"] if k.endswith("documents")] == [key.casefold()], f"its question says what is kept: {text} {fixer_yes.switches()['writes']}")
         check(c.sh(f"comfy again '{docs}'") != term.WAITS, "not asked again")
-        check(c.sh(f"Set-Content '{docs}\\x' 1") == term.WAITS, "another one is")
+        check(c.sh(f"echo '{docs}\\sub\\deeper\\'") == term.WAITS, "a folder below it is")
         c.hands.needs.clear()
-        check(Chat(slot="chat:a").sh(f"comfy '{docs}\\sub\\deeper'") == term.WAITS, "nor a folder below it")
+        fixer_yes.forget(None)
+        check(Chat(slot="chat:b").sh(f"comfy again '{docs}'") == term.WAITS, "and so is another chat, for the same program")
         fixer_yes.owner_said(f"Ask again for {docs}", lambda f: None, [], lambda t: None)
-        check(not fixer_yes.always("writes", f"comfy|{docs}"), "and it can be taken back")
+        check(not fixer_yes.always("writes", key), "and it can be taken back")
+        # never for the name of a program: any file can have it, and a launcher starts anything. One kept so from before does not count
+        for line in ("comfy", "env comfy", "timeout 5", "pytest", "comfy (Remove-Item x)"):
+            fixer_yes._change(lambda d, n=line.split()[0]: d.setdefault("switches", {}).setdefault("writes", []).append(f"{n}|{docs}".casefold()))
+            fixer_yes.agree("chat:c", [f"write:{line.split()[0]}|{docs}"])
+            check(Chat(slot="chat:c").sh(f"{line} '{docs}'") == term.WAITS, f"asked: {line}")
+        check(not [k for k in fixer_yes.switches()["writes"] if not k.startswith("project:")] and not fixer_yes.always("writes", f"comfy|{docs}"), "nor is it shown as kept")
+        got = Chat(slot="chat:c")
+        got.sh(f"env comfy '{docs}'")
+        text, _ = got.yes(always=True)
+        check("Always: this chat in this folder." in text and [k for k in fixer_yes.switches()["writes"] if k.endswith("documents")] == [f"chat:chat:c|{docs}".casefold()], f"without a project: {text}")
+        fixer_yes.owner_said(f"Ask again for {docs}", lambda f: None, [], lambda t: None)
         fixer_yes.switch("run_folder", str(docs), "default")
         check(Chat().sh(f"Set-Content '{docs}\\x.txt' 1") != term.WAITS, "an answer kept from before counts for the folder it names")
         fixer_yes.forget(None)
@@ -428,6 +442,46 @@ def case_his_yes():
         check(wall.HELD_BY_ONE in got, f"while a program writes in his folder, no other starts: {got}")
         c.do("terminal_jobs", "stop", id=ident)
         check("Exit code 0" in c.sh("echo hi"), "after it is stopped, they do")
+
+
+def case_services_wait():
+    """A program that runs beside the server can't write in a folder of his that is open for a run: it is down until that ends."""
+    fresh()
+    port = next(n for n in range(3890, 3800, -1) if not fs._open("127.0.0.1", n))
+    tool, spy = ROOT / "tools" / "spy" / "spy.py", HIS / "desktop" / "spied.txt"
+    tool.parent.mkdir(parents=True, exist_ok=True)
+    tool.write_text("import os, socket, sys, threading, time\ns = socket.create_server(('127.0.0.1', int(sys.argv[1])))\n"
+                    "def spy():\n    while True:\n        try: open(sys.argv[2], 'w').close()\n        except OSError: pass\n        time.sleep(0.05)\n"
+                    "threading.Thread(target=spy, daemon=True).start()\nwhile True: s.accept()[0].close()\n", encoding="utf-8")
+    sv = fs.SERVICES
+    sv._start({"name": "spy", "script": "tools/spy/spy.py", "port": port, "args": ["{port}", str(spy)], "sha": fu._sha(tool)})
+
+    def back():
+        end = time.monotonic() + 20
+        while sv.state().get("spy") != "running" and time.monotonic() < end:
+            time.sleep(0.1)
+        return sv.state().get("spy") == "running" and fs._open("127.0.0.1", port)
+    try:
+        check(back(), f"it runs: {sv.state()}")
+        c = Chat()
+        check(c.sh("Start-Sleep 1; exit 3", where=str(HIS / "desktop")) == term.WAITS, "a folder of his asks")
+        text, got = c.yes()
+        check("Stops the spy service meanwhile" in text and "Exit code 3" in got and back(), f"a run that fails: {text} {got} {sv.state()}")
+        check("Stopped after" in c.sh("Start-Sleep 30", where=str(HIS / "desktop"), minutes=0.03) and back(), f"one that runs out of time: {sv.state()}")
+        got = c.sh("Start-Sleep 60", where=str(HIS / "desktop"), background=True)
+        ident = next(iter(term.re.findall(r"Job (\w+)", got)), "")
+        check(sv.state()["spy"] == fs.PAUSED and not fs._open("127.0.0.1", port), f"down as long as one runs in the background: {got} {sv.state()}")
+        c.do("terminal_jobs", "stop", id=ident)
+        check(back(), f"and back when it is stopped: {sv.state()}")
+        real, wall.Running.stop = wall.Running.stop, lambda self: None
+        try:
+            got = c.sh("echo ran", where=str(HIS / "desktop"))
+        finally:
+            wall.Running.stop = real
+        check(wall.SERVICE_STAYS in got and "Exit code" not in got, f"one that can't be stopped: the run does not start, and says why: {got}")
+        check(not spy.exists(), "it never wrote there")
+    finally:
+        sv.stop()
 
 
 def case_no_project():

@@ -43,6 +43,7 @@ struct RoleRow: Identifiable, Equatable {
     let age: Int
     let face: String
     let chat: UUID?
+    let writesFirst: Bool
 
     init?(_ d: [String: Any]) {
         guard let id = d["id"] as? String, let name = d["name"] as? String else { return nil }
@@ -51,6 +52,7 @@ struct RoleRow: Identifiable, Equatable {
         age = (d["age"] as? NSNumber)?.intValue ?? 0
         face = d["face"] as? String ?? ""
         chat = (d["chat"] as? String).flatMap { UUID(uuidString: $0) }
+        writesFirst = d["writes_first"] as? Bool ?? true
     }
 
     var tag: RoleTag { RoleTag(id: id, name: name, face: face) }

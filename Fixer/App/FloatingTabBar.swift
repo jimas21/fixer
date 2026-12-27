@@ -1,10 +1,11 @@
 import SwiftUI
 import UIKit
 
-/// The floating tab bar: Chat, Make, Library, Settings on every screen.
+/// The floating tab bar: Chat, Roleplay, Make, Library, Settings on every screen.
 struct FloatingTabBar: View {
     /// Watched here, not handed down as a binding: the bar redraws by itself whenever the tab changes.
     @ObservedObject var router: AppRouter
+    @AppStorage("pc.role") private var hasRoles = false         // `Desktop.keepsRoles`
 
     private struct Item: Identifiable {
         let tab: RootTab
@@ -13,12 +14,15 @@ struct FloatingTabBar: View {
         var id: String { title }
     }
 
-    private let items: [Item] = [
+    private static let all: [Item] = [
         Item(tab: .chat, title: "Chat", icon: "bubble.left"),
+        Item(tab: .roleplay, title: "Roleplay", icon: "theatermasks"),
         Item(tab: .make, title: "Make", icon: "wand.and.stars"),
         Item(tab: .library, title: "Library", icon: "photo.stack"),
         Item(tab: .settings, title: "Settings", icon: "slider.horizontal.3"),
     ]
+
+    private var items: [Item] { Self.all.filter { $0.tab != .roleplay || hasRoles } }
 
     var body: some View {
         let now = router.tab
@@ -46,7 +50,7 @@ struct FloatingTabBar: View {
         } label: {
             VStack(spacing: 2) {
                 FxIcon(item.icon)
-                Text(item.title).font(FxFont.microBold).lineLimit(1)
+                Text(item.title).font(FxFont.microBold).lineLimit(1).minimumScaleFactor(0.7).padding(.horizontal, 2)
             }
             .foregroundStyle(on ? Fx.onChip : Fx.text3)
             .frame(maxWidth: .infinity, minHeight: Size.tabBar - 8)

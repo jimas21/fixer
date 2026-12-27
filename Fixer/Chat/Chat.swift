@@ -94,6 +94,7 @@ struct Conversation: Identifiable, Codable, Equatable {
     var mode: String? = nil             // the key of the mode it belongs to; nil = older than that: Default's
     var rooms: [String]? = nil          // the modes it was in before it went up; nil = only the present one
     var role: RoleTag? = nil            // the character whose chat it is
+    var later: RoleLater? = nil         // the character writes then, without being asked
 }
 
 /// A message sent while Fixer was busy. Kept in memory only, like the words in the bar.
@@ -119,9 +120,13 @@ struct ChatSummary: Identifiable, Equatable, Sendable {
     let words: String
     let mode: String?
     let role: RoleTag?
+    let later: RoleLater?
+    let last: Date              // its last message
 
     init(_ c: Conversation) {
         id = c.id
+        later = c.later
+        last = c.messages.last?.date ?? c.updated
         role = c.role
         mode = c.mode
         title = c.title
@@ -748,6 +753,8 @@ final class Chat: ObservableObject {
         didSet { if oldValue, !phoneWork { scheduleNext() } }
     }
     private var jobsStarted: [UUID: Int] = [:]           // per conversation, so a waiting follow-up knows of newer work
+    @Published private(set) var landed = 0               // counts up when words arrive in a chat that isn't open
+    private var collecting = false                       // what characters wrote first is being fetched
     private var carryScene: Onscreen?                    // what was on screen when the picture being looked at was done
     private var jobTasks: [UUID: Task<Void, Never>] = [:]
     /// Thinking has finished and the phone isn't drawing: a new message may go.
@@ -770,7 +777,7 @@ final class Chat: ObservableObject {
         // (after Face ID). New Chat and deleting it are the ways out of a thread, not time.
         reopenWatch = LibraryStore.shared.$state.sink { [weak self] state in
             switch state {
-            case .unlocked, .unavailable: Task { @MainActor in self?.reopenLast() }
+            case .unlocked, .unavailable: Task { @MainActor in self?.reopenLast(); self?.collectTexts() }
             case .locked, .unlocking: break
             }
         }
@@ -779,6 +786,7 @@ final class Chat: ObservableObject {
     private var reopenWatch: AnyCancellable?
     private static let lastOpenKey = "chat.lastOpen"
     private static let openKey = "chat.lastOpenBy"                  // a mode's key -> its open chat
+    private static let roleKey = "chat.lastRoleBy"                  // the same for the Roleplay tab
 
     /// The mode on screen. The open chat belongs to it, or to a lower one and is only shown here (`onlyShown`).
     private var room = Modes.defaultRoom
@@ -830,7 +838,7 @@ final class Chat: ObservableObject {
     /// Something of the mode on screen is about to be put into the chat with nothing sent: a lower chat only shown here is
     /// left in its own mode, and this mode's chat takes its place.
     func leaveShown() {
-        if onlyShown { park(in: room) }
+        if onlyShown || inRole { park(in: room) }           // nor into a character's chat
     }
 
     private func showHeldChoice() {
@@ -953,8 +961,11 @@ final class Chat: ObservableObject {
         let all = d.dictionary(forKey: Self.openKey) as? [String: String] ?? [:]
         let now = conversation.messages.isEmpty ? nil : conversation.id.uuidString
         let own = now == nil ? room : conversation.mode ?? Modes.defaultRoom      // a chat only shown here stays its own mode's
+        let roles = d.dictionary(forKey: Self.roleKey) as? [String: String] ?? [:]
+        var played = roles.filter { $0.value != now }
         var next = all.filter { $0.value != now }          // a chat that went up is no longer the lower mode's
-        next[own] = now
+        if inRole { played[own] = now } else { next[own] = now }
+        if played != roles { d.set(played, forKey: Self.roleKey) }
         if next != all { d.set(next, forKey: Self.openKey) }
         if own == Modes.defaultRoom { d.removeObject(forKey: Self.lastOpenKey) }        // an older build's
     }
@@ -969,13 +980,14 @@ final class Chat: ObservableObject {
     /// Only into an untouched new chat. Still locked: it comes once Face ID has been answered.
     private func reopenLast() {
         guard reopenOwed else { return }
-        guard conversation.messages.isEmpty, busy == nil, let id = Self.lastOpen(in: room) else {
+        guard conversation.messages.isEmpty, busy == nil, !inRole, let id = Self.lastOpen(in: room) else {
             reopenOwed = false
             return
         }
         if History.isLocked(id) { return }
         reopenOwed = false
-        guard let c = History.load(id), !c.messages.isEmpty, Modes.belongs(c.mode, to: room) else { return }
+        guard let c = History.load(id), !c.messages.isEmpty, Modes.belongs(c.mode, to: room),
+              c.role == nil || !Desktop.keepsRoles else { return }
         open(c)
     }
 
@@ -1027,10 +1039,11 @@ final class Chat: ObservableObject {
         let gone = Set(ids)
         if let id = scanLive?.conversation, gone.contains(id) { stopScan() }   // 12-20: its scan has nowhere to put what it finds
         waiting.removeAll { gone.contains($0.conversation) }
-        for id in ids { held.remove(id) }
+        for id in ids { held.remove(id); RoleAlerts.drop(id) }
         if let id = pendingPlanChat, gone.contains(id) { pendingPlan = nil }
         for j in jobs where gone.contains(j.conversation) { cancelJob(j.id) }
         if gone.contains(conversation.id) {
+            let played = inRole
             if phoneWork { stop() }
             stop()
             conversation = fresh()
@@ -1040,15 +1053,24 @@ final class Chat: ObservableObject {
             undoStack = []
             clearMask()
             pendingPlan = nil
-            rememberOpen()
+            if played {                         // the last ordinary chat comes back
+                forgetRole()
+                if let last = Self.lastOpen(in: room), !gone.contains(last) {
+                    reopenOwed = true
+                    reopenLast()
+                }
+            } else {
+                rememberOpen()
+            }
         }
         Desktop.shared.forgetChats(owed)          // owed first: a delete cut short finishes when Fixer opens
         for id in ids { History.delete(id) }
     }
 
-    func open(_ c: Conversation) {
+    /// `keepReply`: the open chat's answer goes on into its own chat.
+    func open(_ c: Conversation, keepReply: Bool = false) {
         History.keepOpen(c.id)        // keeps every key in its folder, so it stays readable after the Library re-locks
-        let away = onlyShown
+        let away = onlyShown || keepReply
         closeOpen(keepReply: away)
         if away { Task { await JobInbox.shared.sweep() } }
         conversation = c
@@ -1086,13 +1108,14 @@ final class Chat: ObservableObject {
     /// in memory (replaced before the files go, so nothing saves the old conversation back). The other steps are
     /// run one by one by ClearEverythingView so each can be shown as it finishes.
     func wipeSession() {
+        RoleAlerts.dropAll()
         waiting = []
         held = []
         stop()
         heldChoice = nil
         reopenOwed = false
         conversation = fresh()
-        for key in [Self.openKey, Self.lastOpenKey] { UserDefaults.standard.removeObject(forKey: key) }   // every mode's
+        for key in [Self.openKey, Self.lastOpenKey, Self.roleKey] { UserDefaults.standard.removeObject(forKey: key) }   // every mode's
         photo = nil
         otherPhotos = []
         photoLibraryID = nil
@@ -1364,6 +1387,7 @@ final class Chat: ObservableObject {
         c.updated = Date()
         c.unread = true
         History.save(c)
+        landed += 1
     }
 
     /// Several messages at once (a video scan's contact sheets): one save for all of them.
@@ -2213,6 +2237,8 @@ final class Chat: ObservableObject {
                         r.steps = []
                         r.person = Self.speaks(v)
                         noteRole(v, in: conv, reply: r.place)
+                    case "later":
+                        if let v = f["v"] as? [String: Any] { noteLater(v, in: conv) }
                     case "plan":
                         if let v = f["v"] as? [String: Any], let d = try? JSONSerialization.data(withJSONObject: v),
                            let s = String(data: d, encoding: .utf8) { r.full += Plan.mark + s }
@@ -2305,6 +2331,7 @@ final class Chat: ObservableObject {
                     if !settle(got, at: place, whole: whole, carried: carried, in: &c.messages) { left = nil }
                     if !got.words.isEmpty { c.unread = true }
                     History.save(c)
+                    landed += 1
                 }
             } else if !got.isEmpty, !(carried && got.words.isEmpty),
                       !cut || (!open && History.isLocked(conv)) {        // a stopped one gets no bubble of its own
@@ -2421,6 +2448,7 @@ final class Chat: ObservableObject {
         guard moveUp() else { return }  // before anything of this message is filed or sent
         if !fromLine { Speaker.shared.stop() }
         sendCount += 1
+        dropLater(conversation.id)      // what waited to be written is not sent any more
         var msg = Message(role: .me, text: text)
         if let attachment {
             let up = ImageKit.upright(attachment)
@@ -2674,6 +2702,8 @@ final class Chat: ObservableObject {
         if v["on"] as? Bool == true {
             tag = RoleTag(v)
             if tag == nil { return }
+        } else {
+            dropLater(conv)
         }
         guard conv == conversation.id else {
             if let known = History.peek(conv), known.role != tag { change(conv) { $0.role = tag } }
@@ -2687,6 +2717,64 @@ final class Chat: ObservableObject {
         conversation.messages[i].thought = nil
         conversation.messages[i].thoughtSeconds = nil
         if live?.message == reply { live?.step = nil }
+    }
+
+    // MARK: a character writes first
+
+    private func laterOf(_ conv: UUID) -> RoleLater? {
+        conv == conversation.id ? conversation.later : History.peek(conv)?.later
+    }
+
+    private func noteLater(_ v: [String: Any], in conv: UUID) {
+        guard Desktop.keepsRoles, exists(conv), let later = RoleLater(v) else { return }
+        change(conv) { $0.later = later }
+        let tag = conv == conversation.id ? conversation.role : History.peek(conv)?.role
+        if let tag { RoleAlerts.set(later, chat: conv, name: tag.name) }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, later.at.timeIntervalSinceNow) + 1))
+            self?.collectTexts()
+        }
+    }
+
+    func dropLater(_ conv: UUID) {
+        RoleAlerts.drop(conv)
+        if laterOf(conv) != nil { change(conv) { $0.later = nil } }
+    }
+
+    /// What characters of this mode have written meanwhile is fetched, once its time has come.
+    func collectTexts() {
+        guard Desktop.keepsRoles, Desktop.shared.isOn, !collecting, AppLock.shared.hiddenChat == nil else { return }
+        collecting = true
+        let here = room
+        Task {
+            defer { collecting = false }
+            let rows = await Task.detached(priority: .utility) { History.summaries().rows }.value
+            let now = Date()
+            let due: [UUID] = rows.filter { row in
+                guard row.role != nil, let later = row.later, Modes.belongs(row.mode, to: here) else { return false }
+                return later.at <= now
+            }.map { $0.id }
+            guard !due.isEmpty, here == room, let texts = try? await RoleStore.shared.texts(due) else { return }
+            for conv in due {
+                guard let later = laterOf(conv), later.at <= now else { continue }      // I have written meanwhile
+                if let t = texts.first(where: { $0.chat == conv }) { take(t) }
+                dropLater(conv)
+            }
+        }
+    }
+
+    private func take(_ t: RoleWritten) {
+        let known = t.chat == conversation.id ? conversation.messages : History.peek(t.chat)?.messages ?? []
+        guard !known.contains(where: { $0.id == t.id }) else { return }
+        if !t.say.isEmpty {
+            var m = Message(role: .fixer, text: t.say)
+            m.id = t.id
+            m.date = t.at
+            m.person = true
+            post(m, to: t.chat)
+        }
+        let photos = t.photos.filter { p in !known.contains(where: { $0.photo == p.id }) }
+        if !photos.isEmpty { sendPhotos(photos, back: nil, in: t.chat) }
     }
 
     /// A character's whole answer: its parts come one after the other, with time to write each.
@@ -2706,6 +2794,34 @@ final class Chat: ObservableObject {
         update(id, text: text)
     }
 
+    /// The Chat tab shows an ordinary chat: a character's gives way to the last one. What runs goes on into its own chat.
+    func showChats() {
+        if inRole { park(in: room) }
+    }
+
+    /// The Roleplay tab brings back the chat that was open there. False: none was.
+    func showRole() -> Bool {
+        if inRole { return true }
+        let all = UserDefaults.standard.dictionary(forKey: Self.roleKey) as? [String: String] ?? [:]
+        guard Desktop.keepsRoles, let id = all[room].flatMap({ UUID(uuidString: $0) }), !History.isLocked(id),
+              !History.hasLockedFiles(id), let c = History.load(id), c.role != nil, !c.messages.isEmpty,
+              Modes.belongs(c.mode, to: room) else { return false }
+        open(c, keepReply: true)
+        return true
+    }
+
+    /// Back to the list of characters.
+    func closeRole() {
+        showChats()
+        forgetRole()
+    }
+
+    private func forgetRole() {
+        var all = UserDefaults.standard.dictionary(forKey: Self.roleKey) as? [String: String] ?? [:]
+        all[room] = nil
+        UserDefaults.standard.set(all, forKey: Self.roleKey)
+    }
+
     /// Opens the character's chat: the saved one, or a new one with its first message.
     func openRole(_ c: RoleCharacter, chat id: UUID) {
         if id == conversation.id {
@@ -2717,7 +2833,7 @@ final class Chat: ObservableObject {
         if var saved = History.load(id) {
             guard Modes.belongs(saved.mode, to: room) else { return }
             saved.role = c.row.tag
-            open(saved)
+            open(saved, keepReply: true)
             return
         }
         var new = fresh()
@@ -2729,7 +2845,7 @@ final class Chat: ObservableObject {
             m.person = true
             new.messages = [m]
         }
-        open(new)
+        open(new, keepReply: true)
         save()
     }
 
@@ -3344,7 +3460,8 @@ final class Chat: ObservableObject {
                                              ear.mind = nil
                                              thinking.startOver()
                                              self?.noteRole(v, in: conv, reply: replyID)
-                                         })
+                                         },
+                                         later: { [weak self] v in self?.noteLater(v, in: conv) })
         do {
             for try await chunk in stream {
                 if chunk == Desktop.startOver {

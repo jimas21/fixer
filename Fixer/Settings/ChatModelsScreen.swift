@@ -30,6 +30,7 @@ struct ChatModelsPage: View {
 /// One chat model's settings: the developer's values beside the ones in use.
 struct ChatModelPage: View {
     let id: String
+    var roleplay = false                    // only the Roleplay block, in a sheet
     @ObservedObject private var chatModels = ChatModels.shared
     @ObservedObject private var rules = Rules.shared
     @State private var settings: ChatModelSettings?
@@ -60,8 +61,12 @@ struct ChatModelPage: View {
     private static let whole: Set<String> = ["top_k", "penalty_last_n", "context"]
 
     var body: some View {
-        FxPage(chatModels.model(id)?.name ?? settings?.name ?? "Chat Model") {
-            if let s = settings {
+        FxPage(roleplay ? "Roleplay Settings" : chatModels.model(id)?.name ?? settings?.name ?? "Chat Model",
+               leading: roleplay ? .close : .back) {
+            if roleplay {
+                if let s = settings { numbers("Roleplay", "roleplay", Self.sampling, s) }
+                else { FxLoading().padding(.top, Space.gap) }
+            } else if let s = settings {
                 if s.efforts.count > 1 { effortSection(s) }
                 numbers("Thinking", "thinking", Self.sampling, s)
                 if s.current.notThinking != nil { numbers("Not Thinking", "not_thinking", Self.sampling, s) }
@@ -71,13 +76,13 @@ struct ChatModelPage: View {
             } else {
                 FxLoading().padding(.top, Space.gap)
             }
-            FxGroup {
+            if !roleplay { FxGroup {
                 if settings != nil {
                     FxButtonRow("Reset") { reset() }
                 }
                 FxButtonRow("Remove from Computer", tint: Fx.danger) { askingToRemove = true }
                     .disabled(chatModels.model(id) == nil)
-            }
+            } }
         }
         .task { await load() }
         .onDisappear {

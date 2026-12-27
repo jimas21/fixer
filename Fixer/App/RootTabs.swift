@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The tabs at the bottom of the app. (Never name a type `Tab`: iOS 18 has one.)
-enum RootTab: Hashable { case chat, make, library, settings }
+enum RootTab: Hashable { case chat, roleplay, make, library, settings }
 
 /// A page of Settings another screen can open.
 enum SettingsPage: String, Identifiable {
@@ -15,7 +15,12 @@ enum SongRequest: Equatable { case edit(SongItem), startFrom(SongItem) }
 /// Lets one screen send the owner to another tab, and tells the chat when "Clear everything" has run.
 @MainActor
 final class AppRouter: ObservableObject {
-    @Published var tab: RootTab = .chat
+    @Published var tab: RootTab = .chat {
+        didSet { if tab != oldValue { onTab(tab) } }        // before the tab is drawn
+    }
+    /// The Roleplay tab shows a character's chat, not the list.
+    @Published var roleChat = false
+    var onTab: (RootTab) -> Void = { _ in }
     /// Bumped when Clear everything finishes, so the chat drops its draft, attachment and open viewers.
     @Published var clearedCount = 0
     /// Set by the Library or the chat to reuse an item's words, model and seed in Make.
@@ -47,11 +52,19 @@ struct MacroApply: Equatable {
     var explicit: Bool
 }
 
-/// Chat, Make, Library and Settings, each with its own navigation stack. The chat is created here so every tab shares it.
+/// The chat on screen, and whether it is a character's.
+private struct ShownChat: Equatable {
+    let id: UUID
+    let role: Bool
+}
+
+/// Chat, Roleplay, Make, Library and Settings, each with its own navigation stack. The chat is created here so every tab shares it.
 struct RootTabs: View {
     @StateObject private var chat = Chat()
     @StateObject private var router = AppRouter()
     @StateObject private var keyboard = KeyboardObserver()
+    @Environment(\.scenePhase) private var phase
+    @AppStorage("pc.role") private var hasRoles = false         // `Desktop.keepsRoles`
 
     var body: some View {
         TabView(selection: $router.tab) {
@@ -59,6 +72,10 @@ struct RootTabs: View {
                 .tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right") }
                 .toolbar(.hidden, for: .tabBar)
                 .tag(RootTab.chat)
+            RoleplayScreen(chat: chat)
+                .tabItem { Label("Roleplay", systemImage: "theatermasks") }
+                .toolbar(.hidden, for: .tabBar)
+                .tag(RootTab.roleplay)
             CreateScreen(chat: chat)
                 .tabItem { Label("Make", systemImage: "paintbrush.pointed") }
                 .toolbar(.hidden, for: .tabBar)
@@ -86,14 +103,32 @@ struct RootTabs: View {
         .environmentObject(router)
         .environmentObject(keyboard)
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { _ in keyboard.measure() }
+        .onChange(of: ShownChat(id: chat.conversation.id, role: chat.inRole)) { old, now in settle(old, now) }
+        .onChange(of: hasRoles) { _, now in if !now, router.tab == .roleplay { router.tab = .chat } }
+        .onChange(of: phase) { _, now in if now == .active { chat.collectTexts() } }
+        .onReceive(Modes.shared.moved) { _ in Task { chat.collectTexts() } }        // after the chat has followed
         .onAppear {
             keyboard.measure()
+            router.onTab = { [weak chat = self.chat, weak router = self.router] tab in
+                if tab == .chat { chat?.showChats() }
+                if tab == .roleplay { router?.roleChat = chat?.showRole() ?? false }
+            }
             // What AppLock hides when Fixer locks: the open conversation, when there is something in it.
             AppLock.shared.openChat = { [weak open = self.chat] () -> UUID? in
                 guard let now = open?.conversation, !now.messages.isEmpty else { return nil }
                 return now.id
             }
             AppLock.shared.keepChat = { [weak open = self.chat] in open?.keep() }
+        }
+    }
+
+    /// An open chat that becomes a character's, or stops being one, goes on in the tab it now belongs to.
+    private func settle(_ old: ShownChat, _ now: ShownChat) {
+        if now.role {
+            if router.tab == .chat { router.tab = .roleplay }
+        } else if router.tab == .roleplay, router.roleChat {
+            router.roleChat = false
+            if old.id == now.id { router.tab = .chat }
         }
     }
 }

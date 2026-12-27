@@ -36,6 +36,7 @@ private struct SteadyRow: View, Equatable {
 /// (paint an area, remove, cut out, upscale, undo, save, share).
 struct ChatScreen: View {
     @ObservedObject var chat: Chat
+    var onBack: (() -> Void)? = nil         // the Roleplay tab's chat: back to the characters
     @EnvironmentObject private var router: AppRouter
     @ObservedObject private var modes = Modes.shared
     @ObservedObject private var lock = AppLock.shared
@@ -131,9 +132,14 @@ struct ChatScreen: View {
             .sheet(isPresented: $showOptions, onDismiss: openAfterOptions) {
                 ChatOptionsSheet(chat: chat, onMemory: { afterOptions = .memory }, onQueue: { afterOptions = .queue })
             }
-            .sheet(item: $chat.scanChoice) { choice in                // 12-20: "Let me pick the videos"
+            .sheet(item: scanChoice) { choice in                // 12-20: "Let me pick the videos"
                 ScanPicker(choice: choice) { urls in chat.watchChosen(urls) }
             }
+    }
+
+    /// Two screens share the chat: only the Chat tab's asks.
+    private var scanChoice: Binding<ScanChoice?> {
+        Binding<ScanChoice?>(get: { onBack == nil ? chat.scanChoice : nil }, set: { if onBack == nil { chat.scanChoice = $0 } })
     }
 
     private var pickers: some View {
@@ -221,7 +227,7 @@ struct ChatScreen: View {
                 roleOpen = nil
             }
             .onChange(of: chat.sentBack) { _, _ in giveBack() }        // the shown chat was left without a mode change
-            .onChange(of: router.tab) { _, tab in Speaker.shared.chatOnScreen = tab == .chat }
+            .onChange(of: router.tab) { _, tab in Speaker.shared.chatOnScreen = tab == .chat || tab == .roleplay }
             .onChange(of: lock.sessionHidden) { _, shut in
                 if shut {
                     shutDraft = (room: draftRoom, draft: bar)
@@ -290,8 +296,9 @@ struct ChatScreen: View {
     private var header: some View {
         let switched = modes.switched
         return Group {
-            if !hidden, Desktop.keepsRoles, let tag = chat.conversation.role {
-                RoleHeader(tag: tag, away: desktop.linkState != .on, onOpen: { roleOpen = tag }) { headerButtons }
+            if let onBack {
+                RoleHeader(tag: hidden ? nil : chat.conversation.role, away: desktop.linkState != .on,
+                           onBack: { typing = false; onBack() }, onOpen: { roleOpen = $0 })
             } else {
                 ModeHeader(subtitle: subtitle, menuOpen: $modeOpen) { headerButtons }
             }

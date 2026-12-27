@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import UIKit
 
 /// The characters of the mode on screen, as the computer keeps them. The list goes
 /// from memory when the mode changes and when Fixer locks.
@@ -13,6 +14,10 @@ final class RoleStore: ObservableObject {
     @Published private(set) var phase = Phase.asking
     @Published private(set) var rows: [RoleRow] = []
     @Published private(set) var failed: String?
+
+    /// The faces of this mode, by id and mark. In memory only.
+    @Published private(set) var faces: [String: UIImage] = [:]
+    private var facesAsked: Set<String> = []
 
     private var visit = 0                                       // counts up when the mode changes or Fixer locks
     private var turn = 0                                        // only the latest answer fills the list
@@ -36,6 +41,8 @@ final class RoleStore: ObservableObject {
         phase = .asking
         rows = []
         failed = nil
+        faces = [:]
+        facesAsked = []
     }
 
     func load() {
@@ -120,6 +127,45 @@ final class RoleStore: ObservableObject {
 
     func open(_ id: String, chat: UUID) async throws -> RoleCharacter {
         try one(try await run("open", ["id": id, "chat": chat.uuidString]))
+    }
+
+    /// `needs`: the card has no age, so nothing is kept yet. Its name comes back.
+    enum Imported { case made(RoleCharacter), needsAge(String) }
+
+    func importCard(_ id: String, file: Data, name: String, age: Int?,
+                    status: @escaping (String) -> Void) async throws -> Imported {
+        var more: [String: Any] = ["id": id, "file": file.base64EncodedString(), "file_name": name]
+        if let age { more["age"] = age }
+        let d = try await run("import", more, making: true, status: status)
+        if d["one"] == nil, let needs = d["needs"] as? [String: Any] {
+            return .needsAge(needs["name"] as? String ?? "")
+        }
+        return .made(try one(d))
+    }
+
+    func newFace(_ id: String) async throws -> RoleCharacter { try one(try await run("new_face", ["id": id])) }
+
+    /// What characters wrote first in these chats.
+    func texts(_ chats: [UUID]) async throws -> [RoleWritten] {
+        let d = try await run("texts", ["chats": chats.map { $0.uuidString }])
+        return (d["texts"] as? [[String: Any]] ?? []).compactMap { RoleWritten($0) }
+    }
+
+    static func faceKey(_ tag: RoleTag) -> String { tag.id.lowercased() + ":" + tag.face }
+
+    /// The kept face, asked for once for each mark.
+    func loadFace(_ tag: RoleTag) async {
+        let key = Self.faceKey(tag)
+        guard !tag.face.isEmpty, Desktop.keepsRoles, facesAsked.insert(key).inserted else { return }
+        let now = visit
+        do {
+            let d = try await run("face", ["id": tag.id, "have": ""])
+            guard let p = d["picture"] as? [String: Any], let v = p["v"] as? String, let mark = p["mark"] as? String,
+                  let data = Data(base64Encoded: v), let picture = UIImage(data: data) else { return }
+            faces[Self.faceKey(RoleTag(id: tag.id, name: tag.name, face: mark))] = picture
+        } catch {
+            if now == visit { facesAsked.remove(key) }          // asked again the next time it is drawn
+        }
     }
 
     func delete(_ id: String) async throws {

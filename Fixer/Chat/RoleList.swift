@@ -8,7 +8,7 @@ private struct RoleItem: Identifiable {
     var id: String { tag.id.lowercased() }
 }
 
-/// The Roleplay part of History: this mode's characters, each with its chat.
+/// This mode's characters, each with its chat.
 struct RoleList<Status: View>: View {
     private let chat: Chat
     private let chats: [ChatSummary]                // this mode's chats with a character, newest first
@@ -49,8 +49,8 @@ struct RoleList<Status: View>: View {
             out.append(RoleItem(tag: tag, row: nil, chat: c))
         }
         return out.sorted { a, b in
-            let first: Date = a.chat?.updated ?? Date.distantFuture
-            let second: Date = b.chat?.updated ?? Date.distantFuture
+            let first: Date = a.chat?.last ?? Date.distantFuture
+            let second: Date = b.chat?.last ?? Date.distantFuture
             return first > second
         }
     }

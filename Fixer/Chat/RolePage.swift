@@ -48,10 +48,24 @@ struct RolePage: View {
     }
 
     @ViewBuilder private var form: some View {
+        if let kept {
+            VStack(spacing: Space.compact) {
+                RoleFace(tag: kept.row.tag, size: 112)
+                if !kept.row.face.isEmpty { FxButton("New Face", kind: .small) { newFace() } }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, Space.gap)
+        }
         FxGroup("Name") { FxFieldRow("Name", text: $name) }
         FxGroup("Age") { FxFieldRow("Age", text: $age).keyboardType(.numberPad) }
         ForEach(fields) { field in
             FxGroup(field.title) { FxFieldRow(field.title, text: text(field), lines: 1...10) }
+        }
+        if let kept {
+            FxGroup {
+                FxToggleRow("Messages First", isOn: Binding<Bool>(get: { kept.row.writesFirst }, set: { writeFirst($0) }))
+            }
+            .disabled(working != nil)
         }
         if let notes = kept?.remembers, !notes.isEmpty {
             FxGroup("What They Remember") {
@@ -154,21 +168,40 @@ struct RolePage: View {
         run("Creating…") {
             let c = try await store.make(newID, fields: ready, status: { working = $0 })
             show(c)
+            RoleAlerts.ask()
         }
     }
 
     private func save(_ fields: [String: Any], forget: [Int]) {
         guard let id else { return }
         let typed = (name: name, age: age, texts: texts)
-        let onlyNotes = fields.isEmpty
+        let onlyNotes = fields.isEmpty || fields["writes_first"] != nil
         run("Saving…") {
             let c = try await store.save(id, fields: fields, forget: forget, status: { working = $0 })
             show(c)
+            if fields["writes_first"] as? Bool == false, let own = c.row.chat { chat.dropLater(own) }
             if onlyNotes {                      // what is typed and not saved yet stays
                 name = typed.name
                 age = typed.age
                 texts = typed.texts
             }
+        }
+    }
+
+    private func writeFirst(_ on: Bool) {
+        if on { RoleAlerts.ask() }
+        save(["writes_first": on], forget: [])
+    }
+
+    private func newFace() {
+        guard let id else { return }
+        let typed = (name: name, age: age, texts: texts)
+        run("Saving…") {
+            let c = try await store.newFace(id)
+            show(c)
+            name = typed.name                   // what is typed and not saved yet stays
+            age = typed.age
+            texts = typed.texts
         }
     }
 

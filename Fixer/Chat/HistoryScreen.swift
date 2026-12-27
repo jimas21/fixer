@@ -18,9 +18,6 @@ struct HistoryScreen: View {
     @State private var lockedNote: String?
     @State private var query = ""
     @State private var filter = Filter.all
-    @State private var part = Part.chats
-    @State private var newRole = false
-    @ObservedObject private var roles = RoleStore.shared
     @State private var menuOpen = false
     @State private var tidy: TidyAsk?
     @State private var toast: FxToast?
@@ -35,16 +32,11 @@ struct HistoryScreen: View {
         case all = "All", unread = "Unread", working = "Working", pinned = "Pinned"
     }
 
-    enum Part: Hashable { case chats, roleplay }
-
     var body: some View {
         watched
-            .sheet(isPresented: $newRole) {
-                FxSheetStack { RolePage(chat: chat, id: nil, onChat: { leave() }) }
-            }
             .fxMenu(isPresented: $menuOpen, alignment: .topTrailing,
                     insets: EdgeInsets(top: 52, leading: 16, bottom: 0, trailing: 16)) {
-                if !inRoles { FxMenuRow("Select", icon: "checkmark.circle") { selecting = true } }
+                FxMenuRow("Select", icon: "checkmark.circle") { selecting = true }
                 FxMenuRow("Free Up Computer", icon: "memorychip") { tidy = .free }
                 FxMenuRow("Erase Everything", icon: "trash", tint: Fx.danger) { tidy = .erase }
             }
@@ -73,8 +65,6 @@ struct HistoryScreen: View {
             .onAppear {
                 // never while the open chat is locked: writing it again would make it readable without Face ID
                 if AppLock.shared.hiddenChat != chat.conversation.id { chat.save() }
-                if !loaded, !archived, chat.conversation.role != nil { part = .roleplay }
-                if !archived { roles.load() }
                 reload()
             }
             .onReceive(Desktop.notesRemoved) { n in toast = FxToast(n == 1 ? "1 Note Removed" : "\(n) Notes Removed") }
@@ -84,7 +74,6 @@ struct HistoryScreen: View {
                 if now == .locked { endSelect() }
             }
             .onChange(of: chat.busy == nil) { _, _ in reload() }
-            .onChange(of: part) { _, _ in endSelect() }
             .onChange(of: chat.jobs.count) { _, _ in reload() }
             .onChange(of: chat.doneCount) { _, _ in reload() }
             .onChange(of: modes.room) { _, _ in renaming = nil; query = ""; lockedNote = nil; endSelect(); reload() }
@@ -95,11 +84,7 @@ struct HistoryScreen: View {
             if selecting {
                 FxCircleButton("xmark", label: "Cancel") { endSelect() }
             } else if !archived {
-                if inRoles {
-                    if Desktop.keepsRoles { FxCircleButton("plus", label: "New Character") { newRole = true } }
-                } else {
-                    FxCircleButton("square.and.pencil", label: "New Chat") { chat.newChat(); leave() }
-                }
+                FxCircleButton("square.and.pencil", label: "New Chat") { chat.newChat(); leave() }
                 FxCircleButton("ellipsis", label: "Options") { menuOpen.toggle() }
             } else if !shown.isEmpty {
                 FxButton("Select", kind: .small) { selecting = true }
@@ -110,12 +95,7 @@ struct HistoryScreen: View {
             if let lockedNote {
                 Text(lockedNote).font(FxFont.small).foregroundStyle(Fx.danger).padding(.top, Space.tight)
             }
-            if inRoles {
-                RoleList(chat: chat, chats: roleChats, status: { status($0) }, onOpen: { c in Task { await openConversation(c) } },
-                         onDeleted: { reload() }, onChat: { leave() })
-            } else {
-                list
-            }
+            list
             if selecting {
                 Color.clear.frame(height: Size.primary + 16)      // the last row can scroll clear of the bar
             }
@@ -162,31 +142,21 @@ struct HistoryScreen: View {
 
     private var top: some View {
         VStack(spacing: Space.compact) {
-            if hasRoles {
-                FxSegmented("List", [FxOption(Part.chats, "Chats"), FxOption(Part.roleplay, "Roleplay")], selection: $part)
-            }
-            if !inRoles {
-                FxSearch("Search Chats", text: $query)
-                FxChipRow {
-                    ForEach(Filter.allCases, id: \.self) { f in
-                        FxChip(f.rawValue, on: filter == f) { filter = f }
-                    }
+            FxSearch("Search Chats", text: $query)
+            FxChipRow {
+                ForEach(Filter.allCases, id: \.self) { f in
+                    FxChip(f.rawValue, on: filter == f) { filter = f }
                 }
             }
         }
     }
 
-    /// Chats with a character, which are listed under Roleplay.
-    private var roleChats: [ChatSummary] {
-        items.filter { $0.role != nil && Modes.belongs($0.mode, to: modes.room) }
-    }
-    private var hasRoles: Bool { Desktop.keepsRoles || !roleChats.isEmpty }
-    private var inRoles: Bool { !archived && hasRoles && part == .roleplay }
-
     // MARK: rows
 
-    /// No other mode's chat is listed, searched or counted.
-    private var mine: [ChatSummary] { items.filter { $0.role == nil && Modes.belongs($0.mode, to: modes.room) } }
+    /// No other mode's chat is listed, searched or counted. A character's chat is in the Roleplay tab, when there is one.
+    private var mine: [ChatSummary] {
+        items.filter { ($0.role == nil || !Desktop.keepsRoles) && Modes.belongs($0.mode, to: modes.room) }
+    }
 
     private var shown: [ChatSummary] {
         let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -359,7 +329,7 @@ struct HistoryScreen: View {
         reading?.cancel()
         erased = true
         items = []
-        roles.clear()
+        RoleStore.shared.clear()
         lockedCount = 0
         lockedNote = nil
         query = ""

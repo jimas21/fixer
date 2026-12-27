@@ -280,7 +280,6 @@ final class Desktop: ObservableObject {
         Self.keepsCasebook = false
         Self.keepsCompare = false
         Self.keepsStorage = false
-    }
         Self.keepsRoles = false
         Self.keepsWorkflows = false
         Self.workflowsOn = false
@@ -300,7 +299,6 @@ final class Desktop: ObservableObject {
         Self.keepsCasebook = false
         Self.keepsCompare = false
         Self.keepsStorage = false
-    }
         Self.keepsRoles = false
         Self.keepsWorkflows = false
         Self.workflowsOn = false
@@ -511,7 +509,8 @@ final class Desktop: ObservableObject {
               memory: @escaping ([String: Any]) -> Void = { _ in },
               file: @escaping (Handed) -> Void = { _ in },
               skill: @escaping ([String: Any]) -> Void = { _ in },
-              cast: @escaping ([String: Any]) -> Void = { _ in }) async throws -> AsyncThrowingStream<String, Error> {
+              cast: @escaping ([String: Any]) -> Void = { _ in },
+              later: @escaping ([String: Any]) -> Void = { _ in }) async throws -> AsyncThrowingStream<String, Error> {
         guard let link else { throw PCError.notPaired }
         let rules = Rules.shared
         let keeps = Self.keepsRecords
@@ -653,6 +652,7 @@ final class Desktop: ObservableObject {
                             cast(v)
                             continuation.yield(Self.startOver)
                         }
+                        if f["t"] as? String == "later", let v = f["v"] as? [String: Any] { later(v) }
                         // The plan it settled on, whole: `Plan.parse` reads it from the end of the reply.
                         if f["t"] as? String == "plan", let v = f["v"] as? [String: Any],
                            let d = try? JSONSerialization.data(withJSONObject: v), let s = String(data: d, encoding: .utf8) {

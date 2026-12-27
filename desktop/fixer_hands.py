@@ -84,6 +84,10 @@ class Done(str):
     """What a part of a question says when he was told already how it went, and no answer has to carry on."""
 
 
+class Redo(str):
+    """What a part of a question says when it did not work and the answer is to put it right: the words say how."""
+
+
 class Hands:
     """One answer's use of the hands, and what they need to know about it. `said`: his newest message as he typed it. `me`: the
     answer's fixer_self.Turn. `env`: the server's half (fixer_desktop._HandsEnv). `work`: this chat's code project, if any."""
@@ -280,8 +284,9 @@ class Hands:
         self.needs = []
         if done and all(done):
             return True
-        note = Note("(Added automatically: I said yes, and the computer did this: " + "\n".join(said) + "\nGo on with what I asked for, if "
-                    "anything is left. Don't do these again.)")
+        again = [x for x in said if isinstance(x, Redo)]
+        note = Note("(Added automatically: I said yes, and the computer did this: " + "\n".join([*(x for x in said if x not in again), *again])
+                    + (")" if again else "\nGo on with what I asked for, if anything is left. Don't do these again.)"))
         note.approved = all(p["do"] == "self" or _switch(p) for p in parts) and any(p["do"] == "self" and p["kind"] != "test" for p in parts)
         return note
 

@@ -7,6 +7,7 @@ that goes on by itself keeps its own list (fixer_work), since its steps wait on 
   - One yes settles one question: the one he was shown last, wherever it was asked (fixer_work, fixer_self, a voice, the
     hands). A plain yes given late counts when one question is open; with several, the newest is shown again first.
   - A yes counts in the chat it was asked in.
+  - His yes to a change of Fixer's own code covers the next tries at that same change, when one did not stay (fixer_self.py says how far).
 
 A job is one project or one goal: it ends when he starts another project, or after 24 hours. What he said yes to for a job is
 not asked again in it.
@@ -218,6 +219,26 @@ def agree(slot, what: list[str], pid: str = "") -> None:
     _change(put)
 
 
+# ---------------------------------------------------------------- the tries at a change of its own code (fixer_self.py)
+
+def mends() -> dict:
+    """{chat: the change that was tried there, and what his yes to it covers}, as fixer_self._yes makes it."""
+    got = _book().get("mends")
+    return {k: v for k, v in got.items() if isinstance(v, dict)} if isinstance(got, dict) else {}
+
+
+def mend(slot, rec: dict | None) -> None:
+    """Keeps that; None: it is over. `slot` None: in every chat."""
+    if rec is None and not (mends() if slot is None else str(slot) in mends()):
+        return
+
+    def put(d):
+        kept = d["mends"] if isinstance(d.get("mends"), dict) and slot is not None else {}
+        kept.pop(str(slot), None)
+        d["mends"] = dict([*list(kept.items())[-20:], *([(str(slot), rec)] if rec else [])])
+    _change(put)
+
+
 # ---------------------------------------------------------------- the questions of the hands
 
 def ask(slot, parts: list[dict], text: str, what: str, saves: list, ok: list[str], pid: str = "", at: float = 0) -> dict:
@@ -251,11 +272,12 @@ def shown_again(ident: str) -> None:
 
 
 def forget(slots: set[str] | None) -> bool:
-    """Deleted chats (lower case; None: every chat): their questions and their jobs. The switches stay."""
+    """Deleted chats (lower case; None: every chat): their questions, their jobs and their tries. The switches stay."""
     try:
         if _file().exists():
             _change(lambda d: d.update(asks=[a for a in d.get("asks") or [] if slots is not None and a["slot"].casefold() not in slots],
-                                       jobs={k: v for k, v in (d.get("jobs") or {}).items() if slots is not None and k.casefold() not in slots}))
+                                       **{what: {k: v for k, v in (d.get(what) or {}).items() if slots is not None and k.casefold() not in slots}
+                                          for what in ("jobs", "mends")}))
         return True
     except Exception as e:                               # noqa: BLE001
         fu._log("the yes book was not cleared: " + type(e).__name__)

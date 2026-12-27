@@ -248,6 +248,7 @@ import fixer_code  # noqa: E402
 import fixer_place  # noqa: E402
 brain_memory.RECORDS.disk = brain_memory.Disk(ROOT / "self" / "memory")   # 12-25: chats, sealed under the phone's key
 fixer_self.BOOKS = brain_memory.RECORDS
+fixer_self.TRIES = lambda: int(_tune("self_tries", 3))    # at a change to its own code that did not stay
 import fixer_update  # noqa: E402
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: E402
 
@@ -6296,7 +6297,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                              # what the phone's own model fetched, or a scan reported, arrives as plain earlier answers
                              or (m.get("role") == "assistant" and re.search(r"https?://|www\.|What it found:|^Web results for",
                                                                              m.get("text") or "", re.I | re.M))
-                             for m in sent), approved=p.get("_approved") is True)
+                             for m in sent), approved=p.get("_approved") is True, mends=True)
+    me.brought = bool(p.get("scan") or last.get("files") or last.get("image") and added)
     ctx = {"p": p, "msgs": msgs, "tools": tools, "slot": slot, "now": now, "open_photo": open_photo, "desk": desk,
            "original": original, "mine": mine,
            # (an app that keeps sending every open photo: only those that came with this message count here)

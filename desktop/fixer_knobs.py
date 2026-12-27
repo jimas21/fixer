@@ -204,6 +204,7 @@ _TABLE = {
         Row("run_disk_mb", "Disk for a Run", 1024, I, 16, 100000, "MB"),
         Row("code_parts", "Parts of a Change to Itself", 16, I, 1, 200, "in one answer"),
         Row("code_minutes", "Time for a Change to Itself", 45, N, 1, 600, "minutes"),
+        Row("self_tries", "Tries at a Change to Itself", 3, I, 1, 10, "in all, when one does not stay; one yes covers them", deep="one yes then covers more installs"),
         Row("work_hours", "Longest Work", 4, N, 0.1, 72, "hours"),
         Row("work_tries", "Tries per Step", 5, I, 1, 50),
         Row("work_stretches", "Rounds per Step", 4, I, 1, 50),

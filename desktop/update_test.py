@@ -551,7 +551,7 @@ def drill_10() -> None:
     sb = Sandbox("busy", mode="busy", IDLE_S=5)
     pid = sb.start()
     res = sb.update({"fixer_desktop.py": server(2)})
-    check(res.get("result") == "not_installed" and "still running" in str(res.get("why")), f"busy too long: {res}")
+    check(res.get("result") == "not_installed" and "still running" in str(res.get("why")) and res.get("fault") == "wait", f"busy too long: {res}")
     check((sb.gens().get(res.get("gen")) or {}).get("state") == "skipped", "the generation is marked skipped")
     check(sb.state().get("pid") == pid, "the server was never restarted")
     sb.ends(sb.first, 1, "idle", "not_installed")
@@ -868,7 +868,8 @@ def drill_25() -> None:
 
 
 def drill_26() -> None:
-    """12-26: his yes is good for one try, and nothing that is not installed runs without the wall."""
+    """12-26: the word that he said yes is good for one run (the server gives it again for the next try at the same change: self_test.py), and
+    nothing that is not installed runs without the wall."""
     sb = Sandbox("one-yes")
     sb.start()
     res = sb.check({"fixer_desktop.py": server(2, "crash")}, outside=True)
@@ -878,6 +879,7 @@ def drill_26() -> None:
     check(res.get("ok") and sb.py("out = fu.work_approved()"), f"his yes lets the checks run: {res}")
     got = sb.kernel("apply", res["candidate"])[1]
     check(got.get("result") == "went_back" and sb.py("out = fu.work_approved()") is False, f"it did not stay, and the yes is used: {got}")
+    check(got.get("cand") == res["candidate"] and got.get("fault") == "change", f"and it says which candidate that was, and that it was its own fault: {got}")
     again = sb.kernel("apply", res["candidate"])[1]
     check(again.get("result") not in ("installed", "went_back") and sb.kernel("check")[1].get("needs_approval"), f"the same change needs a new one: {again}")
     sb.py("fu.work_clear()")
@@ -888,6 +890,7 @@ def drill_26() -> None:
     sb.kernel("apply", res["candidate"])
     sb.env = old
     sb.kernel("recover")
+    check((o := sb.json("self/outcome.json")).get("cand") == res["candidate"] and sb.py(f"out = fu.fault_of({o!r})") == "wait", f"a power cut is no fault of the change: {o}")
     check(sb.py("out = fu.work_approved()") is False and sb.kernel("apply", res["candidate"])[1].get("result") != "installed", "nor does one that a power cut undid go in later by itself")
     # a power cut while the checks run: nothing in the journal, and the yes is still in the file
     sb.py("fu.work_clear()")

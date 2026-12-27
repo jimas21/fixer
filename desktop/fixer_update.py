@@ -27,9 +27,10 @@ WHAT IS HERE
                  drills of the way back as well (DEEP_SUITES). A
                  workbench that was written after the chat read anything from
                  outside (the web, a file, a picture) is only parsed: it is run and installed once the OWNER has said
-                 yes to exactly that workbench (work_approve; his plain yes in the chat, fixer_self.approved). A yes is
+                 yes to exactly that workbench (work_approve; his plain yes in the chat, fixer_self.approved). A word here is
                  for one try: a failed check, an install that did not happen or went back uses it up (work_unapprove), and it ends with
-                 the server he gave it to: one that a power cut left behind counts for nothing.
+                 the server he gave it to: one that a power cut left behind counts for nothing. The server gives it anew for the next tries at
+                 the same change, which his one yes covers (fixer_self._beyond); what an outcome was the fault of is in fault_of.
   apply          a separate process, outside the tray's job object: proves the running version first (if that already
                  fails, nothing is touched), waits until nothing is being made, saves the current state, stops Fixer,
                  swaps the files, starts it and proves it: /local/state from a new process, its own /local/health, and
@@ -62,7 +63,7 @@ THE RULES THAT MAKE IT SAFE
      run and judged by the copy in charge (_promote). No recovery code ever judges itself; the one before stays behind it.
   2. Everything Fixer runs, it may rewrite (12-26). The files in PROTECTED, the suites in PINNED and the parts named in STATIC are
      deep: always one yes, to a question written here that names each part and what it guards, and never without a kept deploy
-     (the anchor) to go back to. What is not seen as deep is under WHAT REMAINS.
+     (the anchor) to go back to. The next tries at the same change go with that yes, as far as fixer_self._beyond says. What is not seen as deep is under WHAT REMAINS.
   3. Nothing here writes outside the install folder. The repo takes Fixer's changes in when it next deploys (pending(),
      fixerctl deploy); Fixer never pushes them out.
   4. What the chat wrote never runs without the wall before it is installed: the checks, a trial of recovery code, a seal_back.py on trial.
@@ -1487,8 +1488,31 @@ def outcome() -> dict | None:
     return _load(OUTCOME)
 
 
+# what an install can end on that no change to the code would put right
+CUT_SHORT = "the update was cut short"
+NOT_ITS_FAULT = (CUT_SHORT, "not everything could be stopped", "the old server is still the one answering", "a different version answered than the one installed",
+                 "the files could not be put in place", "the test message could not be sent", "the updater itself failed")
+OUTSIDE_GATES = {"ready", "current", "left alone", "packages"}      # of a check, the same
+
+
+def fault_of(o: dict) -> str:
+    """What an install that did not stay ended on: "change" = the change itself; "wait" = not the change, and trying again can do; "outside" = not
+    the change, and he has to know. Recovery code from before 12-26 writes no "fault"."""
+    why = str(o.get("why") or "")
+    if o.get("fault") in ("change", "wait", "outside"):
+        return o["fault"]
+    if o.get("result") == "went_back":
+        return "wait" if why.startswith(CUT_SHORT) else "outside" if why.startswith(NOT_ITS_FAULT) else "change"
+    return "wait" if why.startswith(("work was still running", "work started while", "the running code was replaced")) else "outside"
+
+
+def not_the_change(failed: list[dict]) -> bool:
+    """Did a check fail only on what no change to the code would put right?"""
+    return all(f.get("gate") in OUTSIDE_GATES or f.get("before") for f in failed)
+
+
 def _outcome(result: str, why: str = "", **more) -> dict:
-    """What the chat tells the owner next. result: installed | went_back | not_installed | stuck."""
+    """What the chat tells the owner next. result: installed | went_back | not_installed | stuck. `cand`: which candidate it was. `fault`: fault_of."""
     o = {"result": result, "why": why, "at": time.time(), "seen": False, **more}
     if result in ("installed", "went_back") and sealed_as() != str((manifest(current()) or {}).get("seal") or ""):
         o["records"] = "some records could not be turned back into what this version reads; a copy of them is in self/records"
@@ -2116,7 +2140,7 @@ def _check(trials: Trials) -> dict:
         if too and name not in PINNED:
             already.append(name)
         else:                                            # (a pinned check is never excused: it could hide what the change broke)
-            failed.append({"gate": "pinned check" if name in PINNED else "check", "name": name, "why": _why(out) + (
+            failed.append({"gate": "pinned check" if name in PINNED else "check", "name": name, **({"before": True} if too else {}), "why": _why(out) + (
                 "\nIt fails on the version that is running too, and this check must pass: tell the owner exactly this" if too else
                 "\nIf the change means that this check no longer fits, change the check too: he is then told that it no longer holds, and asked"
                 if name in PINNED and deep else "")})
@@ -2389,7 +2413,7 @@ def _last_ways(tried: list[str]):
             _log(f"the kept deploy {a} can't be used: {type(e).__name__}: {e}")
 
 
-def _retreat(bad: str | None, chain: list[str], was: dict, why: str) -> dict:
+def _retreat(bad: str | None, chain: list[str], was: dict, why: str, **more) -> dict:
     log_tail = _tail(ROOT / "server.log")
     _note("reverting", why=why[:500])
     _mark(bad, "bad", why)
@@ -2402,7 +2426,7 @@ def _retreat(bad: str | None, chain: list[str], was: dict, why: str) -> dict:
             if not was.get("tray") or (_start(on=bool(was.get("server"))) and _healthy(gen, False, {**was, "pid": None})[0]):
                 _drop_sealed(bad)
                 _note("reverted", now=gen)
-                return _outcome("went_back", why, gen=bad, now=gen, log=log_tail, last_resort=i > 0)
+                return _outcome("went_back", why, gen=bad, now=gen, log=log_tail, last_resort=i > 0, **more)
         except Exception as e:                           # noqa: BLE001
             _log(f"going back to {gen} failed: {type(e).__name__}: {e}")
     try:                                                 # neither came up: that is the PC, not the code. Leave the newest good code.
@@ -2415,7 +2439,7 @@ def _retreat(bad: str | None, chain: list[str], was: dict, why: str) -> dict:
     except Exception as e:                               # noqa: BLE001
         _log(f"leaving {chain[0]} in place failed: {type(e).__name__}: {e}")
     _note("stuck", why=why[:500])
-    return _outcome("stuck", why, gen=bad, now=chain[0] if chain else None, log=log_tail)
+    return _outcome("stuck", why, gen=bad, now=chain[0] if chain else None, log=log_tail, **more)
 
 
 def recover() -> dict | None:
@@ -2434,7 +2458,8 @@ def recover() -> dict | None:
             _use_kernel(SELF / "kernels" / j["kernel"], None)
         except Exception as e:                           # noqa: BLE001
             _log(f"the kept recovery code could not be put in charge: {type(e).__name__}")
-    why = "the update was cut short (the computer or the updater stopped part way)"
+    why = CUT_SHORT + " (the computer or the updater stopped part way)"
+    which = {"cand": j["cand"]} if j.get("cand") else {}
     bad = j.get("gen") if (manifest(j.get("gen")) or {}).get("state") in ("pending", "bad") else None
     _mark(bad, "bad", why)
     ways = _chain(j.get("prev") or current())
@@ -2445,11 +2470,11 @@ def recover() -> dict | None:
             _drop_sealed(bad)
             _set_current(gen)
             _note("reverted", now=gen)
-            return {**_outcome("went_back", why, gen=j.get("gen"), now=gen), "was": was}
+            return {**_outcome("went_back", why, gen=j.get("gen"), now=gen, **which), "was": was}
         except Exception as e:                           # noqa: BLE001
             _log(f"recover to {gen} failed: {type(e).__name__}: {e}")
     _note("stuck", why=why)
-    return {**_outcome("stuck", why, gen=j.get("gen")), "was": was}
+    return {**_outcome("stuck", why, gen=j.get("gen"), **which), "was": was}
 
 
 def _resume() -> None:
@@ -2480,18 +2505,21 @@ def apply(cand: str) -> dict:
         return {"result": "busy", "why": holder() + " is running"}
     was = {"tray": False, "server": False}
     new = prev = None
+
+    def left_out(why: str, fault: str, **more) -> dict:
+        return _outcome("not_installed", why, cand=cand, fault=fault, **more)
     try:
         _resume()
         cdir = CANDS / cand
         chk = _load(cdir / "checked.json")
-        work_unapprove()                                 # one yes, one try: what does not stay is asked about again
+        work_unapprove()                                 # one word, one try: the next one needs the server's again (fixer_self)
         (cdir / "checked.json").unlink(missing_ok=True)
         if not isinstance(chk, dict) or chk.get("digest") != _digest(cdir / "files"):
-            return _outcome("not_installed", "those are not the files that passed the checks")
+            return left_out("those are not the files that passed the checks", "outside")
         if chk.get("base") != _digest(ROOT) or list(chk.get("base_bundles") or []) != installed_bundles():
-            return _outcome("not_installed", "the running code was replaced after the checks (a deploy?); check again")
+            return left_out("the running code was replaced after the checks (a deploy?); check again", "wait")
         if shutil.disk_usage(ROOT).free < 200 * 1024 * 1024:
-            return _outcome("not_installed", "the disk is almost full, and going back needs room")
+            return left_out("the disk is almost full, and going back needs room", "outside")
         was = _was()
         prev = _save_current_state()
         new = snapshot("fixer", parent=prev, state="pending", source=cdir / "files",
@@ -2505,19 +2533,19 @@ def apply(cand: str) -> dict:
         code, pins = bool(did & set(KERNEL_FILES)), sorted(r for r in did if r.rsplit("/", 1)[-1] in PINNED)
         if code or pins:                                 # after it stayed: _promote
             _save(GENS / new / "manifest.json", {**(manifest(new) or {}), "promote": {"code": code, "pins": pins}})
-        _note("staged", gen=new, prev=prev, was=was)
+        _note("staged", gen=new, prev=prev, was=was, cand=cand)
         if chk.get("talks"):                             # the one in charge may not be able to speak to it: the new one is tried first
             files = _new_kernel(new)
             try:
                 with Trials(wait=_knob("PROMOTE_WAIT_S", 120)):
                     got = _drill().prove({n: d for n, d in files.items() if "/" not in n})
             except Busy as e:
-                got = {"ok": False, "why": str(e)}
+                got = {"ok": False, "busy": True, "why": str(e)}
             if not got["ok"]:
                 _mark(new, "skipped", got["why"])
                 _note("idle")
-                return _outcome("not_installed", "it changes the door or how records are sealed, and its own recovery code did not pass its trial: "
-                                + got["why"], gen=new)
+                return left_out("it changes the door or how records are sealed, and its own recovery code did not pass its trial: "
+                                + got["why"], "wait" if got.get("busy") else "change", gen=new)
             m = manifest(new)
             m.update(talks=_lay_kernel(files).name)
             m["promote"]["tried"] = True
@@ -2527,28 +2555,27 @@ def apply(cand: str) -> dict:
         if not _wait_idle(idle):
             _mark(new, "skipped", "busy")
             _note("idle")
-            return _outcome("not_installed", f"work was still running after {idle / 60:.0f} minutes; ask again when it is quiet",
-                            gen=new)
+            return left_out(f"work was still running after {idle / 60:.0f} minutes; ask again when it is quiet", "wait", gen=new)
         if was.get("server"):                            # is the version running NOW able to pass? if not, the PC is the trouble
             ok, why = _probe()
             if not ok:
                 _mark(new, "skipped", why)
                 _note("idle")
-                return _outcome("not_installed", "before changing anything, the version that is running did not pass the "
-                                "test either, so nothing was touched: " + why, gen=new)
+                return left_out("before changing anything, the version that is running did not pass the "
+                                "test either, so nothing was touched: " + why, "outside", gen=new)
             if (manifest(prev) or {}).get("by") == "owner" and (manifest(prev) or {}).get("state") == "unproven":
                 _mark(prev, "good")                      # it just answered a real chat: it can be the last resort
             if not _wait_idle(idle):                     # the test took a while: did work start meanwhile?
                 _mark(new, "skipped", "busy")
                 _note("idle")
-                return _outcome("not_installed", "work started while I was testing; ask again when it is quiet", gen=new)
+                return left_out("work started while I was testing; ask again when it is quiet", "wait", gen=new)
         _keep_sealed(new)
         try:
             ok, why = _go(new, prev, was, deep=True)
         except Exception as e:                           # noqa: BLE001
             ok, why = False, f"the files could not be put in place ({type(e).__name__}: {e})"
         if not ok:
-            return _retreat(new, _chain(prev), was, why)
+            return _retreat(new, _chain(prev), was, why, cand=cand, fault=fault_of({"result": "went_back", "why": why}))
         _drop_sealed(new)
         _mark(new, "good")
         _note("confirmed", gen=new)
@@ -2562,17 +2589,17 @@ def apply(cand: str) -> dict:
         work_clear()
         if late["bundles"] or late["services"]:          # approved while this install was running: for the next one
             _save(WORK / "meta.json", late)
-        res = _outcome("installed", gen=new, prev=prev, files=chk.get("changed") or [], packages=chk.get("packages") or [],
+        res = _outcome("installed", gen=new, prev=prev, cand=cand, files=chk.get("changed") or [], packages=chk.get("packages") or [],
                        services=chk.get("new_services") or [], **({"recovery": stays or "new"} if code else {}))
         prune()
         return res
     except Exception as e:                               # noqa: BLE001 - never leave it half done
         _log(f"apply failed: {type(e).__name__}: {e}")
         if new and journal().get("state") == "confirmed" and journal().get("gen") == new:
-            return _outcome("installed", gen=new, prev=prev)   # it is installed and proven; only the tidying up failed
+            return _outcome("installed", gen=new, prev=prev, cand=cand)   # it is installed and proven; only the tidying up failed
         if journal().get("state") in IN_FLIGHT:
-            return _retreat(new, _chain(prev), was, f"the updater itself failed ({type(e).__name__})")
-        return _outcome("not_installed", f"the updater failed before anything was changed ({type(e).__name__}: {e})")
+            return _retreat(new, _chain(prev), was, f"the updater itself failed ({type(e).__name__})", cand=cand, fault="outside")
+        return left_out(f"the updater failed before anything was changed ({type(e).__name__}: {e})", "outside")
     finally:
         lock.release()
 

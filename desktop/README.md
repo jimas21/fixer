@@ -204,8 +204,13 @@ itself in `self\kernels`.
   the one before stays in charge. The copies in `self\anchor`, the start file and the recovery folder are never written by a chat.
   Files that keep chats and turn sealed records back guard as well, and so does code elsewhere that sets something in a guard file, the
   server or `brain_agent.py`, where that can be seen by reading it (`deep_parts` lists what can't).
-  A yes is for the copy that was shown, and for one try: what fails its checks or goes back is asked about again, and so is a copy that
-  changed meanwhile. It ends with the server: a power cut during the checks leaves no yes behind.
+  A yes is for the copy that was shown; one that changed meanwhile is asked about again. A power cut during the checks leaves no yes behind.
+- **What does not stay is put right.** When a change fails its checks or goes back, the chat it was made in gets the reason and the end of
+  the log, fixes the copy and installs again without a question: in the same answer when the checks failed, else at the next message
+  there. One yes covers that same change, 3 tries in all (`self_tries`), within 30 minutes of the first. It does not cover a package, a service, a
+  part that guards Fixer or a fixed suite that was not in it, files another chat changed, or another change: those ask. So does a deep
+  one when that answer read something from outside, or your message brought a picture or a file. What was not the change's fault (work still running, disk almost full, another
+  check, a deploy meanwhile) uses up no try. After the last try it stops and says what was tried; `history` and the update log have each one.
 - **Checks run behind the wall.** What a chat wrote runs with one folder of its own to write in, and not at all without the wall. It
   can't open the pairing keys or this PC's own key. One check or test run goes at a time. After web reading a test run asks, as an
   install does (Ask After Web). A suite passes with exit code 0 and its closing count (`12 checks, 0 failed`).

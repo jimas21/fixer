@@ -17137,7 +17137,8 @@ class _BlindHost:
         return _trials_on()
 
     def makers(self) -> list[str]:
-        return list(TRIAL_RECIPES)
+        only = _local_config().get("blind_makers")         # a round may name its makers (a list of their ids); unset: all of them
+        return [m for m in TRIAL_RECIPES if not isinstance(only, list) or m in only]
 
     def ready(self, rid: str) -> bool:
         return _recipe_ready(TRIAL_RECIPES[rid])

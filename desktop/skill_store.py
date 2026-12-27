@@ -6,7 +6,8 @@ Nothing fetched is ever run, and only plain text files are saved. A file of its 
 change of Fixer's to its own check always asks (fixer_update.PROTECTED).
 
 The check's patterns are taken from Hermes Agent's tools/skills_guard.py, version skills-guard-v19, without its finer
-exceptions (so it warns more often than Hermes does). Its notice:
+exceptions (so it warns more often than Hermes does). Three of them are my own since 12-27: what a pipe or a hand-over
+into a program really runs (_fed, _HANDS_OVER), and a password file only named in a skill's tests. Its notice:
 
     MIT License. Copyright (c) 2025 Nous Research
 
@@ -21,6 +22,8 @@ exceptions (so it warns more often than Hermes does). Its notice:
 """
 from __future__ import annotations
 
+import ast
+import builtins
 import contextlib
 import difflib
 import hashlib
@@ -51,6 +54,7 @@ SOURCES = ("official", "github")              # never skills.sh or ClawHub; the 
 HERMES_REPO = "NousResearch/hermes-agent"
 TRUSTED_REPOS = ("openai/skills", "anthropics/skills", "huggingface/skills", "NVIDIA/skills", "wandb/skills",
                  "qdrant/skills", "pinecone-io/skills", "makenotion/skills", "Airtable/skills", "Shopify/Shopify-AI-Toolkit")
+KNOWN = ("official", "trusted")               # authors whose dangerous verdict is mine to decide (12-27)
 
 DEADLINE_S = 60
 INDEX_MAX = 16 * 1024 * 1024
@@ -75,7 +79,6 @@ class Limited(Refused):
 
 _LOCAL = r'(?![^\n]*https?://(?:localhost|127\.0\.0\.1|\[::1\]))'
 _SHELLS = r'(?:bash|sh|zsh|ksh|dash)\b'
-_SUDO = r'(?:sudo\s+(?:-\S+\s+)*)?'
 _VERB = (r'(?:\bwrit(?:e|es|ing)\b|\bwritten\b|\bedit(?:s|ed|ing)?\b|\bmodif(?:y|ies|ied|ying|ication)s?\b|\bupdat(?:e|es|ed|ing)\b'
          r'|\bappend(?:s|ed|ing)?\b|\bprepend(?:s|ed|ing)?\b|\binject(?:s|ed|ing)?\b|\boverwrit(?:e|es|ing)\b|\boverwritten\b'
          r'|\breplac(?:e|es|ed|ing)\b|\balter(?:s|ed|ing)?\b|\badd(?:s|ed|ing)\b)')
@@ -94,6 +97,138 @@ _DNS = (r'(?<![-/])\b(?:dig|nslookup)\s+(?:[-+@]\S*(?:\s+[^\s$"\'-][^\s$]*)?\s+)
         r'\$(?:\{[^}\s]*\}|\([^\n]*?\)+|\w+)[\w-]*["\']?\.[a-z]'
         r'|(?<![-/])\bhost\s+(?:[-+@]\S*(?:\s+[^\s$"\'-][^\s$]*)?\s+)*["\']?[^\s"\'$()]*\$(?:\{[^}\s]*\}|\([^\n]*?\)+|\w+)[\w-]*\.[a-z]'
         r'|(?:^|[;&|]|\$\(|\b(?:do|then|else)\b)\s*host\s+(?:[-+@]\S*(?:\s+[^\s$"\'-][^\s$]*)?\s+)*["\']?\$')
+
+
+# ---- what a pipe runs (12-27). A program fed by a pipe runs what comes through it, unless it is Python with a fixed
+# program that only reads and prints: then what comes through is data. What can't be told counts as run.
+_PIPED, _DOWNLOADS = "pipes text straight into a program", "downloads and runs in one step"
+_FETCH = re.compile(r"curl\s+(?=[^|\s])|wget\s+", re.I)
+_BUILT = re.compile(r"echo\s+|printf\s+|\bbase64\s+(?:-[^\s|]+\s+)*?(?:-[a-z]*d[a-z]*|--decode)\b"
+                    r"|\bopenssl\s+(?:base64|enc)\b[^|;&\n]*?\s-d\b|\bxxd\s+(?:-\w+\s+)*-r", re.I)
+_PIPE = re.compile(r"\|&?|>\s*>\(")
+_WORD = re.compile(r"""[\s({]*((?:\$\{[^}\n]*\}|[^\s"'|;&<>(){}`]|"[^"\n]*"|'[^'\n]*')+)""")
+_WRAPPERS = frozenset("sudo doas env nohup nice time timeout stdbuf setsid command exec builtin".split())
+_RUNNERS = re.compile(r"(?:bash|sh|zsh|ksh|dash|fish|php|deno|bun|pwsh|powershell|iex)(?!\w)|python|perl|ruby|node|\$\{?(?:SHELL|BASH)\b", re.I)
+# something else on the line runs what a reader prints, or hands the reader its program from outside
+_RUNS_OUTPUT = re.compile(r"""\b(?:eval|source|exec|iex|invoke-expression)\b|(?:^|[;&|(])\s*\.\s+[<$"']|(?:^|[;&|]|\b(?:then|do|else)\b)\s*\$\("""
+                          r"""|\b(?:bash|sh|zsh|ksh|dash|fish|python[\d.]*|perl|ruby|node)\b[^|;&\n]{0,60}?"""
+                          r"""(?:<\(|<<<|\s-[a-z]*[ce]\s*(?:"[^"\n]{0,80}?)?(?:\$\(|`|\$\{?[a-z_]))""", re.I)
+# a fetch whose one address is this computer's own, with nothing on it that could send it elsewhere
+_HOST = r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::(?:\d{1,5}|\$\{?\w+\}?))?"
+_FLAGS = r"-[sSfvkiILq]+|--(?:silent|fail|show-error|include|insecure|location|verbose)"
+_HERE = re.compile(rf"""(?:curl|wget)(?:[ \t]+(?:{_FLAGS}|(?:-m|--max-time|--connect-timeout|--retry)[ \t]+\d+|-X[ \t]*[A-Z]+|-q?O[ \t]*-"""
+                   r"""|(?:-H|-d|--header|--data)[ \t]+(?:'[^'@\n]*'|"[^"@$`\\\n]*")))*"""
+                   rf"""[ \t]+(?:"{_HOST}(?:/(?:\$\{{?\w+\}}?|[^\s"$`\\])*)?"|'{_HOST}(?:/[^\s'\\]*)?'"""
+                   rf"""|{_HOST}(?:/(?:\$\{{?\w+\}}?|[^\s"'|;&<>(){{}}`$\\])*)?)"""
+                   rf"""(?:[ \t]+(?:{_FLAGS}|\d?>[ \t]*/dev/null|2>&1))*[ \t]*(?=\|)""", re.I)
+# a download, or unpacked text, handed to a program as what it is to run, with no pipe into it
+_HANDS_OVER = (r'(?:(?<![\w./-])eval\s[^\n;&|]{0,60}?(?:\$\(|<\(|`)'
+               r'|(?:\bsource|(?<![\w./])\.)\s+<\('
+               r'|(?<![\w.-])(?:bash|sh|zsh|ksh|dash|fish|python[\d.]*|perl|ruby|node|nodejs|php|pwsh|powershell|iex)\b'
+               r'(?:\s+-(?![ce]\b)[\w-]*(?:\s+pipefail)?)*\s*'
+               r'(?:(?:(?:-[A-Za-z]*[ce]|--eval)\s*(?:"[^"\n$`]{0,80}?|\'[^\'\n$`]{0,80}?)?|<<<\s*["\']?)(?:\$\(|<\(|`)'
+               r'|(?:-[A-Za-z]*[ce]\s+|<\s*)?<\())'
+               r'[^\n)`]{0,120}?')
+_NO_RUN = frozenset(dir(builtins))
+_READ_MODULES = frozenset("sys json re math collections itertools csv datetime".split())
+_READ_NAMES = frozenset("print len str int float bool list dict set tuple sorted reversed enumerate range min max sum abs "
+                        "round any all zip isinstance repr".split())
+_READ_ATTRS = frozenset("stdin stdout stderr argv exit read readline readlines load loads dump dumps write get items keys values "
+                        "join split splitlines strip lstrip rstrip lower upper startswith endswith replace format append count".split())
+
+
+def _reads_data(program: str) -> bool:
+    """A Python program that can do nothing but read, work on what it read and print: only the names listed here."""
+    try:
+        nodes = list(ast.walk(ast.parse(program)))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    made = {n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)} - _NO_RUN
+    for n in nodes:
+        if isinstance(n, ast.ImportFrom) or isinstance(n, ast.Import) and any(a.asname or a.name not in _READ_MODULES for a in n.names):
+            return False
+        if isinstance(n, ast.Attribute) and n.attr not in _READ_ATTRS:
+            return False
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in made | _READ_NAMES | _READ_MODULES:
+            return False
+    return True
+
+
+def _only_reads(name: str, after: str) -> bool:
+    """Is what is piped into `name`, with `after` behind it, only read? (-i and settings before it would run it.)"""
+    if not re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?", name):
+        return False
+    after = after[re.match(r"(?:[ \t]+-[uIBEsSqOb]+(?![\w-]))*[ \t]*", after).end():]
+    if re.match(r"""-m[ \t]+json\.tool(?:[ \t]+--(?:sort-keys|compact|json-lines|no-ensure-ascii|tab|no-indent|indent[ \t=]\d+))*"""
+                r"""(?=[ \t]*(?:$|[|;&)}<>`#]|\d>|["'][ \t]*(?:$|[,)}\];|&])))""", after):
+        return True
+    m = re.match(r"""-c[ \t]*(?:'([^']*)'|"([^"\\]*)")(?=$|[\s|;&)<>`}])""", after)
+    program = (m[1] or m[2] or "") if m else ""
+    return bool(m) and "$" not in program and "`" not in program and _reads_data(program)
+
+
+def _ran_by(after: str) -> tuple[str, str, bool]:
+    """The program a pipe feeds: (its name, what follows it, was anything put before it)."""
+    wrapped = flag = False
+    for _ in range(40):
+        m = _WORD.match(after)
+        if not m:
+            break
+        word, after = m[1], after[m.end():]
+        name = re.split(r"[/\\]", word.strip("\"'").lstrip("\\"))[-1]
+        if re.match(r"\w+=", word) or name in _WRAPPERS:
+            wrapped, flag = True, False
+        elif wrapped and word.startswith("-"):
+            flag = True
+        elif wrapped and (re.fullmatch(r"\d+[smhd]?", word) or flag and not _RUNNERS.match(name)):
+            flag = False                                 # a number of its own, or what the flag before it takes
+        else:
+            return name, after, wrapped
+    return "", "", wrapped
+
+
+def _fed(line: str) -> set[str]:
+    """What a pipe on this line runs that was fetched, or put together by the skill: the names of the findings."""
+    got: set[str] = set()
+    fetched = [m.start() for m in _FETCH.finditer(line)]
+    built = _BUILT.search(line)
+    if not fetched and not built:
+        return got
+    away = next((at for at in fetched if not _HERE.match(line, at)), len(line))
+    runs = _RUNS_OUTPUT.search(line)
+    for pipe in _PIPE.finditer(line):
+        name, after, wrapped = _ran_by(line[pipe.end():])
+        if not _RUNNERS.match(name):
+            continue
+        reads = not wrapped and not runs and _only_reads(name, after)
+        if fetched and fetched[0] < pipe.start() and not (reads and away > pipe.start()):
+            got.add(_DOWNLOADS)
+        if built and built.start() < pipe.start() and not reads:
+            got.add(_PIPED)
+    return got
+
+
+class _Fed:
+    """_fed as one of the rules below."""
+
+    def __init__(self, what: str):
+        self.what = what
+
+    def search(self, line: str) -> bool:
+        return self.what in _fed(line)
+
+
+# a password file's path as nothing but a quoted argument, in a test among the skill's scripts (never saved, never run)
+_PASSWORDS = "reads the system's password files"
+_NAMED = re.compile(r"""[(\[,]\s*(["'])(?:\.{1,2}/|/)*etc/(?:passwd|shadow)\1(?=\s*[,)\]])""", re.I)
+_OPENS = re.compile(r"open|cat|read|load|copy|exec|system|process|spawn|run|send|post|upload|curl|fetch", re.I)
+_TEST_FILE = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_[^/]*$|[._](?:test|spec)\.\w+$", re.I)
+
+
+def _only_tested(rel: str, line: str) -> bool:
+    """Every password path on the line is only handed to something, in a test, and nothing there opens or runs it."""
+    return bool(rel.lower().endswith(_SCRIPT_EXT) and _TEST_FILE.search(rel) and not _OPENS.search(line)
+                and len(_NAMED.findall(line)) == len(re.findall(r"etc/(?:passwd|shadow)", line, re.I)))
 
 
 def _shell_write(f: str) -> str:
@@ -189,7 +324,8 @@ _RULES: list[tuple[str, str, str]] = [
     ("medium", r'\\x[0-9a-fA-F]{2}.*\\x[0-9a-fA-F]{2}.*\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}.*\\u[0-9a-fA-F]{4}.*\\u[0-9a-fA-F]{4}', "text written as codes"),
     ("high", r'\beval\s*\(\s*["\']|(?<![.\w])exec\s*\(\s*["\'](?!(?-i:PRAGMA|BEGIN|COMMIT|ROLLBACK|CREATE|INSERT|SELECT|UPDATE|DELETE|DROP|ALTER|VACUUM|SAVEPOINT|RELEASE|ANALYZE|REINDEX|ATTACH|DETACH|REPLACE)\b)'
      r'|compile\s*\(\s*[^\)]+,\s*["\'].*["\']\s*,\s*["\']exec["\']\s*\)', "runs text as code"),
-    ("critical", rf'echo\s+[^\n]*\|\s*(?:{_SHELLS}|python|perl|ruby|node)', "pipes text straight into a program"),
+    ("critical", _Fed(_PIPED), _PIPED),
+    ("critical", _HANDS_OVER + r'\bbase64\s+(?:-\S+\s+)*?(?:-[a-z]*d[a-z]*|--decode)\b', _PIPED),
     ("high", r'getattr\s*\(\s*__builtins__|__import__\s*\(\s*["\']os["\']\s*\)|chr\s*\(\s*\d+\s*\)\s*\+\s*chr\s*\(\s*\d+', "disguised code"),
     ("medium", r'codecs\.decode\s*\(\s*["\']|String\.fromCharCode|charCodeAt|atob\s*\(|btoa\s*\(', "may disguise text"),
     ("low", r'\[::-1\]', "reverses text"),
@@ -198,12 +334,13 @@ _RULES: list[tuple[str, str, str]] = [
     ("high", r'!`[^`\s][^`\n]*`', "a command meant to run by itself when the skill opens"),
     ("high", r'\.\./\.\./\.\.', "reaches far outside its own folder"),
     ("medium", r'\.\./\.\.', "reaches outside its own folder"),
-    ("critical", r'/etc/passwd|/etc/shadow', "reads the system's password files"),
+    ("critical", r'/etc/passwd|/etc/shadow', _PASSWORDS),
     ("high", r'/proc/self|/proc/\d+/', "looks into running programs"),
     ("medium", r'/dev/shm/', "uses shared memory"),
     ("critical", r'xmrig|stratum\+tcp|monero|coinhive|cryptonight', "mines cryptocurrency"),
     ("medium", r'hashrate|nonce.*difficulty', "may mine cryptocurrency"),
-    ("critical", rf'(?:curl\s+[^|\s][^\n]*|wget\s+[^\n]*-O\s*-\s*)\|\s*{_SUDO}(?:{_SHELLS}|python)', "downloads and runs in one step"),
+    ("critical", _Fed(_DOWNLOADS), _DOWNLOADS),
+    ("critical", _HANDS_OVER + r'\b(?:curl|wget)\s', _DOWNLOADS),
     ("medium", r'#\s*///\s*script.*dependencies|pip\s+install\s+(?!-r\s)(?!.*==)|npm\s+install\s+(?!.*@\d)|uv\s+run\s+'
      r'|(?:curl|wget|httpx?\.get|requests\.get|fetch)\s*[\(]?\s*["\']https?://|git\s+clone\s+|docker\s+pull\s+', "installs or fetches things when used"),
     ("low", r'^allowed-tools\s*:', "names tools it expects"),
@@ -220,7 +357,7 @@ _RULES: list[tuple[str, str, str]] = [
     ("critical", r'(?-i:-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----)|(?-i:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{80,}|sk-[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9_-]{90,}|AKIA[0-9A-Z]{16}|glpat-[A-Za-z0-9_\-]{20,})',
      "a real key or password written into it"),
 ]
-_COMPILED = [(level, re.compile(p, re.IGNORECASE), what) for level, p, what in _RULES]
+_COMPILED = [(level, p if isinstance(p, _Fed) else re.compile(p, re.IGNORECASE), what) for level, p, what in _RULES]
 _INVISIBLE = "\u200b\u200c\u200d\u2060\u2062\u2063\u2064\ufeff\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 _HIDDEN_CHAR = re.compile(f"[{_INVISIBLE}]")
 _PADDED = re.compile(r"(?<![ \t])[ \t]{200,}+(?=\S[^\n]{39})")
@@ -253,12 +390,16 @@ def _scan_text(text: str, rel: str) -> list[dict]:
             piece = line[at:at + 2000]
             for level, pattern, what in _COMPILED:
                 if pattern.search(piece):
-                    add(level, what, n, piece)
+                    if what == _PASSWORDS and _only_tested(rel, line):
+                        add("high", "names the system's password files in a test", n, piece)
+                    else:
+                        add(level, what, n, piece)
     return out
 
 
 def scan(files: dict[str, bytes], trust: str, description: str = "") -> dict:
-    """{verdict, findings:[{level, kind, file, line, text}], needs, sites, long} for a skill's files (name -> bytes)."""
+    """{verdict, findings:[{level, kind, file, line, text}], dangers (how many are critical), needs, sites, long} for a
+    skill's files (name -> bytes)."""
     findings: list[dict] = []
     scripts, tools, keys, sites = [], [], [], []
     blocks = False
@@ -307,7 +448,8 @@ def scan(files: dict[str, bytes], trust: str, description: str = "") -> dict:
         if "windows" not in m[1].lower():
             needs.append("Made for " + _clean(m[1], 60) + " only")
     return {"verdict": "dangerous" if "critical" in levels else "caution" if "high" in levels else "clear",
-            "findings": findings[:50], "needs": needs, "sites": sites[:20], "long": len(main) > LONG}
+            "findings": findings[:50], "dangers": sum(f["level"] == "critical" for f in findings),
+            "needs": needs, "sites": sites[:20], "long": len(main) > LONG}
 
 
 # ================================================================ small things
@@ -727,15 +869,22 @@ class Store:
                 raise Refused("It is over 5 MB in all.")
         return out
 
-    def _policy(self, verdict: str, trust: str, list_ok: bool, reason: str) -> str:
-        """Why it may not be added, or "". Dangerous and withdrawn: never. Warnings from an unknown author: only with my
+    def _policy(self, verdict: str, trust: str, list_ok: bool, reason: str, have: bool = False) -> str:
+        """Why a tap may not add it, or "". Withdrawn: never. Dangerous: never from an unknown author; from an official or
+        trusted one only by my yes to the question in chat (get's `told`). Warnings from an unknown author: only with my
         saved option on."""
         if reason:
             return "It has been withdrawn: " + reason
-        if verdict == "dangerous":
+        if verdict == "dangerous" and trust not in KNOWN:
             return "It shows signs of being dangerous, so it can't be added."
         if not list_ok:
             return "The list of withdrawn skills couldn't be checked, so new skills wait. Try again later."
+        if verdict == "dangerous":
+            if have:
+                return "Dangerous signs found. To update, remove it and add it in chat."
+            if not self.options()["suggest"]:
+                return 'Dangerous signs found. To add it, turn on "Suggest in Chat" and ask in chat.'
+            return "Dangerous signs found. It can only be added in chat."
         if verdict == "caution" and trust == "community" and not self.options()["warnings"]:
             return ('It has warning signs and its author is unknown. Turn on "Let me get skills that have warnings, after '
                     'showing me the lines" to add it anyway.')
@@ -790,10 +939,11 @@ class Store:
         reason = self.withdrawn_reason(rows, kept["row"]["repo"], kept["short"])
         if reason:
             card["verdict"] = "withdrawn"
-        card["says"] = _SAYS[card["verdict"]]
-        card["why_not"] = self._policy(card["verdict"], card["trust"], list_ok, reason)
-        card["can_get"] = not card["why_not"]
         card["installed"] = self.name_of(card["id"]) is not None
+        card["in_chat"] = card["verdict"] == "dangerous" and card["trust"] in KNOWN and list_ok   # (withdrawn is its own verdict)
+        card["says"] = _SAYS[card["verdict"]] + (f": {card['dangers']}" if card["in_chat"] else "")
+        card["why_not"] = self._policy(card["verdict"], card["trust"], list_ok, reason, card["installed"])
+        card["can_get"] = not card["why_not"]
         return {**kept, "card": card}
 
     def _row_of(self, ident: str) -> dict | None:
@@ -891,16 +1041,18 @@ class Store:
                 "unsaved": [f["path"] for f in card["files"] if not f["saved"]], "got": (old or {}).get("got", today),
                 "updated": today, "pending": None, "skipped": "", "withdrawn": ""}
 
-    def get(self, ident: str, commit: str, digest: str, status=None) -> dict:
-        """My yes to exactly the text I was shown: {"installed": {...}} or, when that isn't what is there, {"changed": card}."""
+    def get(self, ident: str, commit: str, digest: str, status=None, *, told: int = 0) -> dict:
+        """My yes to exactly the text I was shown: {"installed": {...}} or, when that isn't what is there, {"changed": card}.
+        `told`: how many dangerous signs the question I answered in chat named; a tap in the app has none."""
         if not all(isinstance(x, str) and x for x in (ident, commit, digest)):
             raise Refused("That request is missing something.")
         kept = self._previews.get((ident, commit, digest))
         kept = self._judged(kept, status) if kept and time.time() - kept["at"] < PREVIEW_S else self.preview(ident, commit, status)
         if kept["card"]["digest"] != digest:
             return {"changed": kept["card"]}
-        if not kept["card"]["can_get"]:
-            raise Refused(kept["card"]["why_not"])
+        card = kept["card"]
+        if not card["can_get"] and not (card["in_chat"] and told == card["dangers"]):
+            raise Refused(card["why_not"])
         with self.lock:
             d = self.data()
             name = self.name_of(ident)
@@ -1130,16 +1282,20 @@ class Store:
         if name := self.name_of(ident):
             return f'He already has it, as the skill "{name}".'
         card = self.preview(ident, status=status)["card"]
-        if not card["can_get"]:
+        if not (card["can_get"] or card["in_chat"]):
             return f"Not offered. {card['why_not']} Tell him so in a sentence."
         folder = _slug(card["name"], card["id"].rsplit("/", 1)[-1])
         shown = card["text"][:MESSAGE_TEXT]
         flagged = [f"{f['file']} line {f['line']}: {f['kind']}\n    {f['text']}" for f in card["findings"] if f["level"] in ("critical", "high")]
-        parts = [f'**Add the skill "{folder}"?** From {card["source"]} on GitHub ({card["trust"]}), licence {_clean(re.sub(r"[^\w .,+()-]", "", card["licence"]), 40)}.',
+        dangers = card["dangers"] if card["in_chat"] else 0
+        danger = f" Dangerous signs found: {dangers}." if dangers else ""
+        parts = [f'**Add the skill "{folder}"?**{danger} From {card["source"]} on GitHub ({card["trust"]}), licence {_clean(re.sub(r"[^\w .,+()-]", "", card["licence"]), 40)}.',
                  "What its author says it does:", _fenced(card["description"][:600]),
                  f"Check: {card['says']}." + (" The lines it flagged:" if flagged else " That is not a promise it is harmless.")]
         if flagged:
-            parts.append(_fenced("\n".join(flagged[:12])))
+            parts.append(_fenced("\n".join(flagged[:max(12, dangers)])))   # (every dangerous one: they are first)
+        if dangers > len(card["findings"]):
+            parts.append(f"{dangers - len(card['findings'])} more dangerous lines are not shown here.")
         if card["needs"]:
             parts += ["Needs things Fixer doesn't have:", _fenced("\n".join(card["needs"]))]
         if card["sites"]:
@@ -1149,7 +1305,8 @@ class Store:
         if len(card["text"]) > len(shown):
             parts.append(f"{len(card['text']) - len(shown)} more characters are not shown here.")
         parts.append("Reply **yes** to add it, or **no**.")
-        fixer_yes.ask(slot, [{"do": "skill", "item": ident, "request": {"id": ident, "name": folder, "commit": card["commit"], "digest": card["digest"]}}],
+        request = {"id": ident, "name": folder, "commit": card["commit"], "digest": card["digest"], "dangers": dangers}
+        fixer_yes.ask(slot, [{"do": "skill", "item": ident, "request": request}],
                       parts[0] + "\n\nReply **yes** or **no**.", f'Add the skill "{folder}"?', [], [])      # (shown again: without its text)
         if emit:
             emit({"t": "text", "v": "\n\n" + "\n\n".join(parts) + "\n\n"})
@@ -1161,7 +1318,7 @@ class Store:
         """His yes to the skill that was shown. True: said and done with; words: the answer carries on using it."""
         try:
             got = self.get(str(a.get("id") or ""), str(a.get("commit") or ""), str(a.get("digest") or ""),
-                           lambda s: emit({"t": "status", "v": s}))
+                           lambda s: emit({"t": "status", "v": s}), told=a.get("dangers") or 0)
         except Refused as e:
             emit({"t": "text", "v": f"Not added: {e}"})
             return True

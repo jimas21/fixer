@@ -11632,13 +11632,14 @@ def _qwen21_explicit(mode, brain_flag=None, base_recipe=None) -> tuple[str, floa
     return lora
 
 
-def _qwen21_head(explicit_lora=None, loras=None, sigmas: str | None = None) -> tuple[dict, list]:
+def _qwen21_head(explicit_lora=None, loras=None, sigmas: str | None = None, te: str | None = None) -> tuple[dict, list]:
     """Nodes shared by make and edit (same ids, same inputs): "1" model, "2" text reader, "3" VAE, "7" sigmas, "8"
     sampler. The explicit add-on is node "5" (only when on); phone style add-ons chain as "20<i>"; "4" is Turbo's
-    cache node, last before the guider. Returns (graph, model link)."""
+    cache node, last before the guider. `te` names the text reader instead of the usual choice. Returns (graph,
+    model link)."""
     wf = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": QWEN21_UNET, "weight_dtype": "default"}},
-        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": _qwen21_te() or QWEN21_TE, "type": "qwen_image",
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": te or _qwen21_te() or QWEN21_TE, "type": "qwen_image",
                                                      "device": "default"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": QWEN21_VAE}},
     }
@@ -11660,12 +11661,12 @@ def _qwen21_head(explicit_lora=None, loras=None, sigmas: str | None = None) -> t
 
 
 def _qwen21_workflow(prompt: str, w: int, h: int, seed: int, cfg: float = 1.0, negative: str = "",
-                     explicit_lora=None, loras=None, start=None, sigmas: str | None = None) -> dict:
+                     explicit_lora=None, loras=None, start=None, sigmas: str | None = None, te: str | None = None) -> dict:
     """Qwen-Image 2.1 Turbo text to picture, as ComfyUI's own template builds it (no prompt enhancer): 8 fixed sigmas,
     euler, cfg 1. `start` = (photo file, strength 0.05..1, w, h): redraw that fraction of the photo (SplitSigmasDenoise
     keeps the later part of the 8 sigmas)."""
     w, h = max(256, w // 32 * 32), max(256, h // 32 * 32)
-    wf, model = _qwen21_head(explicit_lora, loras, sigmas)
+    wf, model = _qwen21_head(explicit_lora, loras, sigmas, te)
     wf.update({
         "20": {"class_type": "TextEncodeQwenImage21", "inputs": {"clip": ["2", 0], "prompt": prompt,
                                                                  "negative_prompt": negative or "", "resolution": 1024}},
@@ -12080,6 +12081,18 @@ _MOSS_LEFT_OUT = {"negative": True, "default_negative": MOSS_NEGATIVE}
 MING_UNET = "ming_image_0.2_design_int8_convrot.safetensors"
 MING_TE = "ming_image_0.2_ling_mini_2.0_w4a8.safetensors"
 MING_VAE = "ming_image_vae_bf16.safetensors"
+
+
+def _trial_qwen21() -> dict:
+    """2.1 as a test entry reads with the named W4A8 reader and no other: not the bf16 fallback, not a live-tuned one.
+    Its reader sits at the top of its own repo, so it is looked for apart from the model and the VAE."""
+    e = _trial(QWEN21_NAME, "qwen21", QWEN21_UNET, QWEN21_REPO, (("vae", QWEN21_VAE, QWEN21_REPO),), 8, 1.0, "euler",
+               "simple", te=QWEN21_TE)
+    files = e["ready"]
+    e["ready"] = lambda: files() and (_added("text_encoders", QWEN21_TE) or _has(QWEN21_TE_REPO, QWEN21_TE))
+    return e
+
+
 TRIAL_RECIPES = {
     "trial-krea2": _trial("Krea 2 Turbo int8", "krea2", KREA2_UNETS["int8"], KREA2_REPO, _KREA2_PARTS,
                           8, 1.0, "euler", "simple"),
@@ -12096,8 +12109,7 @@ TRIAL_RECIPES = {
     "trial-yogi": _trial("Realism by Stable Yogi, MOSS v2.5", "moss",
                          "Realism By Stable Yogi Moss V2.5 Extended INT8-ConvRot C97.safetensors", None, _MOSS_PARTS,
                          10, 1.5, "er_sde", "beta", **_MOSS_LEFT_OUT),
-    "trial-qwen21": {**_trial(QWEN21_NAME, "qwen21", QWEN21_UNET, QWEN21_REPO, (), 8, 1.0, "euler", "simple"),
-                     "ready": lambda: _qwen21_ready()},
+    "trial-qwen21": _trial_qwen21(),
     # 12-26, not yet run: the graph is ComfyUI's own template for Ming-Image 0.2 Design, with the smaller text reader
     "trial-ming": _trial("Ming-Image 0.2", "ming", MING_UNET, None,
                          (("text_encoders", MING_TE, None), ("vae", MING_VAE, None)), 12, 1.0, "euler", "simple",
@@ -13745,7 +13757,7 @@ def _recipe_workflow(r: dict, v: dict, w: int, h: int, seed: int, loras: list | 
     if builder == "qwen21":
         addon = None if r.get("trial") else _qwen21_explicit(v.get("explicit"), v.get("brain_explicit"),
                                                              v.get("base_recipe"))
-        return _qwen21_workflow(prompt, w, h, seed, v.get("cfg", 1.0), negative or "", addon, loras)
+        return _qwen21_workflow(prompt, w, h, seed, v.get("cfg", 1.0), negative or "", addon, loras, te=r.get("te"))
     if builder in ("moss", "kromoss"):
         return _moss_workflow(prompt, negative or "", w, h, seed, v["steps"], v["cfg"], v["sampler"], v["scheduler"],
                               loras, kromoss=builder == "kromoss", unet=r.get("unet"))
@@ -14218,7 +14230,7 @@ def _make_catalog() -> dict:
                 d = {k: x for k, x in d.items()
                      if k not in ("steps", "cfg", "shift", "sampler", "scheduler", "negative", "explicit_addon")}
             r = CREATE_RECIPES.get(model_id)
-            if not r or not _recipe_ready(r):
+            if not r or not _listed(r):
                 continue
             dflt = r["defaults"]
             nums = {}
@@ -17756,12 +17768,24 @@ def _in_worker(op: str):
     return run
 
 
+def _trial_misused(op: str, p) -> bool:
+    """A test entry makes new pictures and nothing else: named with a photo, a mask, "refine" or "vary", or with 18+
+    off, the request is refused and never goes on as another kind of job."""
+    return (op == "image" and _trial_choice(p) is not None
+            and (p.get("safe") is True or any(p.get(k) for k in ("image", "images", "mask", "refine", "vary"))))
+
+
+def _trial_refused(p: dict, emit, cancel):
+    raise UserFacing("Test picture models aren't used with 18+ off, so nothing was made." if p.get("safe") is True
+                     else "Test picture models only make new pictures, so nothing was made.")
+
+
 def _chat_change(op: str, p):
     """12-17: the chat changing its whole picture ("refine": merge the change into the picture's description, then
     edit, turn the camera or draw again) or asking for "More like this" ("vary") is a Make change under the hood, so
     the chat gets exactly what Make gets; so is a painted spot that comes with its mask (12-24). Anything else, and
     anything this can't place, goes on as it came."""
-    if op != "image" or not isinstance(p, dict) or not p.get("image"):
+    if op != "image" or not isinstance(p, dict) or not p.get("image") or _trial_misused(op, p):
         return op, p
     spot = isinstance(p.get("mask"), str) and p["mask"] and str(p.get("prompt") or "").strip()
     if not (spot or p.get("refine") or p.get("vary")):
@@ -17820,6 +17844,8 @@ def _chat_change(op: str, p):
 
 def _target(op: str, payload: dict):
     """Which function runs this request (the routing that lived inside run_streaming)."""
+    if _trial_misused(op, payload):
+        return _trial_refused
     target = _in_worker(op) if op in WORKER_OPS else JOBS[op]
     safe = isinstance(payload, dict) and payload.get("safe") is True
     if op == "image" and not payload.get("image") and (_trial_choice(payload) or COMFY.available() and (     # (a test

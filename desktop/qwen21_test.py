@@ -1736,6 +1736,42 @@ def case_trial_makers():
         fd.COMFY.available = lambda: False
         check(fd._target("image", {"prompt": "x", "model_choice": "trial-ming"}) is fd.job_comfy_image,
               "a test entry never goes to the old helper, which would draw with another model")
+        fd.COMFY.available = lambda: True
+        # 2.1 as a test entry: the named reader and the VAE, or an error. No fallback reader stands in.
+        for what, name in (("reader", fd.QWEN21_TE), ("VAE", fd.QWEN21_VAE)):
+            install_trials()
+            for f in MODELS.rglob(name):
+                f.unlink()
+            snap(fd.QWEN21_TE_FALLBACK[0], {fd.QWEN21_TE_FALLBACK[1]: 1})
+            drawn = len(run.graphs)
+            msg = raises_user_facing(draw, model_choice="trial-qwen21")
+            check(msg and "isn't all on your computer" in msg and len(run.graphs) == drawn,
+                  f"trial-qwen21: its {what} missing is said, and nothing is drawn")
+        install_trials()
+        snap(fd.QWEN21_TE_FALLBACK[0], {fd.QWEN21_TE_FALLBACK[1]: 1})
+        real_text = fd._tune_text
+        fd._tune_text = lambda k, d: fd.QWEN21_TE_FALLBACK[1] if k == "qwen21_te" else real_text(k, d)
+        try:
+            draw(model_choice="trial-qwen21")
+            check(run.graphs[-1]["2"]["inputs"]["clip_name"] == fd.QWEN21_TE
+                  and run.graphs[-1]["3"]["inputs"]["vae_name"] == fd.QWEN21_VAE,
+                  "trial-qwen21: the named reader is in its graph, whatever reader is tuned in")
+        finally:
+            fd._tune_text = real_text
+        # a test entry only makes new pictures: anything else naming one is refused, never run as another job
+        for extra in ({"image": "i"}, {"image": "i", "mask": "m"}, {"image": "i", "refine": True},
+                      {"image": "i", "vary": 0.4}, {"images": ["i"]}, {"mask": "m"}, {"refine": True}, {"vary": 0.4},
+                      {"safe": True}, {"image": "i", "safe": True}, {"image": "i", "refine": True, "safe": True}):
+            p = {"prompt": "x", "model_choice": "trial-krea2", **extra}
+            op, q = fd._chat_change("image", p)
+            job = fd._target(op, q)
+            msg = raises_user_facing(job, q, lambda f: None, threading.Event())
+            check(op == "image" and q is p and job is fd._trial_refused and msg and "nothing was made" in msg,
+                  f"refused as it came: {sorted(extra)}")
+        on[0] = 0
+        check(fd._target("image", {"prompt": "x", "model_choice": "trial-krea2", "image": "i"}) is not fd._trial_refused,
+              "off: nothing is refused")
+        on[0] = 1
     finally:
         (fd._tune, fd._comfy_version, fd._comfy_run, fd._lora_entries, fd._adult_models, fd.COMFY.available,
          fd.COMFY.ensure, fd.COMFY.ensure_current, fd._room_for_pictures, fd._worker_alive, fd.PICTURES_ADDED) = saved
@@ -1744,7 +1780,7 @@ def case_trial_makers():
 
 def case_21_from_added():
     """12-26: 2.1 whose three files are in models\\added works when named; the phone's lists are not given it."""
-    saved = fd.PICTURES_ADDED
+    saved, recipes_file = fd.PICTURES_ADDED, fd.RECIPE_FILE
     fd.PICTURES_ADDED = MODELS / "added"
     try:
         shutil.rmtree(MODELS, ignore_errors=True)
@@ -1758,11 +1794,16 @@ def case_21_from_added():
               "ready with all three in models\\added and no download folder")
         check(fd._picture_recipe({"model_choice": "qwen21", "prompt": "x"}) is r, "it draws when named")
         check(not fd._listed(r), "and is not given to the phone's lists")
+        styles = Path(TMP) / "styles.json"
+        styles.write_text(json.dumps({"recipes": [{"id": "s", "name": "S", "model": "qwen21"}]}), "utf-8")
+        fd.RECIPE_FILE = styles
+        check(not fd._make_catalog()["recipes"], "nor is a saved style that names it")
         install_21()
         add_file("vae", fd.QWEN21_VAE)
         check(fd._listed(r), "a downloaded 2.1 is listed as before")
+        check([x["id"] for x in fd._make_catalog()["recipes"]] == ["s"], "and so is its style")
     finally:
-        fd.PICTURES_ADDED = saved
+        fd.PICTURES_ADDED, fd.RECIPE_FILE = saved, recipes_file
         shutil.rmtree(MODELS, ignore_errors=True)
 
 

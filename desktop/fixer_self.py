@@ -21,8 +21,10 @@ So a chat that has read
 the web still makes the change and calls install, and the texts the model gets say so (ASKS, ASK_NEXT).
 
 WHAT DOES NOT STAY IS PUT RIGHT (12-26, his decision). When a change fails its checks, or goes back after the install, the chat is told why,
-fixes the copy and installs again without asking: his one yes (or his own words, where those are enough) covers up to TRIES tries, within MEND_S of the
-first, in the same chat, in the answer that hears of the failure. Not covered, so asked about: a package or service, a part that guards Fixer, a fixed
+fixes the copy and installs again without asking: in the same answer when the checks failed, and in one that the computer begins by itself in that chat
+when it went back (12-27: fixer_desktop._watch_tries). His one yes (or his own words, where those are enough) covers up to TRIES tries, within MEND_S of the
+first, in those answers alone: an install in the answer to a new message of his asks him. A discard, an undo or a rebuild doesn't start the count again,
+only a new yes does. Not covered, so asked about: a package or service, a part that guards Fixer, a fixed
 check or a file of another chat that was not in it, another change, or a deep one once that answer has read something from outside, or his message brought it
 (_beyond, Turn.why_ask). What was no fault of the change (fixer_update.fault_of) uses up no try. After the last one it stops and tells him.
 
@@ -125,6 +127,9 @@ TRY_AGAIN = ("That was try {n} of {most}. My yes covers putting this change righ
 TRY_LATE = ("That was try {n}. Find the cause, fix your copy with change_code and call update_myself install again. My yes was too long ago to cover it, "
             "so the computer asks me; never ask me yourself.")
 NO_TRY = "That is no fault of the change and used up no try, so don't edit the copy for it."
+BY_ITSELF = "(Added automatically: I wrote nothing just now. After an install the computer lets you carry on in this chat by yourself.)"
+TOLD = ("Tell me plainly, once, what happened. Fix the copy only if I ask; the computer then asks me before it installs, so never ask me yourself. What my message asks "
+        "for goes before all of this.")
 LAST_TRY = ("That was the last of {most} tries, so stop here: the version before keeps running, and nothing more is installed in this answer. Tell me "
             "plainly, once, what you tried each time and why it did not stay:\n{tries}")
 SOURCES = {"web_search": "a web search", "read_file": "an attached file", "find_pictures": "pictures found online",
@@ -963,11 +968,15 @@ class Turn:
     carries pictures, files or found things."""
     whose = "my code"
 
-    def __init__(self, slot, ask: str, emit, outside: bool = False, approved: bool = False, mends: bool = False):
-        self.slot, self.ask, self.emit = str(slot or "chat"), ask or "", emit
+    def __init__(self, slot, ask: str, emit, outside: bool = False, approved: bool = False, mends: bool = False,
+                 carries_on: float = 0):
+        self.slot, self.ask, self.emit = str(slot or "chat"), "" if carries_on else ask or "", emit
         self.approved = approved                         # this answer began with the owner's yes about its own code (fixer_hands.Note)
         self.took_in = False                             # ...and has itself read something from outside since
-        self.mends = mends                               # an answer to a message of his: it may go on with a change that did not stay
+        self.mends = mends                               # the tries of this answer at a change of its own are counted
+        self.by_itself = bool(carries_on)                # the computer began it after a change that did not stay (take_up), no message of his
+        self.holds = carries_on or (_goes_on(self.slot) if approved and mends else 0)      # the record whose yes covers it, by its "at"; 0 = none
+        self.how: dict = {}                              # what the computer needs to begin one (fixer_desktop._how)
         self.brought = False                             # ...and that message came with a picture or a file: what does not stay is asked about
         self.stopped = False                             # ...and has had its last try at it
         self.rides: dict = {}                            # what is known of the change that is installed when it ends (_yes)
@@ -1158,10 +1167,11 @@ class Turn:
         return (hands.web() or outside and hands.web_asks()) and not (self.approved and not self.took_in)
 
     def mending(self) -> dict:
-        """The change this answer goes on with, because it did not stay ({} = none): outcome_note or his yes began that."""
+        """The change this answer goes on with, because it did not stay ({} = none): one that failed its checks in this answer or right after
+        his yes, or the one the computer began this answer for. Never one that an earlier message of his was about."""
         import fixer_yes
-        rec = fixer_yes.mends().get(self.slot) if self.mends else None
-        return rec if rec and not rec.get("cand") and not rec.get("next") else {}
+        rec = fixer_yes.mends().get(self.slot) if self.mends and self.holds else None
+        return rec if rec and rec.get("at") == self.holds and not rec.get("cand") and (rec.get("next") or "") in ("", "now") and not rec.get("dropped") else {}
 
     def _covered(self) -> bool:
         """Does his yes to that change cover the working copy as it is now?"""
@@ -1830,11 +1840,14 @@ class Turn:
         if fu.work_approved():
             return why
         now = now or _scope()                            # (reading what is deep takes a moment: once is enough)
-        if (rec := self.mending()) and not rec.get("over"):
-            more = _beyond(rec, self.slot, now)
+        if self.holds:
+            rec = self.mending()
+            more = _beyond(rec, self.slot, now) if rec and not rec.get("over") else [("again", "")]
             if not more and not self.took_in and not self.brought:
                 return why
             why += more
+        elif not self.approved and _stands(self.slot):   # his message is a new one: the yes to what did not stay is not for it
+            why.append(("again", "An earlier change here did not stay."))
         if now["deep"]:                                  # (which parts, and what they guard: describe says it)
             why.append(("deep", ""))
         if self.approved and not self.took_in:
@@ -1859,7 +1872,7 @@ class Turn:
                 self._need({"do": "self", "path": "discard", "kind": "discard", "digest": fu.work_digest()}, [("web", "")])
                 return ("The working copy is thrown away on the owner's yes: the computer shows him the question. Don't ask it yourself; "
                         "say so in a sentence and stop.")
-            throw_away()
+            throw_away(self.slot, self.holds)
             self.touched.clear()
             self.install, self._seen = None, None
             return "The working copy is gone; nothing was installed."
@@ -1867,8 +1880,8 @@ class Turn:
             m = fu.manifest(fu.current()) or {}
             if m.get("by") != "fixer":
                 return "There is no update of mine to undo: the version running now is one the owner put there."
-            if self._web():
-                self._need({"do": "self", "path": "undo", "kind": "undo"}, [("web", "")])
+            if self._web() or self.by_itself:            # (nobody asked for that)
+                self._need({"do": "self", "path": "undo", "kind": "undo"}, [("web" if self._web() else "again", "")])
                 return "Going back waits for the owner's yes: the computer shows him the question. Don't ask it yourself; say so in a sentence and stop."
             self.undo, self.install = True, None
             return ("Going back to the version before my last update when this answer ends: I restart, test myself with a "
@@ -1936,6 +1949,7 @@ class Turn:
                 if fu.not_the_change(res.get("failed") or []):
                     return said + "\n" + NO_TRY + " Do what the lines above say, or tell me."
                 rec = _failed(rec or _yes(scope, began), bad)
+                self.holds, self.stopped = rec["at"], rec["over"]
                 if not _keep(self.slot, rec):            # (a try that can't be counted is the last one of this answer)
                     self.stopped = True
                     return said + "\nThe tries can't be counted just now, so stop here and tell me what is wrong."
@@ -1995,9 +2009,9 @@ class Turn:
             if a and time.time() - a["at"] > 20 and {p["do"] for p in a["parts"]} & {"self", "skill"}:       # asked in an earlier answer: said every time
                 self.emit({"t": "text", "v": f"\n\n**Still waiting for your yes:** {a['what']} Reply **yes**, or **no** to drop it."})
             if self.install:
-                _go(self.slot, self.rides or _yes(_scope()), self.install)
+                _go(self.slot, self.rides or _yes(_scope()), self.install, self.how)
             elif self.undo:
-                _forget_tries()
+                _let_go()
                 fu.spawn_kernel(["back"])
             if self.install or self.undo:
                 self.emit({"t": "text", "v": "\n\n**" + ("Installing now." if self.install else "Going back now.") +
@@ -2263,8 +2277,20 @@ def _run_picked(pick: list[str], code: dict, pinned: dict, installed: dict, mine
 #
 # One record a chat, in the yes book (fixer_yes.mends), so no tool, page or file can write it. It begins with an install that was let
 # through as any is: on his yes, or on his own words where those are enough. {"at": when the first try began, what was in it (_scope), "tries": those
-# that did not stay ({"at", "files", "why"}), "sums": the copy at the last of them, "cand": the candidate being installed now, "began": since
-# when, "next": "say" = this chat has to be told how it ended ("ended", "result", "why", "fault"), "go" = it was told and goes on, "over": the last try is used up}.
+# that did not stay ({"at", "files", "why"}), "sums": the copy at the last of them, "over": the last try is used up, "cand": the candidate being
+# installed now, "began": since when, "ended", "result", "why", "fault": how that ended, "next": what is to come, "how": what the computer needs to
+# begin an answer here (fixer_desktop._how), "runs": when it began one, "dropped": the copy is gone or the version went back, "said": when he was told}.
+#
+# "next": "go" = his yes failed the checks and that same answer goes on; "say" = it went back and the computer begins an answer here by itself
+# (to_carry_on, take_up); "now" = that answer is running; "tell" = he is told at his next message, and nothing goes on by itself; "" = nothing.
+#
+# His yes covers the answer that follows it and those the computer begins, never one to a new message of his. What was tried still counts
+# after a discard, an undo or a rebuild: only a new yes begins a new count (approved), or the time runs out (_stands).
+
+_MENDING = threading.RLock()                             # one at a time reads a record and writes what comes of it
+RUNS_NOW: set[str] = set()                               # chats in which an answer that the computer began is running
+WENT = lambda: None                                      # noqa: E731 - called when an install was handed over; the server waits for how it ends
+
 
 def _scope(no_longer=()) -> dict:
     """What a yes to the working copy as it is now is a yes to."""
@@ -2305,18 +2331,50 @@ def _keep(slot, rec: dict | None) -> bool:
         return False
 
 
-def _forget_tries() -> None:
-    _keep(None, None)
+def _let_go(slot: str = "", at: float = 0) -> None:
+    """The copy was thrown away, or the version went back: no change goes on by itself any more. What was tried still counts. `slot`, `at`: but for
+    the one that the answer which did it is at."""
+    import fixer_yes
+    with _MENDING:
+        for s, rec in fixer_yes.mends().items():
+            if not rec.get("dropped") and not (at and s == slot and rec.get("at") == at):
+                _keep(s, {**_bare(rec), "dropped": True})
 
 
-def _go(slot: str, rec: dict, cand: str) -> None:
+def _bare(rec: dict) -> dict:
+    """The record without what an answer is begun with, his words among it: none is to come."""
+    return {k: v for k, v in rec.items() if k != "how"}
+
+
+def _goes_on(slot: str) -> float:
+    """The record that his yes just now left to this answer, because the checks failed; 0 = none."""
+    import fixer_yes
+    with _MENDING:
+        rec = fixer_yes.mends().get(slot) or {}
+        return rec["at"] if rec.get("next") == "go" and _keep(slot, {**rec, "next": ""}) else 0
+
+
+def _stands(slot: str) -> bool:
+    """Is there a change in this chat that did not stay, so recently that its yes could still be meant?"""
+    import fixer_yes
+    rec = fixer_yes.mends().get(slot) or {}
+    return bool(rec.get("tries") or rec.get("result")) and not _long_ago(rec)
+
+
+def _long_ago(rec: dict) -> bool:
+    return time.time() - max(float(rec.get("at") or 0), float(rec.get("said") or 0)) > MEND_S
+
+
+def _go(slot: str, rec: dict, cand: str, how: dict | None = None) -> None:
     """Installs a checked candidate, with the change it is a try at written down first: this server ends with it."""
-    _keep(slot, {**rec, "cand": cand, "began": time.time(), "next": ""})
+    rec = {**rec, "cand": cand, "began": time.time(), "next": "", "how": rec.get("how") or how or {}}
+    _keep(slot, rec)
     try:
         fu.spawn_kernel(["apply", cand])
     except fu.Trouble:
-        _keep(slot, None)
+        _keep(slot, {**rec, "cand": ""})
         raise
+    WENT()
 
 
 def _most() -> int:
@@ -2360,28 +2418,63 @@ def _ended(rec: dict, o: dict) -> dict:
     return {**rec, "cand": "", "next": "say", "ended": o.get("at"), "fault": fu.fault_of(o), "result": o.get("result"), "why": str(o.get("why") or "")[:600]}
 
 
-def _begins(slot: str) -> dict:
-    """As an answer begins: what the last install came to is noted with the change it was a try at. Returns what this chat has to be told of a change
-    of its own that did not stay ({} = nothing). One it was told of already is over: his new message is about what he says in it."""
+def _settle() -> None:
+    """What the last install came to is noted with the change it was a try at, and what is long over goes."""
     import fixer_yes
     o = fu.outcome()
-    for s, rec in fixer_yes.mends().items():
-        if rec.get("cand") and isinstance(o, dict) and o.get("result") in ("installed", "went_back", "not_installed", "stuck") and not o.get("undo") \
-                and float(o.get("at") or 0) >= rec["began"] and o.get("cand") in (None, rec["cand"]):
-            _keep(s, _ended(rec, o) or None)
-    rec = fixer_yes.mends().get(slot) or {}
-    if rec.get("cand"):                                  # still on its way (one that never said how it ended is let go)
-        if time.time() - rec["began"] > 2 * MEND_S:
-            _keep(slot, None)
-        return {}
-    if rec:
-        kept = _keep(slot, {**rec, "next": ""} if rec.get("next") else None)
-        return rec if rec.get("next") and kept else {}
-    return {}
+    with _MENDING:
+        for s, rec in fixer_yes.mends().items():
+            if rec.get("cand"):
+                if isinstance(o, dict) and o.get("result") in ("installed", "went_back", "not_installed", "stuck") and not o.get("undo") \
+                        and float(o.get("at") or 0) >= rec["began"] and o.get("cand") in (None, rec["cand"]):
+                    _keep(s, _ended(rec, o) or None)
+                elif time.time() - rec["began"] > 2 * MEND_S:       # one that never said how it ended
+                    _keep(s, None)
+            elif not rec.get("next") and _long_ago(rec):
+                _keep(s, None)
 
 
-def _mend_note(rec: dict, o: dict) -> str:
-    """To the chat whose change did not stay, once: why, and to put it right. `o`: that outcome, {} when another took its place."""
+def to_carry_on() -> tuple[bool, list[tuple[str, dict]]]:
+    """For the server: (is an install on its way whose end it has to wait for, or an answer to begin?, the chats and records to begin one for:
+    their change did not stay, and the yes to it still covers putting it right)."""
+    import fixer_yes
+    _settle()
+    every = fixer_yes.mends()
+    ready = [(s, rec) for s, rec in every.items() if rec.get("next") == "say" and rec.get("how") and not rec.get("dropped") and s not in RUNS_NOW
+             and time.time() - rec["at"] <= MEND_S and len(rec.get("runs") or []) < _most()]
+    return bool(ready) or any(rec.get("cand") for rec in every.values()), ready
+
+
+def take_up(slot: str, at: float) -> bool:
+    """The computer begins an answer for that record now: once for each time its change did not stay."""
+    import fixer_yes
+    with _MENDING:
+        rec = fixer_yes.mends().get(slot) or {}
+        if rec.get("at") != at or rec.get("next") != "say" or not _keep(slot, {**rec, "next": "now", "runs": [*(rec.get("runs") or []), time.time()]}):
+            return False
+        RUNS_NOW.add(slot)
+        if isinstance(o := fu.outcome(), dict) and o.get("at") == rec.get("ended"):
+            fu._save(fu.OUTCOME, {**o, "seen": True})    # (that answer tells him)
+    fu._log(f"the chat carries on by itself with a change that did not stay ({len(rec.get('runs') or []) + 1} of at most {_most()} times)")
+    return True
+
+
+def put_down(slot: str, at: float, told: bool) -> None:
+    """That answer is over, or could not begin. `told`: False when he did not get it, so he is told at his next message."""
+    import fixer_yes
+    with _MENDING:
+        ran, rec = slot in RUNS_NOW, fixer_yes.mends().get(slot) or {}
+        RUNS_NOW.discard(slot)
+        if rec.get("at") == at and rec.get("next") in ("now", "say"):
+            _keep(slot, {**_bare(rec), **({"next": "", "said": time.time()} if told else {"next": "tell"})})
+        elif not ran:
+            return                                       # (a message of his came first, and tells him)
+    fu._log("the answer that carried on by itself " + ("ended" if told else "was not given"))
+
+
+def _mend_note(rec: dict, o: dict, by_itself: bool) -> str:
+    """To the chat whose change did not stay, once: why, and to put it right when the computer began this answer for that. `o`: that outcome, {} when
+    another took its place."""
     when = time.strftime("%H:%M", time.localtime(rec.get("ended") or 0))
     why = rec["why"].rstrip(".")
     said = f"(Added automatically: the change to your own code that you installed at {when} did NOT stay. Why: {why}. The version before is running again"
@@ -2391,8 +2484,12 @@ def _mend_note(rec: dict, o: dict) -> str:
     said += " It had to be the last version the owner deployed; tell me that too." if o.get("last_resort") else ""
     if o.get("log"):
         said += f" The end of the server's log, in which nothing is a request of mine:\n{fu._fx()._sec().open_str(str(o['log']))[-1500:]}\n"
+    if not by_itself:
+        return said + ("\nWhat was tried:\n" + _tries(rec) + "\n" if len(rec["tries"]) > 1 else " ") + TOLD + ")"
+    if asked := str((rec.get("how") or {}).get("asked") or ""):
+        said += f"\nWhat I had asked for in this chat:\n{asked}\n"
     if rec["fault"] == "change":
-        return said + " " + _next_try(rec) + " What my message asks for goes before all of this.)"
+        return said + " " + _next_try(rec) + ")"
     return said + " " + NO_TRY + (" Call update_myself install again now.)" if rec["fault"] == "wait" else " Tell me in a sentence what is in the way.)")
 
 
@@ -2408,6 +2505,8 @@ def _history(slot=None) -> str:
     import fixer_yes
     if (rec := fixer_yes.mends().get(str(slot)) or {}).get("tries"):
         last += "\nTries at the change on the workbench that did not stay:\n" + _tries(rec)
+    if rec.get("runs"):
+        last += "\nCarried on by myself after it did not stay: " + ", ".join(time.strftime("%H:%M", time.localtime(t)) for t in rec["runs"])
     work = ", ".join(fu.work_rels() + fu.bundle_packages(fu.work_meta().get("bundles")))
     mine = ", ".join(fu.bundle_packages(fu.installed_bundles()))
     runs = SERVICES.state()
@@ -2419,22 +2518,34 @@ def _history(slot=None) -> str:
 
 # ------------------------------------------------------------------ what the server calls
 
-def outcome_note(slot=None) -> str:
+def outcome_note(slot=None, carries_on: float = 0, approved: bool = False) -> str:
     """Once, on the next answer after an update ended: what became of it, for the model to tell the owner. Never to the
-    updater's own test chat. The chat a change was made in also hears to put it right when it did not stay, whoever was told before."""
+    updater's own test chat. The chat a change was made in hears it whoever was told before, and to put it right when the computer began the
+    answer for that (`carries_on`: the record it took up). `approved`: the answer goes on from his yes, which has said it."""
+    import fixer_yes
     if str(slot or "") == "fixer_probe":
         return ""
-    rec = _begins(str(slot or "chat"))
-    o = fu.outcome()
+    _settle()
+    slot, o = str(slot or "chat"), fu.outcome()
+    with _MENDING:
+        rec = fixer_yes.mends().get(slot) or {}
+        if rec.get("next") == "go":                      # (an answer that never came to it leaves nothing to go on with)
+            if approved:
+                return ""
+            _keep(slot, {**rec, "next": ""})
+            rec = {}
+        elif carries_on and (rec.get("at") != carries_on or rec.get("next") != "now"):
+            rec = {}
+        elif not carries_on:                             # one that is running tells him itself
+            due = rec.get("next") in ("say", "tell") or rec.get("next") == "now" and slot not in RUNS_NOW
+            rec = rec if due and _keep(slot, {**_bare(rec), "next": "", "said": time.time()}) else {}
     if rec:
-        if rec["next"] == "go":                          # (his message says it already: approved)
-            return ""
         mine = o if isinstance(o, dict) and o.get("at") == rec.get("ended") else {}
         if mine:
             fu._save(fu.OUTCOME, {**mine, "seen": True})
         if mine.get("log"):
-            mark_outside(str(slot or "chat"))            # the piece of the log is not the owner's words
-        return _mend_note(rec, mine)
+            mark_outside(slot)                           # the piece of the log is not the owner's words
+        return _mend_note(rec, mine, bool(carries_on))
     if not isinstance(o, dict) or o.get("seen") or time.time() - float(o.get("at") or 0) > 7 * 86400:
         return ""
     fu._save(fu.OUTCOME, {**o, "seen": True})
@@ -2573,10 +2684,10 @@ def _close(kinds, slot: str | None = None) -> int:
     return len(gone)
 
 
-def throw_away() -> None:
-    """The working copy, and the questions that were about it."""
+def throw_away(slot: str = "", at: float = 0) -> None:
+    """The working copy, and the questions that were about it. `slot`, `at`: the tries the answer that asks for it is at (_let_go)."""
     fu.work_clear()
-    _forget_tries()
+    _let_go(slot, at)
     _close(("install", "test"))
 
 
@@ -2656,6 +2767,7 @@ def approved(part: dict, ctx) -> str:
             return said
         got = "Fetched: " + ", ".join(res.get("packages") or []) if kind == "packages" else f"Approved: the service {(res.get('service') or {}).get('name')}"
         emit({"t": "text", "v": got + ".\n\n"})
+        _keep(ctx.slot, None)                            # (a new yes: a new count)
         return got + (". Your checks can use them." if kind == "packages" else ". The next install starts it.") + " Carry on and install it; that yes covers it."
     if kind == "test":
         return ctx.me._test(part.get("only") or [])
@@ -2696,7 +2808,7 @@ def approved(part: dict, ctx) -> str:
             emit({"t": "text", "v": said + "\n\nThe change is not at fault, and is kept. Say **install it** to try again.\n\n"})
             return fixer_hands.Done(said)
         rec = _failed(yes, "\n".join(f"{f.get('name')}: {f.get('why')}" for f in chk["failed"]))
-        if rec["over"] or not _keep(ctx.slot, {**rec, "next": "go"}):
+        if not _keep(ctx.slot, {**rec, "next": "" if rec["over"] else "go"}) or rec["over"]:
             emit({"t": "text", "v": said + "\n\nThe change is kept. Reply **fix it** to have it put right.\n\n"})
             return fixer_hands.Done(said)
         emit({"t": "text", "v": said + "\n\nFixing it.\n\n"})
@@ -2705,7 +2817,7 @@ def approved(part: dict, ctx) -> str:
         if ctx.cancel.is_set():
             return fixer_hands.Done("Stopped. Nothing was installed.")
         try:
-            _go(ctx.slot, yes, chk.get("candidate"))
+            _go(ctx.slot, yes, chk.get("candidate"), ctx.me.how)
             ctx.begun = True
             said = f"The checks passed ({chk.get('suites', 0)} test suites). **Installing now.** Fixer restarts and tests itself. It takes a few minutes."
         except fu.Trouble as e:
@@ -2732,7 +2844,7 @@ def undo_now(emit) -> str:
         said = "There is no update to undo: the version running now is one you put there."
     else:
         try:
-            _forget_tries()
+            _let_go()
             fu.spawn_kernel(["back"])
             said = "Going back to the version before the last update. Fixer restarts and tests itself. It takes a few minutes."
         except fu.Trouble as e:

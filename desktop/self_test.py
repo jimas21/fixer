@@ -81,7 +81,7 @@ spawned: list[list[str]] = []
 fu.spawn_kernel = lambda command: spawned.append(list(command)) or 1      # recorded, never run
 
 
-def talk(script: list, text: str = "change yourself", slot: str = "chat:a", history=(), approved: bool = False, **last):
+def talk(script: list, text: str = "change yourself", slot: str = "chat:a", history=(), approved: bool = False, alone: float = 0, **last):
     """One chat turn through the real server code. `script`: what the model does each round: a string (its words) or a
     list of (tool, arguments); or a function (messages, closed) that answers with either. Returns (frames, the tool results
     the model got in its last round, the messages of the first round; `talk.rounds` has every round's)."""
@@ -100,7 +100,7 @@ def talk(script: list, text: str = "change yourself", slot: str = "chat:a", hist
     fd._read_page = lambda u, cancel=None: "page words"
     try:
         fd._chat_agent({"instructions": "me", "slot": slot, "messages": [*history, {"role": "user", "text": text, **last}],
-                        **({"_approved": True} if approved else {})}, frames.append, threading.Event(), 1)
+                        **({"_approved": True} if approved else {}), **({"_alone": alone} if alone else {})}, frames.append, threading.Event(), 1)
     finally:
         fd._chat_llama_once, fd._web_results, fd._read_page, fd.LLAMA.vision = real
     got = "\n".join(m["content"] for m in saw[-1] if m["role"] == "tool")
@@ -387,6 +387,9 @@ def case_the_owners_files_and_parts():
     check("The checks passed" in got and spawned and "new_helper.py" in fu.managed(fu.CANDS / spawned[0][1] / "files"), "a new module of its own is installable")
 
 
+fd._how = lambda p: {} if p.get("_alone") else {"phone": "me", "asked": "change yourself"}
+
+
 class kernel_says:
     """The frozen kernel's answers, one after another (the real gates are in recovery_test.py and resealed_test.py)."""
 
@@ -543,13 +546,28 @@ def ends(result: str, why: str = "", cand: str = "c1", **more) -> None:
     fu._outcome(result, why, cand=cand, **more)
 
 
+def to_begin() -> dict:
+    """{chat: the record} the server begins an answer for by itself, just now (that it does: turn_server_test.py)."""
+    return dict(fs.to_carry_on()[1])
+
+
+def by_itself(script: list, slot: str):
+    """That answer, as fixer_desktop._begin_try runs it."""
+    at = to_begin().get(slot, {}).get("at") or 0
+    check(at and fs.take_up(slot, at), f"{slot}: the computer carries on by itself")
+    try:
+        return talk(script, text=fs.BY_ITSELF, slot=slot, alone=at)
+    finally:
+        fs.put_down(slot, at, True)
+
+
 def told_at_start(slot: str) -> str:
     _, _, first = talk(["Fine."], text="how did it go?", slot=slot)
     return first[-1]["content"]
 
 
 def case_put_right():
-    """12-26, the owner: what did not stay is fixed and installed again, and his one yes covers that."""
+    """12-26, the owner: what did not stay is fixed and installed again, and his one yes covers that. 12-27: by itself when it went back."""
     fs.set_install(True)
     fresh()
     web = [("web_search", {"query": "x"})]
@@ -575,24 +593,27 @@ def case_put_right():
     other = told_at_start("chat:else")
     check("did NOT stay" in other and "install again" not in other, "another chat hears what happened, and does nothing about it")
     with kernel_says(breaks("FAIL: two"), PASSES):
-        frames, got, first = talk([[again(1)], [INSTALL], [again(2)], [INSTALL], "Fixed."], text="and?", slot="chat:back")
+        check(list(to_begin()) == ["chat:back"], "an answer begins by itself, in the chat it was made in and no other")
+        frames, got, first = by_itself([[again(1)], [INSTALL], [again(2)], [INSTALL], "Fixed."], "chat:back")
         said = first[-1]["content"]
+        check("change yourself" in said and "I wrote nothing just now" in said, f"with what he had asked for, and that he wrote nothing: {said[:600]}")
         check("did NOT stay" in said and "it did not answer" in said and "boom" in said and "try 1 of 3" in said and "without" not in said[-300:], f"its own chat hears why, and to put it right: {said[-900:]}")
         check("try 2 of 3" in got and len(spawned) == 2 and not waiting(), f"a failed check on the way is a try too, and the third goes in: {got[-600:]}")
     check(fs.is_outside("chat:back"), "(the log is no word of his: the chat counts as one that read from outside)")
+    check(not to_begin() and "Carried on by myself after it did not stay: " in fs._history("chat:back"), "once for each time, and on the record")
     check("it did not answer" in fs._history("chat:back") and "FAIL: two" in fs._history("chat:back") and "FAIL" not in fs._history("chat:else"), "each is in the record of updates")
     log_ = sec.read_log(fu.SELF / "update.log", 1 << 30)
-    check("try 1 of 3 at a change did not stay: it did not answer" in log_ and "try 2 of 3" in log_, "and in the log")
+    check("try 1 of 3 at a change did not stay: it did not answer" in log_ and "try 2 of 3" in log_ and "carries on by itself with a change that did not stay (1 of at most 3 times)" in log_, "and in the log")
     raw = (fu.SELF / "yes.json").read_bytes()
     check(sec.is_sealed(fu.SELF / "yes.json") and b"FAIL: two" not in raw, "sealed")
     # the third fails too
     ends("went_back", "it did not answer either")
     with kernel_says() as k:
-        frames, got, first = talk([[INSTALL], "I stop."], text="and now?", slot="chat:back")
+        frames, got, first = by_itself([[INSTALL], [("update_myself", {"action": "discard"})], [EDIT], [INSTALL], "I stop."], "chat:back")
         said = first[-1]["content"]
         check("the last of 3 tries" in said and all(x in said for x in ("1. ", "2. ", "3. ", "FAIL: two", "it did not answer either")), f"it stops, with every reason: {said[-1200:]}")
-        check("had its last try" in got and len(spawned) == 2 and not k.asked and not waiting(), f"and nothing more goes in: {got}")
-    check("tries" not in told_at_start("chat:back") and not fixer_yes.mends(), "told once")
+        check(got.count("had its last try") == 2 and len(spawned) == 2 and not k.asked, f"and nothing more goes in, thrown away and made anew or not: {got}")
+    check("tries" not in told_at_start("chat:back") and not to_begin(), "told once")
     fresh()
     # three failed checks in one answer
     with kernel_says(ASKS, breaks("A"), breaks("B"), breaks("C")) as k:
@@ -600,6 +621,7 @@ def case_put_right():
         note, _ = say("yes")
         _, got, _ = talk([[again(1)], [INSTALL], [again(2)], [INSTALL], [INSTALL], "I stop."], text=str(note), slot="chat:three", approved=True)
         check("the last of 3 tries" in got and "had its last try" in got and not spawned and len(k.asked) == 4, f"three failures: it stops: {got[-900:]}")
+        check(not to_begin(), "a check that failed is no reason to begin an answer")
     fresh()
     # asked for in his own words, the checks before the install count from the first one on
     with kernel_says(breaks("A"), PASSES) as k:
@@ -620,7 +642,7 @@ def case_put_right():
         with kernel_says(ASKS, breaks("A")):
             talk([web, [EDIT], [INSTALL], "Asked."], slot="chat:one")
             got, told = say("yes")
-            check(got is True and "Reply **fix it**" in told and not fixer_yes.mends(), f"one try: it is left to him: {told}")
+            check(got is True and "Reply **fix it**" in told and not to_begin(), f"one try: it is left to him: {told}")
     finally:
         fs.TRIES = real
     fresh()
@@ -645,27 +667,27 @@ def case_put_right_has_limits():
     # a protected file
     failed("chat:guard")
     with kernel_says(deep):
-        frames, _, _ = talk([[guard("fixer_wall.py")], [INSTALL], "Asked."], slot="chat:guard")
+        frames, _, _ = by_itself([[guard("fixer_wall.py")], [INSTALL], "Asked."], "chat:guard")
         check(len(spawned) == 1 and waiting() and "This changes what guards Fixer:" in words(frames), f"a file that guards Fixer and was not in it: asked: {words(frames)}")
     failed("chat:guard2", guard("fixer_wall.py"), yes=(deep,))
     with kernel_says(PASSES) as k:
-        talk([[("change_code", {"path": "desktop/fixer_wall.py", "find": "X = 1", "replace": "X = 2"})], [INSTALL], "Fixed."], slot="chat:guard2")
+        by_itself([[("change_code", {"path": "desktop/fixer_wall.py", "find": "X = 1", "replace": "X = 2"})], [INSTALL], "Fixed."], "chat:guard2")
         check(len(spawned) == 2 and not waiting() and k.asked == [(["check"], True, [])], f"one that was in it is covered: {k.asked}")
     ends("went_back", "again")
     with kernel_says(deep):
-        talk([[guard("fixer_secure.py")], [INSTALL], "Asked."], slot="chat:guard2")
+        by_itself([[guard("fixer_secure.py")], [INSTALL], "Asked."], "chat:guard2")
         check(len(spawned) == 2 and waiting(), "but not the next one beside it")
     failed("chat:guard3", guard("fixer_wall.py"), yes=(deep,))
     with kernel_says({**deep, "no_longer": ["guard_test.py"]}) as k:
-        frames, _, _ = talk([[INSTALL], "Asked."], slot="chat:guard3")
+        frames, _, _ = by_itself([[INSTALL], "Asked."], "chat:guard3")
         check(len(spawned) == 1 and "These checks no longer hold: guard_test.py." in words(frames), f"nor a fixed check that no longer holds: {words(frames)}")
     failed("chat:guard4", guard("fixer_wall.py"), yes=(deep,))
     with kernel_says(deep):
-        talk([[("web_search", {"query": "x"})], [INSTALL], "Asked."], slot="chat:guard4")
+        by_itself([[("web_search", {"query": "x"})], [INSTALL], "Asked."], "chat:guard4")
         check(len(spawned) == 1 and waiting(), "nor anything deep in an answer that read a page")
     failed("chat:page")
     with kernel_says(ASKS):
-        talk([[again(1)], [("web_search", {"query": "x"})], [INSTALL], "Asked."], slot="chat:page")
+        by_itself([[again(1)], [("web_search", {"query": "x"})], [INSTALL], "Asked."], "chat:page")
         check(len(spawned) == 1 and waiting(), "and with Ask After Web on, nothing at all in such an answer")
     # what comes along with his message is no word of his
     failed("chat:brought")
@@ -677,61 +699,138 @@ def case_put_right_has_limits():
     meta = fu.work_meta()
     fu._save(fu.WORK / "meta.json", {**meta, "bundles": ["b1"]})
     with kernel_says(ASKS):
-        frames, _, _ = talk([[again(1)], [INSTALL], "Asked."], slot="chat:pack")
+        frames, _, _ = by_itself([[again(1)], [INSTALL], "Asked."], "chat:pack")
         check(len(spawned) == 1 and waiting() and "It adds a package or a service." in words(frames), f"a package: asked: {words(frames)}")
     # another file of its code goes along, another change does not
     failed("chat:more")
     with kernel_says(PASSES):
-        talk([[("change_code", {"path": "desktop/new_helper.py", "replace": "X = 1\n"})], [INSTALL], "Fixed."], slot="chat:more")
+        by_itself([[("change_code", {"path": "desktop/new_helper.py", "replace": "X = 1\n"})], [INSTALL], "Fixed."], "chat:more")
         check(len(spawned) == 2 and not waiting(), "a new file that the fix needs is covered")
     failed("chat:other")
     fu.work_clear()
     with kernel_says(ASKS):
-        frames, _, _ = talk([[("change_code", {"path": "desktop/new_helper.py", "replace": "X = 1\n"})], [INSTALL], "Asked."], slot="chat:other")
+        frames, _, _ = by_itself([[("change_code", {"path": "desktop/new_helper.py", "replace": "X = 1\n"})], [INSTALL], "Asked."], "chat:other")
         check(len(spawned) == 1 and waiting() and "This is another change than the one you said yes to." in words(frames), f"another change is asked about: {words(frames)}")
     failed("chat:theirs")
     fu.work_write("other_helper.py", "X = 1\n", by="chat:else")
     with kernel_says(ASKS):
-        talk([[again(1)], [INSTALL], "Asked."], slot="chat:theirs")
+        by_itself([[again(1)], [INSTALL], "Asked."], "chat:theirs")
         check(len(spawned) == 1 and waiting(), "nor does what another chat left there go along")
     failed("chat:mine")
     with kernel_says(ASKS):
         talk([[again(1)], [INSTALL], "Asked."], slot="chat:elsewhere")
         check(len(spawned) == 1 and waiting(), "in another chat it covers nothing")
-    # his next message is about something else
+    # an answer to a new message of his is under the ordinary rules, whatever he writes: fixing goes on, the install asks
     failed("chat:next")
-    told_at_start("chat:next")
+    fixer_yes.agree("chat:next", ["web"])                # (he is asked even where the job would not be)
     with kernel_says(ASKS):
-        talk([[again(1)], [INSTALL], "Asked."], slot="chat:next")
-        check(len(spawned) == 1 and waiting() and not fixer_yes.mends(), "it ends with the answer that heard of the failure")
+        frames, _, first = talk([[again(1)], [INSTALL], "Asked."], text="leave that. add something completely different", slot="chat:next")
+        said = first[-1]["content"]
+        check(len(spawned) == 1 and waiting() and "An earlier change here did not stay." in words(frames), f"his next message can't use the old yes: {words(frames)}")
+        check("did NOT stay" in said and "Fix the copy only if I ask" in said and "yes covers" not in said, f"he is told what happened, no more: {said[-700:]}")
+    check(not to_begin(), "and nothing goes on by itself any more")
+    with kernel_says(ASKS, ASKS):
+        talk([[again(2)], [INSTALL], "Asked."], text="and now?", slot="chat:next")
+        check(len(spawned) == 1 and waiting(), "nor can the one after")
+        # a new yes begins a new count
+        with kernel_says(breaks("one"), breaks("two"), PASSES):
+            note, told = say("yes")
+            check("try 1 of 3" in str(note), f"a new yes, a new count: {note} {told}")
+            talk([[again(3)], [INSTALL], [again(4)], [INSTALL], "Fixed."], text="yes\n\n" + str(note), slot="chat:next", approved=True)
+            check(len(spawned) == 2 and len(fixer_yes.mends()["chat:next"]["tries"]) == 2, "with all its tries")
+    # he writes while such an answer is running
+    failed("chat:beside")
+    at = to_begin()["chat:beside"]["at"]
+    fs.take_up("chat:beside", at)
+    with kernel_says(ASKS):
+        _, _, first = talk([[INSTALL], "Asked."], text="what are you doing?", slot="chat:beside")
+        check(len(spawned) == 1 and waiting() and "did NOT stay" not in first[-1]["content"], "the answer to it can't use the old yes, and leaves the telling to the other")
+    with kernel_says(PASSES):
+        talk([[again(1)], [INSTALL], "Fixed."], text=fs.BY_ITSELF, slot="chat:beside", alone=at)
+        check(len(spawned) == 2, "which goes on as it was")
+    fs.put_down("chat:beside", at, True)
+    # cut off by the server's end, or by his Stop: not begun again, he is told at his next message
+    failed("chat:cut-off")
+    fs.take_up("chat:cut-off", to_begin()["chat:cut-off"]["at"])
+    fs.RUNS_NOW.clear()
+    check(not to_begin() and "did NOT stay" in told_at_start("chat:cut-off") and "did NOT stay" not in told_at_start("chat:cut-off"), "one that was cut off is not begun again")
+    # never more of them than tries, also when what it ends on uses up none
+    failed("chat:often")
+    for n in range(3):
+        with kernel_says(PASSES):
+            by_itself([[INSTALL], "Installing."], "chat:often")
+        ends("not_installed", "work was still running after 15 minutes", fault="wait")
+    check(len(spawned) == 4 and not to_begin() and "Nothing was touched" in told_at_start("chat:often"), f"three at most: {len(spawned)}")
     # the time
     failed("chat:late")
-    fixer_yes.agree("chat:late", ["web"])                # (he is asked even where the job would not be)
+    fixer_yes.agree("chat:late", ["web"])
     fixer_yes._change(lambda d: d["mends"]["chat:late"].update(at=time.time() - fs.MEND_S - 1))
+    check(not to_begin(), "after 30 minutes nothing goes on by itself")
     with kernel_says(ASKS):
         frames, _, first = talk([[again(1)], [INSTALL], "Asked."], slot="chat:late")
-        check(len(spawned) == 1 and waiting() and "more than 30 minutes ago" in words(frames) and "the computer asks me" in first[-1]["content"], f"after 30 minutes he is asked: {words(frames)}")
+        check(len(spawned) == 1 and waiting() and "did NOT stay" in first[-1]["content"] and "Fix the copy only if I ask" in first[-1]["content"], f"he is told once, and an install asks: {words(frames)}")
+    failed("chat:long")
+    at = to_begin()["chat:long"]["at"]
+    fs.take_up("chat:long", at)
+    fixer_yes._change(lambda d: d["mends"]["chat:long"].update(at=at - fs.MEND_S - 1))
+    with kernel_says(ASKS):
+        frames, _, _ = talk([[again(1)], [INSTALL], "Asked."], text=fs.BY_ITSELF, slot="chat:long", alone=at - fs.MEND_S - 1)
+        check(len(spawned) == 1 and waiting() and "more than 30 minutes ago" in words(frames), f"one that takes that long asks: {words(frames)}")
+    # thrown away: nothing goes on by itself, and what was tried still counts
     failed("chat:gone")
     fs.throw_away()
-    check(not fixer_yes.mends(), "thrown away, it is over")
+    check(not to_begin() and fixer_yes.mends()["chat:gone"]["tries"], "thrown away, nothing goes on, and the try still counts")
+    with kernel_says(ASKS):
+        talk([[EDIT], [INSTALL], "Asked."], text="again please", slot="chat:gone")
+        check(len(spawned) == 1 and waiting(), "made anew, he is asked")
+    fresh()
+    DISCARD = ("update_myself", {"action": "discard"})
+    for slot, answers, more in (("chat:count", (ASKS, breaks("A"), breaks("B"), breaks("C")), True), ("chat:count-own", (breaks("A"), breaks("B"), breaks("C")), False)):
+        fresh()
+        with kernel_says(*answers) as k:
+            steps, text = [[EDIT], [INSTALL]], "change yourself"
+            if more:
+                talk([[("web_search", {"query": "x"})], *steps, "Asked."], slot=slot)
+                steps, text = [], str(say("yes")[0])
+            _, got, _ = talk([*steps, [again(1)], [INSTALL], [DISCARD], [EDIT], [INSTALL], [DISCARD], [EDIT], [INSTALL], "I stop."], text=text, slot=slot, approved=more)
+            check("try 2 of 3" in got and "the last of 3 tries" in got and "had its last try" in got and not spawned and len(k.asked) == len(answers),
+                  f"{slot}: thrown away and made anew, it is the same count: {got[-500:]}")
+        with kernel_says(ASKS):
+            talk([[INSTALL], "Asked."], text="go on", slot=slot)
+            check(not spawned and waiting(), f"{slot}: nor does his next message start it again by itself")
+        fixer_yes._change(lambda d: d["mends"][slot].update(at=time.time() - fs.MEND_S - 1))
+        fs._settle()
+        check(slot not in fixer_yes.mends(), f"{slot}: after 30 minutes it is over")
     failed("chat:gone")
     check(fixer_yes.forget({"chat:gone"}) and not fixer_yes.mends(), "so it is with its chat")
-    # only an answer to a message of his goes on with it: not one that goes on by itself with a picture, nor a piece of work
+    # only that answer goes on with it: not one that goes on by itself with a picture, nor a piece of work, nor one to him
     failed("chat:self")
-    fs.outcome_note("chat:self")
-    check(fs.Turn("chat:self", "", lambda f: None, mends=True).mending() and not fs.Turn("chat:self", "", lambda f: None).mending(), "nothing but an answer to him")
+    at = to_begin()["chat:self"]["at"]
+    fs.take_up("chat:self", at)
+    turn = lambda slot="chat:self", **k: fs.Turn(slot, "", lambda f: None, **k).mending()  # noqa: E731
+    check(turn(mends=True, carries_on=at) and not turn() and not turn(mends=True) and not turn(mends=True, approved=True) and not turn("chat:self2", mends=True, carries_on=at),
+          "nothing but the answer that was begun for it")
+    t = fs.Turn("chat:self", "", lambda f: None, mends=True, carries_on=at)
+    real, fu.manifest = fu.manifest, lambda *a: {"by": "fixer"}
+    try:
+        check("waits for the owner's yes" in t.update({"action": "undo"}) and not t.undo, "and it takes nothing back that nobody asked about")
+    finally:
+        fu.manifest = real
+    fs.put_down("chat:self", at, True)
     # what he takes back is not brought in again
     mine, was = fu.snapshot("fixer", parent=fu.current()), fu.current()
     fu._set_current(mine)
+    failed("chat:back2")
     fs.undo_now(lambda f: None)
     fu._set_current(was)
-    check(not fixer_yes.mends(), "undo ends it")
+    check(not to_begin() and fixer_yes.mends()["chat:back2"]["tries"], "undo ends it, and starts no count again")
     fresh()
 
 
 def case_not_the_changes_fault():
     """What no change to the code would put right uses up no try, and is not answered with an edit."""
     fs.set_install(True)
+    fu.OUTCOME.unlink(missing_ok=True)
     for why, fault, words_ in (("work was still running after 15 minutes; ask again when it is quiet", "wait", "install again now"), ("the disk is almost full", "outside", "what is in the way"),
                                ("the running code was replaced after the checks (a deploy?); check again", "wait", "install again now")):
         for said in ({"fault": fault}, {}):              # (recovery code from before 12-26 does not say)
@@ -739,7 +838,7 @@ def case_not_the_changes_fault():
             with kernel_says(PASSES, PASSES):
                 talk([[EDIT], [INSTALL], "Installing."], slot="chat:wait")
                 ends("not_installed", why, **said)
-                _, _, first = talk([[INSTALL], "Installing."], slot="chat:wait")
+                _, _, first = by_itself([[INSTALL], "Installing."], "chat:wait")
                 check("used up no try" in first[-1]["content"] and words_ in first[-1]["content"] and "Nothing was touched" in first[-1]["content"], f"{why}: {first[-1]['content'][-500:]}")
                 check(len(spawned) == 2 and not waiting() and fixer_yes.mends()["chat:wait"]["tries"] == [], f"{why}: the same copy goes in again, no try used")
     check(fu.fault_of({"result": "went_back", "why": "the update was cut short (x)"}) == "wait" and fu.fault_of({"result": "went_back", "why": "not everything could be stopped"}) == "outside"
@@ -748,7 +847,7 @@ def case_not_the_changes_fault():
     with kernel_says(PASSES, breaks("deployed", "current"), breaks("too", "pinned check", before=True), breaks("mine"), PASSES):
         talk([[EDIT], [INSTALL], "Installing."], slot="chat:theirs")
         ends("went_back", "it did not start")
-        _, got, _ = talk([[again(1)], [INSTALL], [INSTALL], [INSTALL], [again(2)], [INSTALL], "Fixed."], slot="chat:theirs")
+        _, got, _ = by_itself([[again(1)], [INSTALL], [INSTALL], [INSTALL], [again(2)], [INSTALL], "Fixed."], "chat:theirs")
         check(got.count("used up no try") == 2 and "try 2 of 3" in got and len(spawned) == 2, f"nor does a check that failed for another reason: {got[-900:]}")
     fresh()
     with kernel_says(ASKS, breaks("deployed", "current")):
@@ -762,17 +861,26 @@ def case_not_the_changes_fault():
     told_at_start("chat:else")
     fu._outcome("installed", undo=True)                  # another outcome took its place
     said = told_at_start("chat:over")
-    check("the disk is almost full" in said and "used up no try" in said, f"its chat still hears of it: {said[-400:]}")
+    check("the disk is almost full" in said and "Nothing was touched" in said, f"its chat still hears of it: {said[-400:]}")
     fresh()
     with kernel_says(PASSES, breaks("A")):
         talk([[EDIT], [INSTALL], "Installing."], slot="chat:book")
         ends("went_back", "it did not start")
-        real, fixer_yes.mend = fixer_yes.mend, lambda slot, rec: real(slot, rec) if not (rec or {}).get("sums") or rec.get("next") or len(rec["tries"]) < 2 else 1 / 0
+        real, fixer_yes.mend = fixer_yes.mend, lambda slot, rec: real(slot, rec) if len((rec or {}).get("tries") or []) < 2 else 1 / 0
         try:
-            talk([[again(1)], [INSTALL], [again(2)], [INSTALL], "Asked."], slot="chat:book")
+            by_itself([[again(1)], [INSTALL], [again(2)], [INSTALL], "Asked."], "chat:book")
         finally:
             fixer_yes.mend = real
         check(len(spawned) == 1 and not waiting(), "a try that can't be written down is the last one of its answer")
+    # what its own check run changed on this computer is its fault; what a deploy put there meanwhile is not
+    for gate in ("left alone", "packages"):
+        check(not fu.not_the_change([{"gate": gate, "name": "x", "why": "changed while the checks ran"}]), f"{gate}: a try")
+        fresh()
+        with kernel_says(ASKS, breaks("changed while the checks ran", gate), PASSES):
+            talk([[("web_search", {"query": "x"})], [EDIT], [INSTALL], "Asked."], slot="chat:touches")
+            note, told = say("yes")
+            check("try 1 of 3" in str(note) and "not at fault" not in told, f"{gate}: after his yes too: {told}")
+    check(fu.not_the_change([{"gate": "left alone", "name": "x", "why": "x", "deployed": True}]), "a deploy just then: no try")
     fresh()
     # another check is running: waited for
     os.environ["FIXER_UPDATE_BUSY_S"], real = "30", fs.time.sleep

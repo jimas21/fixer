@@ -5153,7 +5153,7 @@ def _note_end(p: dict, shown: _Shown, keys: dict) -> None:
     (_agent_run), so the next one knows of it. A request that sent only the end of the chat has to fit the record first."""
     slot = str(p.get("slot") or "")
     chat, mode, check = _chat_of(slot).casefold(), _mode_of(p), p.get("check")
-    if shown.over or sec.before_erase() or isinstance(p.get("carry"), dict) or not chat.startswith("chat:") or slot.count(":") != 1 \
+    if shown.over or sec.before_erase() or isinstance(p.get("carry"), dict) or p.get("_alone") or not chat.startswith("chat:") or slot.count(":") != 1 \
             or "agent" not in (p.get("caps") or []) or _tune("chat_record", 1) < 1:
         return
     try:
@@ -5240,15 +5240,18 @@ def _chat_turn(p: dict, emit, cancel):
     # First, before any words are looked at: a carry has none of mine, so it can never be an old "approve" or "undo" again.
     if isinstance(p.get("carry"), dict):
         return _chat_carry(p, emit, cancel)
-    _carry_drop(str(p.get("slot") or "chat"))            # my new message wins over going on with the last one
+    alone = p.get("_alone")                              # the computer began it (_begin_try): there is no message of his in it
+    if not alone:
+        _carry_drop(str(p.get("slot") or "chat"))        # my new message wins over going on with the last one
     began = time.monotonic()                             # for the speed readings
     as_sent = p
     as_sent.pop("_approved", None)                       # only ever set just below, by his own yes
+    as_sent.pop("_brought", None)
     # 12-23: the owner's own words that are acted on before any model runs (fixer_yes.owner_said): the brake on a
     # self-update, which must work when the model an update left behind no longer does, and his yes or no to something
     # he was asked to approve (an install written after outside text, packages, a service), which no model may give.
-    mine = next((m.get("text") or "" for m in reversed(as_sent.get("messages") or [])
-                 if isinstance(m, dict) and m.get("role") != "assistant"), "")
+    mine = "" if alone else next((m.get("text") or "" for m in reversed(as_sent.get("messages") or [])
+                                  if isinstance(m, dict) and m.get("role") != "assistant"), "")
     # 12-25: whatever asked, it is the question he was shown last that a yes or no answers, and only that one
     asked_by = _yes_sources(as_sent, emit, cancel)
     voice_last = max((a["at"] for a in asked_by[1].open()), default=0) >= max((a["at"] for s in asked_by for a in s.open()), default=0)
@@ -5259,14 +5262,14 @@ def _chat_turn(p: dict, emit, cancel):
         log.info("his answer: %s to %s", word, about)
         emit({"t": "status", "v": "Working…"})
     try:
-        said = fixer_yes.owner_said(mine, emit, asked_by, lambda _: bool(fixer_self.undo_now(emit)))
+        said = False if alone else fixer_yes.owner_said(mine, emit, asked_by, lambda _: bool(fixer_self.undo_now(emit)))
     finally:
         if answering:
             log.info("his answer: %s to %s done in %.1f s", word, about, time.monotonic() - answering)
     if said is True:
         _ask_frame(as_sent, emit, cancel, 0)             # another one may be open still
         return
-    if not said and not fixer_yes.answers(mine) and voice_last:      # the name of one of several voices, or a longer yes
+    if not alone and not said and not fixer_yes.answers(mine) and voice_last:      # the name of one of several voices, or a longer yes
         _voice_answer(mine, as_sent.get("slot"))
     if isinstance(said, str):                            # his yes, and the answer carries on as one he approved
         msgs = [dict(m) if isinstance(m, dict) else m for m in as_sent.get("messages") or []]
@@ -5275,7 +5278,7 @@ def _chat_turn(p: dict, emit, cancel):
                 m["text"] = (m.get("text") or "") + "\n\n" + said
                 break
         # a yes to anything but its own code is never the yes that installs code
-        as_sent = {**as_sent, "messages": msgs, "_approved": getattr(said, "approved", True)}
+        as_sent = {**as_sent, "messages": msgs, "_approved": getattr(said, "approved", True), "_brought": str(said)}
     # which voice answers, for the log: a word, never the text
     voice = as_sent.get("personality")
     if not isinstance(voice, str) and isinstance(as_sent.get("instructions"), str):
@@ -5482,12 +5485,14 @@ def _chat_carry(p: dict, emit, cancel) -> None:
         tools = brain_agent.with_photo(tools, exact)
     if outcome == "shown" and not video and ctx.get("original") is None:
         ctx["original"] = ctx.get("mine")                # my photo was the open one: now there is a change to go back from
+    before = ctx["me"]
     ctx.update(p=new, msgs=msgs, tools=tools, open_photo=None, several=0, legs=legs,
                # room to still do something: a turn that looked a lot up would otherwise get only a closing round
                room=max(ctx["room"], spent + 8000),
                # a picture is not my words: this answer asks before it installs
                me=(me := fixer_self.Turn(new.get("slot"), ctx["me"].ask, timed, outside=True, approved=False)),
                work_on=(work := _work_on(new, me, timed, cancel)), hands=_hands(new, me, timed, cancel, work))
+    me.stopped = before.stopped                          # the same answer still: a last try that was used up in it stays that
     resume = {**state, "spent": spent, "closed": final,
               "seen_outside": state["seen_outside"] or bool(images)}
     emit({"t": "info", "model": repo, "model_name": repo.split("/", 1)[-1].replace("-", " ")})
@@ -5913,7 +5918,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     history = [m for m in p.get("messages") or [] if m.get("text") or m.get("image")]
     # 12-25: the computer's record of this chat (memory only), from what the phone sent, before anything is added to it
     slot = str(p.get("slot") or "chat")
-    chatrec, numbers, numbered = None, [], slot.startswith("chat:") and slot.count(":") == 1
+    alone = float(p.get("_alone") or 0)                  # (one the computer began has no message for the record, and not the phone's key)
+    chatrec, numbers, numbered = None, [], slot.startswith("chat:") and slot.count(":") == 1 and not alone
     if numbered and _tune("chat_record", 1) >= 1:
         brain_memory.RECORDS.limits(_tune("record_chats", 40), _tune("record_mb", 4), _tune("record_total_mb", 60))
         chatrec = brain_memory.RECORDS.enter(slot.casefold(), _mode_of(p), _phone_of(p), _mode_of(p) != brain_memory.DEFAULT,
@@ -5928,7 +5934,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         brain_memory.RECORDS.retry(chatrec, numbers[-1])  # sent again: what that message looked up before goes
     jobs = p.get("_queue") or []
     note = _queue_note(jobs, p.get("slot"), None, None)  # no card or memory figures pushed into my message
-    note = "\n\n".join(x for x in (note, fixer_self.outcome_note(p.get("slot")), _takes_note(p), _project_note(p), _code_note(p, chatrec), fixer_work.work_note(p.get("slot")), fixer_term.note(p.get("slot"))) if x)   # what became of an update to its own code
+    # (12-27: what his yes brought is said here: the agent gets his message as he typed it, and never heard it)
+    note = "\n\n".join(x for x in (str(p.get("_brought") or ""), note, fixer_self.outcome_note(p.get("slot"), alone, p.get("_approved") is True), _takes_note(p), _project_note(p), _code_note(p, chatrec), fixer_work.work_note(p.get("slot")), fixer_term.note(p.get("slot"))) if x)   # what became of an update to its own code
     # 12-25: what it read of its own code in this chat, and its notes: last, at the very end of my newest message (and
     # before `foreign` below, so a chat its notes mark as outside counts as outside in this same answer)
     reading = fixer_self.reading_note(p.get("slot"))
@@ -6297,7 +6304,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
                              # what the phone's own model fetched, or a scan reported, arrives as plain earlier answers
                              or (m.get("role") == "assistant" and re.search(r"https?://|www\.|What it found:|^Web results for",
                                                                              m.get("text") or "", re.I | re.M))
-                             for m in sent), approved=p.get("_approved") is True, mends=True)
+                             for m in sent), approved=p.get("_approved") is True, mends=True, carries_on=alone)
+    me.how = _how(p)
     me.brought = bool(p.get("scan") or last.get("files") or last.get("image") and added)
     ctx = {"p": p, "msgs": msgs, "tools": tools, "slot": slot, "now": now, "open_photo": open_photo, "desk": desk,
            "original": original, "mine": mine,
@@ -7168,6 +7176,7 @@ def _yes_sources(p: dict, emit, cancel) -> list:
 
     def hands(text, ask, always):
         me, steps, early = fixer_self.Turn(slot, "", emit), None, []
+        me.how = _how(p)
         if "steps" in (p.get("caps") or []):             # what his yes starts is a step like any other, and is shown at once
             steps = _steps_for(p, emit, None, brain_memory.RECORDS.chats.get(chat), 0)
             gets = {x.get("item") for x in ask["parts"] if x["do"] == "get"}
@@ -7394,6 +7403,71 @@ def _work_again() -> None:
         else:
             job.loop, job.state, job.finished = QUEUE.loop, "ready", time.monotonic()
             QUEUE.side.append(job)
+
+
+# ---- a change to its own code that did not stay (12-27, fixer_self.py): once the version before runs again, the computer begins an answer in
+# that chat by itself, which fixes the change and installs it again. It is an ordinary background reply: it waits for the phone as any does.
+
+HOW = ("mode", "mode_level", "model", "think", "effort", "personality", "safe", "exact_words", "temperature", "max_tokens")
+TRIES_LOOK_S = 2
+TRIES_WATCH: asyncio.Task | None = None
+
+
+def _how(p: dict) -> dict:
+    """What it takes to begin an answer in this chat later, without a message: kept sealed with the change that is installed, until that has
+    ended. {} = the phone does not take replies that come by themselves."""
+    if not _phone_of(p) or p.get("_alone") or not isinstance(p.get("caps"), list) or not str(p.get("slot")).startswith("chat:") or str(p["slot"]).count(":") != 1:
+        return {}
+    his = [m for m in p.get("messages") or [] if isinstance(m, dict) and m.get("role") != "assistant"]
+    words = [str(m.get("text") or "").split("\n(")[0].strip() for m in (his[:-1] if p.get("_approved") else his)]      # (a yes carries what it brought)
+    return {**{k: p[k] for k in HOW if p.get(k) is not None}, "caps": [x for x in p["caps"] if isinstance(x, str) and x != "carry"], "phone": _phone_of(p),
+            "asked": "\n".join([w for w in words if w and not w.startswith("(") and not fixer_yes.answers(w)][-3:])[-2000:]}
+
+
+def _watch_tries() -> None:
+    """On the loop: looks for how an install ends, for as long as one is on its way or an answer is to begin."""
+    global TRIES_WATCH
+    if TRIES_WATCH is None or TRIES_WATCH.done():
+        TRIES_WATCH = asyncio.get_running_loop().create_task(_tries())
+
+
+async def _tries() -> None:
+    loop = asyncio.get_running_loop()
+    while True:
+        try:
+            more, ready = await loop.run_in_executor(None, fixer_self.to_carry_on)
+            for slot, rec in ready:
+                if not (CHATS_ACTIVE or QUEUE.busy() or QUEUE.waiting() or LLAMA.paused_for):       # his own chats, pictures and videos go first
+                    await _begin_try(slot, rec)
+                    break                                    # (the next one when this one is over)
+        except Exception as e:                               # noqa: BLE001 - he is told at his next message
+            log.warning("a change that did not stay was not taken up: %s", e.__class__.__name__)
+            return
+        if not more:
+            return
+        await asyncio.sleep(TRIES_LOOK_S)
+
+
+async def _begin_try(slot: str, rec: dict) -> Job | None:
+    """One answer that the computer begins, under the record it takes up; None: not here, and he is told at his next message."""
+    loop, how, chat, at = asyncio.get_running_loop(), rec["how"], _chat_of(slot).casefold(), rec["at"]
+
+    def can() -> bool:
+        with ROOM_LOCK:
+            room = _room_of(chat)
+        repo = _chat_model(how.get("model"))
+        return (KEYSTORE.get(how.get("phone") or "") is not None and not brain_memory.RECORDS.deleted(chat) and (not room or room["mode"] == _mode_of(how))
+                and _tune("chat_agent", 1) >= 1 and gguf_choice(repo) is not None and _model_settings(repo).get("tools", True)     # (words alone would fix nothing)
+                and fixer_self.take_up(slot, at))
+    if not await loop.run_in_executor(None, can):
+        await loop.run_in_executor(None, fixer_self.put_down, slot, at, False)
+        return None
+    job = Job("chat", {**{k: v for k, v in how.items() if k not in ("phone", "asked")}, "slot": slot, "ack": True, "agent_text": fixer_self.BY_ITSELF,
+                       "messages": [{"role": "user", "text": fixer_self.BY_ITSELF}], "_alone": at, "_phone": how["phone"], "_loop": loop,
+                       "_queue": [j for j in QUEUE.snapshot() if j["kind"] != "chat"], "_eta_s": QUEUE.eta_running()}, how["phone"])
+    QUEUE.start_side(job, loop)
+    job.task.add_done_callback(lambda _: loop.run_in_executor(None, fixer_self.put_down, slot, at, not job.stop_reason and job.error is None))
+    return job
 
 
 def _repository(link: str) -> bytes:
@@ -18493,8 +18567,13 @@ async def queue_runner(app):
         _fetch_again()
     except Exception as e:                                   # noqa: BLE001
         log.warning("downloads that were going on were not taken up: %s", e.__class__.__name__)
+    fixer_self.WENT = lambda: QUEUE.loop.call_soon_threadsafe(_watch_tries)      # an install that does not even begin ends in this server
+    _watch_tries()
     yield
+    fixer_self.WENT = lambda: None
     task.cancel()
+    if TRIES_WATCH:
+        TRIES_WATCH.cancel()
 
 
 async def _watch(job: Job, send, phone: str, reattach: bool = False, after: int = 0):
@@ -19268,6 +19347,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 payload.pop("_queue", None)            # private keys: never taken from the phone
                 payload.pop("_slot", None)
                 payload.pop("_loop", None)
+                payload.pop("_alone", None)
             if op in ("code", "compare") and isinstance(payload, dict):
                 payload = {**{k: v for k, v in payload.items() if not k.startswith("_")}, "_phone": phone}
             if op == "warm" and isinstance(payload, dict):

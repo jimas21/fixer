@@ -152,7 +152,7 @@ STATIC = {"brain_agent.py": ("MY_WORD", "owner_text", "_read_wording", "_blocked
 WORDS = {"job_chat": "", "_chat_turn": "", "_chat_agent": "Turn"}
 # of these, which call nearly all of their file, only the constants they read are followed, not what they call
 BIG = {"handle", "local_quit", "_HandsEnv", "_hands", "_yes_sources", "job_chat", "_chat_turn", "_chat_agent", "_chat_carry", "_open_questions", "_WorkStart", "_work_on", "job_code"}
-MARKS = {"_approved"}            # what a request carries once he said yes: naming it on another line is deep too
+MARKS = {"_approved", "_alone"}  # what a request carries once he said yes, or when the computer goes on by that yes: naming it on another line is deep too
 # the files that guard as a whole, and the two of which parts do: what sets something in one of these from another file is named
 _INTO = {"fixer_desktop.py": "the server: who may talk to Fixer, and what counts as your word", "brain_agent.py": "what the chat model may do by itself"}
 # files that define how something is kept on disk: a change to one is tried on records first (fixer_drill.sealing)
@@ -1492,7 +1492,7 @@ def outcome() -> dict | None:
 CUT_SHORT = "the update was cut short"
 NOT_ITS_FAULT = (CUT_SHORT, "not everything could be stopped", "the old server is still the one answering", "a different version answered than the one installed",
                  "the files could not be put in place", "the test message could not be sent", "the updater itself failed")
-OUTSIDE_GATES = {"ready", "current", "left alone", "packages"}      # of a check, the same
+OUTSIDE_GATES = {"ready", "current"}                     # of a check, the same (what its own run changed on this computer is the change's fault)
 
 
 def fault_of(o: dict) -> str:
@@ -1508,7 +1508,7 @@ def fault_of(o: dict) -> str:
 
 def not_the_change(failed: list[dict]) -> bool:
     """Did a check fail only on what no change to the code would put right?"""
-    return all(f.get("gate") in OUTSIDE_GATES or f.get("before") for f in failed)
+    return all(f.get("gate") in OUTSIDE_GATES or f.get("before") or f.get("deployed") for f in failed)
 
 
 def _outcome(result: str, why: str = "", **more) -> dict:
@@ -2095,7 +2095,7 @@ def _check(trials: Trials) -> dict:
         after = _tree(files)
         touched = put_fixed_back(sorted(p for p in {*before, *after} if before.get(p) != after.get(p)), fixed)
         if touched:
-            failed.append({"gate": "left alone", "name": "files outside the checks", "why": "these changed while the checks ran, "
+            failed.append({"gate": "left alone", "name": "files outside the checks", **({"deployed": True} if Placing.now().encode() != fixed.get("", b"") else {}), "why": "these changed while the checks ran, "
                            "which must touch nothing but their own folder (or the owner deployed just then): "
                            + ", ".join(os.path.relpath(p, ROOT) for p in touched)[:600] + "; tell the owner exactly this"})
         return bool(touched)

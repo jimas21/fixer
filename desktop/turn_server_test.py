@@ -669,11 +669,151 @@ def case_his_yes():
     check(not any(x.startswith("his answer:") for x in lines), "a yes to nothing is an ordinary message")
 
 
+def case_what_his_yes_brought():
+    """The agent hears it (12-27: it got his message as he had typed it, a bare yes), and the record keeps his own words."""
+    class Yes(str):
+        approved = True
+    with swapped((fy, "owner_said", lambda *a: Yes("Not installed: " + SECRET))):
+        a = chat_job("chat:brought", lambda *_: "ok", messages=[{"role": "user", "text": "yes"}], agent_text="yes")
+    check(SECRET in a.saw[0][-1]["content"] and SECRET not in json.dumps(bm.RECORDS.chats["chat:brought"].msgs), f"{a.saw} {a.err}")
+
+
+async def case_it_carries_on_by_itself():
+    """12-27: a change to its own code went back. The computer begins an answer in that chat, once, as a reply that waits for the phone."""
+    fs, fu, loop = fd.fixer_self, fd.fixer_update, asyncio.get_running_loop()
+    saw, asked, hold = [], [], threading.Event()
+    hold.set()
+
+    def model(p, emit, cancel, port):
+        saw.append(p["_raw"])
+        hold.wait(10)
+        emit({"t": "text", "v": "I put it right."})
+        return "I put it right.", []
+
+    def went_back(slot, **more):
+        """What stands in the book when the version before runs again: the install was handed over from a message of his."""
+        sent = {"slot": slot, "mode": "default", "mode_level": 0, "model": "slot:Default", "caps": ["agent", "steps", "carry"], "personality": "me", "vault": SECRET,
+                "messages": [{"role": "user", "text": "change yourself\n(a photo is open)"}, {"role": "assistant", "text": "Ready."}, {"role": "user", "text": "yes"}],
+                "_loop": loop, "_phone": "me", **more}
+        fs._go(slot, fs._yes(fs._scope()), "c1", fd._how(sent))
+        fu._outcome("went_back", "it did not answer", cand="c1")
+
+    async def settled(s=6):
+        await asyncio.sleep(0.05)                        # (a watch is started on the loop)
+        end = time.monotonic() + s
+        while (not fd.TRIES_WATCH.done() or fs.RUNS_NOW) and time.monotonic() < end:
+            await asyncio.sleep(0.02)
+    mine = lambda: [j for j in fd.QUEUE.side if j.op == "chat"]  # noqa: E731
+    fd.KEYSTORE, keys = types.SimpleNamespace(get=lambda phone: b"k" if phone == "me" else None), fd.KEYSTORE
+    was, wake, runner = fd.QUEUE.loop, fd.QUEUE.wake, fd.queue_runner(None)
+    try:
+        with logged(), swapped(
+                (fu, "spawn_kernel", lambda c: asked.append(c) or 1), (fd, "TRIES_LOOK_S", 0.05), (fd, "_chat_llama_once", model), (fd.LLAMA, "vision", True),
+                (fd, "_prompt_tokens", lambda *a, **k: (100, True)), (fd, "_chat_model", lambda named=None: "a/b"), (fd, "gguf_choice", lambda repo: ("x", "y")),
+                (fd, "_wait_for_the_card", lambda *a: None), (fd, "_engine_news", lambda: ""), (fd, "_unseen", lambda *a: ""), (fd.LLAMA, "ensure", lambda *a: 1)):
+            check(fd._how({"slot": "chat:a", "caps": ["agent"]}) == {}, "an app that does not take replies by themselves gets none")
+            went_back("chat:Mine")
+            how = fy.mends()["chat:Mine"]["how"]
+            check(how["asked"] == "change yourself" and how["phone"] == "me" and how["caps"] == ["agent", "steps"] and SECRET not in json.dumps(how), f"what is kept for it: {how}")
+            # the server starts again on the version before; not beside an answer to him
+            fd.CHATS_ACTIVE += 1
+            await runner.__anext__()
+            await asyncio.sleep(0.4)
+            check(not mine() and fy.mends()["chat:Mine"]["next"] == "say", "his own chats go first")
+            fd.CHATS_ACTIVE -= 1
+            await settled()
+            jobs = mine()
+            check(len(jobs) == 1 and (jobs[0].slot, jobs[0].phone, jobs[0].state) == ("chat:Mine", "me", "ready") and len(saw) == 1, f"one answer, in that chat, for that phone: {jobs}")
+            got = []
+
+            async def send(f):
+                got.append(f)
+            await fd._watch(jobs[0], send, "me", reattach=True)
+            check("I put it right." in words(got) and any(f["t"] == "agent" for f in got), f"it waits for the phone, as any reply does: {got}")
+            said = saw[0][-1]["content"]
+            check("it did not answer" in said and "try 1 of 3" in said and "change yourself" in said and "I wrote nothing just now" in said, f"it is told why, and what he had asked for: {said}")
+            check("chat:mine" not in bm.RECORDS.chats, "no message of his is made up in the chat's record")
+            fd._watch_tries()
+            await settled()
+            check(len(mine()) == 1 and len(fy.mends()) == 1, "once, and in no other chat")
+            # each time it goes back again: one more
+            rec = fy.mends()["chat:Mine"]
+            check("how" not in rec, "what it was begun with is not kept any longer")
+            fs._go("chat:Mine", rec, "c2", how)
+            fu._outcome("went_back", "again", cand="c2")
+            await settled()                              # (the hand-over itself set the server looking)
+            check(len(saw) == 2 and "try 2 of 3" in saw[1][-1]["content"] and len(fy.mends()["chat:Mine"]["runs"]) == 2, f"again after the next one: {len(saw)}")
+            for j in mine():
+                fd.QUEUE.ack(j)
+            # he writes meanwhile: his message goes first, as with any answer that is running, and that one is not begun again
+            hold.clear()
+            went_back("chat:Meanwhile")
+            await asyncio.sleep(0.6)
+            check(len(saw) == 3 and fs.RUNS_NOW == {"chat:Meanwhile"}, "it runs")
+            job = fd.Job("chat", {"slot": "chat:Meanwhile", "ack": True, "caps": ["agent"], "agent_text": "hi", "messages": [{"role": "user", "text": "hi"}],
+                                  "personality": "me", "_loop": loop, "_phone": "me"}, "me")
+            fd.QUEUE.start_side(job, loop)
+            await asyncio.sleep(0.1)
+            hold.set()
+            await settled()
+            while job.state == "running":
+                await asyncio.sleep(0.02)
+            check(len(saw) == 4 and "did NOT stay" in saw[3][-1]["content"] and "Fix the copy only if I ask" in saw[3][-1]["content"], f"his message is answered, and he is told: {saw[-1][-1]}")
+            fd._watch_tries()
+            await settled()
+            check(len(saw) == 4, "nothing more by itself")
+            # not for a phone that is not paired any more, nor in a chat that went to another mode; nor again when it could not be answered
+            went_back("chat:Unpaired", _phone="gone")
+            await settled()
+            check(len(saw) == 4 and fy.mends()["chat:Unpaired"]["next"] == "tell", "a phone that is gone")
+            fd.ROOMS["chat:moved"] = {"phone": "me", "mode": "private", "at": time.time()}
+            went_back("chat:Moved")
+            await settled()
+            check(len(saw) == 4 and fy.mends()["chat:Moved"]["next"] == "tell", "a chat of another mode now")
+            with swapped((fd, "_model_settings", lambda *a, **k: {"tools": False})):
+                went_back("chat:Toolless")
+                await settled()
+            check(len(saw) == 4 and fy.mends()["chat:Toolless"]["next"] == "tell", "a model that has no tools")
+            with swapped((fd.LLAMA, "ensure", lambda *a: 1 / 0)):
+                went_back("chat:Broke")
+                await settled()
+            fd._watch_tries()
+            await settled()
+            check(len(saw) == 4 and fy.mends()["chat:Broke"]["next"] == "tell", "one that failed is left for his next message")
+            check(len(asked) == 7 and all(c[0] == "apply" for c in asked), f"and nothing else was started: {asked}")
+    finally:
+        async for _ in runner:                           # (what it does when the server ends)
+            pass
+        fd.KEYSTORE, fd.QUEUE.loop, fd.QUEUE.wake = keys, was, wake
+
+
+async def case_only_the_computer_can():
+    """A phone can't send a message as one that the computer began, on either way in."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    key, got = os.urandom(32), []
+    app = web.Application()
+    app.router.add_post("/v1/{op}", fd.handle)
+    real = fd.JOBS["chat"]
+    fd.JOBS["chat"] = lambda p, emit, cancel: got.append({k for k in p if k.startswith("_")})
+    try:
+        with swapped((fd.KEYSTORE, "get", lambda phone: key), (fd.KEYSTORE, "pending", lambda phone: False)):
+            async with TestClient(TestServer(app)) as client:
+                for more in ({"background": True}, {}):
+                    stamp = str(int(time.time()))
+                    r = await client.post("/v1/chat", data=fd.seal(key, json.dumps({"slot": "chat:x", "messages": [], "_alone": 5.0, **more}).encode(), f"{fd.PROTOCOL}|chat|p1|{stamp}".encode()),
+                                          headers={"X-Fixer-Phone": "p1", "X-Fixer-Time": stamp})
+                    await r.read()
+    finally:
+        fd.JOBS["chat"] = real
+    check(len(got) == 2 and not any("_alone" in k for k in got), f"{got}")
+
+
 async def main():
     for case in (case_refusals, case_pictures_wait_for_the_card, case_how_a_reply_ends, case_a_failed_round, case_cut_for_size, case_stopped,
                  case_only_asked, case_the_thinking_is_found_again, case_stopped_before_the_model,
                  case_an_early_end_is_noted_once, case_an_early_end_is_on_the_disk, case_a_tool_carries_the_mark, case_stop_while_his_yes_is_carried_out,
-                 case_his_yes, case_one_after_the_other):
+                 case_his_yes, case_one_after_the_other, case_what_his_yes_brought, case_it_carries_on_by_itself, case_only_the_computer_can):
         try:
             if asyncio.iscoroutinefunction(case):
                 with swapped((fd, "_local_ok", lambda r: True)):

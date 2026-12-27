@@ -206,10 +206,13 @@ itself in `self\kernels`.
   server or `brain_agent.py`, where that can be seen by reading it (`deep_parts` lists what can't).
   A yes is for the copy that was shown; one that changed meanwhile is asked about again. A power cut during the checks leaves no yes behind.
 - **What does not stay is put right.** When a change fails its checks or goes back, the chat it was made in gets the reason and the end of
-  the log, fixes the copy and installs again without a question: in the same answer when the checks failed, else at the next message
-  there. One yes covers that same change, 3 tries in all (`self_tries`), within 30 minutes of the first. It does not cover a package, a service, a
+  the log, fixes the copy and installs again without a question: in the same answer when the checks failed. When it went back, the computer
+  begins an answer in that chat by itself as soon as the version before runs again. It is an ordinary background reply, on your phone when the app
+  next looks, and there is one for each time it went back. One yes covers that same change, 3 tries in all (`self_tries`), within 30 minutes of the
+  first, in those answers only: write there yourself and an install asks, and nothing goes on by itself. Throwing the copy away or undoing doesn't start the count again; a
+  new yes does. It does not cover a package, a service, a
   part that guards Fixer or a fixed suite that was not in it, files another chat changed, or another change: those ask. So does a deep
-  one when that answer read something from outside, or your message brought a picture or a file. What was not the change's fault (work still running, disk almost full, another
+  one when that answer read something from outside. After the 30 minutes you are told once, and nothing is tried again. What was not the change's fault (work still running, disk almost full, another
   check, a deploy meanwhile) uses up no try. After the last try it stops and says what was tried; `history` and the update log have each one.
 - **Checks run behind the wall.** What a chat wrote runs with one folder of its own to write in, and not at all without the wall. It
   can't open the pairing keys or this PC's own key. One check or test run goes at a time. After web reading a test run asks, as an

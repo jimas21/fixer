@@ -228,12 +228,12 @@ def mends() -> dict:
 
 
 def mend(slot, rec: dict | None) -> None:
-    """Keeps that; None: it is over. `slot` None: in every chat."""
-    if rec is None and not (mends() if slot is None else str(slot) in mends()):
+    """Keeps that; None: it is over."""
+    if rec is None and str(slot) not in mends():
         return
 
     def put(d):
-        kept = d["mends"] if isinstance(d.get("mends"), dict) and slot is not None else {}
+        kept = d["mends"] if isinstance(d.get("mends"), dict) else {}
         kept.pop(str(slot), None)
         d["mends"] = dict([*list(kept.items())[-20:], *([(str(slot), rec)] if rec else [])])
     _change(put)

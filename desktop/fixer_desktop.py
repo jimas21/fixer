@@ -903,7 +903,17 @@ def job_vpn(p: dict, emit, cancel):
         raise UserFacing("That request can't be read.")
     said = TUNNEL.status()
     emit({"t": "info", "vpn": {**said, "why": failed or said["why"],
-                               "search": "ready" if _tune_text("search_url_vpn", "") else "none", "stopped": stopped}})
+                               "search": "ready" if _vpn_search_set() else "none", "stopped": stopped}})
+
+
+def _vpn_search_set() -> bool:
+    """Is there a VPN search server that searches can go to: one given by a home address (one given by name is asked of nobody)?"""
+    import urllib.parse
+    try:
+        host = urllib.parse.urlsplit(_tune_text("search_url_vpn", "")).hostname or ""
+    except ValueError:
+        return False
+    return bool(host) and sec.stays_direct(host)
 
 
 _GATE: list = []

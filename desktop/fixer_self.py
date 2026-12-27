@@ -2154,8 +2154,8 @@ class Services:
         job = None
         if not tool and sys.platform == "win32":         # (a tool's tree is the wall's own job)
             job = fu._fx().Job()
-            job.add(p)                                   # before it has run at all, so all it starts is in the job
-            if not fu._fx().resume_process(p):
+            # in the job before it has run at all, so all it starts is in the job; one that can't be put there is not run
+            if not job.add(p) or not fu._fx().resume_process(p):
                 _end_tree(p, job)
                 self.said[name] = "failed: it could not be started"
                 return

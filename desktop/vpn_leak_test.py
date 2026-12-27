@@ -912,14 +912,15 @@ ZONED = tuple(f"{b}%{z}" for b in BASES for z in ZONES)
 ZONE_OK = tuple(f"fe80::1%{z}" for z in ("1", "5", "25", "0000000001", "4294967295"))
 LINKS = tuple(f"http://[{h}]/x" for h in ("2606:4700::1111%259999999999", "2606:4700::1111%9999999999", "2606:4700::1111%2599",
                                           "2606:4700::1111%25", "::1%259999999999", "fe80::1%259999999999", "fe80::1%25a.example",
-                                          "::ffff:8.8.8.8%251"))
+                                          "::ffff:8.8.8.8%251")) + ("http://%3Cbroadcast%3E/x",)
 
 
 def case_literals() -> None:
     """What is judged an address reaches Windows only as Fixer writes it, or with the flag that looks nothing up."""
     script = Path(tempfile.mkdtemp(dir=ROOT)) / "literals.py"
     script.write_text(LITERALS, encoding="utf-8")
-    plain = ("127.1", "0x7f000001", "012.0.0.1", "3232235777", "::ffff:192.168.1.1", "FE80::1", "fd00:0::1", "8.8.8.8", "134744072")
+    plain = ("127.1", "0x7f000001", "012.0.0.1", "3232235777", "::ffff:192.168.1.1", "FE80::1", "fd00:0::1", "8.8.8.8", "134744072",
+             "<broadcast>")                               # a socket's word for an address: a lookup would ask for it as a name
     me = socket.gethostname().lower()
 
     def number(text) -> str:

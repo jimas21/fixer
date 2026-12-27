@@ -450,6 +450,8 @@ def _may_look_up(name) -> bool:
     name = _plain_text(name)
     if _number(name) is not None:
         return numeric_only(name)
+    if name == "<broadcast>":                              # a word for a socket's address only: a lookup would ask for it as a name
+        return False
     return stays_direct(name) or setup_name(name)
 
 
@@ -570,8 +572,8 @@ def wall_sockets(root: str | os.PathLike) -> None:
         # a bind sends nothing: any number may be bound, only a name is looked up
         if self.family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple) and address:
             ip = _number(address[0])
-            if ip is None:
-                if not _may_look_up(address[0]) and _net_on():
+            if ip is None:                                # (the socket's own two words are looked up nowhere)
+                if _plain_text(address[0]) not in ("", "<broadcast>") and not _may_look_up(address[0]) and _net_on():
                     _net_refuse()
             elif not _own_writing(self, address[0], ip) and _net_on():
                 address = _rewritten(self, address, ip)
@@ -629,7 +631,7 @@ def wall_sockets(root: str | os.PathLike) -> None:
 
     socket.getaddrinfo = walled_getaddrinfo                # (create_connection uses the module's name)
     socket.gethostbyname = forward(gethostbyname, _may_look_up)
-    socket.gethostbyname_ex = forward(gethostbyname_ex, stays_direct)      # (it asks about an address too)
+    socket.gethostbyname_ex = forward(gethostbyname_ex, lambda name: stays_direct(name) and _plain_text(name) != "<broadcast>")      # (it asks about an address too)
     socket.gethostbyaddr, socket.getnameinfo = walled_gethostbyaddr, walled_getnameinfo
 
 

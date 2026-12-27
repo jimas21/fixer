@@ -78,7 +78,7 @@ struct RootTabs: View {
         // bar steps aside while the keyboard is up.
         .overlay(alignment: .bottom) {
             if !keyboard.visible {
-                FloatingTabBar(tab: $router.tab)
+                FloatingTabBar(router: router)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }

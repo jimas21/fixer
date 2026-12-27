@@ -552,9 +552,14 @@ extension CreateScreen {
                 }
                 .buttonStyle(FxPressStyle())
                 .accessibilityHint(expanded ? "Collapse" : "Expand")
-                Toggle(e.name, isOn: Binding(get: { isLoraOn(e) }, set: { setLora(e, on: $0) }))
-                    .labelsHidden()
-                    .toggleStyle(FxToggleStyle(adult: e.explicit))
+                // The switch alone: the name stands in the title beside it, once.
+                FxSwitchTrack(isOn: isLoraOn(e), adult: e.explicit)
+                    .contentShape(Rectangle())
+                    .onTapGesture { setLora(e, on: !isLoraOn(e)) }
+                    .accessibilityRepresentation {
+                        Toggle(e.name, isOn: Binding(get: { isLoraOn(e) }, set: { setLora(e, on: $0) }))
+                            .toggleStyle(.switch)
+                    }
             }
             .frame(minHeight: Size.sheetRow)
             if expanded { loraOptions(e) }

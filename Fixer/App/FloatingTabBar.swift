@@ -3,7 +3,8 @@ import UIKit
 
 /// The floating tab bar: Chat, Make, Library, Settings on every screen.
 struct FloatingTabBar: View {
-    @Binding var tab: RootTab
+    /// Watched here, not handed down as a binding: the bar redraws by itself whenever the tab changes.
+    @ObservedObject var router: AppRouter
 
     private struct Item: Identifiable {
         let tab: RootTab
@@ -20,8 +21,9 @@ struct FloatingTabBar: View {
     ]
 
     var body: some View {
+        let now = router.tab
         HStack(spacing: 0) {
-            ForEach(items) { item in button(item) }
+            ForEach(items) { item in button(item, on: now == item.tab) }
         }
         .padding(4)
         .frame(minHeight: Size.tabBar)
@@ -33,15 +35,14 @@ struct FloatingTabBar: View {
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .padding(.horizontal, Space.page)
         .padding(.bottom, Self.safeBottom == 0 ? 8 : -Self.drop)
-        .sensoryFeedback(.selection, trigger: tab)
+        .sensoryFeedback(.selection, trigger: now)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Tabs")
     }
 
-    private func button(_ item: Item) -> some View {
-        let on = tab == item.tab
-        return Button {
-            tab = item.tab
+    private func button(_ item: Item, on: Bool) -> some View {
+        Button {
+            router.tab = item.tab
         } label: {
             VStack(spacing: 2) {
                 FxIcon(item.icon)
@@ -49,10 +50,11 @@ struct FloatingTabBar: View {
             }
             .foregroundStyle(on ? Fx.onChip : Fx.text3)
             .frame(maxWidth: .infinity, minHeight: Size.tabBar - 8)
-            .background { if on { Capsule().fill(Fx.chipOn) } }
+            .background { Capsule().fill(Fx.chipOn).opacity(on ? 1 : 0) }
             .contentShape(Capsule())
         }
         .buttonStyle(FxPressStyle())
+        .id(on ? item.title + " on" : item.title)        // the chosen tab is drawn afresh, never from an older state
         .accessibilityLabel(item.title)
         .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
         .accessibilityShowsLargeContentViewer {

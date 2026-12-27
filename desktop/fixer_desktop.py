@@ -15465,6 +15465,16 @@ def _public_host(host: str) -> None:
             raise UserFacing("That link points inside a private network and was refused.")
 
 
+def _civitai_said(body: bytes) -> str:
+    """The site's own one-line reason for a refusal, as plain words of at most 160 characters ("" when it gave none)."""
+    try:
+        got = json.loads(body.decode("utf-8", "replace"))
+        said = str(got.get("message") or got.get("error") or "") if isinstance(got, dict) else ""
+    except ValueError:
+        return ""
+    return "".join(c for c in " ".join(said.split()) if c.isprintable())[:160]
+
+
 def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers: dict | None = None, data: bytes | None = None, method: str = "",
                   watch=None):
     """An https GET with every redirect re-checked: scheme https only, host must be public (looked up here for the words, and
@@ -15514,13 +15524,17 @@ def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers
                 seen += 1
                 continue
             body = b""
-            if method:
+            civitai = e.code in (401, 403) and _is_civitai_host(p.hostname or "")
+            if method or civitai:
                 try:
                     body = e.read(65536)
                 except (OSError, ValueError):            # (ValueError: closed already)
                     pass
             e.close()
-            if e.code in (401, 403) and _is_civitai_host(p.hostname or ""):
+            if civitai:
+                if _civitai_token():                     # 12-26: a key is saved and was sent: say what the site said, not "add one"
+                    said = _civitai_said(body)
+                    raise UserFacing(f"Civitai refused this one with the saved key ({e.code})" + (f": {said}" if said else ".")) from None
                 raise UserFacing("A free Civitai key is needed for this one. Add one in Settings; it stays on your "
                                  "computer.") from None
             refused = UserFacing(f"That link returned an error ({e.code}).")

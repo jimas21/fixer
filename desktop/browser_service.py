@@ -1478,6 +1478,9 @@ def _page(path: str, args: dict) -> dict:
 
 
 # ---------------------------------------------------------------- the local HTTP service
+REFUSED_S, REFUSED_MAX = 1.0, 2 ** 20                   # how long, and how much, a refused caller may still send into nothing
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1495,28 +1498,40 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:                                # noqa: BLE001
             pass
 
+    def _refuse(self, why: str) -> bool:
+        """The refusal, and then what the caller still sends is thrown away unread, REFUSED_S and REFUSED_MAX at most: closed with that
+        still coming in, Windows cuts the connection and the refusal is lost with it."""
+        self._send(403, {"ok": False, "error": why})
+        until, left = time.monotonic() + REFUSED_S, REFUSED_MAX
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            while left > 0 and (wait := until - time.monotonic()) > 0:
+                self.connection.settimeout(wait)
+                if not (got := self.rfile.read1(65536)):
+                    break
+                left -= len(got)
+        except OSError:                                  # (gone already, or slow)
+            pass
+        return False
+
     def _allowed(self) -> bool:
         client = (self.client_address[0] or "").split("%")[0]
         self.close_connection = True                     # until it is let in: a refused request's body is never read as the next one
         try:
             if not ipaddress.ip_address(client).is_loopback:
-                self._send(403, {"ok": False, "error": "this service answers only the local machine"})
-                return False
+                return self._refuse("this service answers only the local machine")
         except ValueError:
-            self._send(403, {"ok": False, "error": "this service answers only the local machine"})
-            return False
+            return self._refuse("this service answers only the local machine")
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
         if host not in ("127.0.0.1", "::1", "localhost") or self.headers.get("Origin") is not None:
-            self._send(403, {"ok": False, "error": "refused"})
-            return False
+            return self._refuse("refused")
         return True
 
     def _keyed(self) -> bool:
         given = self.headers.get_all("X-Fixer-Key") or []
         if KEY and len(given) == 1 and hmac.compare_digest(given[0].encode("utf-8", "replace"), KEY.encode()):
             return True
-        self._send(403, {"ok": False, "error": "refused"})
-        return False
+        return self._refuse("refused")
 
     def do_GET(self):
         if not self._allowed():

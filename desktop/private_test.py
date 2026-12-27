@@ -2,6 +2,7 @@
 for versions that know neither, and the browser service's key. Plain script, exit 0 = passed; Windows only, throwaway folders."""
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import os
@@ -392,6 +393,38 @@ try:
         for method, path in (("GET", "/health"), ("POST", "/render"), ("POST", "/screenshot"), ("POST", "/dom")):
             st, body = ask(port, method, path, hd, b'{"url": "https://1.1.1.1/"}' if method == "POST" else None)
             check(st == 403 and b"port" not in body, f"{what} on {path}: refused ({st})")
+    # 12-26: what such a caller sends after the refusal is thrown away, or Windows cuts the connection and the refusal with it
+    for what, hd in (("no key", {"Host": "127.0.0.1"}), ("another Host", {"X-Fixer-Key": KEY, "Host": "x.example"})):
+        for path in ("/render", "/screenshot", "/dom", "/page"):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                c.putrequest("POST", path, skip_host=True)
+                for k, v in {**hd, "Content-Length": "30"}.items():
+                    c.putheader(k, v)
+                c.endheaders()
+                time.sleep(0.05)                         # (the refusal is on its way by now)
+                c.send(b"x" * 30)
+                st = c.getresponse().status
+            except OSError:
+                st = 0
+            finally:
+                c.close()
+            check(st == 403, f"{what} on {path}, its words sent late: refused, and told so ({st})")
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.putrequest("POST", "/render")
+    c.putheader("Content-Length", "30")
+    c.endheaders()
+    began = time.monotonic()
+    c.sock.settimeout(8)
+    with contextlib.suppress(OSError):
+        while c.sock.recv(4096):
+            pass
+        c.send(b"x")
+        while time.monotonic() - began < 8:              # (its end is closed for good: sending fails)
+            time.sleep(0.2)
+            c.send(b"x")
+    check(time.monotonic() - began < 6, "and one that never sends them is not waited for")
+    c.close()
     st, body = ask(port, "GET", "/health", {"X-Fixer-Nonce": "n"})
     check(st == 200 and fd._proves(json.loads(body)["proof"], KEY, "n") and KEY.encode() not in body and set(json.loads(body)) == {"proof"},
           "it proves it has the key without showing it")

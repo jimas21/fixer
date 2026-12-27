@@ -151,7 +151,7 @@ def case_list() -> None:
     s.path.write_bytes(pia.signed())
     check(s.kept() == {} and s.listed() == [], "a kept copy is checked again when read")
     check(ft.Servers.usable({"offline": True, "servers": {"wg": [{"ip": fk.SERVER, "cn": "a"}]}}) == [], "offline: not used")
-    check(ft.Servers.usable({"servers": {"wg": [{"ip": "10.0.0.1", "cn": "a"}, {"ip": fk.SERVER, "cn": "a b"}]}}) == [], "an inside address or odd name: not used")
+    check(ft.Servers.usable({"servers": {"wg": [{"ip": "10.1.2.3", "cn": "a"}, {"ip": fk.SERVER, "cn": "a b"}]}}) == [], "an inside address or odd name: not used")
 
 
 def case_certificate() -> None:

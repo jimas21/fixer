@@ -69,7 +69,8 @@ def check(ok, what: str) -> None:
 
 # the throwaway install: the chat agent's file as "the running code" (with a line only this copy has), the kernel's two
 # files, a secret, a log, and a frozen kernel
-for name in ("brain_agent.py", "fixer_update.py", "fixerctl.py", "fixer_secure.py", "fixer_anchor.py", "fixer_drill.py", "fixer_wall.py"):
+for name in ("brain_agent.py", "fixer_update.py", "fixerctl.py", "fixer_secure.py", "fixer_anchor.py", "fixer_drill.py", "fixer_wall.py",
+             "fixer_tunnel.py"):
     (ROOT / name).write_bytes((HERE / name).read_bytes())
 (ROOT / "brain_agent.py").write_bytes((HERE / "brain_agent.py").read_bytes() + b"\nONLY_IN_THE_INSTALL = 41\n")
 (ROOT / "keys.json").write_text('{"secret": 1}', encoding="utf-8")

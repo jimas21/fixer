@@ -25,7 +25,7 @@ import fixer_secure as sec  # noqa: E402
 
 SITE = "93.184.216.34"                  # the public address the fake names lead to
 SERVER = "93.184.216.50"                # PIA's server in the fake list
-DNS = "10.0.0.243"                      # the name server inside the tunnel (PIA's are addresses of this kind)
+DNS = "10.64.0.243"                     # the name server inside the tunnel (PIA's are addresses of this kind)
 REAL_CONNECT = socket.socket.connect    # before any recorder or hook
 
 

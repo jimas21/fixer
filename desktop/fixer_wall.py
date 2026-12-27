@@ -42,8 +42,6 @@ import weakref
 from contextlib import contextmanager
 from pathlib import Path
 
-import fixer_secure as sec
-
 HOME = Path(os.environ.get("FIXER_HOME", r"D:\FixerDesktop"))
 OPEN = ("Projects", "tools", "tmp")                      # in HOME: programs may always write here
 GRANTED = ("work", "run")                                # in HOME: folders of one job in it can be granted. Nothing else of HOME
@@ -756,6 +754,15 @@ _LIVE: "weakref.WeakSet[Running]" = weakref.WeakSet()    # 12-27: the runs that 
 BY_HAND: list = []                                       # set by fixerctl's deploy, run by the owner's own hand: never by the server
 
 
+def _vpn_on() -> bool:
+    """fixer_secure.vpn_on, loaded only here: this file also runs alone, as a helper with -I, which has no folder of its own."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.append(here)
+    import fixer_secure
+    return fixer_secure.vpn_on(HOME)
+
+
 def stop_all() -> int:
     """Ends every program behind the wall that this process started. How many were still running."""
     n = 0
@@ -769,7 +776,7 @@ def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: 
             shown: bool = False) -> Running:
     # 12-27: with the VPN on a program's own connections would go round it, and nothing carries them yet: none is started. A
     # check of code in the owner's own deploy runs, told that its Python may not go out (fixer_secure.net_wall).
-    if vpn := sec.vpn_on(HOME):
+    if vpn := _vpn_on():
         if not BY_HAND:
             raise Busy(PROGRAMS_OFF)                     # (it passes: nothing is remembered about the wall)
         env = {**env, "FIXER_NO_PUBLIC": "1"}
@@ -812,7 +819,7 @@ def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: 
             raise Off(f"Windows did not start it (error {ctypes.get_last_error()})")
         run, job = Running(job, pi), None
         _LIVE.add(run)
-        if sec.vpn_on(HOME) and not vpn:                 # switched on while it was being started
+        if _vpn_on() and not vpn:                        # switched on while it was being started
             run.stop()
             raise Busy(PROGRAMS_OFF)
         return run

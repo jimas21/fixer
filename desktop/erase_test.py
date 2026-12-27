@@ -594,7 +594,7 @@ def case_a_start_that_is_under_way():
 # stands in for browser_service.py: it proves its key, and a program below it (as Chromium is) holds a file of the folder
 BROWSER = """import hashlib, hmac, os, subprocess, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
-key = sys.stdin.readline().strip()
+key = sys.stdin.readline().split()[0]          # (its key; the VPN's door follows)
 page = os.path.join(os.environ["TEMP"], "page")
 subprocess.Popen([sys.executable, "-c", "import sys, time; f = open(sys.argv[1], 'w'); f.write('words of a page'); f.flush(); time.sleep(120)", page])
 class H(BaseHTTPRequestHandler):

@@ -126,6 +126,7 @@ def case_words():
     check(term.page(out, 400).startswith("400: line 400") and "Go on with from_line" in term.page(out, 400) and "That is the end" in term.page(out, 990), "paged")
     check(len(term.shown("y" * 300_000, "abc")) < 9000, "one endless line")
     for cmd, why in (("python desktop/fixerctl.py deploy", "from inside a job"), ("Remove-Item -Recurse -Force C:\\", "delete Windows"), ("rm -rf ~", "delete Windows"),
+                     ("Remove-Item -Recurse -Force D:\\", "delete Windows"), ("rd /s /q D:\\FixerDesktop", "delete Windows"), ("rm -rf d:/fixerdesktop/", "delete Windows"),
                      ("rm -r $env:USERPROFILE", "delete Windows"), ("rd /s /q C:\\Windows", "delete Windows"), ("rd /s /q C:\\Windows\\System32", "delete Windows"),
                      ("format d:", "undone"), ("Start-Process x -Verb RunAs", "administrator"), ("schtasks /create /tn x", "administrator"),
                      ("cmdkey /list", "saved keys"), ("git credential fill", "saved keys")):
@@ -134,7 +135,7 @@ def case_words():
             check(False, f"refused: {cmd}")
         except fw.Trouble as e:
             check(why in str(e), f"refused with its reason: {cmd}: {e}")
-    for cmd in ("Remove-Item -Recurse build", "rm C:\\Users\\x\\proj\\a.txt", "rm -rf ./dist", "npm run format", "python -m black --check C:\\x", "del C:\\code\\a.txt",
+    for cmd in ("Remove-Item -Recurse build", "rm C:\\Users\\x\\proj\\a.txt", "rm -rf ./dist", "npm run format", "python -m black --check C:\\x", "del C:\\code\\a.txt", "del D:\\code\\a.txt",
                 'python -c "print(\'{:>3}\'.format(3))"', "git commit -m 'format the table'"):
         try:
             term.refused(cmd)

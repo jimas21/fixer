@@ -158,7 +158,7 @@ def case_reads_what_runs():
     check(ME in got and not re.search(r"(^|desktop/|[;:,] )(keys\.json|local\.json|server\.log)", got, re.M),
           "the list is my code: no keys, settings or logs")
     t = fs.Turn("chat:paths", "", lambda f: None)
-    for bad in ("../.claude/settings.json", "C:/FixerDesktop/keys.json", "/etc/passwd", "desktop/server.log", "desktop/keys.json",
+    for bad in ("../.claude/settings.json", "D:/FixerDesktop/keys.json", "/etc/passwd", "desktop/server.log", "desktop/keys.json",
                 "desktop/local.json", "keys.json", "self/kernel.json"):
         check("No single file" in t.tool({"action": "read", "path": bad}), f"{bad} can't be read")
         check(not t.tool({"action": "change", "path": bad, "replace": "x"}).startswith("Changed in the copy."), f"{bad} can't be written")

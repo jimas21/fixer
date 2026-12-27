@@ -59,7 +59,7 @@ INSTALL = re.compile(r"^\s*(?:&\s*)?(?:\S*python[\w.]*(?:\.exe)?\s+-m\s+)?\S*?\b
                      r"(?:pip\s+|mod\s+)?(?:install|i|ci|add|sync|restore|get|tidy|download|create|init|fetch|update|upgrade)\b", re.I)
 OTHER_INDEX = re.compile(r"--(?:extra-)?index(?:-url)?\b|--registry\b|--find-links\b|\s-[if]\s|git\+|--source\b", re.I)
 _END = r"[\\/]*(?:\*[.*]*)?(?=['\"\s;)]|$)"
-_AIMS = (r"(?:c:(?:[\\/]+(?:users[\\/]+[^\\/'\"\s;]+|users|fixerdesktop))?" + _END + r"|c:[\\/]+windows\b|(?:~|\$home|\$env:(?:userprofile|systemroot|windir|systemdrive)"
+_AIMS = (r"(?:[cd]:(?:[\\/]+(?:users[\\/]+[^\\/'\"\s;]+|users|fixerdesktop))?" + _END + r"|c:[\\/]+windows\b|(?:~|\$home|\$env:(?:userprofile|systemroot|windir|systemdrive)"
          r"|%(?:userprofile|systemroot|windir|systemdrive)%)" + _END + ")")
 REFUSED = [(re.compile(p, re.I), why) for p, why in (
     (r"\bfixerctl\b|\bfixer_update\.py\b|put fixer back|\bself[\\/]+(?:start\.py|kernels?|anchor)|fixer.{0,80}\b(?:un)?install\.ps1\b",

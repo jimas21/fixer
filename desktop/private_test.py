@@ -506,12 +506,12 @@ check(sec.addon_file(st, A) == st / A and (st / A).read_bytes() == raw_a, "open_
 import fixerctl as fx  # noqa: E402
 
 rows = [{"pid": 1, "ppid": 0, "name": "explorer.exe", "exe": r"C:\Windows\explorer.exe", "cmd": ""},
-        {"pid": 10, "ppid": 1, "name": "python.exe", "exe": r"C:\FixerDesktop\venv\Scripts\python.exe", "cmd": r"python -u C:\FixerDesktop\fixer_desktop.py"},
-        {"pid": 11, "ppid": 10, "name": "basalt.exe", "exe": r"C:\FixerDesktop\basalt\engine\r\bin\basalt.exe", "cmd": "basalt serve"},
-        {"pid": 12, "ppid": 11, "name": "python.exe", "exe": r"C:\Python312\python.exe", "cmd": r"C:\FixerDesktop\basalt\engine\r\.venv\Scripts\python.exe -m serve.server"},
+        {"pid": 10, "ppid": 1, "name": "python.exe", "exe": r"D:\FixerDesktop\venv\Scripts\python.exe", "cmd": r"python -u D:\FixerDesktop\fixer_desktop.py"},
+        {"pid": 11, "ppid": 10, "name": "basalt.exe", "exe": r"D:\FixerDesktop\basalt\engine\r\bin\basalt.exe", "cmd": "basalt serve"},
+        {"pid": 12, "ppid": 11, "name": "python.exe", "exe": r"C:\Python312\python.exe", "cmd": r"D:\FixerDesktop\basalt\engine\r\.venv\Scripts\python.exe -m serve.server"},
         {"pid": 13, "ppid": 12, "name": "other.exe", "exe": r"C:\x\other.exe", "cmd": ""},
         {"pid": 20, "ppid": 1, "name": "python.exe", "exe": r"C:\Python312\python.exe", "cmd": "python -m http.server"}]
-check(fx._family(rows, r"C:\FixerDesktop") == {10, 11, 12, 13}, f"the whole family, and nobody else: {fx._family(rows, 'C:/FixerDesktop')}")
+check(fx._family(rows, r"D:\FixerDesktop") == {10, 11, 12, 13}, f"the whole family, and nobody else: {fx._family(rows, 'D:/FixerDesktop')}")
 with http.server.HTTPServer(("127.0.0.1", 0), Impostor) as s2:
     check(fx._listening({os.getpid()}) and s2.server_address[1] in fx._listening({os.getpid()}) and not fx._listening({1 << 30}), "its open ports are found")
 

@@ -243,7 +243,7 @@ here.unlink()
 # what a deploy ends: Fixer's engines, not one under test beside them
 import fixerctl as fx  # noqa: E402
 
-R = r"C:\FixerDesktop"
+R = r"D:\FixerDesktop"
 ours = R + r"\basalt\engine\basalt-v0.11.0-sleep"
 test = R + r"\basalt\build\basalt-sleep"
 for exe, cmd, want in ((ours + r"\bin\basalt.exe", ours + r"\bin\basalt.exe serve", True),

@@ -25,7 +25,7 @@ from pathlib import Path
 
 import fixer_secure as sec   # DPAPI at-rest sealing — a new pairing writes keys.json sealed, not plaintext
 
-ROOT = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
+ROOT = Path(os.environ.get("FIXER_HOME", r"D:\FixerDesktop"))
 KEYS = ROOT / "keys.json"
 PORT = int(os.environ.get("FIXER_PORT", "8765"))
 

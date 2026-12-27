@@ -41,7 +41,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-HOME = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
+HOME = Path(os.environ.get("FIXER_HOME", r"D:\FixerDesktop"))
 OPEN = ("Projects", "tools", "tmp")                      # in HOME: programs may always write here
 GRANTED = ("work", "run")                                # in HOME: folders of one job in it can be granted. Nothing else of HOME
 _PROVED: list = []                                       # what ready() found: once for each start

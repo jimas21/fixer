@@ -121,10 +121,10 @@ struct RemoveEverywhereView: View {
             case .removing: pcLine = "Computer Removing Fixer Desktop"
             case .unreachable:
                 pcLine = "Computer Not Reached"
-                pcHelp = "On the computer, run C:\\FixerDesktop\\uninstall.ps1 with PowerShell."
+                pcHelp = "On the computer, run D:\\FixerDesktop\\uninstall.ps1 with PowerShell."
             case .failed(let why):
                 pcLine = "Computer: \(why)"
-                pcHelp = "On the computer, run C:\\FixerDesktop\\uninstall.ps1 with PowerShell."
+                pcHelp = "On the computer, run D:\\FixerDesktop\\uninstall.ps1 with PowerShell."
             }
         } else {
             pcLine = "No Computer Paired"

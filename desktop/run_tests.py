@@ -28,7 +28,7 @@ LEFT = re.compile(r"fixer-tests-.+|fixer_deploy_test_.+|fixer_session_test_.+|fi
 LEFT_H, SWEEP_S = 6, 120                                 # younger ones may be in use; a sweep takes no longer than this
 STAYED: list[str] = []                                   # this run's own folders that could not be removed
 LIVE = {"client_test.py", "trace_test.py"}
-VENV = Path(r"C:\FixerDesktop\venv\Scripts\python.exe")
+VENV = Path(r"D:\FixerDesktop\venv\Scripts\python.exe")
 AT_ONCE, LIMIT_S, MANY_S = 5, 240, 480                  # (MANY_S: for those of MANY, which take 160 to 230 s beside the others)
 # these start whole throwaway installs, many at a time: never more than two beside each other, or their waits run out (as fixer_update.MANY)
 MANY = {"update_test.py", "anchor_test.py", "recovery_test.py", "recovery_cuts_test.py", "resealed_test.py"}

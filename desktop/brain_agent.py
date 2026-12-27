@@ -47,7 +47,7 @@ def _read_wording() -> dict:
 
     import fixer_secure
     try:
-        said = fixer_secure.load_settings(Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop")) / "wording.json")
+        said = fixer_secure.load_settings(Path(os.environ.get("FIXER_HOME", r"D:\FixerDesktop")) / "wording.json")
     except FileNotFoundError:
         return {}
     except Exception as e:                                # noqa: BLE001

@@ -4,7 +4,7 @@
 #
 # or run it from a checkout:  powershell -ExecutionPolicy Bypass -File desktop\install.ps1
 #
-# Installs into C:\FixerDesktop (FIXER_HOME to change): Python 3.12 and the server's libraries exactly as locked in
+# Installs into D:\FixerDesktop (FIXER_HOME to change): Python 3.12 and the server's libraries exactly as locked in
 # requirements-lock.txt, the Basalt chat engine 0.11.0 with its own Python libraries (its uv.lock) and NVIDIA's cuBLAS,
 # ComfyUI 0.49.0 with its own libraries (comfyui-lock.txt) for pictures, video and songs, the server files, and the tray
 # at login. Re-running it repairs or updates; finished parts are skipped. An older ComfyUI is renamed, not deleted.
@@ -19,7 +19,7 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"                  # Invoke-WebRequest is many times slower with the bar
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$HomeDir = if ($env:FIXER_HOME) { $env:FIXER_HOME } else { "C:\FixerDesktop" }
+$HomeDir = if ($env:FIXER_HOME) { $env:FIXER_HOME } else { "D:\FixerDesktop" }
 $Ref = if ($env:FIXER_REF) { $env:FIXER_REF } else { "main" }
 $Raw = "https://raw.githubusercontent.com/jimas21/fixer/$Ref/desktop"
 $UvVersion = "0.13.5"

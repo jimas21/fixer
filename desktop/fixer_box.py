@@ -5,8 +5,8 @@ Windows refuses it every file that was not opened to that identity, and the netw
 started, and limits its time, memory and number of processes. Nothing is registered in Windows: the identity is worked
 out from a name, and the folders opened to it are Fixer's own.
 
-  C:/FixerDesktop/box/py     a bare copy of the Python that runs the server: no packages, nothing private
-  C:/FixerDesktop/work/...   the projects (fixer_work.py): a run reads and writes its own project and nothing beside it
+  D:/FixerDesktop/box/py     a bare copy of the Python that runs the server: no packages, nothing private
+  D:/FixerDesktop/work/...   the projects (fixer_work.py): a run reads and writes its own project and nothing beside it
 
 prove() tries, from inside, what must not be possible; when any of it is possible, nothing is run at all. What it does not
 do: Windows' own folders can be read from inside, and it is not a virtual machine: a hole in Windows is a hole in it."""

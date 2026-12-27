@@ -102,7 +102,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_HOME = r"C:\FixerDesktop"
+DEFAULT_HOME = r"D:\FixerDesktop"
 DEFAULT_PORT, DEFAULT_MUTEX = "8765", r"Global\FixerDesktopTray"
 NO_WINDOW, BELOW_NORMAL = 0x08000000, 0x00004000
 

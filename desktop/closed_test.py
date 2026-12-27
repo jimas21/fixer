@@ -134,7 +134,7 @@ def case_process() -> None:
 
 # ------------------------------------------------------------------ fixerctl's list
 
-R = r"C:\FixerDesktop"
+R = r"D:\FixerDesktop"
 LAUNCHER = {"ProcessId": 10, "ParentProcessId": 1, "Name": "python.exe", "ExecutablePath": R + r"\venv\Scripts\python.exe",
             "CommandLine": rf"{R}\venv\Scripts\python.exe -u {R}\fixer_desktop.py"}
 CHILD = {"ProcessId": 11, "ParentProcessId": 10, "Name": "python.exe", "ExecutablePath": None, "CommandLine": None}
@@ -155,8 +155,8 @@ def case_rows() -> None:
     for what, parent in {"no parent in the list": {**LAUNCHER, "ProcessId": 99},
                          "another program's child": {**LAUNCHER, "CommandLine": r"python.exe C:\else\main.py"},
                          "a tray's child": {**LAUNCHER, "CommandLine": rf"{R}\venv\Scripts\python.exe {R}\tray.py"},
-                         "another install's": {**LAUNCHER, "ExecutablePath": r"C:\FixerDesktop2\venv\Scripts\python.exe",
-                                               "CommandLine": r"python.exe -u C:\FixerDesktop2\fixer_desktop.py"}}.items():
+                         "another install's": {**LAUNCHER, "ExecutablePath": r"D:\FixerDesktop2\venv\Scripts\python.exe",
+                                               "CommandLine": r"python.exe -u D:\FixerDesktop2\fixer_desktop.py"}}.items():
         with listing(parent, CHILD):
             check(fx.install_owned(11, R) is False, f"never touched: a nameless Python that is {what}")
 

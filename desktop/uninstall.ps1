@@ -1,6 +1,6 @@
 # Fixer Desktop uninstaller (11-20: a clean wipe; no backup is made or needed).
 #
-#   powershell -ExecutionPolicy Bypass -File C:\FixerDesktop\uninstall.ps1
+#   powershell -ExecutionPolicy Bypass -File D:\FixerDesktop\uninstall.ps1
 #
 # Removes everything Fixer Desktop put on this computer and keeps nothing: the tray and server are stopped, the
 # "start with Windows" shortcut is removed, and the install folder is deleted with all of it inside: the models,
@@ -14,7 +14,7 @@
 # answer). FIXER_NO_STARTUP=1 leaves the Startup shortcut alone (test installs).
 
 param(
-    [string]$HomeDir = $(if ($env:FIXER_HOME) { $env:FIXER_HOME } else { "C:\FixerDesktop" }),
+    [string]$HomeDir = $(if ($env:FIXER_HOME) { $env:FIXER_HOME } else { "D:\FixerDesktop" }),
     [int]$Wait = 0,
     [string]$Task = ""
 )
@@ -51,7 +51,7 @@ if ($env:FIXER_NO_STARTUP -ne "1") {
 }
 
 # The chat engine inside Ubuntu (linux_engine.sh), for a model run from memory: only for the real install.
-if ($resolved -eq "C:\FixerDesktop" -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+if ($resolved -eq "D:\FixerDesktop" -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
     & wsl.exe -d Ubuntu -u root --exec rm -rf /opt/fixer 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) { Say "Removed the chat engine in Ubuntu" }
 }

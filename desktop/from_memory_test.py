@@ -255,7 +255,7 @@ u = fd._ubuntu_args(a)
 check(u == [x if x != str(big) else fd.UBUNTU_MODEL for x in a[1:a.index("--api-key-file")] + a[a.index("--api-key-file") + 2:]],
       f"the same flags, the RAM disk path, no program or key file: {u}")
 check(not any("C:" in x or "\\" in x or "key" in x for x in u), f"no Windows path: {u}")
-check(fd._in_ubuntu(Path(r"C:\FixerDesktop\basalt\model\x.basalt")) == "/mnt/c/FixerDesktop/basalt/model/x.basalt", "/mnt/c")
+check(fd._in_ubuntu(Path(r"D:\FixerDesktop\basalt\model\x.basalt")) == "/mnt/d/FixerDesktop/basalt/model/x.basalt", "/mnt/d")
 
 # ---- a start: one copy, the key by stdin, "loaded" only after /health
 reset()

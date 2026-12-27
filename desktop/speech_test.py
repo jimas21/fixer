@@ -107,7 +107,7 @@ got = [maker.next(30) for _ in range(3)]
 maker.end()
 check([sorted(g) for g in got] == [["ready"], ["wav"], ["end"]], f"the voice maker gets through its imports to a take: {got}")
 check("Thread" not in real["voxcpm"] and real["voxcpm"].count("sys.stdin") == 1, "no background read of stdin in it")
-ps1 = Path(r"C:\FixerDesktop\voice\env.ps1")
+ps1 = Path(r"D:\FixerDesktop\voice\env.ps1")
 if ps1.is_file():                                        # on his PC: everything env.ps1 sets for a run, the program gets too
     want = set(re.findall(r"\$env:(\w+)=", ps1.read_text(encoding="utf-8"))) - {"PIP_CACHE_DIR", "PIP_CONFIG_FILE", "PIP_DISABLE_PIP_VERSION_CHECK", "NEUTTS_TELEMETRY"}
     check(want <= set(fd._voice_env("kokoro")), f"the environment is env.ps1's: {want - set(fd._voice_env('kokoro'))}")

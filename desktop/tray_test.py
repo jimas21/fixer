@@ -72,7 +72,7 @@ def check(cond, msg: str):
 
 # ------------------------------------------------------------------ the leftover rule
 
-R = r"C:\FixerDesktop"
+R = r"D:\FixerDesktop"
 ME = {1000, 999}
 
 
@@ -80,65 +80,65 @@ def lo(exe, cmd, pid=5000, ppid=1, root=R, protect=ME):
     return fx.is_leftover(pid, exe, cmd, ppid, root, protect)
 
 
-check(lo(r"C:\FixerDesktop\llama\llama-server.exe", r"C:\FixerDesktop\llama\llama-server.exe -m x.gguf"),
+check(lo(r"D:\FixerDesktop\llama\llama-server.exe", r"D:\FixerDesktop\llama\llama-server.exe -m x.gguf"),
       "llama-server under ROOT is a leftover")
-check(lo(r"C:\FixerDesktop\comfyui\.venv\Scripts\python.exe", r"C:\FixerDesktop\comfyui\.venv\Scripts\python.exe -s main.py"),
+check(lo(r"D:\FixerDesktop\comfyui\.venv\Scripts\python.exe", r"D:\FixerDesktop\comfyui\.venv\Scripts\python.exe -s main.py"),
       "ComfyUI's venv python is a leftover")
 check(lo(r"C:\Users\x\AppData\Local\Programs\Python\Python312\python.exe",
-         r'"C:\Users\x\Python312\python.exe" -s main.py --temp-directory C:\FixerDesktop\comfy-private\temp'),
+         r'"C:\Users\x\Python312\python.exe" -s main.py --temp-directory D:\FixerDesktop\comfy-private\temp'),
       "ComfyUI's base-python child (command line names comfy-private) is a leftover")
 # 11-18: ComfyUI started through the host guard (comfy_guard.py beside the server, every other flag unchanged)
-GUARD_FLAGS = (r" -s C:\FixerDesktop\comfy_guard.py --listen 127.0.0.1 --port 8188 --disable-auto-launch"
+GUARD_FLAGS = (r" -s D:\FixerDesktop\comfy_guard.py --listen 127.0.0.1 --port 8188 --disable-auto-launch"
                r" --offline")                                 # 12-24: the private folders are no longer on it
-check(lo(r"C:\FixerDesktop\comfyui\.venv\Scripts\python.exe",
-         r'"C:\FixerDesktop\comfyui\.venv\Scripts\python.exe"' + GUARD_FLAGS),
+check(lo(r"D:\FixerDesktop\comfyui\.venv\Scripts\python.exe",
+         r'"D:\FixerDesktop\comfyui\.venv\Scripts\python.exe"' + GUARD_FLAGS),
       "the guarded ComfyUI launcher (ROOT\\comfyui\\.venv python running comfy_guard.py) is a leftover")
 check(lo(r"C:\Users\x\AppData\Local\Programs\Python\Python312\python.exe",
          r'"C:\Users\x\AppData\Local\Programs\Python\Python312\python.exe"' + GUARD_FLAGS),
       "the guarded ComfyUI's base-python child (names ROOT\\comfy_guard.py) is a leftover")
 check(not lo(r"C:\Users\x\AppData\Local\Programs\Python\Python312\python.exe",
-             r'"C:\Users\x\Python312\python.exe" -s C:\FixerDesktop2\comfy_guard.py --temp-directory C:\FixerDesktop2\comfy-private\temp'),
+             r'"C:\Users\x\Python312\python.exe" -s D:\FixerDesktop2\comfy_guard.py --temp-directory D:\FixerDesktop2\comfy-private\temp'),
       "another install's guarded ComfyUI is not ours")
-check(not lo(r"C:\Program Files\Notepad++\notepad++.exe", r"notepad++ C:\FixerDesktop\comfy_guard.py"),
+check(not lo(r"C:\Program Files\Notepad++\notepad++.exe", r"notepad++ D:\FixerDesktop\comfy_guard.py"),
       "an editor with comfy_guard.py open is excluded")
 check(lo(r"C:\Users\x\AppData\Local\Programs\Python\Python312\python.exe",
-         r'"C:\Users\x\Python312\python.exe" -u C:\FixerDesktop\fixer_desktop.py'),
+         r'"C:\Users\x\Python312\python.exe" -u D:\FixerDesktop\fixer_desktop.py'),
       "the base-python child running ROOT\\fixer_desktop.py is a leftover")
-check(lo(r"C:\FixerDesktop\venv\Scripts\python.exe", r'"C:\FixerDesktop\venv\Scripts\python.exe" -u C:\FixerDesktop\fixer_desktop.py'),
+check(lo(r"D:\FixerDesktop\venv\Scripts\python.exe", r'"D:\FixerDesktop\venv\Scripts\python.exe" -u D:\FixerDesktop\fixer_desktop.py'),
       "the venv launcher of the server is a leftover")
-check(lo(r"c:\fixerdesktop\LLAMA\llama-server.exe", "x"), "paths compare without regard to case")
-check(lo(r"C:\Python312\python.exe", "python.exe c:/FixerDesktop/fixer_desktop.py"), "forward slashes still match")
+check(lo(r"d:\fixerdesktop\LLAMA\llama-server.exe", "x"), "paths compare without regard to case")
+check(lo(r"C:\Python312\python.exe", "python.exe d:/FixerDesktop/fixer_desktop.py"), "forward slashes still match")
 
-check(not lo(r"C:\FixerDesktop\venv\Scripts\python.exe", r"python.exe -c print(1)"),
+check(not lo(r"D:\FixerDesktop\venv\Scripts\python.exe", r"python.exe -c print(1)"),
       "a venv python NOT running the server is left alone")
-check(not lo(r"C:\FixerDesktop\venv\Scripts\pythonw.exe", r'"C:\FixerDesktop\venv\Scripts\pythonw.exe" C:\FixerDesktop\tray.py'),
+check(not lo(r"D:\FixerDesktop\venv\Scripts\pythonw.exe", r'"D:\FixerDesktop\venv\Scripts\pythonw.exe" D:\FixerDesktop\tray.py'),
       "this install's tray is excluded")
-check(not lo(r"C:\Python312\python.exe", r"python C:\FixerDesktop\tray.py"), "another tray.py is excluded")
-check(not lo(r"C:\Python312\python.exe", r"python C:\FixerDesktop\pair.py"), "pair.py is excluded")
+check(not lo(r"C:\Python312\python.exe", r"python D:\FixerDesktop\tray.py"), "another tray.py is excluded")
+check(not lo(r"C:\Python312\python.exe", r"python D:\FixerDesktop\pair.py"), "pair.py is excluded")
 check(not lo(r"C:\Python312\python.exe", r"python C:\Users\x\fixer\desktop\fixerctl.py stop"), "fixerctl.py is excluded")
-check(not lo(r"C:\FixerDesktop\llama\llama-server.exe", "x", pid=1000), "this process is excluded by pid")
-check(not lo(r"C:\FixerDesktop\venv\Scripts\python.exe", "python C:\\FixerDesktop\\fixer_desktop.py", pid=999),
+check(not lo(r"D:\FixerDesktop\llama\llama-server.exe", "x", pid=1000), "this process is excluded by pid")
+check(not lo(r"D:\FixerDesktop\venv\Scripts\python.exe", "python D:\\FixerDesktop\\fixer_desktop.py", pid=999),
       "its launcher parent is excluded by pid")
-check(lo(r"C:\FixerDesktop\venv\Scripts\python.exe",
+check(lo(r"D:\FixerDesktop\venv\Scripts\python.exe",
          'python.exe -c "from multiprocessing.spawn import spawn_main; spawn_main(parent_pid=5, pipe_handle=7)" --multiprocessing-fork'),
       "the server's spawned helper (venv python, no path in its command line) is a leftover")
 check(not lo(r"C:\Python312\python.exe", "python.exe other.py"), "an unrelated python.exe is excluded")
 check(not lo(r"C:\Games\Game\game.exe", "game.exe -fullscreen"), "a game is excluded")
-check(not lo(r"C:\FixerDesktop2\llama\llama-server.exe", r"C:\FixerDesktop2\llama\llama-server.exe"),
-      "C:\\FixerDesktop2 is not under C:\\FixerDesktop (exe)")
-check(not lo(r"C:\Python312\python.exe", r"python C:\FixerDesktop2\fixer_desktop.py"),
-      "C:\\FixerDesktop2 is not under C:\\FixerDesktop (command line)")
+check(not lo(r"D:\FixerDesktop2\llama\llama-server.exe", r"D:\FixerDesktop2\llama\llama-server.exe"),
+      "D:\\FixerDesktop2 is not under D:\\FixerDesktop (exe)")
+check(not lo(r"C:\Python312\python.exe", r"python D:\FixerDesktop2\fixer_desktop.py"),
+      "D:\\FixerDesktop2 is not under D:\\FixerDesktop (command line)")
 check(not lo(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-             r"powershell -Command Get-Content C:\FixerDesktop\fixer_desktop.py"), "a shell that merely mentions it is excluded")
+             r"powershell -Command Get-Content D:\FixerDesktop\fixer_desktop.py"), "a shell that merely mentions it is excluded")
 check(not lo("", ""), "an unreadable process (no path, no command line) is excluded")
-check(not lo(r"C:\Program Files\Notepad++\notepad++.exe", r'notepad++ C:\FixerDesktop\fixer_desktop.py'),
+check(not lo(r"C:\Program Files\Notepad++\notepad++.exe", r'notepad++ D:\FixerDesktop\fixer_desktop.py'),
       "an editor with the server script in its arguments is excluded")
-check(not lo(r"C:\Users\x\Code.exe", r"Code.exe C:\FixerDesktop\comfyui\main.py"), "an editor with a comfyui path is excluded")
+check(not lo(r"C:\Users\x\Code.exe", r"Code.exe D:\FixerDesktop\comfyui\main.py"), "an editor with a comfyui path is excluded")
 check(not fx.is_tray(r"C:\p\python.exe", r"python C:\OtherApp\tray.py", R), "another project's tray.py is not ours")
-check(fx.is_tray(r"C:\p\python.exe", r'"C:\p\python.exe" "C:\FixerDesktop\tray.py"', R), "a quoted tray.py under ROOT is ours")
-check(fx.is_tray(r"C:\FixerDesktop\venv\Scripts\pythonw.exe", r"pythonw C:\FixerDesktop\tray.py", R)
+check(fx.is_tray(r"C:\p\python.exe", r'"C:\p\python.exe" "D:\FixerDesktop\tray.py"', R), "a quoted tray.py under ROOT is ours")
+check(fx.is_tray(r"D:\FixerDesktop\venv\Scripts\pythonw.exe", r"pythonw D:\FixerDesktop\tray.py", R)
       and fx.is_tray(r"C:\p\python.exe", "python " + str(fx.HERE / "tray.py")), "ROOT tray and this repo's tray count")
-check(fx.is_tray(r"C:\FixerDesktop\venv\Scripts\pythonw.exe", r"pythonw C:\FixerDesktop\tray.py", R)
+check(fx.is_tray(r"D:\FixerDesktop\venv\Scripts\pythonw.exe", r"pythonw D:\FixerDesktop\tray.py", R)
       and not fx.is_tray(r"C:\x\notepad.exe", r"notepad tray.py") and not fx.is_tray(r"C:\p\python.exe", "python pair.py"),
       "is_tray recognises python running tray.py only")
 

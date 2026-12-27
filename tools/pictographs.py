@@ -18,7 +18,7 @@ Outputs (all regenerated from scratch each run; never edit them by hand):
   Fixer/Create/PictographTable.swift                             option text -> asset name, per group
 
 Option keys must match the catalogue's option TEXT (case-insensitive on the phone). The catalogue lives in
-recipes.json under FIXER_HOME (C:\\FixerDesktop by default); --check lists options with no drawing and drawings
+recipes.json under FIXER_HOME (D:\\FixerDesktop by default); --check lists options with no drawing and drawings
 whose option is no longer in the catalogue.
 """
 from __future__ import annotations
@@ -36,7 +36,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 ASSET_DIR = REPO / "Fixer" / "Assets.xcassets" / "Pictographs"
 TABLE_FILE = REPO / "Fixer" / "Create" / "PictographTable.swift"
-FIXER_HOME = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
+FIXER_HOME = Path(os.environ.get("FIXER_HOME", r"D:\FixerDesktop"))
 
 GRID = 48.0
 STROKE = 1.9      # one weight for the whole set; ~1.75pt at the tile's 44pt

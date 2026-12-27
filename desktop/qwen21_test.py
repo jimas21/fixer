@@ -29,7 +29,7 @@ import fixer_desktop as fd  # noqa: E402
 
 FAILS: list[str] = []
 CHECKS = 0
-COMFY_SRC = Path(r"C:\FixerDesktop\comfyui")
+COMFY_SRC = Path(r"D:\FixerDesktop\comfyui")
 
 
 def check(cond, msg: str):

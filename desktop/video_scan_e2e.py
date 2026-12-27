@@ -3,7 +3,7 @@
     python video_scan_e2e.py                      # the 3-minute light-switch video, "screwdriver" + a moment
     python video_scan_e2e.py "find: denim skirt"  # find mode (plans searches, scans the best few)
 
-Run it with Fixer's own Python (C:\\FixerDesktop\\venv\\Scripts\\python.exe) and PYTHONIOENCODING=utf-8 (titles have
+Run it with Fixer's own Python (D:\\FixerDesktop\\venv\\Scripts\\python.exe) and PYTHONIOENCODING=utf-8 (titles have
 emoji). Free the graphics card first (Fixer's ComfyUI keeps models loaded; a real scan frees it, this does not):
 the "free_memory" op through client_test, or the tray's Free graphics memory. A test that shares the card with a
 running Fixer job crawls and its timings mean nothing. Temporary files go to ./e2e-tmp (deleted by the scan).

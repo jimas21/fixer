@@ -19,11 +19,11 @@
     python fixerctl.py self on|off       may Fixer install its own changes (off: it only hands them over)
 
 Never kill Fixer processes by hand: the tray owns the server, and hand kills are how duplicates got made.
-The install folder comes from FIXER_HOME (default C:\\FixerDesktop), the port from FIXER_PORT (default 8765).
+The install folder comes from FIXER_HOME (default D:\\FixerDesktop), the port from FIXER_PORT (default 8765).
 Standard library only, so it runs from the repo's desktop folder and from the install alike. tray.py imports this
 file for the shared stop routine, the single-instance mutex and the job object.
 
-Note on C:\\FixerDesktop\\venv: it is a uv venv, so venv\\Scripts\\python.exe is a small launcher that starts the real
+Note on D:\\FixerDesktop\\venv: it is a uv venv, so venv\\Scripts\\python.exe is a small launcher that starts the real
 Python 3.12 as a CHILD. One logical process therefore shows up as two in a process list, and Popen.pid is the launcher's.
 """
 from __future__ import annotations
@@ -44,7 +44,7 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ROOT = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
+ROOT = Path(os.environ.get("FIXER_HOME", r"D:\FixerDesktop"))
 PORT = int(os.environ.get("FIXER_PORT", "8765"))
 TRAY_MUTEX = os.environ.get("FIXER_TRAY_MUTEX", r"Global\FixerDesktopTray")
 NO_WINDOW = 0x08000000
@@ -75,7 +75,7 @@ def _n(p) -> str:
 
 
 def _under(path: str, root: str) -> bool:
-    """True when path is root itself or inside it. C:\\FixerDesktop2 is NOT under C:\\FixerDesktop."""
+    """True when path is root itself or inside it. D:\\FixerDesktop2 is NOT under D:\\FixerDesktop."""
     return path == root or path.startswith(root.rstrip("\\") + "\\")
 
 
@@ -779,7 +779,7 @@ def _point_startup() -> None:
     tray). Only ever for the real install."""
     lnk = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "Fixer Desktop.lnk"
     stub = ROOT / "self" / "start.pyw"
-    if str(ROOT).lower() != r"c:\fixerdesktop" or not lnk.is_file() or not stub.is_file():
+    if str(ROOT).lower() != r"d:\fixerdesktop" or not lnk.is_file() or not stub.is_file():
         return
     _ps("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:FX_LNK);$s.TargetPath=$env:FX_PY;"
         "$s.Arguments='\"'+$env:FX_STUB+'\"';$s.WorkingDirectory=$env:FX_ROOT;$s.Save()",

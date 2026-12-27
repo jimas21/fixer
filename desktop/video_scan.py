@@ -3137,7 +3137,7 @@ def _prove_here(videos) -> int:
     """`python video_scan.py --prove-card VIDEO [VIDEO...]`, in the install: card_prove() with the installed finder."""
     global PROOF
     import fixer_secure
-    home = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
+    home = Path(os.environ.get("FIXER_HOME", r"D:\FixerDesktop"))
     os.environ.update(HF_HOME=str(fixer_secure.at(home, "models")), HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
     # The newest folder of the finder as it is on this computer: Fixer fetches only the files it uses, so the hub's
     # own "is it all here" check refuses it (12-25, the first real run).

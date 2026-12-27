@@ -1,6 +1,6 @@
 """Puts the owner's Brave Search API key into the NAS SearXNG config and switches the engine on.
 
-    C:\\FixerDesktop\\venv\\Scripts\\python.exe set_brave_key.py
+    D:\\FixerDesktop\\venv\\Scripts\\python.exe set_brave_key.py
 
 The key is typed at a hidden prompt and goes straight to the NAS over SSH: it is never shown, logged, stored on
 this PC or put in the repo. Run it again with a new key to replace it; type "off" to switch the engine off.
@@ -22,7 +22,7 @@ def setting(env: str, key: str):
     if said := os.environ.get(env):
         return said
     try:
-        return sec.load_settings(Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop")) / "local.json").get(key)
+        return sec.load_settings(Path(os.environ.get("FIXER_HOME", r"D:\FixerDesktop")) / "local.json").get(key)
     except Exception:                                    # noqa: BLE001
         return None
 

@@ -29,12 +29,12 @@ In PowerShell on the computer with the NVIDIA card:
 irm https://raw.githubusercontent.com/jimas21/fixer/main/desktop/install.ps1 | iex
 ```
 
-It installs into `C:\FixerDesktop` and starts the tray. Re-run it to repair. For chat, put a
+It installs into `D:\FixerDesktop` and starts the tray. Re-run it to repair. For chat, put a
 `.basalt` model in `basalt\model` (see [Chat](#chat)). Picture models are downloaded from the phone. Pair: right-click the Fixer icon by
 the clock, **Pair a phone**, scan the code in the app. Your styles (`recipes.json`) are not in the repo.
 
 Remove from the phone with **Remove Fixer everywhere**, or on the computer:
-`powershell -ExecutionPolicy Bypass -File C:\FixerDesktop\uninstall.ps1`. It deletes `C:\FixerDesktop` with everything
+`powershell -ExecutionPolicy Bypass -File D:\FixerDesktop\uninstall.ps1`. It deletes `D:\FixerDesktop` with everything
 in it and the Startup shortcut. Shared tools (uv, its cache and Python) stay.
 
 ## Files
@@ -44,7 +44,7 @@ folder. The record of a chat is written only under a key the phone sends with ea
 the model's working notes. Notes about the owner live on the phone; the computer holds them only while answering.
 `trace_test.py` checks that a request leaves nothing behind.
 
-| In `C:\FixerDesktop` | What |
+| In `D:\FixerDesktop` | What |
 |---|---|
 | `*.py`, `checks\` | this code and its test suites |
 | `venv\`, `comfyui\`, `browser*\` | Python, the picture engine, the optional headless browser |
@@ -75,7 +75,7 @@ python fixerctl.py log [lines]          read the sealed log
 python run_tests.py [names]             run the test suites (no live server needed)
 ```
 
-By hand, in `C:\FixerDesktop`: `venv\Scripts\python pair.py "my iPhone"` pairs a phone (`--list`, `--remove <id>`),
+By hand, in `D:\FixerDesktop`: `venv\Scripts\python pair.py "my iPhone"` pairs a phone (`--list`, `--remove <id>`),
 and `venv\Scripts\python client_test.py status` checks the server.
 
 The computer frees its memory once nothing is running or waiting and the owner's time has passed after the app leaves
@@ -244,7 +244,7 @@ Juggernaut, Chroma and Z-Image are gone; a phone that asks for one gets Kromoss.
 
 ## Settings
 
-Environment variables: `FIXER_HOME` (`C:\FixerDesktop`), `FIXER_PORT` (8765), `FIXER_MODEL_CAP_GB` (250),
+Environment variables: `FIXER_HOME` (`D:\FixerDesktop`), `FIXER_PORT` (8765), `FIXER_MODEL_CAP_GB` (250),
 `FIXER_IDLE_MINUTES` (20), `FIXER_COMFY=0` (old diffusers picture path).
 
 `local.json` (see `local.example.json`) holds knobs, including `search_url`, `brain_slots`, `basalt_lend_mib`,

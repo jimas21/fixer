@@ -103,7 +103,7 @@ import time
 import weakref
 from pathlib import Path
 
-ROOT = Path(os.environ.get("FIXER_HOME", r"C:\FixerDesktop"))
+ROOT = Path(os.environ.get("FIXER_HOME", r"D:\FixerDesktop"))
 import fixer_secure as sec  # noqa: E402  (sealing at rest, the hidden folders; standard library only)
 import fixer_wall  # noqa: E402  (the same)
 
@@ -2401,6 +2401,8 @@ class LlamaBrain:
             if linux:
                 log.info("the chat model runs from memory: loaded in %.1f s, drafter %s", time.monotonic() - began,
                          "on" if drafted else "off")
+            else:
+                log.info("the chat model is loaded in %.1f s, %.1f GB", time.monotonic() - began, _pack_size(pack) / 1024 ** 3)
             return port
         finally:
             self.starting = False
@@ -9333,7 +9335,7 @@ def job_search(p: dict, emit, cancel):
 
 
 # ---------------------------------------------------------------- ComfyUI engine (trial, 11-16)
-# ComfyUI v0.45.5 (pinned, own venv in C:\FixerDesktop\comfyui) runs headless on 127.0.0.1 only, started and killed
+# ComfyUI v0.45.5 (pinned, own venv in D:\FixerDesktop\comfyui) runs headless on 127.0.0.1 only, started and killed
 # with this server. Pictures come back over its websocket (SaveImageWebsocket): nothing is saved; its temp / input /
 # output / user folders sit in COMFY_PRIVATE, wiped at every start and by "clear everything". Trial scope: new
 # pictures with the recipes below; edits, video, cut-out and upscale stay on the diffusers path.

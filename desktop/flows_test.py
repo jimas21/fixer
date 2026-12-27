@@ -17,6 +17,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 TMP = tempfile.mkdtemp(prefix="fixer-flows-test-")
@@ -95,7 +96,8 @@ CLASSES = OUTS + ("UNETLoader", "CLIPLoader", "VAELoader", "CheckpointLoaderSimp
                   "EmptyLatentImage", "KSampler", "VAEDecode", "VAEEncode", "LoadImage", "LoadAudio", "LoadImageMask", "CreateVideo",
                   "LoraLoader", "LoraLoaderModelOnly", "UpscaleModelLoader", "PrimitiveString", "PrimitiveInt", "PrimitiveFloat",
                   "StringConcatenate", "ControlNetLoader", "FluxGuidance", "BasicScheduler", "RandomNoise", "BasicGuider",
-                  "SamplerCustomAdvanced", "ConditioningCombine", "ImageScale", "ApiThing", "PackNode", "ReadsFolder")
+                  "SamplerCustomAdvanced", "ConditioningCombine", "ImageScale", "ApiThing", "PackNode", "ReadsFolder",
+                  "ImageScaleBy", "ImageScaleToTotalPixels", "WebcamCapture", "PythonEval", "SaveImageToPath")
 NODES = {c: {"module": "nodes", "output": c in OUTS, "category": "x", "uploads": []} for c in CLASSES}
 NODES["LoadImage"]["uploads"] = ["image"]
 NODES["LoadAudio"]["uploads"] = ["audio"]
@@ -207,7 +209,8 @@ async def fake_run(wf, emit, cancel, previews=False, frames=False, label="x", au
         return [np.zeros((32, 32, 3), np.uint8) for _ in range(5)]
     if any(n["class_type"] == "CreateVideo" or n["class_type"] == ff.SOCKET for n in wf.values()) and ENGINE.get("video"):
         return [PNG] * 5
-    return [PNG] * next((n["inputs"]["batch_size"] for n in wf.values() if "batch_size" in n["inputs"]), 1)
+    takes = sum(n["class_type"] == ff.SOCKET for n in wf.values())         # one batch for each way out
+    return [PNG] * takes * next((n["inputs"]["batch_size"] for n in wf.values() if "batch_size" in n["inputs"]), 1)
 
 
 @contextlib.contextmanager
@@ -369,11 +372,11 @@ def case_refusals():
         (video_flow(audio=["3", 0]), "Adds Sound"),
         (adds(base(), n60=node("Nowhere"), n8=node("VAEDecode", samples=["7", 0], vae=["60", 0])), "Missing Node"),
         (adds(base(), n60=node("PackNode"), n8=node("VAEDecode", samples=["60", 0], vae=["3", 0])), "Added Node"),
-        (with_(base(), "8", x=["60", 0]) | {"60": node("ApiThing")}, "Uses Other Files"),
-        (with_(base(), "8", x=["60", 0]) | {"60": node("LoadImageMask", image="a.png")}, "Uses Other Files"),
-        (with_(base(), "8", x=["60", 0]) | {"60": node("LoadAudio", audio="a.wav")}, "Uses Other Files"),
+        (with_(base(), "8", x=["60", 0]) | {"60": node("ApiThing")}, "Unsupported Node"),
+        (with_(base(), "8", x=["60", 0]) | {"60": node("LoadImageMask", image="a.png")}, "Unsupported Node"),
+        (with_(base(), "8", x=["60", 0]) | {"60": node("LoadAudio", audio="a.wav")}, "Unsupported Node"),
         (with_(base(), "8", folder="abc"), "Uses Other Files"), (with_(base(), "8", output_path="abc"), "Uses Other Files"),
-        (with_(base(), "8", file_name=["60", 0]) | {"60": node("StringConcatenate", a="C", b="x")}, "Uses Other Files"),
+        (with_(base(), "8", file_name=["60", 0]) | {"60": node("StringConcatenate", string_a="C", string_b="x")}, "Uses Other Files"),
         (with_(base(), "8", note=r"C:\Users\x"), "Uses Other Files"), (with_(base(), "8", note=r"\\nas\share"), "Uses Other Files"),
         (with_(base(), "8", note="/etc/passwd"), "Uses Other Files"), (with_(base(), "8", note="~/x"), "Uses Other Files"),
         (with_(base(), "8", note="a/../../b"), "Uses Other Files"), (with_(base(), "8", note="https://example.com/x"), "Uses Other Files"),
@@ -381,8 +384,8 @@ def case_refusals():
         (adds(photo_flow(), n22=node("LoadImage", image="other.png"), n8=node("VAEDecode", samples=["7", 0], vae=["22", 0])), "Several Photos"),
         (with_(photo_flow(), "8", mask=["20", 1]), "Needs a Mask"),
         (with_(base(), "1", unet_name="gone.safetensors"), "Missing Model"), (with_(base(), "1", unet_name="old.ckpt"), "Missing Model"),
-        (with_(base(), "1", unet_name=["60", 0]) | {"60": node("StringConcatenate", a="a", b="b")}, "Missing Model"),
-        (with_(base(), "8", x=["60", 0]) | {"60": node("ControlNetLoader", control_net_name="c.safetensors")}, "Missing Model"),
+        (with_(base(), "1", unet_name=["60", 0]) | {"60": node("StringConcatenate", string_a="a", string_b="b")}, "Uses Other Files"),
+        (with_(base(), "8", x=["60", 0]) | {"60": node("ControlNetLoader", control_net_name="c.safetensors")}, "Unsupported Node"),
         (with_(base(), "8", x=["60", 0]) | {"60": node("LoraLoaderModelOnly", lora_name="gone.safetensors")}, "Missing Add-on"),
         (with_(base(), "8", x=["60", 0]) | {"60": node("LoraLoaderModelOnly", lora_name="twice.safetensors")}, "Missing Add-on"),
         (with_(base(), "4", text="a fox, embedding:thing"), "Missing Add-on"), (with_(base(), "5", text="EMBEDDING:x"), "Missing Add-on"),
@@ -413,7 +416,7 @@ def case_refusals():
             frames, why = job({"id": f.id})
             check(why == ff.REASONS[key][1] and not RUNS and not frames, f"the job says why and runs nothing: {why}")
         check(job({"id": "wf_000000000000"})[1] == fd._FLOW_GONE, "an id that isn't there")
-    later = adds(base(), n60=node("Newer"), n8=node("VAEDecode", samples=["60", 0], vae=["3", 0]))
+    later = with_(adds(base(), n60=node("ConditioningZeroOut", conditioning=["5", 0])), "7", negative=["60", 0])   # allowed, not here
     save(Later=later)
     real_saved, f = fd._flow_nodes, None
     fd._flow_nodes = lambda ask=True: None
@@ -456,7 +459,7 @@ def case_fields():
     g = ff.fill(f, "new words", 3)
     check(f.fields["words"] and f.fields["seed"] and "new words" in json.dumps(g) and "from a primitive" not in json.dumps(g)
           and not any(n["class_type"].startswith("Primitive") for n in g.values()), f"a linked primitive is the value: {g}")
-    check(not one(with_(base(), "4", text=["40", 0]) | {"40": node("StringConcatenate", a="x", b="y")}).fields["words"], "text that is put together")
+    check(not one(with_(base(), "4", text=["40", 0]) | {"40": node("StringConcatenate", string_a="x", string_b="y")}).fields["words"], "text that is put together")
     custom = adds(base(), n50=node("RandomNoise", noise_seed=4), n51=node("BasicScheduler", model=["1", 0], steps=20, denoise=1.0, scheduler="simple"),
                   n52=node("FluxGuidance", conditioning=["4", 0], guidance=3.5), n53=node("BasicGuider", model=["1", 0], conditioning=["52", 0]),
                   n7=node("SamplerCustomAdvanced", noise=["50", 0], guider=["53", 0], sigmas=["51", 0], latent_image=["6", 0]))
@@ -660,7 +663,7 @@ def case_action():
     why, a = act({"name": "poster", "words": "a\x00 wolf\nin embembedding:edding:x snow " + "y" * 5000, "seed": "7", "count": 2, "setting": "Strength",
                   "values": 0.3, "instead": True, "unet_name": "other.safetensors", "graph": {"1": {}}, "width": 4000})
     check(why == "" and a["tool"] == "workflow" and a["title"] == "Poster" and a["photo"] is False and a["video"] is False and a["line_up"] is False
-          and set(a) == {"tool", "title", "photo", "video", "prompt", "run", "line_up", "asked"}, f"the action: {why} {a}")
+          and set(a) == {"tool", "title", "photo", "video", "prompt", "run", "line_up", "asked", "answer"}, f"the action: {why} {a}")
     check(a["run"] == {"id": fd.fixer_flows.flow_id("Poster.json"), "seed": 7, "count": 2, "setting": "strength", "values": [0.3]}, f"{a['run']}")
     check("embedding:" not in a["prompt"] and "\x00" not in a["prompt"] and len(a["prompt"]) <= 4000 and a["prompt"].startswith("a wolf in x snow"), a["prompt"][:60])
     check(act({"name": "Poster"})[1]["line_up"] is True and act({"name": "Poster"})[1]["prompt"] == "" and act({"name": "Poster"})[1]["run"] == {"id": a["run"]["id"]},
@@ -669,7 +672,7 @@ def case_action():
         frames, saw, specs = talk([[("run_workflow", {"name": "Poster", "words": "a wolf", "setting": "strength", "values": [0.3, 0.5]})], "done"],
                                   "try my poster at two strengths", caps=["workflows", "steps"], safe=False)
     v = plan(frames)
-    check(v and len(v["actions"]) == 1 and v["actions"][0]["tool"] == "workflow" and "asked" not in v["actions"][0]
+    check(v and len(v["actions"]) == 1 and v["actions"][0]["tool"] == "workflow" and not {"asked", "answer"} & set(v["actions"][0])
           and v["actions"][0]["run"]["values"] == [0.3, 0.5] and "back" not in v and len(saw) == 1, f"the plan ends the answer: {v}")
     made = fd.MADE[-1]
     check(made["tool"] == "run_workflow" and made["args"] == {"name": "Poster", "words": "a wolf", "setting": "strength", "values": [0.3, 0.5]}
@@ -710,7 +713,7 @@ def case_echo():
             check(job(bad)[1] == fd._FLOW_GONE and not RUNS, f"no such run: {bad!r}")
         check(job({"id": ids["Old"]})[1] == "Add a photo first." and not RUNS, "a photo that isn't there")
         check(job({"id": ids["Old"]}, image="bm90IGEgcGljdHVyZQ==")[1] == "That photo can't be read." and not RUNS, "not a picture")
-        save(Poster=with_(base(), "4", text=["40", 0]) | {"40": node("StringConcatenate", a="x", b="y")})
+        save(Poster=with_(base(), "4", text=["40", 0]) | {"40": node("StringConcatenate", string_a="x", string_b="y")})
         check(job(good, "a wolf")[1] == changed and not RUNS, "the file no longer takes words")
         save()
         check(job(good)[1] == fd._FLOW_GONE, "the file is gone")
@@ -769,11 +772,6 @@ def case_job():
         fd._comfy_run = stop_after
         frames, why = job({"id": ids["Poster"], "count": 4}, cancel=cancel)
         check(len(RUNS) == 2 and len([f for f in frames if f["t"] == "image"]) == 1, "Stop between runs")
-    save(Many=with_(base(), "6", batch_size=4))
-    with engine():
-        f = fd._flows(False, NODES)[0]
-        frames, why = job({"id": f.id, "setting": "steps", "values": [2, 3, 4, 5]})
-        check(len([f for f in frames if f["t"] == "image"]) == ff.MOST_PICTURES and len(RUNS) == 2, "8 pictures leave a job at most")
     save(Turn=video_flow())
     turn = fd._flows(False, NODES)[0].id
     for how, runs in (({"raw": True}, 1), ({"raw": False, "video": True}, 1), ({"no_raw": True, "video": True}, 2)):
@@ -841,10 +839,167 @@ def case_server():
         fd._comfy_version = real
 
 
+def case_counts():
+    """What is counted, what is compared and what the file's own batch makes agree, and the model hears how many come."""
+    switch(True)
+    four = with_(base(), "6", batch_size=4)
+    twin = adds(four, n70=node("VAEDecode", samples=["7", 0], vae=["3", 0]), n71=node("ImageScale", image=["70", 0], width=64, height=64),
+                n72=node("SaveImage", images=["71", 0]))              # two ways out
+    noseed = {"1": node("EmptyLatentImage", width=64, height=64, batch_size=2), "2": node("VAELoader", vae_name=VAE),
+              "3": node("VAEDecode", samples=["1", 0], vae=["2", 0]), "4": node("SaveImage", images=["3", 0])}
+    save(Four=four, Twin=twin, Bare=noseed)
+    ids = {f.title: f.id for f in fd._flows(False, NODES)}
+    eight = [round(0.1 * i, 1) for i in range(2, 10)]
+    rows = [                                             # what is asked, then (pictures, runs, batch written)
+        ({"name": "Four"}, 4, 1, 4),
+        ({"name": "Four", "setting": "strength", "values": eight}, 8, 8, 1),
+        ({"name": "Four", "setting": "strength", "values": [0.5]}, 4, 1, 4),
+        ({"name": "Four", "count": 1}, 1, 1, 1),
+        ({"name": "Four", "count": 4, "setting": "strength", "values": [0.2, 0.3]}, 8, 8, 1),
+        ({"name": "Twin"}, 8, 1, 4),
+        ({"name": "Twin", "count": 3}, 6, 3, 1),
+        ({"name": "Twin", "setting": "strength", "values": [0.2, 0.3, 0.4, 0.5]}, 8, 4, 1),
+        ({"name": "Bare"}, 2, 1, 2),
+        ({"name": "Bare", "count": 3}, 3, 1, 3),
+    ]
+    with engine():
+        for args, pictures, runs, batch in rows:
+            why, a = act(args)
+            check(why == "" and a.get("answer") == f"Started. {pictures} picture{'' if pictures == 1 else 's'} will come.", f"{args}: {why} {a and a.get('answer')}")
+            if why:
+                continue
+            RUNS.clear()
+            frames, why = job(a["run"])
+            images = [f for f in frames if f["t"] == "image"]
+            sizes = {n["inputs"]["batch_size"] for r in RUNS for n in r[0].values() if "batch_size" in n["inputs"]}
+            check(why == "" and (len(images), len(RUNS), sizes) == (pictures, runs, {batch}), f"{args}: {why} {len(images)} {len(RUNS)} {sizes}")
+        frames, why = job({"id": ids["Four"], "setting": "strength", "values": eight})
+        check([f["caption"] for f in frames if f["t"] == "image"] == [f"Strength {x:g}" for x in eight], "one picture for each setting, every one drawn")
+        for args in ({"name": "Twin", "count": 4, "setting": "strength", "values": [0.2, 0.3]},
+                     {"name": "Twin", "setting": "strength", "values": [0.2, 0.3, 0.4, 0.5, 0.6]}):
+            check(act(args) == ("Not started: at most 8 pictures at once.", None), f"{args}: {act(args)[0]}")
+        RUNS.clear()
+        check(job({"id": ids["Twin"], "setting": "strength", "values": [0.2, 0.3, 0.4, 0.5, 0.6]})[1] == "That workflow has changed. Ask for it again."
+              and not RUNS, "refused before anything is drawn, never cut short")
+    check(fd._job_kind("workflow", {"run": {"id": ids["Twin"], "count": 1}}) == "pictures"
+          and fd._job_kind("workflow", {"run": {"id": ids["Four"], "count": 1}}) == "picture", "the kind goes by the same count")
+    three = adds(twin, n73=node("VAEDecode", samples=["7", 0], vae=["3", 0]), n74=node("ImageScale", image=["73", 0], width=32, height=32),
+                 n75=node("SaveImage", images=["74", 0]))
+    check(said(three) == "Too Large", "a file that alone makes more than 8")
+    save(Turn=video_flow())
+    check(act({"name": "Turn"})[1].get("answer") == "Started. 1 video will come.", "a video")
+    save(Four=four)
+    heard: list = []                                     # a making call ends the answer: it hears when the answer goes on
+
+    def model(p, emit, cancel, port):
+        heard.extend(m["content"] for m in p["_raw"] if m["role"] == "tool")
+        emit({"t": "text", "v": "Three."})
+        return "Three.", []
+    real = fd._chat_model, fd.gguf_choice, fd.LLAMA.ensure, fd._chat_llama_once
+    fd._chat_model, fd.gguf_choice, fd.LLAMA.ensure = lambda said="": "made/up-7b", lambda repo: "file", lambda *a, **k: 1
+    try:
+        fd.CARRY.clear()
+        with engine():
+            frames, _, _ = talk([[("run_workflow", {"name": "Four", "setting": "strength", "values": [0.2, 0.3, 0.4], "come_back": True})]],
+                                caps=["workflows", "carry"], safe=False, slot="chat:n", _phone="p1")
+        parked = fd.CARRY["chat:n"]["state"]["msgs"]
+        check([m["content"] for m in parked if m["role"] == "tool"] == ["Started. 3 pictures will come."], "the tool's answer says how many")
+        fd._chat_llama_once = model
+        fd.job_chat({"carry": {"turn": (plan(frames) or {}).get("back"), "outcome": "shown", "images": []}, "messages": [], "slot": "chat:n",
+                     "caps": ["workflows", "carry"], "_phone": "p1"}, lambda f: None, threading.Event())
+    finally:
+        fd._chat_model, fd.gguf_choice, fd.LLAMA.ensure, fd._chat_llama_once = real
+    check(len(heard) == 1 and heard[0].startswith("Done: it is shown in the chat.") and "It was to be 3 pictures." in heard[0],
+          f"the model hears how many: {heard}")
+
+
+def case_paths():
+    """No node gets a path, file name or address that wasn't looked at."""
+    switch(True)
+
+    def spare(cls: str, **inputs) -> dict:              # a node some other node reads, so that it runs
+        return with_(base(), "8", x=["60", 0]) | {"60": node(cls, **inputs)}
+    joined = {"40": node("StringConcatenate", string_a="C", string_b=":/x/y.png", delimiter="")}
+    for cls in ("WebcamCapture", "PythonEval", "SaveImageToPath", "ReadsFolder", "ApiThing"):
+        g = spare(cls, image=["40", 0]) | joined
+        check(said(g) == "Unsupported Node", f"{cls}: {said(g)}")
+        check(said(spare(cls)) == "Unsupported Node", f"{cls} with nothing written: {said(spare(cls))}")
+        check(said(spare(cls), None) == "Unsupported Node", f"{cls} with no list from the engine")
+    check(said(spare("ControlNetLoader", control_net_name="x.safetensors")) == "Unsupported Node", "a loader that isn't listed")
+    for end in ("x.pkl", "x.pt2", "x.yaml"):
+        f = one(spare("ControlNetLoader", control_net_name=end))
+        check(f.reason == "unsupported" and f.adult, f"{end}: {f.reason} {f.adult}")
+        check(said(with_(base(), "1", unet_name=end)) == "Missing Model", f"a loader's {end}")
+    loaders = {c for c, _ in ff.LOADERS} | {"LoadImage"}
+    check(not [c for c in ff.ALLOWED if "Loader" in c and c not in loaders] and loaders <= ff.ALLOWED, "every allowed loader has its folder")
+    into = [("a sampler's name", with_(base(), "7", sampler_name=["40", 0]) | joined),
+            ("a kind", with_(base(), "2", type=["40", 0]) | joined),
+            ("through a primitive", with_(base(), "7", scheduler=["41", 0]) | joined | {"41": node("PrimitiveString", value=["40", 0])}),
+            ("a model's name through a primitive", with_(base(), "1", unet_name=["41", 0]) | joined | {"41": node("PrimitiveString", value=["40", 0])}),
+            ("words and a setting at once", with_(with_(base(), "4", text=["40", 0]), "7", sampler_name=["40", 0]) | joined),
+            ("a primitive for words and a setting", with_(with_(base(), "4", text=["41", 0]), "7", sampler_name=["41", 0])
+             | {"41": node("PrimitiveString", value="C:/x")})]
+    for what, g in into:
+        check(said(g) == "Uses Other Files", f"a built or shared text into {what}: {said(g)}")
+    words = with_(base(), "4", text=["40", 0]) | {"40": node("StringConcatenate", string_a=["41", 0], string_b="/imagine a fox.bin", delimiter=["42", 0]),
+                                                  "41": node("PrimitiveString", value="~ soft light"), "42": node("StringConcatenate", string_a=" ", string_b="", delimiter="")}
+    check(said(words) == "Ready" and not one(words).adult, f"built words are words: {said(words)}")
+    split = with_(base(), "4", text=["40", 0]) | {"40": node("StringConcatenate", string_a=["41", 0], string_b="ding:thing", delimiter=""),
+                                                  "41": node("PrimitiveString", value="a fox, embed")}
+    check(said(split) == "Missing Add-on" and one(split).adult, f"an embedding put together: {said(split)}")
+    between = with_(base(), "4", text=["40", 0]) | {"40": node("StringConcatenate", string_a="embed", string_b="x", delimiter="ding:")}
+    check(said(between) == "Missing Add-on", "or joined by the delimiter")
+    check(said(with_(base(), "4", text=["40", 0]) | {"40": node("StringConcatenate", a="x", b="y")}) == "Unsupported Node", "a joiner of other inputs")
+    grow = {f"{i}": node("StringConcatenate", string_a=[f"{i - 1}", 0], string_b=[f"{i - 1}", 0], delimiter="") for i in range(101, 180)}
+    grow["100"] = node("PrimitiveString", value="ab")
+    began = time.monotonic()
+    g = with_(base(), "4", text=["179", 0]) | grow
+    check(said(g) == "Too Large" and one(g).adult and time.monotonic() - began < 3, f"a text that doubles 79 times: {said(g)}")
+
+
+def case_small():
+    switch(True)
+    save(Poster=base())
+    with engine():
+        for run in ({"id": ""}, {}, {"seed": 1}, {"id": None}, {"id": 0}):
+            frames, why = job(run)
+            check(why == fd._FLOW_GONE and not RUNS and not frames, f"no id, no workflow: {run} -> {why!r} {len(RUNS)}")
+    check(fd._flows(False, NODES, "") == [], "an empty id names none")
+
+    def wide(value, **more):
+        return with_(base(), "6", width=value) | {k.lstrip("n"): v for k, v in more.items()}
+    two = {"n41": node("PrimitiveInt", value=["42", 0])}
+    for what, g in (("two primitives", wide(["41", 0], **two, n42=node("PrimitiveInt", value=20000))),
+                    ("a wrapped value", wide({"__value__": 20000})),
+                    ("a wrapped value in a primitive", wide(["42", 0], n42=node("PrimitiveInt", value={"__value__": 20000}))),
+                    ("400 digits", wide(10 ** 400)), ("400 digits in a primitive", wide(["42", 0], n42=node("PrimitiveInt", value=10 ** 400))),
+                    ("below nothing by 400 digits, a batch", with_(base(), "6", batch_size=-10 ** 400)),
+                    ("worked out by another node", wide(["1", 0])), ("a list in a wrapper", wide({"__value__": [1]})),
+                    ("words for a number", wide("wide")), ("a yes", wide(True)), ("half a batch", with_(base(), "6", batch_size=1.5)),
+                    ("no batch", with_(base(), "6", batch_size=0)),
+                    ("a scale", adds(base(), n8=node("VAEDecode", samples=["7", 0], vae=["3", 0]), n9=node("SaveImage", images=["43", 0]),
+                                     n43=node("ImageScaleBy", image=["8", 0], scale_by=100))),
+                    ("megapixels", adds(base(), n9=node("SaveImage", images=["43", 0]), n43=node("ImageScaleToTotalPixels", image=["8", 0], megapixels=4000))),
+                    ("a picture's frames", with_(base(), "6", length=5)), ("a reader's resolution", with_(base(), "4", resolution=100000))):
+        check(said(g) == "Too Large", f"{what}: {said(g)}")
+    for what, g in (("two primitives", wide(["41", 0], **two, n42=node("PrimitiveInt", value=512))), ("a wrapped value", wide({"__value__": 512}))):
+        check(said(g) == "Ready", f"{what} of a small number: {said(g)}")
+    huge = with_(base(), "7", cfg=10 ** 400)
+    save(Poster=huge)
+    check(fd._flows(False, NODES)[0].reason == "" and ff.tool(fd._flows(False, NODES), "", ba._INSTEAD), "a setting of 400 digits is no setting")
+    for what, text in (("nested", "emb" * 20_000 + "edding:" * 20_000), ("plain", "a " * 100_000), ("repeated", "embedding:" * 20_000)):
+        began = time.monotonic()
+        got = fd._flow_words(text)
+        took = time.monotonic() - began
+        check(took < 1 and "embedding:" not in got.casefold() and (got == "" or what == "plain"), f"{what}, 200,000 characters: {took:.2f} s")
+    check(fd._flow_words("EMBembedding:EDDİNG:x embembedding:edding:y") == "x y", fd._flow_words("EMBembedding:EDDİNG:x embembedding:edding:y"))
+
+
 def main() -> int:
     install()
     for case in (case_off_changes_nothing, case_tool_words, case_refusals, case_fields, case_fill_and_outputs, case_folder, case_names,
-                 case_18, case_action, case_echo, case_job, case_server):
+                 case_18, case_action, case_echo, case_job, case_server,
+                 case_counts, case_paths, case_small):
         try:
             case()
         except Exception:                                # noqa: BLE001

@@ -15,6 +15,7 @@ import stat
 MOST_FILES, MOST_BYTES, DEEPEST = 100, 1_000_000, 20
 MOST_NODES, MOST_RUN = 400, 200                          # in a file; of them, those that would run
 MOST_PICTURES = 8                                        # in one request
+MOST_BUILT = 100_000                                     # characters of a text the file puts together
 MOST_TITLE, MOST_UNUSABLE = 40, 10
 SOCKET, FRAMES = "SaveImageWebsocket", "FixerFrames"     # the only two that take a result out
 
@@ -29,6 +30,7 @@ REASONS = {                                              # label for the list, s
     "sound": ("Adds Sound", "That workflow adds sound, which isn't supported."),
     "node": ("Missing Node", "That workflow uses a node your picture engine doesn't have."),
     "added": ("Added Node", "That workflow uses an added node, which Fixer doesn't run."),
+    "unsupported": ("Unsupported Node", "That workflow uses a node Fixer doesn't run."),
     "files": ("Uses Other Files", "That workflow opens or saves files itself."),
     "photos": ("Several Photos", "That workflow needs more than one photo."),
     "mask": ("Needs a Mask", "That workflow needs a painted mask."),
@@ -42,23 +44,55 @@ PICTURE_SAVES = ("SaveImage", SOCKET, "PreviewImage")
 ANIMATED = ("SaveAnimatedWEBP", "SaveAnimatedPNG", "SaveWEBM")
 OUTPUTS = frozenset(PICTURE_SAVES + ANIMATED + ("SaveVideo", "PreviewAny"))   # besides what the engine's list calls one
 OWN_MODULES = ("custom_nodes.fixer_frames", "custom_nodes.websocket_image_save")
-FILE_NODES = frozenset(("LoadImageMask", "LoadImageOutput", "LoadLatent", "SaveLatent", "CheckpointSave", "ModelSave", "CLIPSave",
-                        "VAESave", "LoraSave", "DiffusersLoader"))
 PATH_WORDS = ("path", "folder", "directory", "filename", "url", "file")
 UPLOADS = ("image_upload", "video_upload", "audio_upload", "file_upload")
 PRIMITIVES = frozenset(("PrimitiveInt", "PrimitiveFloat", "PrimitiveString", "PrimitiveStringMultiline"))
+JOINER, JOINED = "StringConcatenate", ("string_a", "string_b", "delimiter")
+STRING_MAKERS = frozenset(("PrimitiveString", "PrimitiveStringMultiline", JOINER))     # no other allowed node puts out text
 SAMPLERS = frozenset(("KSampler", "KSamplerAdvanced", "SamplerCustom", "SamplerCustomAdvanced"))
 ADDON_LOADERS = ("LoraLoaderModelOnly", "LoraLoader")
 TEXT_KEYS = ("text", "prompt", "text_g", "text_l", "clip_l", "t5xxl")
 CONDITIONING = ("positive", "conditioning", "conditioning_1", "conditioning_2", "conditioning_to", "conditioning_from")
 WORD_TITLES = ("prompt", "positive", "positive prompt", "words")
-MODEL_ENDS = (".safetensors", ".sft", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx")
+MODEL_ENDS = (".safetensors", ".sft", ".ckpt", ".pt", ".pt2", ".pth", ".bin", ".gguf", ".onnx", ".pkl", ".yaml", ".yml")
 SAFE_ENDS = (".safetensors", ".sft")                     # the others can carry code
 LOADERS = {("UNETLoader", "unet_name"): "diffusion_models", ("CLIPLoader", "clip_name"): "text_encoders",
            **{(c, f"clip_name{i}"): "text_encoders" for c, n in (("DualCLIPLoader", 2), ("TripleCLIPLoader", 3), ("QuadrupleCLIPLoader", 4))
               for i in range(1, n + 1)},
            ("VAELoader", "vae_name"): "vae", ("CheckpointLoaderSimple", "ckpt_name"): "checkpoints",
            ("UpscaleModelLoader", "model_name"): "upscale_models", **{(c, "lora_name"): "loras" for c in ADDON_LOADERS}}
+
+# Every node a workflow may hold, besides what takes the result out (Fixer's own, put there by outputs()). Core nodes of the
+# picture engine whose file access is known. Anything else is "Unsupported Node", whatever it does.
+ALLOWED = frozenset((
+    # read one model file from the engine's model folders, by a name Fixer has checked against the install
+    *{cls for cls, _ in LOADERS},
+    # reads the one photo, which Fixer writes there itself
+    "LoadImage",
+    # hold a value written in the file
+    *PRIMITIVES, "PrimitiveBoolean",
+    # join and encode words; the one file a text can name, an "embedding:", is refused
+    JOINER, "CLIPTextEncode", "CLIPTextEncodeSDXL", "CLIPTextEncodeSDXLRefiner", "CLIPTextEncodeSD3", "CLIPTextEncodeFlux",
+    "CLIPTextEncodeHunyuanDiT", "TextEncodeQwenImageEdit", "TextEncodeQwenImageEditPlus", "TextEncodeQwenImage21",
+    "TextEncodeMOSSImageEdit",
+    # conditioning arithmetic, in memory
+    "CLIPSetLastLayer", "ConditioningZeroOut", "ConditioningCombine", "ConditioningConcat", "ConditioningAverage",
+    "ConditioningSetArea", "ConditioningSetAreaPercentage", "ConditioningSetMask", "ConditioningSetTimestepRange",
+    "FluxGuidance", "FluxKontextMultiReferenceLatentMethod", "ReferenceLatent", "InpaintModelConditioning",
+    "WanImageToVideo", "WanFirstLastFrameToVideo",
+    # settings of a loaded model, in memory
+    "ModelSamplingAuraFlow", "ModelSamplingFlux", "ModelSamplingSD3", "ModelSamplingDiscrete", "CFGNorm",
+    "DifferentialDiffusion", "QwenImage21Cache",
+    # samplers, schedulers, guiders and noise
+    "KSampler", "KSamplerAdvanced", "SamplerCustom", "SamplerCustomAdvanced", "KSamplerSelect", "BasicScheduler",
+    "KarrasScheduler", "ExponentialScheduler", "BetaSamplingScheduler", "Flux2Scheduler", "SplitSigmas", "SplitSigmasDenoise",
+    "RandomNoise", "DisableNoise", "BasicGuider", "CFGGuider", "DualCFGGuider",
+    # latent and image arithmetic, in memory (none that repeats or joins batches: how many pictures come must stay known)
+    "EmptyLatentImage", "EmptySD3LatentImage", "EmptyFlux2LatentImage", "EmptyHunyuanLatentVideo", "Wan22ImageToVideoLatent",
+    "VAEEncode", "VAEEncodeTiled", "VAEEncodeForInpaint", "VAEDecode", "VAEDecodeTiled", "SetLatentNoiseMask",
+    "LatentUpscale", "LatentUpscaleBy", "ImageScale", "ImageScaleBy", "ImageScaleToTotalPixels", "FluxKontextImageScale",
+    "ImageUpscaleWithModel", "ImageSharpen", "ImageBlur", "ImageBlend", "ImageCrop", "ImageInvert", "ImageCompositeMasked",
+))
 
 
 class Unusable(Exception):
@@ -70,6 +104,7 @@ class Flow:
         self.id, self.name, self.title, self.stamp = flow_id(name), name, title, (flow_id(name), size, mtime_ns)
         self.reason, self.adult, self.video, self.fps = "", False, False, 0.0
         self.graph, self.roots, self.files, self.places = {}, [], {}, {}
+        self.batches: list = []                          # for each picture output: the batch written for it, 0 = none is
         self.fields = {"words": False, "seed": False, "photo": False, "count": False, "settings": {}}
 
 
@@ -196,19 +231,22 @@ def load(data: bytes) -> dict:
 # ---------------------------------------------------------------- what would run
 
 def _source(graph: dict, nid: str, key: str):
-    """((node, input) holding the value, the value). A link to a primitive counts as the value in it; any other link has no
-    holder."""
-    v = graph[nid]["inputs"].get(key)
-    if not isinstance(v, list):
-        return (nid, key), v
-    from_ = graph[v[0]]
-    if from_["class_type"] in PRIMITIVES and v[1] == 0 and not isinstance(from_["inputs"].get("value"), list):
-        return (v[0], "value"), from_["inputs"].get("value")
-    return None, v
+    """((node, input) holding the value, the value). Links are followed through primitives, however many, and a value in the
+    engine's {"__value__": ...} wrapper counts as what it holds; any other link has no holder."""
+    while True:
+        v = graph[nid]["inputs"].get(key)
+        while isinstance(v, dict) and set(v) == {"__value__"} and not isinstance(v["__value__"], list):
+            v = v["__value__"]
+        if not isinstance(v, list):
+            return (nid, key), v
+        if graph[v[0]]["class_type"] not in PRIMITIVES or v[1] != 0:
+            return None, v
+        nid, key = v[0], "value"
 
 
 def _number(v) -> bool:
-    return type(v) in (int, float) and math.isfinite(v)
+    """A plain number of a size anything here can print and count with."""
+    return type(v) in (int, float) and -1e20 < v < 1e20   # (no float() of it: a 400-digit integer would raise)
 
 
 def outputs(graph: dict, nodes: dict | None):
@@ -286,27 +324,90 @@ def _engine_rule(run: dict, roots: list, nodes: dict) -> None:
             raise Unusable("added")
 
 
+def _allow_rule(run: dict, roots: list) -> None:
+    for k, n in run.items():
+        if k in roots:
+            continue
+        if n["class_type"] not in ALLOWED or (n["class_type"] == JOINER and set(n["inputs"]) - set(JOINED)):
+            raise Unusable("unsupported")
+
+
+def _built(run: dict) -> set:
+    """The nodes whose text is put together by the engine, straight or through primitives."""
+    built = {k for k, n in run.items() if n["class_type"] == JOINER}
+    while more := {k for k, n in run.items() if k not in built and n["class_type"] in PRIMITIVES
+                   and isinstance(n["inputs"].get("value"), list) and n["inputs"]["value"][0] in built}:
+        built |= more
+    return built
+
+
+def _words_only(run: dict) -> set:
+    """The nodes whose text only ever ends up as words for a model."""
+    readers: dict = {}
+    for k, n in run.items():
+        for name, from_, _ in _links(n):
+            readers.setdefault(from_, []).append((k, name))
+    only = {k for k, n in run.items() if n["class_type"] in STRING_MAKERS and k in readers}
+    while bad := {k for k in only if not all(r in only or _text_slot(run[r]["class_type"], name) for r, name in readers[k])}:
+        only -= bad
+    return only
+
+
+def _texts(graph: dict) -> dict:
+    """{node: the text it puts out}, joined as the engine will join it; None where that is over MOST_BUILT characters."""
+    makers = {k for k, n in graph.items() if n["class_type"] in STRING_MAKERS}
+    out: dict = {}
+
+    def part(v):
+        if isinstance(v, list):
+            return out.get(v[0], "")
+        while isinstance(v, dict) and "__value__" in v:
+            v = v["__value__"]
+        return v if isinstance(v, str) else ""
+    todo = list(makers)
+    while todo:                                          # (no circle: load() saw to that)
+        k = todo[-1]
+        if k in out:
+            todo.pop()
+            continue
+        ins, joins = graph[k]["inputs"], graph[k]["class_type"] == JOINER
+        used = [ins.get(x) for x in (JOINED if joins else ("value",))]
+        if wait := [v[0] for v in used if isinstance(v, list) and v[0] in makers and v[0] not in out]:
+            todo += wait
+            continue
+        todo.pop()
+        got = [part(v) for v in used]
+        if any(x is None for x in got) or sum(map(len, got)) > MOST_BUILT:
+            out[k] = None
+        else:
+            out[k] = got[2].join(got[:2]) if joins else got[0]
+    return out
+
+
 def _path_like(s: str) -> bool:
     t = s.strip().casefold()
     return bool(re.match(r"[a-z]:|[\\/~]|file:|https?:", t)) or "../" in t or "..\\" in t
 
 
 def _file_rule(run: dict, roots: list, nodes: dict | None) -> None:
-    """No node that reads or writes a file on its own."""
-    readers = _readers(run)
+    """No node that reads or writes a file on its own, and no path, file name or address that hasn't been looked at: a text
+    the engine puts together may only become words for a model; every other text is written in the file and checked."""
+    built, words = _built(run), _words_only(run)
     for k, n in run.items():
         if k in roots:
             continue
         cls, listed = n["class_type"], (nodes or {}).get(n["class_type"], {})
-        if cls in FILE_NODES or str(listed.get("category", "")).casefold().startswith("api node"):
+        if str(listed.get("category", "")).casefold().startswith("api node"):
             raise Unusable("files")
         if any(x in n["inputs"] and not (cls == "LoadImage" and x == "image") for x in listed.get("uploads", ())):
             raise Unusable("files")
-        text = cls in PRIMITIVES and bool(readers.get(k)) and all(_text_slot(*r) for r in readers[k])
         for name, v in n["inputs"].items():
             if any(w in name.casefold() for w in PATH_WORDS):      # written there or linked: a path could be put together
                 raise Unusable("files")
-            if not isinstance(v, list) and not _text_slot(cls, name) and not text and any(map(_path_like, _strings(v))):
+            if isinstance(v, list):
+                if v[0] in built and not (cls in STRING_MAKERS or _text_slot(cls, name)):
+                    raise Unusable("files")
+            elif k not in words and not _text_slot(cls, name) and any(map(_path_like, _strings(v))):
                 raise Unusable("files")
 
 
@@ -326,6 +427,12 @@ def resolve(graph: dict, files):
     """Every model and add-on file the graph names: ({(node, input): the engine's name}, a model is missing, an add-on is,
     18+). `files(kind, name)` -> (the engine's name, is it 18+) or None. One that can't be placed counts as 18+."""
     names, model, addon, adult, readers = {}, False, False, False, _readers(graph)
+    words = _words_only(graph)
+    for text in _texts(graph).values():
+        if text is None:
+            adult = True                                 # (too long to look at, so nothing is known of it)
+        elif "embedding:" in text.casefold():
+            addon = adult = True
     for k, n in graph.items():
         cls = n["class_type"]
         known = cls in PRIMITIVES and bool(readers.get(k)) and all(_text_slot(*r) or r in LOADERS for r in readers[k])
@@ -344,23 +451,60 @@ def resolve(graph: dict, files):
                     adult, model, addon = True, model or kind != "loras", addon or kind == "loras"
                 else:
                     names[(k, name)], adult = got[0], adult or got[1]
-            elif not isinstance(v, list) and not known and not _text_slot(cls, name) and any(
+            elif not isinstance(v, list) and not known and k not in words and not _text_slot(cls, name) and any(
                     s.strip().lower().endswith(MODEL_ENDS) for s in _strings(v)):
                 model = adult = True
     return names, model, addon, adult
 
 
 def _size_rule(run: dict, video: bool) -> None:
-    most = {"width": 4096, "height": 4096, "batch_size": 241 if video else 4, "length": 241, "steps": 150}
+    """Every size comes to a small plain number that is written in the file; a text put together stays short."""
+    most = {"width": 4096, "height": 4096, "batch_size": 241 if video else 4, "length": 241 if video else 1,   # (a picture
+            "steps": 150, "scale_by": 8, "megapixels": 16, "resolution": 4096}   # workflow's every frame would be one)
     for k, n in run.items():
         for name in most.keys() & n["inputs"].keys():
             v = _source(run, k, name)[1]
-            try:                                         # (the engine reads a number written as text too)
-                v = float(v) if isinstance(v, (str, int, float)) else 0.0
-            except (ValueError, OverflowError):
-                continue
-            if not v <= most[name]:
+            if not (_number(v) and v <= most[name]) or (name == "batch_size" and (v < 1 or v != int(v))):
                 raise Unusable("large")
+    if None in _texts(run).values():
+        raise Unusable("large")
+
+
+def _batches(run: dict, roots: list) -> list:
+    """For each picture a run takes out: the batch size written for the latent or image it comes from, 0 when none is."""
+    out = []
+    for root in roots:
+        seen, todo, most = set(), [root], 0
+        while todo:
+            k = todo.pop()
+            if k in seen:
+                continue
+            seen.add(k)
+            if "batch_size" in run[k]["inputs"]:
+                v = _source(run, k, "batch_size")[1]
+                most = max(most, int(v)) if _number(v) else most
+            else:
+                todo += [from_ for name, from_, _ in _links(run[k])
+                         if name.startswith(("image", "samples", "latent", "pixels", "destination"))]
+        out.append(most)
+    return out
+
+
+def _batch_to(places: dict, count: int | None, compare: bool) -> int | None:
+    """The batch size a run is given instead of the file's (None = the file's): 1 when the count is made by seeds or when
+    settings are compared, one picture each."""
+    if count is not None:
+        return 1 if "seed" in places else count
+    return 1 if compare else None
+
+
+def shape(flow: Flow, count: int | None, values) -> tuple:
+    """(runs for each value, pictures or videos that will come) of one request."""
+    if flow.video:
+        return 1, 1
+    runs = count if count and flow.fields["seed"] else 1
+    batch = _batch_to(flow.places, count, len(values or ()) > 1)
+    return runs, len(values or [1]) * runs * sum((batch or b) if b else 1 for b in flow.batches)
 
 
 # ---------------------------------------------------------------- what it exposes
@@ -416,7 +560,7 @@ def _words(run: dict) -> list:
     return [(k, name) for k, name, v in found if v in texts] if len(texts) == 1 else []
 
 
-def find_fields(run: dict, video: bool):
+def find_fields(run: dict, video: bool, batches: list):
     """(what a chat may fill in, where each is written). What isn't clear isn't offered."""
     places: dict = {}
     if words := _words(run):
@@ -444,11 +588,10 @@ def find_fields(run: dict, video: bool):
         if "add-on strength" in settings and "strength_clip" in run[addons[0]]["inputs"]:
             if _source(run, addons[0], "strength_clip")[1] == settings["add-on strength"]["now"]:
                 places["add-on strength"] = places["add-on strength"] + [(addons[0], "strength_clip")]
-    batch = _held_by(run, "batch_size", lambda c: True)
-    if not video and len(batch) == 1:
-        places["batch"] = next(iter(batch.values()))[1]
+    if not video and (sized := [(k, "batch_size") for k, n in run.items() if "batch_size" in n["inputs"]]):
+        places["batch"] = sized
     fields = {"words": bool(words), "seed": bool(seeds), "photo": any(n["class_type"] == "LoadImage" for n in run.values()),
-              "count": not video and bool(seeds or "batch" in places), "settings": settings}
+              "count": not video and bool(seeds or any(batches)), "settings": settings}
     return fields, places
 
 
@@ -486,6 +629,7 @@ def _judge(flow: Flow, path: str, size: int, mtime: int, nodes, files, held, fre
         run, flow.video, flow.fps, roots = outputs(graph, nodes)
         if nodes:
             _engine_rule(run, roots, nodes)
+        _allow_rule(run, roots)
         _file_rule(run, roots, nodes)
         _photo_rule(run)
         names, model, addon, adult = resolve(run, files)
@@ -495,19 +639,22 @@ def _judge(flow: Flow, path: str, size: int, mtime: int, nodes, files, held, fre
             raise Unusable("test")
         _size_rule(run, flow.video)
         flow.adult, flow.graph, flow.roots, flow.files = adult, run, roots, names
-        flow.fields, flow.places = find_fields(run, flow.video)
+        flow.batches = _batches(run, roots)
+        flow.fields, flow.places = find_fields(run, flow.video, flow.batches)
+        if shape(flow, None, [])[1] > MOST_PICTURES:     # (several outputs, each a batch)
+            raise Unusable("large")
     except Unusable as e:
         flow.reason, flow.adult = e.args[0], resolve(graph, files)[3]
 
 
-def survey(folder, nodes, files, held, kept, explicit, bad=None, only: str = "", fresh: bool = False) -> list:
+def survey(folder, nodes, files, held, kept, explicit, bad=None, only: str | None = None, fresh: bool = False) -> list:
     """The workflows in the folder, judged. `nodes`: the engine's list (reduce_nodes), None = not known yet, so what it has is
     checked when a job runs. `held`: file names a blind test holds. `explicit(title)`: a title with 18+ words. `bad`:
-    {stamp: reason} of those a run found wanting. `only`: one id."""
+    {stamp: reason} of those a run found wanting. `only`: the one with this id (no other, also when it is empty)."""
     rows = listing(folder)
     said, out = titles([r[0] for r in rows], kept), []
     for name, path, size, mtime in rows:
-        if only and flow_id(name) != only:
+        if only is not None and flow_id(name) != only:
             continue
         flow = Flow(name, said[name], size, mtime)
         try:
@@ -520,13 +667,15 @@ def survey(folder, nodes, files, held, kept, explicit, bad=None, only: str = "",
     return out
 
 
-def peek(folder, id_: str, nodes):
-    """(video, photo, batch size) of one workflow, for the kind its job goes by; None = not found."""
+def peek(folder, id_: str, nodes) -> Flow | None:
+    """One workflow as far as the kind its job goes by needs it, unchecked; None = not found."""
     for name, path, size, mtime in listing(folder):
         if flow_id(name) == id_:
-            run, video, _, _ = outputs(_read(path, size, mtime, False), nodes)
-            batch = _held_by(run, "batch_size", lambda c: True)
-            return video, any(n["class_type"] == "LoadImage" for n in run.values()), next(iter(batch.values()))[0] if len(batch) == 1 else 1
+            flow = Flow(name, "", size, mtime)
+            run, flow.video, _, roots = outputs(_read(path, size, mtime, False), nodes)
+            flow.batches = _batches(run, roots)
+            flow.fields, flow.places = find_fields(run, flow.video, flow.batches)
+            return flow
     return None
 
 
@@ -549,7 +698,7 @@ def reduce_nodes(info) -> dict:
 # ---------------------------------------------------------------- filling in
 
 def fill(flow: Flow, words: str = "", seed: int | None = None, count: int | None = None, setting: str = "", value=None,
-         photo: str = "") -> dict:
+         photo: str = "", compare: bool = False) -> dict:
     """The graph to run: a copy with only what is exposed written over, the photo's name, the files under the engine's names,
     and node ids of its own. Everything else is as the file has it."""
     g = copy.deepcopy(flow.graph)
@@ -561,8 +710,8 @@ def fill(flow: Flow, words: str = "", seed: int | None = None, count: int | None
         put("words", words)
     if seed is not None:
         put("seed", seed)
-    if count is not None:
-        put("batch", 1 if "seed" in flow.places else count)
+    if (batch := _batch_to(flow.places, count, compare)) is not None:
+        put("batch", batch)
     if setting:
         put(setting, int(round(value)) if setting == "steps" else float(value))
     for n in g.values():

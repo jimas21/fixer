@@ -1651,8 +1651,9 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 else:
                     started.append(c["id"])
                     wanted = wanted or back
+                    answer = a.pop("answer", None)           # what the server knows will come, said to the model
                     actions.append({**a, "line_up": True} if carried else a)
-                    results[c["id"]] = "Started."
+                    results[c["id"]] = answer or "Started."
             elif name in PLAN:
                 back = args.pop("come_back", None) is True   # never part of the phone's action
                 if name in MAKING:

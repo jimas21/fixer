@@ -5708,7 +5708,9 @@ def _chat_carry(p: dict, emit, cancel) -> None:
     for i in range(len(msgs) - 1, -1, -1):               # the latest answers to those calls: ids can repeat over a chat
         if msgs[i]["role"] == "tool" and msgs[i].get("tool_call_id") in left:
             left.discard(msgs[i]["tool_call_id"])
-            msgs[i] = {**msgs[i], "content": result}
+            # ...which keeps how many a workflow was to make: more can have come than the three it is shown
+            many = re.match(r"Started\. (\d+ pictures?) will come\.", str(msgs[i]["content"]))
+            msgs[i] = {**msgs[i], "content": result + (f" It was to be {many.group(1)}." if many and outcome == "shown" else "")}
             at = i if at is None else at
     notes_ = [brain_agent.CARRY_GO_ON]
     if outcome == "shown" and not video:
@@ -18093,7 +18095,7 @@ def _flow_files():
     return files
 
 
-def _flows(safe: bool, nodes: dict | None = None, only: str = "", fresh: bool = False) -> list:
+def _flows(safe: bool, nodes: dict | None = None, only: str | None = None, fresh: bool = False) -> list:
     """The workflows that may be named: with 18+ off (`safe`), none that is 18+. None at all with the switch off."""
     if not _flows_on():
         return []
@@ -18119,11 +18121,17 @@ def _flow_offer(p: dict) -> list[dict]:
 def _flow_words(text) -> str:
     """Words on their way into a workflow: no control characters, 4000 at most, and never "embedding:", which the engine
     reads as a file's name."""
-    s = "".join(" " if c in "\r\n\t" else c for c in str(text or "") if c in "\r\n\t" or unicodedata.category(c) != "Cc")
-    n = 1
-    while n:                                             # (taking one out can put another together)
-        s, n = re.subn("embedding:", "", s, flags=re.IGNORECASE)
-    return s[:4000].strip()
+    out, low, mark = [], [], list("embedding:")
+    for c in str(text or ""):
+        if c in "\r\n\t":
+            c = " "
+        elif unicodedata.category(c) == "Cc":
+            continue
+        out.append(c)
+        low.append("i" if c in "\u0130\u0131" else c.lower())
+        if c == ":" and low[-len(mark):] == mark:        # taken out as it forms, so one pass is enough
+            del out[-len(mark):], low[-len(mark):]
+    return "".join(out)[:4000].strip()
 
 
 def _flow_action(args: dict, p: dict, ctx: dict) -> tuple[str, dict | None]:
@@ -18185,13 +18193,15 @@ def _flow_action(args: dict, p: dict, ctx: dict) -> tuple[str, dict | None]:
         if not all(lo <= x <= hi for x in values):
             return f"Not started: {setting} goes from {lo:g} to {hi:g}.", None
         values = [int(x) if x == int(x) else x for x in values]
-    if len(values or [1]) * (count or 1) > fixer_flows.MOST_PICTURES:
-        return "Not started: at most 8 pictures at once.", None
     if flow.video and len(values) > 1:
         return "Not started: a video is made one at a time.", None
+    coming = fixer_flows.shape(flow, count, values)[1]
+    if coming > fixer_flows.MOST_PICTURES:
+        return "Not started: at most 8 pictures at once.", None
     more = {**({"seed": seed} if seed is not None else {}), **({"count": count} if count else {}),
             **({"setting": setting, "values": values} if setting else {})}
-    return "", {"tool": "workflow", "title": title, "photo": fields["photo"], "video": flow.video, "prompt": words,
+    answer = f"Started. {coming} {'video' if flow.video else 'picture'}{'' if coming == 1 else 's'} will come."
+    return "", {"answer": answer, "tool": "workflow", "title": title, "photo": fields["photo"], "video": flow.video, "prompt": words,
                 "run": {"id": flow.id, **more}, "line_up": args.get("instead") is not True,
                 "asked": {"name": title, **({"words": words} if words else {}), **{k: v for k, v in more.items() if k != "seed"}}}
 
@@ -18217,19 +18227,18 @@ def _flow_run(run, words: str, flow) -> tuple | None:
             return None
     else:
         setting, values = "", []
-    return (seed, count, setting, values) if len(values or [1]) * (count or 1) <= fixer_flows.MOST_PICTURES else None
+    return (seed, count, setting, values) if fixer_flows.shape(flow, count, values)[1] <= fixer_flows.MOST_PICTURES else None
 
 
 def _flow_kind(p: dict) -> str:
     """The kind a workflow's job goes by, from its file."""
     try:
         run = p.get("run")
-        got = fixer_flows.peek(_flows_dir(), run["id"], _flow_nodes(ask=False)) if _flows_on() else None
-        if got:
-            video, photo, batch = got
+        flow = fixer_flows.peek(_flows_dir(), run["id"], _flow_nodes(ask=False)) if _flows_on() else None
+        if flow:
             values, count = run.get("values"), run.get("count")
-            many = (len(values) if isinstance(values, list) else 1) * (count if type(count) is int else batch)
-            return "video" if video else "edit" if photo else "pictures" if many > 1 else "picture"
+            many = fixer_flows.shape(flow, count if type(count) is int else None, values if isinstance(values, list) else [])[1]
+            return "video" if flow.video else "edit" if flow.fields["photo"] else "pictures" if many > 1 else "picture"
     except Exception:                                    # noqa: BLE001 - the job says what is wrong
         pass
     return "picture"
@@ -18247,8 +18256,12 @@ def job_workflow(p: dict, emit, cancel):
     _TL.safe = safe
     run, words = p.get("run"), _flow_words(p.get("prompt"))
 
+    asked_id = run.get("id") if isinstance(run, dict) else None
+    if not isinstance(asked_id, str) or not asked_id:
+        raise UserFacing(_FLOW_GONE)
+
     def find(nodes=None):
-        got = _flows(safe, nodes, str(run.get("id")) if isinstance(run, dict) else "?", fresh=True)
+        got = _flows(safe, nodes, asked_id, fresh=True)
         if not got:
             raise UserFacing(_FLOW_GONE)
         flow = got[0]
@@ -18299,7 +18312,7 @@ def _flow_pictures(flow, asked: tuple, words: str, p: dict, emit, cancel, status
     fields = flow.fields
     if seed is None and fields["seed"]:
         seed = int.from_bytes(os.urandom(4), "big")       # the file's own would give the same picture every time
-    runs = count if count and fields["seed"] else 1
+    runs, coming = fixer_flows.shape(flow, count, values)
     jobs = [(value, k) for value in (values or [None]) for k in range(runs)]
     title = flow.title
     photo = ""
@@ -18321,7 +18334,7 @@ def _flow_pictures(flow, asked: tuple, words: str, p: dict, emit, cancel, status
             if cancel.is_set() or sent >= fixer_flows.MOST_PICTURES:
                 return
             used = (seed + k) % 2 ** 64 if seed is not None else None
-            graph = fixer_flows.fill(flow, words, used, count, setting, value, photo)
+            graph = fixer_flows.fill(flow, words, used, count, setting, value, photo, compare=len(values) > 1)
             label = f"Running {title}…" + (f" {i + 1} of {len(jobs)}" if len(jobs) > 1 else "")
             if len(jobs) > 1:
                 status(label)
@@ -18339,6 +18352,9 @@ def _flow_pictures(flow, asked: tuple, words: str, p: dict, emit, cancel, status
             if cancel.is_set() or not got:
                 return
             caption = f"{setting[:1].upper() + setting[1:]} {value:g}" if len(values) > 1 else ""
+            if sent + len(got) > fixer_flows.MOST_PICTURES:     # never by the checks above: the engine gave more than asked
+                log.warning("workflow %s: %d pictures more than the %d asked were left out", flow.id,
+                            sent + len(got) - fixer_flows.MOST_PICTURES, coming)
             for png in got[:fixer_flows.MOST_PICTURES - sent]:
                 emit({"t": "image", "v": base64.b64encode(png).decode(), "seed": used or 0, "index": sent, "words": words,
                       "how": "", "note": "", "origin": "edited" if fields["photo"] else "made", "tool": title,

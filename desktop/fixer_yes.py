@@ -10,6 +10,8 @@ that goes on by itself keeps its own list (fixer_work), since its steps wait on 
     lands on it; one that an answer put in the book and did not show goes when that answer ends (turn). The ones before it are
     shown again then before a yes counts for them: his next yes may have been meant for the one that is gone.
   - A yes counts in the chat it was asked in.
+  - One question about a skill is open in a chat: the last one shown. One about a skill with dangerous signs ("straight") is answered only by
+    a yes that comes straight after the answer that showed it; a later one shows it again first (_settle).
   - "details" prints what stands behind the question and the question again, and carries nothing out (fixer_ask.py).
   - His yes to a change of Fixer's own code covers the next tries at that same change, when one did not stay (fixer_self.py says how far).
 
@@ -328,7 +330,7 @@ def tidy_stops() -> None:
 
 class _Turn:
     def __init__(self):
-        self.booked, self.shown, self.over = [], set(), False
+        self.booked, self.shown, self.over, self.no = [], set(), False, set()
 
 
 _TURN: contextvars.ContextVar = contextvars.ContextVar("fixer_turn", default=None)      # (a tool's own thread is handed it: brain_agent.Slow)
@@ -337,8 +339,8 @@ ELSEWHERE: list[tuple] = []
 
 
 @contextlib.contextmanager
-def turn(cancel):
-    """One answer of his chat, whatever it asks. Stopped or ended in an error: every question it put is taken out. Ended as it should: those of them
+def turn(cancel, slot=None):
+    """One answer of his chat (`slot`), whatever it asks. Stopped or ended in an error: every question it put is taken out. Ended as it should: those of them
     that it did not show."""
     if _TURN.get() is not None:                          # a part of the answer that runs already
         yield
@@ -354,6 +356,44 @@ def turn(cancel):
         for ident in t.booked:
             if not (whole and ident in t.shown):
                 withdraw(ident)
+        if slot is not None:
+            _settle(str(slot), t)
+
+
+def _settle(slot: str, t: _Turn) -> None:
+    """After an answer: of the questions about skills the last one it showed is left, and one that is answered only straight away and was not shown
+    in this answer is shown again before a yes counts for it. An old one of those goes. Never raises: accept checks what is added again."""
+    def put(d):
+        was = [a for a in d.get("asks") or [] if a["slot"] == slot]
+        skills = [a["id"] for a in was if all(p.get("do") == "skill" for p in a["parts"])]
+        last = next((i for i in reversed(t.booked) if i in skills), None)      # (those it did not show are gone)
+        late = [a for a in was if a.get("straight") and a["id"] not in t.shown]
+        gone = {i for i in skills if last and i != last} | {a["id"] for a in late if time.time() - a["at"] > LOOSE_S}
+        if not (gone or any(a["sent"] or not a.get("again") for a in late)):
+            return False
+        for a in late:
+            a.update(sent=0, again=True)
+        return d.update(asks=[a for a in d["asks"] if a["id"] not in gone])
+    try:
+        if any(a["slot"] == slot and a["parts"][0].get("do") == "skill" for a in _book().get("asks") or []):
+            _change(put)
+    except Exception as e:                               # noqa: BLE001
+        fu._log("the questions about skills were not settled: " + type(e).__name__)
+
+
+def shown_here(ident: str) -> bool:
+    """Did this answer show that question?"""
+    return (t := _TURN.get()) is not None and ident in t.shown
+
+
+def refused(item: str) -> None:
+    """He just said no to that: it is not asked again in this answer."""
+    if t := _TURN.get():
+        t.no.add(item)
+
+
+def refused_here(item: str) -> bool:
+    return (t := _TURN.get()) is not None and item in t.no
 
 
 def booked(ident: str) -> None:
@@ -404,13 +444,15 @@ def unsay(a: dict, at: float) -> None:
 
 # ---------------------------------------------------------------- the questions of the hands
 
-def ask(slot, parts: list[dict], text: str, what: str, saves: list, ok: list[str], pid: str = "", at: float = 0, details: str = "", more=()) -> dict:
+def ask(slot, parts: list[dict], text: str, what: str, saves: list, ok: list[str], pid: str = "", at: float = 0, details: str = "", more=(),
+        straight: bool = False) -> dict:
     """Writes a question down as he is shown it. `parts`: what his yes carries out. `saves`: what "always" turns on. `ok`: what
     this job is not asked again. `at`: when he was asked, if he was already (else no yes counts before the words have reached the
     phone: delivered). A newer question of the same chat about the same things takes the place of the older one. `details`: what
-    "details" prints. `more`: the next parts of a question that did not fit in one."""
+    "details" prints. `more`: the next parts of a question that did not fit in one. `straight`: only a yes straight after it counts (_settle)."""
     a = {"id": os.urandom(3).hex(), "slot": str(slot or "chat"), "at": at or time.time(), "parts": parts, "text": text, "what": what,
-         "saves": saves, "ok": ok, "pid": pid, "sent": at, **({"details": details} if details else {}), **({"more": list(more)} if more else {})}
+         "saves": saves, "ok": ok, "pid": pid, "sent": at, **({"details": details} if details else {}), **({"more": list(more)} if more else {}),
+         **({"straight": True} if straight else {})}
     about = {(p.get("do"), p.get("item") or p.get("path")) for p in parts}
 
     def put(d):
@@ -448,8 +490,8 @@ def next_part(ident: str) -> str:
 
 
 def retitle(ident: str, text: str, what: str) -> None:
-    """The words of an open question, as it is shown again and named."""
-    _change(lambda d: [a.update(text=text, what=what) for a in d.get("asks") or [] if a["id"] == ident] and None)
+    """The words of an open question, as it is shown again and named. (One that is answered only straight away keeps all of its own.)"""
+    _change(lambda d: [a.update(text=text, what=what) for a in d.get("asks") or [] if a["id"] == ident and not a.get("straight")] and None)
 
 
 def delivered(ident: str) -> None:

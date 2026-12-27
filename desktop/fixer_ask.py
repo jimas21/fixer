@@ -296,15 +296,15 @@ def details(text: str, most: int = DETAILS_PART) -> list[str]:
     """The details in parts of `most` characters at most; a block of code is closed at the end of a part and opened again."""
     if not text:
         return []
-    room, out, now, held, inside = most - 100, [], [], 0, False
+    room, out, now, held, inside = most - 100, [], [], 0, ""
     for line in text.split("\n"):
         for x in (line[i:i + room] for i in range(0, max(1, len(line)), room)):
             if now and held + len(x) > room:
                 out.append("\n".join([*now, *(["```"] if inside else [])]))
-                now, held = (["```"], 4) if inside else ([], 0)
+                now, held = ([inside], len(inside) + 1) if inside else ([], 0)
             now.append(x)
             held += len(x) + 1
             if x.lstrip().startswith("```"):
-                inside = not inside
+                inside = "" if inside else x.strip()     # (opened again as it was: strangers' words stay marked as theirs)
     out.append("\n".join(now))
     return out

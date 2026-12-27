@@ -2086,7 +2086,8 @@ class Turn:
             import fixer_yes
             if self.draft or (self.touched and not self.install):
                 self._hand_over(asked=not self.draft and fu.work_digest() in [p.get("digest") for p in self._asked("install")])
-            a = next(iter(fixer_hands.waiting(self.slot, bool(self.hands and not self.alone))), None)     # the newest: it is what a yes answers
+            # the newest: it is what a yes answers. (One that is answered only straight away is not brought up again by itself.)
+            a = next((a for a in fixer_hands.waiting(self.slot, bool(self.hands and not self.alone)) if not a.get("straight") or fixer_yes.shown_here(a["id"])), None)
             unseen = bool(a) and a.get("sent") == 0      # it never reached the phone, or what was asked after it is gone: the whole of it, whatever it is
             if a and time.time() - a["at"] > 20 and (unseen or {p["do"] for p in a["parts"]} & {"self", "skill", "again"}):       # asked in an earlier answer: said every time
                 if unseen:

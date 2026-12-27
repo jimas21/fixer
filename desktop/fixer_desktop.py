@@ -5945,7 +5945,7 @@ def _a_turn(does):
     (fixer_yes.turn)."""
     @functools.wraps(does)
     def run(p, emit, cancel, *more):
-        with fixer_yes.turn(cancel):
+        with fixer_yes.turn(cancel, p.get("slot") or "chat"):
             return does(p, emit, cancel, *more)
     return run
 

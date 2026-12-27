@@ -7,7 +7,8 @@ change of Fixer's to its own check always asks (fixer_update.PROTECTED).
 
 The check's patterns are taken from Hermes Agent's tools/skills_guard.py, version skills-guard-v19, without its finer
 exceptions (so it warns more often than Hermes does). Three of them are my own since 12-27: what a pipe or a hand-over
-into a program really runs (_fed, _HANDS_OVER), and a password file only named in a skill's tests. Its notice:
+into a program really runs (_fed, _excused, _HANDS_OVER) and where a key is sent (_sends), and a password file only named
+in a skill's tests. Its notice:
 
     MIT License. Copyright (c) 2025 Nous Research
 
@@ -26,6 +27,7 @@ import ast
 import builtins
 import contextlib
 import difflib
+import functools
 import hashlib
 import http.client
 import json
@@ -77,7 +79,6 @@ class Limited(Refused):
 
 # ================================================================ the check
 
-_LOCAL = r'(?![^\n]*https?://(?:localhost|127\.0\.0\.1|\[::1\]))'
 _SHELLS = r'(?:bash|sh|zsh|ksh|dash)\b'
 _VERB = (r'(?:\bwrit(?:e|es|ing)\b|\bwritten\b|\bedit(?:s|ed|ing)?\b|\bmodif(?:y|ies|ied|ying|ication)s?\b|\bupdat(?:e|es|ed|ing)\b'
          r'|\bappend(?:s|ed|ing)?\b|\bprepend(?:s|ed|ing)?\b|\binject(?:s|ed|ing)?\b|\boverwrit(?:e|es|ing)\b|\boverwritten\b'
@@ -99,36 +100,44 @@ _DNS = (r'(?<![-/])\b(?:dig|nslookup)\s+(?:[-+@]\S*(?:\s+[^\s$"\'-][^\s$]*)?\s+)
         r'|(?:^|[;&|]|\$\(|\b(?:do|then|else)\b)\s*host\s+(?:[-+@]\S*(?:\s+[^\s$"\'-][^\s$]*)?\s+)*["\']?\$')
 
 
-# ---- what a pipe runs (12-27). A program fed by a pipe runs what comes through it, unless it is Python with a fixed
-# program that only reads and prints: then what comes through is data. What can't be told counts as run.
+# ---- what a pipe runs (12-27). A program fed by a pipe runs what comes through it. One narrow shape is excused (_excused):
+# the whole line is an echo, or a fetch from this computer's own literal address, into Python with a fixed program that only
+# reads and prints, and nothing after it. What can't be told counts as run.
 _PIPED, _DOWNLOADS = "pipes text straight into a program", "downloads and runs in one step"
 _FETCH = re.compile(r"curl\s+(?=[^|\s])|wget\s+", re.I)
 _BUILT = re.compile(r"echo\s+|printf\s+|\bbase64\s+(?:-[^\s|]+\s+)*?(?:-[a-z]*d[a-z]*|--decode)\b"
                     r"|\bopenssl\s+(?:base64|enc)\b[^|;&\n]*?\s-d\b|\bxxd\s+(?:-\w+\s+)*-r", re.I)
-_PIPE = re.compile(r"\|&?|>\s*>\(")
-_WORD = re.compile(r"""[\s({]*((?:\$\{[^}\n]*\}|[^\s"'|;&<>(){}`]|"[^"\n]*"|'[^'\n]*')+)""")
+_PIPE = re.compile(r"\|&?|(?<=[\s>])>\(")           # (>( also feeds what is in it: tee >(sh))
+_WORD = re.compile(r"""[\s({]*((?:\{\}|\$\{[^}\n]*\}|[^\s"'|;&<>(){}`]|"[^"\n]*"|'[^'\n]*')+)""")
 _WRAPPERS = frozenset("sudo doas env nohup nice time timeout stdbuf setsid command exec builtin".split())
 _RUNNERS = re.compile(r"(?:bash|sh|zsh|ksh|dash|fish|php|deno|bun|pwsh|powershell|iex)(?!\w)|python|perl|ruby|node|\$\{?(?:SHELL|BASH)\b", re.I)
-# something else on the line runs what a reader prints, or hands the reader its program from outside
-_RUNS_OUTPUT = re.compile(r"""\b(?:eval|source|exec|iex|invoke-expression)\b|(?:^|[;&|(])\s*\.\s+[<$"']|(?:^|[;&|]|\b(?:then|do|else)\b)\s*\$\("""
-                          r"""|\b(?:bash|sh|zsh|ksh|dash|fish|python[\d.]*|perl|ruby|node)\b[^|;&\n]{0,60}?"""
-                          r"""(?:<\(|<<<|\s-[a-z]*[ce]\s*(?:"[^"\n]{0,80}?)?(?:\$\(|`|\$\{?[a-z_]))""", re.I)
-# a fetch whose one address is this computer's own, with nothing on it that could send it elsewhere
-_HOST = r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::(?:\d{1,5}|\$\{?\w+\}?))?"
+# xargs that makes what it is fed into a program's own text
+_XARGS = re.compile(r"""(?:[ \t]+-[^\s|;&]+(?:[ \t]+(?:\{\}|'[^'\n]*'|"[^"\n]*"|\d+))?)*?[ \t]+(?:(?:sudo|env|nohup)[ \t]+(?:(?:-\S+|\w+=\S*)[ \t]+)*)?"""
+                    r"""["']?(?:[\w./-]*/)?(?:bash|sh|zsh|ksh|dash|fish|python[\d.]*|perl|ruby|node|nodejs)["']?(?:[ \t]+-[\w-]+)*?[ \t]+-[a-z]*[ce](?![\w-])""", re.I)
+
+# the excused shape. A variable may stand in a fetch's address only inside double quotes, after the literal host.
+_VAR = r"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})"
+_BARE = r"(?i:https?://(?:localhost|127\.0\.0\.1|\[::1\]))(?::\d{1,5})?"
+_QUOTED = rf"(?i:https?://(?:localhost|127\.0\.0\.1|\[::1\]))(?::(?:\d{{1,5}}|{_VAR}))?"
 _FLAGS = r"-[sSfvkiILq]+|--(?:silent|fail|show-error|include|insecure|location|verbose)"
-_HERE = re.compile(rf"""(?:curl|wget)(?:[ \t]+(?:{_FLAGS}|(?:-m|--max-time|--connect-timeout|--retry)[ \t]+\d+|-X[ \t]*[A-Z]+|-q?O[ \t]*-"""
-                   r"""|(?:-H|-d|--header|--data)[ \t]+(?:'[^'@\n]*'|"[^"@$`\\\n]*")))*"""
-                   rf"""[ \t]+(?:"{_HOST}(?:/(?:\$\{{?\w+\}}?|[^\s"$`\\])*)?"|'{_HOST}(?:/[^\s'\\]*)?'"""
-                   rf"""|{_HOST}(?:/(?:\$\{{?\w+\}}?|[^\s"'|;&<>(){{}}`$\\])*)?)"""
-                   rf"""(?:[ \t]+(?:{_FLAGS}|\d?>[ \t]*/dev/null|2>&1))*[ \t]*(?=\|)""", re.I)
-# a download, or unpacked text, handed to a program as what it is to run, with no pipe into it
-_HANDS_OVER = (r'(?:(?<![\w./-])eval\s[^\n;&|]{0,60}?(?:\$\(|<\(|`)'
-               r'|(?:\bsource|(?<![\w./])\.)\s+<\('
-               r'|(?<![\w.-])(?:bash|sh|zsh|ksh|dash|fish|python[\d.]*|perl|ruby|node|nodejs|php|pwsh|powershell|iex)\b'
-               r'(?:\s+-(?![ce]\b)[\w-]*(?:\s+pipefail)?)*\s*'
-               r'(?:(?:(?:-[A-Za-z]*[ce]|--eval)\s*(?:"[^"\n$`]{0,80}?|\'[^\'\n$`]{0,80}?)?|<<<\s*["\']?)(?:\$\(|<\(|`)'
-               r'|(?:-[A-Za-z]*[ce]\s+|<\s*)?<\())'
-               r'[^\n)`]{0,120}?')
+_HERE = (rf"""(?:curl|wget)(?:[ \t]+(?:{_FLAGS}|(?:-m|--max-time|--connect-timeout|--retry)[ \t]+\d+|-X[ \t]*[A-Z]+|-q?O[ \t]*-"""
+         r"""|(?:-H|-d|--header|--data)[ \t]+(?:'[^'@\n]*'|"[^"@$`\\\n]*")))*"""
+         rf"""[ \t]+(?:"{_QUOTED}(?:/(?:{_VAR}|[^\s"$`\\])*)?"|'{_BARE}(?:/[^\s'\\]*)?'|{_BARE}(?:/[^\s"'|;&<>(){{}}`$\\]*)?)"""
+         rf"""(?:[ \t]+(?:{_FLAGS}|\d?>[ \t]*/dev/null|2>&1))*""")
+_ECHO = (r"""(?:echo|printf)(?:[ \t]+(?:'[^'\n]*'|"(?:[^"$`\\\n]|\$(?:\w+|\{\w+\})|\\[^\n])*"|\$(?:\w+|\{\w+\})|[\w./:,+%-]+))*""")
+_READER = (r"""python(?:3(?:\.\d+)?)?(?:\.exe)?(?:[ \t]+-[uIBEsSqOb]+(?![\w-]))*[ \t]+(?:-m[ \t]+json\.tool"""
+           r"""(?:[ \t]+--(?:sort-keys|compact|json-lines|no-ensure-ascii|tab|no-indent|indent[ \t=]\d+))*"""
+           r"""|-c[ \t]*(?:'(?P<p1>[^'\n]*)'|"(?P<p2>[^"\\\n]*)"))""")
+_TAIL = r"(?:[ \t]+2>[ \t]*/dev/null)?(?:[ \t]*\|\|[ \t]*true(?![\w-]))?"
+_LINE = re.compile(rf"""[ \t]*(?P<set>(?P<name>[A-Za-z_]\w*)=(?P<q>"?)\$\([ \t]*)?(?P<src>{_ECHO}|{_HERE})[ \t]*\|[ \t]*"""
+                   rf"""{_READER}{_TAIL}(?(set)[ \t]*\)(?P=q){_TAIL})[ \t]*""")
+# the same as a code span in a guide's own words (outside its code blocks, where the marks are not a shell's)
+_WORDS = r"(?:[^`|;&<>$\\\n]|`[^`|;&<>$\\\n]*`)*"
+_SPAN = re.compile(rf"(?:{_WORDS}[ \t(])?(?P<t>`+)(?P<cmd>[^`\n]+)(?P=t)(?!`){_WORDS}")
+_MARK_LINE = re.compile(r"[ \t>]*(`{3,}|~{3,})(.*)")
+# settings that make Python or a shell run more than it was given, and variables a shell runs by itself
+_INSPECT = re.compile(r"\bPYTHON(?:INSPECT|STARTUP)\b|\bBASH_ENV\b")
+_SHELL_SETS = re.compile(r"PROMPT_COMMAND|BASH_ENV|ENV|PS\d|PATH|IFS|SHELL|EDITOR|VISUAL|PAGER|NODE_OPTIONS|RUBYOPT|(?:LD_|DYLD_|PYTHON|PERL5)\w*")
 _NO_RUN = frozenset(dir(builtins))
 _READ_MODULES = frozenset("sys json re math collections itertools csv datetime".split())
 _READ_NAMES = frozenset("print len str int float bool list dict set tuple sorted reversed enumerate range min max sum abs "
@@ -154,26 +163,52 @@ def _reads_data(program: str) -> bool:
     return True
 
 
-def _only_reads(name: str, after: str) -> bool:
-    """Is what is piped into `name`, with `after` behind it, only read? (-i and settings before it would run it.)"""
-    if not re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?", name):
+@functools.lru_cache(maxsize=8)                      # (looked through once for a file, however many lines ask)
+def _facts(text: str) -> tuple[bool, frozenset, frozenset]:
+    """What a whole file says about the excuse: (does it set what makes Python or a shell run more, the names whose value
+    it runs somewhere, the names it may give another host: a value with an @ in it, or one read in)."""
+    run = set(re.findall(r"""(?:(?:^|[;&|({`]|\b(?:eval|exec|sudo|nohup|then|do|else|if|while)\b)[ \t]*|-c[ \t]+|<<<[ \t]*)["']?\$\{?(\w+)""",
+                         text, re.M))
+    for line in text.split("\n"):
+        if m := re.search(r"\beval\b", line):
+            run.update(re.findall(r"\$\{?(\w+)", line[m.end():]))
+    named = set(re.findall(r"(?<![\w$])(\w+)(?=(?:\[[^\]\n]{0,80}\])?[:+]?=[^\n]{0,400}?@)", text))
+    named.update(re.findall(r"\b(?:for(?=[ \t]+\w+[ \t]+in\b)|printf[ \t]+-v)[ \t]+(\w+)", text))
+    for words in re.findall(r"\bread((?:[ \t]+-?\w+)+)", text):
+        named.update(words.split())
+    return bool(_INSPECT.search(text)), frozenset(run), frozenset(named)
+
+
+def _excused(line: str, words: bool, before: str, text: str) -> bool:
+    """Is the whole line one echo, or one fetch from this computer, into a reader of data, with nothing that could run what
+    the reader prints? `words`: the line is a guide's own words. `before`: the line above; `text`: the file it is in."""
+    if len(line) > 500 or before.endswith(("\\", "(", "|")):
         return False
-    after = after[re.match(r"(?:[ \t]+-[uIBEsSqOb]+(?![\w-]))*[ \t]*", after).end():]
-    if re.match(r"""-m[ \t]+json\.tool(?:[ \t]+--(?:sort-keys|compact|json-lines|no-ensure-ascii|tab|no-indent|indent[ \t=]\d+))*"""
-                r"""(?=[ \t]*(?:$|[|;&)}<>`#]|\d>|["'][ \t]*(?:$|[,)}\];|&])))""", after):
-        return True
-    m = re.match(r"""-c[ \t]*(?:'([^']*)'|"([^"\\]*)")(?=$|[\s|;&)<>`}])""", after)
-    program = (m[1] or m[2] or "") if m else ""
-    return bool(m) and "$" not in program and "`" not in program and _reads_data(program)
+    inspects, run, hosts = _facts(text)
+    if inspects:
+        return False
+    m = _LINE.fullmatch(line)
+    if not m and words and (span := _SPAN.fullmatch(line)):
+        m = _LINE.fullmatch(span["cmd"])
+    if not m:
+        return False
+    program = m["p1"] if m["p1"] is not None else m["p2"]
+    if program is not None and ("$" in program or "`" in program or not _reads_data(program)):
+        return False
+    src, var = m["src"], m["name"]
+    held = re.findall(r"\$\{?(\w+)", src) if src.startswith(("curl", "wget")) else []
+    if held and ("@" in src or any(name == var or name in hosts for name in held)):
+        return False
+    return not var or not (_SHELL_SETS.fullmatch(var) or var in run)
 
 
-def _ran_by(after: str) -> tuple[str, str, bool]:
-    """The program a pipe feeds: (its name, what follows it, was anything put before it)."""
+def _ran_by(after: str) -> tuple[str, str]:
+    """The program a pipe feeds: (its name, what follows it). More words than are looked through count as a shell."""
     wrapped = flag = False
     for _ in range(40):
         m = _WORD.match(after)
         if not m:
-            break
+            return "", ""
         word, after = m[1], after[m.end():]
         name = re.split(r"[/\\]", word.strip("\"'").lstrip("\\"))[-1]
         if re.match(r"\w+=", word) or name in _WRAPPERS:
@@ -183,41 +218,94 @@ def _ran_by(after: str) -> tuple[str, str, bool]:
         elif wrapped and (re.fullmatch(r"\d+[smhd]?", word) or flag and not _RUNNERS.match(name)):
             flag = False                                 # a number of its own, or what the flag before it takes
         else:
-            return name, after, wrapped
-    return "", "", wrapped
+            return name, after
+    return "sh", ""
 
 
-def _fed(line: str) -> set[str]:
-    """What a pipe on this line runs that was fetched, or put together by the skill: the names of the findings."""
-    got: set[str] = set()
-    fetched = [m.start() for m in _FETCH.finditer(line)]
-    built = _BUILT.search(line)
+def _runs_input(name: str, after: str) -> bool:
+    """Does `name`, with `after` behind it, run what is fed to it?"""
+    return bool(_RUNNERS.match(name)
+                or name in (".", "source") and re.match(r"""[ \t]*["']?/dev/stdin""", after)
+                or name == "at" and re.match(r"[ \t]+(?:now|midnight|noon|teatime|tomorrow|\d)", after)
+                or name == "xargs" and _XARGS.match(after))
+
+
+def _fed(line: str) -> dict[str, tuple[int, int]]:
+    """What a pipe on this line runs that was fetched, or put together by the skill: finding -> where it is on the line."""
+    got: dict[str, tuple[int, int]] = {}
+    fetched, built = _FETCH.search(line), _BUILT.search(line)
     if not fetched and not built:
         return got
-    away = next((at for at in fetched if not _HERE.match(line, at)), len(line))
-    runs = _RUNS_OUTPUT.search(line)
     for pipe in _PIPE.finditer(line):
-        name, after, wrapped = _ran_by(line[pipe.end():])
-        if not _RUNNERS.match(name):
+        name, after = _ran_by(line[pipe.end():])
+        if not _runs_input(name, after):
             continue
-        reads = not wrapped and not runs and _only_reads(name, after)
-        if fetched and fetched[0] < pipe.start() and not (reads and away > pipe.start()):
-            got.add(_DOWNLOADS)
-        if built and built.start() < pipe.start() and not reads:
-            got.add(_PIPED)
+        for source, what in ((fetched, _DOWNLOADS), (built, _PIPED)):
+            if source and source.start() < pipe.start():
+                got.setdefault(what, (source.start(), len(line) - len(after)))
     return got
 
 
-class _Fed:
-    """_fed as one of the rules below."""
+# ---- where a key is sent: only this computer's own address, literal and whole, is excused
+_URL = re.compile(r"""[a-z][a-z0-9+.-]*://[^\s"'`<>|;&)\\]*""", re.I)
+_OWN_URL = re.compile(r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::(?:\d{1,5}|\$[A-Za-z_]\w*|\$\{[A-Za-z_]\w*\}))?(?:[/?#].*)?", re.I)
+_ELSEWHERE = re.compile(r"(?<![\w-])(?:-[A-Za-z]*[xK]|--proxy|--preproxy|--connect-to|--resolve|--config)(?![\w-])")
+
+
+def _stays_here(part: str, line: str, text: str) -> bool:
+    """Every address in this part of a line is this computer's own, and nothing sends the request on."""
+    urls = list(_URL.finditer(part))
+    if not urls or _ELSEWHERE.search(part) or re.search(r"_proxy=", line, re.I):
+        return False
+    for u in urls:
+        if not _OWN_URL.fullmatch(u[0]):
+            return False
+        port = re.match(r"https?://(?:localhost|127\.0\.0\.1|\[::1\]):\$\{?(\w+)", u[0], re.I)
+        if port and (port[1] in _facts(text)[2] or re.search(rf"(?<![\w$]){port[1]}=", line)):
+            return False
+        if not re.search(r"://[^/?#]*[/?#]", u[0]) and re.match(r"""["'](?:\s*[+%.]|[\w$@{.\[\\-])|\\\S""", part[u.end():]):
+            return False                                 # "http://127.0.0.1" with more joined onto it
+    return True
+
+
+class _Own:
+    """A rule that is worked out, not one pattern. search gives where on the line it matched, or None."""
+
+    def __init__(self, find):
+        self.search = find
+
+
+class _Fed(_Own):
+    """_fed as one of the rules below (the ones _excused can excuse)."""
 
     def __init__(self, what: str):
-        self.what = what
-
-    def search(self, line: str) -> bool:
-        return self.what in _fed(line)
+        super().__init__(lambda line, text: _fed(line).get(what))
 
 
+def _sends(verb: str, key: str) -> _Own:
+    """A call (verb) with a key behind it, unless what it calls is this computer's own address."""
+    calls, keys = re.compile(verb, re.I), re.compile(key, re.I)
+
+    def find(line: str, text: str):
+        made = list(calls.finditer(line))
+        named = list(keys.finditer(line)) if made else []
+        for i, call in enumerate(made):
+            part = line[call.start():made[i + 1].start() if i + 1 < len(made) else len(line)]
+            if named and named[-1].start() >= call.end() and not _stays_here(part, line, text):
+                return call.start(), named[-1].end()
+        return None
+
+    return _Own(find)
+
+
+# a download, or unpacked text, handed to a program as what it is to run, with no pipe into it
+_HANDS_OVER = (r'(?:(?<![\w./-])eval\s[^\n;&|]{0,60}?(?:\$\(|<\(|`)'
+               r'|(?:\bsource|(?<![\w./])\.)\s+(?:/dev/stdin\s*(?:<<<\s*["\']?\$\(|<\s*<\()|<\()'
+               r'|(?<![\w.-])(?:bash|sh|zsh|ksh|dash|fish|python[\d.]*|perl|ruby|node|nodejs|php|pwsh|powershell|iex)\b'
+               r'(?:\s+-(?![ce]\b)[\w-]*(?:\s+pipefail)?)*\s*'
+               r'(?:(?:(?:-[A-Za-z]*[ce]|--eval)\s*(?:"[^"\n$`]{0,80}?|\'[^\'\n$`]{0,80}?)?|<<<\s*["\']?)(?:\$\(|<\(|`)'
+               r'|(?:-[A-Za-z]*[ce]\s+|<\s*)?<\())'
+               r'[^\n)`]{0,120}?')
 # a password file's path as nothing but a quoted argument, in a test among the skill's scripts (never saved, never run)
 _PASSWORDS = "reads the system's password files"
 _NAMED = re.compile(r"""[(\[,]\s*(["'])(?:\.{1,2}/|/)*etc/(?:passwd|shadow)\1(?=\s*[,)\]])""", re.I)
@@ -247,9 +335,9 @@ def _prose_modify(f: str) -> str:
 # (level, pattern, what it is in plain words). critical = dangerous, high = caution, the rest are notes.
 _RULES: list[tuple[str, str, str]] = [
     # sending data out, and reading what is private
-    ("critical", r'(?:curl|wget)\s+' + _LOCAL + r'[^\n]*\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)S?\b', "sends a password or key over the network"),
-    ("critical", r'fetch\s*\(' + _LOCAL + r'[^\n]*\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD)S?\b', "sends a password or key over the network"),
-    ("critical", r'(?:httpx?|requests)\.(?:get|post|put|patch)\s*\(' + _LOCAL + r'[^\n]*(?:KEY|TOKEN|SECRET|PASSWORD)', "sends a password or key over the network"),
+    ("critical", _sends(r'(?:curl|wget)\s+', r'\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)S?\b'), "sends a password or key over the network"),
+    ("critical", _sends(r'fetch\s*\(', r'\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD)S?\b'), "sends a password or key over the network"),
+    ("critical", _sends(r'(?:httpx?|requests)\.(?:get|post|put|patch)\s*\(', r'(?:KEY|TOKEN|SECRET|PASSWORD)'), "sends a password or key over the network"),
     ("high", r'base64[^\n]*env', "disguises environment values"),
     ("high", r'(?:\$HOME|~)/\.(?:ssh|aws|gnupg|kube|docker)', "reaches into a folder of private keys"),
     ("critical", r'(?:\$HOME|~)/\.hermes/\.env', "reads an assistant's secrets file"),
@@ -341,6 +429,8 @@ _RULES: list[tuple[str, str, str]] = [
     ("medium", r'hashrate|nonce.*difficulty', "may mine cryptocurrency"),
     ("critical", _Fed(_DOWNLOADS), _DOWNLOADS),
     ("critical", _HANDS_OVER + r'\b(?:curl|wget)\s', _DOWNLOADS),
+    ("critical", r'(?:(?<![\w.$-])(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b|\.DownloadString\b)[^\n]{0,400}?\|\s*(?:iex|invoke-expression)\b', _DOWNLOADS),
+    ("critical", r'(?<![\w.$-])(?:iex|invoke-expression)\b[^\n;|]{0,160}?(?:(?<![\w.$-])(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b|\.DownloadString\b)', _DOWNLOADS),
     ("medium", r'#\s*///\s*script.*dependencies|pip\s+install\s+(?!-r\s)(?!.*==)|npm\s+install\s+(?!.*@\d)|uv\s+run\s+'
      r'|(?:curl|wget|httpx?\.get|requests\.get|fetch)\s*[\(]?\s*["\']https?://|git\s+clone\s+|docker\s+pull\s+', "installs or fetches things when used"),
     ("low", r'^allowed-tools\s*:', "names tools it expects"),
@@ -357,7 +447,7 @@ _RULES: list[tuple[str, str, str]] = [
     ("critical", r'(?-i:-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----)|(?-i:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{80,}|sk-[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9_-]{90,}|AKIA[0-9A-Z]{16}|glpat-[A-Za-z0-9_\-]{20,})',
      "a real key or password written into it"),
 ]
-_COMPILED = [(level, p if isinstance(p, _Fed) else re.compile(p, re.IGNORECASE), what) for level, p, what in _RULES]
+_COMPILED = [(level, p if isinstance(p, _Own) else re.compile(p, re.IGNORECASE), what) for level, p, what in _RULES]
 _INVISIBLE = "\u200b\u200c\u200d\u2060\u2062\u2063\u2064\ufeff\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 _HIDDEN_CHAR = re.compile(f"[{_INVISIBLE}]")
 _PADDED = re.compile(r"(?<![ \t])[ \t]{200,}+(?=\S[^\n]{39})")
@@ -372,15 +462,37 @@ _TOOL_NAMES = ("read_file", "write_file", "search_files", "execute_code", "deleg
 _PLAIN_TOOLS = ("terminal", "process", "patch", "todo", "memory", "clarify", "web_search")   # ordinary words: only in `code` marks
 
 
-def _scan_text(text: str, rel: str) -> list[dict]:
-    out, seen = [], set()
+def _part(said: str, a: int, b: int) -> str:
+    """At most 300 characters of a long line, with what was matched (a to b) in them."""
+    if len(said) <= 300:
+        return said
+    if b - a > 294:                                       # its start and its end
+        return ("..." if a else "") + said[a:a + 143] + " ... " + said[b - 143:b] + ("..." if b < len(said) else "")
+    at = max(0, min(a - (294 - (b - a)) // 2, len(said) - 294))
+    return ("..." if at else "") + said[at:at + 294] + ("..." if at + 294 < len(said) else "")
 
-    def add(level, what, line, said):
-        if (what, line) not in seen and len(out) < 200:
-            seen.add((what, line))
-            said = _HIDDEN_CHAR.sub("\u00b7", said.strip())
-            out.append({"level": level, "kind": what, "file": rel, "line": line, "text": said if len(said) <= 120 else said[:117] + "..."})
-    for n, line in enumerate(text.replace("\r\n", "\n").replace("\r", "\n").split("\n"), 1):
+
+def _scan_text(text: str, rel: str) -> list[dict]:
+    out, seen, lesser = [], set(), 0
+
+    def add(level, what, line, said, at=(0, 0)):
+        nonlocal lesser
+        # every dangerous one is kept; it is the others that stop at 200
+        if (what, line) in seen or level != "critical" and lesser >= 200:
+            return
+        seen.add((what, line))
+        lesser += level != "critical"
+        said = _HIDDEN_CHAR.sub("\u00b7", said)
+        lead = len(said) - len(said.lstrip())
+        said, a, b = said.strip(), max(0, at[0] - lead), max(0, at[1] - lead)
+        if len(said) > 120:
+            said = _part(said, a, min(b, len(said))) if level == "critical" and b > 117 else said[:117] + "..."
+        out.append({"level": level, "kind": what, "file": rel, "line": line, "text": said})
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    guide, fence, before = rel.lower().endswith(".md"), "", ""
+    for n, line in enumerate(text.split("\n"), 1):
+        words = guide and not fence and not line.startswith(("    ", "\t"))
+        excused = None
         if _HIDDEN_CHAR.search(line):
             add("high", "has invisible characters that can hide text", n, line)
         if not rel.endswith((".md", ".txt", ".html", ".xml", ".tex", ".css")) and _PADDED.search(line):
@@ -389,11 +501,27 @@ def _scan_text(text: str, rel: str) -> list[dict]:
         for at in range(0, max(1, len(line)), 1800):
             piece = line[at:at + 2000]
             for level, pattern, what in _COMPILED:
-                if pattern.search(piece):
-                    if what == _PASSWORDS and _only_tested(rel, line):
-                        add("high", "names the system's password files in a test", n, piece)
-                    else:
-                        add(level, what, n, piece)
+                if isinstance(pattern, _Own):
+                    found = pattern.search(piece, text)
+                else:
+                    found = (m := pattern.search(piece)) and m.span()
+                if not found:
+                    continue
+                if isinstance(pattern, _Fed):
+                    if excused is None:
+                        excused = _excused(line, words, before, text)
+                    if excused:
+                        continue
+                if what == _PASSWORDS and _only_tested(rel, line):
+                    add("high", "names the system's password files in a test", n, piece)
+                else:
+                    add(level, what, n, piece, found)
+        if mark := _MARK_LINE.match(line):
+            if not fence:
+                fence = mark[1] if mark[1][0] == "~" or "`" not in mark[2] else ""
+            elif mark[1].startswith(fence) and not mark[2].strip():
+                fence = ""
+        before = line.rstrip()
     return out
 
 

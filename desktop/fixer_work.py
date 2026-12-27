@@ -2107,7 +2107,7 @@ class _ProjectFiles(_Given, ProjectTurn):
 
 
 class _OwnCode(_Given, fs.Turn):
-    pass
+    at_work = True
 
 
 class _Held(Work):
@@ -2908,6 +2908,9 @@ class Session:
         then = dict(s["states"][n - 1])
         draft = json.loads(_get(s["id"], then.pop("_draft")))
         gone = then.pop("_gone", [])
+        now = {r: hashlib.sha256(p.read_bytes()).hexdigest() for r, p in fu.work_files().items()}
+        if moved := sorted({r for r in {*then, *now} if then.get(r) != now.get(r)} | (set(gone) ^ set(fu.work_gone()))):
+            fs._note_write("+" + str(s["slot"] or "chat"), moved)      # (putting back is no answer's own writing)
         s["draft"].clear()
         s["draft"].update(draft)
         m = fu.work_meta()

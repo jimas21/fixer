@@ -211,7 +211,9 @@ itself in `self\kernels`.
   next looks, and there is one for each time it went back. One yes covers that same change, 3 tries in all (`self_tries`), within 30 minutes of the
   first, in those answers only: write there yourself and an install asks, and nothing goes on by itself. Throwing the copy away or undoing doesn't start the count again; a
   new yes does. It does not cover a package, a service, a
-  part that guards Fixer or a fixed suite that was not in it, files another chat changed, or another change: those ask. So does a deep
+  part that guards Fixer or a fixed suite that was not in it, deleting a file the change didn't have, or another change: those ask. Nor what
+  anyone else writes into the copy after your yes (another chat, or work that goes on by itself): the install then asks until you give a new
+  yes, whatever is edited or thrown away meanwhile. So does a deep
   one when that answer read something from outside. After the 30 minutes you are told once, and nothing is tried again. What was not the change's fault (work still running, disk almost full, another
   check, a deploy meanwhile) uses up no try. After the last try it stops and says what was tried; `history` and the update log have each one.
 - **Checks run behind the wall.** What a chat wrote runs with one folder of its own to write in, and not at all without the wall. It

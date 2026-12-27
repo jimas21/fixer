@@ -967,6 +967,7 @@ class Turn:
     """One answer's dealings with its own code. `slot` names the conversation; `outside`: the conversation already
     carries pictures, files or found things."""
     whose = "my code"
+    at_work = False                                      # work that goes on by itself: no answer of the chat that got a yes
 
     def __init__(self, slot, ask: str, emit, outside: bool = False, approved: bool = False, mends: bool = False,
                  carries_on: float = 0):
@@ -1754,6 +1755,8 @@ class Turn:
             return "Only files of the code on this PC can be deleted or renamed; give the path exactly as my_code gives it."
         if no := fu.usable(rel):
             return f"Not deleted: {no}."
+        if not self._wrote(rel):
+            return "Not deleted: the computer can't note who changes it just now."
         try:
             fu.work_drop(rel, outside=not self.clean, by=self.slot)
         except fu.Trouble as e:
@@ -1824,38 +1827,53 @@ class Turn:
             self._edited(want, was, find, new, at)
             return f"Changed in a copy that I can only hand over, not install: {no}.{broken}"
         raw = (fu.ROOT / rel).read_bytes() if (fu.ROOT / rel).is_file() else b""
+        if not self._wrote(rel):
+            return "Not changed: the computer can't note who changes it just now."
         fu.work_write(rel, text.replace("\n", "\r\n") if b"\r\n" in raw else text, outside=not self.clean, by=self.slot)
         self.touched.add(rel)
         self._seen = None
         self._edited(want, was, find, new, at)
         return "Changed in the copy." + broken
 
+    def _writer(self) -> str:
+        """Who changes the copy now, as the book notes it (_marked): this chat, or "+" and this chat when it is no answer that a yes of this chat
+        can be for: work that goes on by itself, or an answer to a new message while a change that did not stay stands here."""
+        return self.slot if not self.at_work and (self.holds or self.approved or not _stands(self.slot)) else "+" + self.slot
+
+    def _wrote(self, rel: str) -> bool:
+        """Notes that before the copy of that file changes."""
+        return _note_write(self._writer(), [rel])
+
     def why_ask(self, now: dict | None = None) -> list[tuple[str, str]]:
         """Why this install waits for the owner's yes, as fixer_hands.need takes it: (why, a line for him). [] = it does not: he
         asked for it in his own words, or said yes to this job, to exactly this copy, or to the change that this puts right."""
         meta, why = fu.work_meta(), []
-        names = lambda rels: ", ".join(sorted("desktop/" + r.rsplit("/", 1)[-1] for r in rels))  # noqa: E731
         if not may_install():
             why.append(("deep", ""))
         if fu.work_approved():
             return why
         now = now or _scope()                            # (reading what is deep takes a moment: once is enough)
+        import fixer_yes
+        held = (fixer_yes.mends().get(self.slot) or {}).get("at")
+        marked = _marked(self.slot, held) if held else []      # written since by another: asked, whatever else covers it
         if self.holds:
             rec = self.mending()
-            more = _beyond(rec, self.slot, now) if rec and not rec.get("over") else [("again", "")]
+            more = _beyond(rec, self.slot, now) if rec and not rec.get("over") else [("again", ""), *marked]
             if not more and not self.took_in and not self.brought:
                 return why
             why += more
-        elif not self.approved and _stands(self.slot):   # his message is a new one: the yes to what did not stay is not for it
-            why.append(("again", "An earlier change here did not stay."))
+        else:
+            if not self.approved and _stands(self.slot):       # his message is a new one: the yes to what did not stay is not for it
+                why.append(("again", "An earlier change here did not stay."))
+            why += marked
         if now["deep"]:                                  # (which parts, and what they guard: describe says it)
             why.append(("deep", ""))
         if self.approved and not self.took_in:
             return why
         if self._web(bool(meta.get("outside"))):
             why.append(("web", ""))
-        if other := [r for r in fu.work_rels() if meta.get("by", {}).get(r) != self.slot]:
-            why.append(("other", f"Includes changes from another chat: {names(other)}."))
+        if (other := [r for r in fu.work_rels() if meta.get("by", {}).get(r) != self.slot]) and not any(w == "other" for w, _ in why):
+            why.append(("other", f"Includes changes from another chat: {_names(other)}."))
         return why
 
     def update(self, args: dict) -> str:
@@ -1872,7 +1890,7 @@ class Turn:
                 self._need({"do": "self", "path": "discard", "kind": "discard", "digest": fu.work_digest()}, [("web", "")])
                 return ("The working copy is thrown away on the owner's yes: the computer shows him the question. Don't ask it yourself; "
                         "say so in a sentence and stop.")
-            throw_away(self.slot, self.holds)
+            throw_away(self.slot, self.holds, self._writer())
             self.touched.clear()
             self.install, self._seen = None, None
             return "The working copy is gone; nothing was installed."
@@ -1955,6 +1973,7 @@ class Turn:
                     return said + "\nThe tries can't be counted just now, so stop here and tell me what is wrong."
                 return said + "\n" + _next_try(rec)
             return said + "\nFix the copy with change_code and check again, or discard it."
+        why = why or _marked(self.slot, began)           # written by another while the checks ran
         if why or res.get("needs_approval"):             # it reads right; whether it goes in is the owner's to say
             if act == "check":
                 return ("The copy reads right" + (", and its checks passed" if res.get("suites") else "; test runs its tests") + _no_longer(res)
@@ -2296,11 +2315,39 @@ def _scope(no_longer=()) -> dict:
     """What a yes to the working copy as it is now is a yes to."""
     meta = fu.work_meta()
     return {"files": fu.work_rels(), "deep": [what for what, _ in fu.deep_parts()], "no_longer": sorted(no_longer or []), "unseen": [*fu.untested(), *fu.untried()],
-            "bundles": list(meta.get("bundles") or []), "services": list(meta.get("services") or [])}
+            "by": dict(meta.get("by") or {}), "bundles": list(meta.get("bundles") or []), "services": list(meta.get("services") or [])}
 
 
 def _yes(scope: dict, at: float = 0) -> dict:
     return {"at": at or time.time(), **scope, "tries": [], "sums": {}}
+
+
+def _names(rels) -> str:
+    return ", ".join(sorted("desktop/" + r.rsplit("/", 1)[-1] for r in rels))
+
+
+def _note_write(who: str, rels: list[str]) -> bool:
+    """That the working copy changes now, and by whom (Turn._writer). False: it could not be noted."""
+    import fixer_yes
+    try:
+        fixer_yes.copy_written(who, rels, MEND_S)
+        return True
+    except Exception as e:                               # noqa: BLE001
+        fu._log("who changed the copy was not noted: " + type(e).__name__)
+        return False
+
+
+def _marked(slot: str, at: float) -> list[tuple[str, str]]:
+    """The mark on a yes of that chat that began at `at`: what was written into the copy since by another chat, or outside the answers it is for,
+    as why_ask says it. It is noted apart from the records, so none kept from an older copy of itself loses it, and a discard, a later edit or
+    a restart don't either. Only a yes that begins later is past it."""
+    import fixer_yes
+    got: dict[bool, set] = {True: set(), False: set()}
+    for who, files in fixer_yes.copy_writes().items():
+        if who != slot:
+            got[who.removeprefix("+") not in ("", slot)].update(r for r, t in files.items() if t >= float(at))
+    return [*([("other", f"Includes changes from another chat: {_names(got[True])}.")] if got[True] else []),
+            *([("again", f"Changed outside the answers your yes was for: {_names(got[False])}.")] if got[False] else [])]
 
 
 def _beyond(rec: dict, slot: str, now: dict | None = None) -> list[tuple[str, str]]:
@@ -2315,9 +2362,12 @@ def _beyond(rec: dict, slot: str, now: dict | None = None) -> list[tuple[str, st
         out.append(("deep", "It adds a package or a service."))
     if set(now["deep"]) - set(rec.get("deep") or []):
         out.append(("deep", ""))
-    if set(now["unseen"]) - set(rec.get("unseen") or []) or any(r not in (rec.get("files") or []) and by.get(r) != slot for r in now["files"]):
+    if set(now["unseen"]) - set(rec.get("unseen") or []) or any(by.get(r) != slot and (r not in (rec.get("files") or []) or by.get(r) != (rec.get("by") or {}).get(r))
+                                                                     for r in now["files"]):
         out.append(("again", ""))
-    return out
+    if set(fu.work_gone()) - set(rec.get("files") or []):      # a new file that the fix needs is covered, taking one away is not
+        out.append(("again", "It deletes a file that was not in the change."))
+    return out + _marked(slot, float(rec.get("at") or 0))
 
 
 def _keep(slot, rec: dict | None) -> bool:
@@ -2684,8 +2734,11 @@ def _close(kinds, slot: str | None = None) -> int:
     return len(gone)
 
 
-def throw_away(slot: str = "", at: float = 0) -> None:
-    """The working copy, and the questions that were about it. `slot`, `at`: the tries the answer that asks for it is at (_let_go)."""
+def throw_away(slot: str = "", at: float = 0, who: str = "") -> None:
+    """The working copy, and the questions that were about it. `slot`, `at`: the tries the answer that asks for it is at (_let_go). `who`: who
+    takes it away, as the book notes it (Turn._writer), when not `slot`."""
+    if rels := fu.work_rels():
+        _note_write(who or slot, rels)
     fu.work_clear()
     _let_go(slot, at)
     _close(("install", "test"))
@@ -2750,7 +2803,7 @@ def approved(part: dict, ctx) -> str:
     if kind == "undo":
         return fixer_hands.Done(undo_now(emit))
     if kind == "discard":
-        throw_away()
+        throw_away(ctx.slot)
         emit({"t": "text", "v": "The working copy is gone. Nothing was installed.\n\n"})
         return fixer_hands.Done("The working copy is gone; nothing was installed.")
     if kind in ("packages", "service"):
@@ -2767,7 +2820,10 @@ def approved(part: dict, ctx) -> str:
             return said
         got = "Fetched: " + ", ".join(res.get("packages") or []) if kind == "packages" else f"Approved: the service {(res.get('service') or {}).get('name')}"
         emit({"t": "text", "v": got + ".\n\n"})
-        _keep(ctx.slot, None)                            # (a new yes: a new count)
+        import fixer_yes
+        held = (fixer_yes.mends().get(ctx.slot) or {}).get("at")
+        # (a new yes, a new count; what another wrote into the copy was not in this question, so its mark stays)
+        _keep(ctx.slot, {"at": held} if held and _marked(ctx.slot, held) else None)
         return got + (". Your checks can use them." if kind == "packages" else ". The next install starts it.") + " Carry on and install it; that yes covers it."
     if kind == "test":
         return ctx.me._test(part.get("only") or [])
@@ -2781,10 +2837,11 @@ def approved(part: dict, ctx) -> str:
         text = ctx.written()
         emit({"t": "text", "v": f"{why}\n\n{text}\n\n" if text else "There is nothing left to install.\n\n"})
         return fixer_hands.Done(said)
+    began = time.time()                                  # (before the look below: what another writes from here on was not in the question)
     if changed(part, [part]):
         return once_more("Not installed: it changed since the question. As it is now:", "It changed since the question, so he is asked again.")
     emit({"t": "status", "v": "Checking the change…"})
-    yes = _yes(_scope(part.get("no_longer")))            # what this yes is to: the next tries are held against it
+    yes = _yes(_scope(part.get("no_longer")), began)     # what this yes is to: the next tries are held against it
     try:
         fu.work_approve(part.get("no_longer"), here=True, digest=part["digest"])
         chk = _checked(ctx.cancel)
@@ -2794,7 +2851,7 @@ def approved(part: dict, ctx) -> str:
         return fixer_hands.Done("Stopped. Nothing was installed.")
     if chk.get("busy"):
         return once_more("Not installed yet: another check of Fixer's code is running now. Answer this when it has ended:", "Another check is running, so he is asked again.")
-    if chk.get("needs_approval") and changed(part, [part]):
+    if (chk.get("ok") or chk.get("needs_approval")) and (changed(part, [part]) or _marked(ctx.slot, began)):
         return once_more("Not installed: it changed since the question. As it is now:", "It changed since the question, so he is asked again.")
     if chk.get("needs_approval"):                        # nothing of it ran before his yes, so only now is it known which checks no longer hold
         ctx.needs = []

@@ -239,6 +239,24 @@ def mend(slot, rec: dict | None) -> None:
     _change(put)
 
 
+def copy_writes() -> dict:
+    """{who (fixer_self.Turn._writer: a chat, "+" and a chat, "" for a deleted one): {file of the working copy of its code: when they last wrote,
+    dropped or put it back}}."""
+    got = _book().get("copy")
+    return {k: v for k, v in got.items() if isinstance(v, dict)} if isinstance(got, dict) else {}
+
+
+def copy_written(who: str, rels: list[str], keep: float) -> None:
+    """Notes that, apart from the tries. What is older than every record of those, and than `keep` seconds, goes."""
+    def put(d):
+        now = time.time()
+        since = min([now - keep, *(float(r.get("at") or now) for r in (d.get("mends") or {}).values())])
+        kept = {w: got for w, files in (d.get("copy") or {}).items() if (got := {r: t for r, t in files.items() if t >= since})}
+        kept.setdefault(str(who), {}).update(dict.fromkeys(rels, now))
+        d["copy"] = kept
+    _change(put)
+
+
 # ---------------------------------------------------------------- the questions of the hands
 
 def ask(slot, parts: list[dict], text: str, what: str, saves: list, ok: list[str], pid: str = "", at: float = 0) -> dict:
@@ -272,12 +290,21 @@ def shown_again(ident: str) -> None:
 
 
 def forget(slots: set[str] | None) -> bool:
-    """Deleted chats (lower case; None: every chat): their questions, their jobs and their tries. The switches stay."""
+    """Deleted chats (lower case; None: every chat): their questions, their jobs and their tries. The switches stay. What such a chat
+    wrote into the working copy stays noted under no name: the copy still holds it."""
+    def put(d):
+        d.update(asks=[a for a in d.get("asks") or [] if slots is not None and a["slot"].casefold() not in slots],
+                 **{what: {k: v for k, v in (d.get(what) or {}).items() if slots is not None and k.casefold() not in slots}
+                    for what in ("jobs", "mends")})
+        was, kept = d.pop("copy", None) or {}, {}
+        for who, files in (was if slots is not None else {}).items():
+            into = kept.setdefault("" if who.removeprefix("+").casefold() in slots else who, {})
+            into.update({r: max(t, into.get(r, 0)) for r, t in files.items()})
+        if kept:
+            d["copy"] = kept
     try:
         if _file().exists():
-            _change(lambda d: d.update(asks=[a for a in d.get("asks") or [] if slots is not None and a["slot"].casefold() not in slots],
-                                       **{what: {k: v for k, v in (d.get(what) or {}).items() if slots is not None and k.casefold() not in slots}
-                                          for what in ("jobs", "mends")}))
+            _change(put)
         return True
     except Exception as e:                               # noqa: BLE001
         fu._log("the yes book was not cleared: " + type(e).__name__)

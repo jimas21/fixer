@@ -46,6 +46,7 @@ import fixer_desktop as fd  # noqa: E402
 import fixer_secure as sec  # noqa: E402
 import fixer_self as fs  # noqa: E402
 import fixer_update as fu  # noqa: E402
+import fixer_work  # noqa: E402
 import fixer_yes  # noqa: E402
 fd._prompt_tokens = lambda port, body, cancel=None, written=None: (  # the engine's count, faked: none is there
     len(json.dumps([body.get("messages"), body.get("tools")])) // 3, True)
@@ -824,6 +825,160 @@ def case_put_right_has_limits():
     fs.undo_now(lambda f: None)
     fu._set_current(was)
     check(not to_begin() and fixer_yes.mends()["chat:back2"]["tries"], "undo ends it, and starts no count again")
+    fresh()
+
+
+def case_another_writes_after_his_yes():
+    """12-27: his yes covers what the chat that got it wrote. What anyone else writes into the copy afterwards marks it, and only a new yes clears that."""
+    fs.set_install(True)
+    web = [("web_search", {"query": "x"})]
+    DISCARD = ("update_myself", {"action": "discard"})
+
+    def failed(slot: str) -> str:
+        """A change that he said yes to, and that went back. (A chat of its own each time: one that has read another's words stays marked.)"""
+        fresh()
+        fu.OUTCOME.unlink(missing_ok=True)
+        fixer_yes._change(lambda d: (d.pop("mends", None), d.pop("copy", None)))
+        with kernel_says(PASSES):
+            talk([[EDIT], [INSTALL], "Installing."], slot=slot)
+        check(len(spawned) == 1, f"{slot}: the first try goes in")
+        ends("went_back", "it did not start")
+        return slot
+    theirs = ("change_code", {"path": ME, "find": "ONLY_IN_THE_INSTALL = 42", "replace": "ONLY_IN_THE_INSTALL = 42\nFROM_ANOTHER = 1"})
+    mine = ("change_code", {"path": ME, "find": "ONLY_IN_THE_INSTALL = 42", "replace": "ONLY_IN_THE_INSTALL = 43"})
+
+    def other(*steps, slot: str = "chat:B") -> None:
+        with kernel_says():
+            talk([web, *steps, "Prepared."], text="look something up", slot=slot)
+
+    def asked(frames, what: str) -> None:
+        check(len(spawned) == 1 and waiting() and "Includes changes from another chat: desktop/brain_agent.py." in words(frames), f"{what}: asked, naming it: {words(frames)}")
+    # before the retry
+    failed("chat:A1")
+    other([theirs])
+    with kernel_says(PASSES):
+        frames, _, _ = by_itself([[INSTALL], "Asked."], "chat:A1")
+        asked(frames, "another chat edits the same file, then the retry installs")
+    # ...and A edits the file afterwards, which makes it the author again
+    failed("chat:A2")
+    other([theirs])
+    with kernel_says(PASSES):
+        frames, _, _ = by_itself([[mine], [INSTALL], "Asked."], "chat:A2")
+        check("FROM_ANOTHER" in fu.work_files()["brain_agent.py"].read_text(encoding="utf-8") and fu.work_meta()["by"]["brain_agent.py"] == "chat:A2", "the other's text is in the file A wrote last")
+        asked(frames, "edited again by the chat that got the yes")
+    # while the retry runs: between its rounds, and while its checks run
+    failed("chat:A3")
+
+    def beside(msgs, closed, n=[0]):
+        n[0] += 1
+        if n[0] == 1:
+            other([theirs])
+            return [INSTALL]
+        return "Asked."
+    with kernel_says(PASSES, PASSES):
+        frames, _, _ = by_itself(beside, "chat:A3")
+        asked(frames, "written while the retry runs")
+    failed("chat:A10")
+    with kernel_says(PASSES):
+        real = fs._checked
+
+        def while_checked(cancel=None):
+            got = real(cancel)
+            fs.Turn("chat:B", "", lambda f: None).change(theirs[1])
+            return got
+        fs._checked = while_checked
+        try:
+            frames, _, _ = by_itself([[INSTALL], "Asked."], "chat:A10")
+        finally:
+            fs._checked = real
+        asked(frames, "written while its checks run")
+    failed("chat:A11")
+
+    def unnoted(msgs, closed, n=[0]):
+        n[0] += 1
+        if n[0] == 1:                                    # (by no path of the server's: the copy itself still says who wrote it last)
+            fu.work_write("brain_agent.py", fu.work_files()["brain_agent.py"].read_text(encoding="utf-8") + "\n# theirs\n", by="chat:B")
+            return [INSTALL]
+        return "Asked."
+    with kernel_says(PASSES):
+        frames, _, _ = by_itself(unnoted, "chat:A11")
+        asked(frames, "a covered file that another chat wrote last")
+    # written while the checks after his yes run, before any try is on record
+    for result in (PASSES, breaks("A")):
+        fresh()
+        fixer_yes._change(lambda d: (d.pop("mends", None), d.pop("copy", None)))
+        with kernel_says(ASKS, result):
+            talk([web, [EDIT], [INSTALL], "Asked."], slot="chat:A4")
+            real = fs._checked
+
+            def while_checked(cancel=None):
+                got = real(cancel)
+                fs.Turn("chat:B", "", lambda f: None).change(theirs[1])
+                return got
+            fs._checked = while_checked
+            try:
+                note, told = say("yes")
+            finally:
+                fs._checked = real
+        if result is PASSES:
+            check(not spawned and waiting() and "it changed since the question" in told, f"written during the checks after his yes: asked again: {told}")
+        else:
+            with kernel_says(PASSES):
+                frames, _, _ = talk([[mine], [INSTALL], "Asked."], text=str(note), slot="chat:A4", approved=True)
+                check(not spawned and waiting() and "Includes changes from another chat" in words(frames), f"...and when they fail, the next try asks: {words(frames)}")
+    # a covered file dropped, one of its own too
+    failed("chat:A5")
+    with kernel_says(PASSES):
+        by_itself([[("change_code", {"path": "desktop/new_helper.py", "replace": "X = 1\n"})], [INSTALL], "Fixed."], "chat:A5")
+    ends("went_back", "again")
+    other([("change_code", {"path": "desktop/new_helper.py", "delete": True})])
+    with kernel_says(PASSES):
+        frames, _, _ = by_itself([[INSTALL], "Asked."], "chat:A5")
+        check(len(spawned) == 2 and waiting() and "Includes changes from another chat: desktop/new_helper.py." in words(frames), f"another chat drops a covered file: asked: {words(frames)}")
+    # the mark outlives a discard, a rebuild and a restart; only a new yes clears it
+    failed("chat:A6")
+    other([theirs])
+    fs.RUNS_NOW.clear()
+    fs.begin()
+    with kernel_says(PASSES, PASSES):
+        frames, _, _ = by_itself([[DISCARD], [EDIT], [INSTALL], "Asked."], "chat:A6")
+        asked(frames, "after a restart, a discard and a rebuild")
+        check(fixer_yes.forget({"chat:b"}) and "chat:B" not in fixer_yes.copy_writes(), "a deleted chat's name goes")
+        check("Changed outside the answers your yes was for: desktop/brain_agent.py." in [t for _, t in fs.Turn("chat:A6", "", lambda f: None).why_ask()], "and what it wrote still counts")
+        fixer_yes.agree("chat:A6", ["web"])
+        frames, _, _ = talk([[INSTALL], "Asked."], text="install it", slot="chat:A6")
+        check(len(spawned) == 1 and waiting(), "his next message asks too")
+    with kernel_says(breaks("A"), PASSES):
+        note, _ = say("yes")
+        check("try 1 of 3" in str(note), f"a new yes: {note}")
+        frames, _, _ = talk([[mine], [INSTALL], "Fixed."], text="yes\n\n" + str(note), slot="chat:A6", approved=True)
+        check(len(spawned) == 2 and not waiting(), f"a new yes clears the mark: {words(frames)}")
+    # the copy thrown away and made anew by another chat
+    failed("chat:A7")
+    told_at_start("chat:else")                           # (who hears of the go-back first has read the server's log: the next one here has not)
+    with kernel_says():
+        talk([[DISCARD], [EDIT], "Prepared."], slot="chat:rebuild")
+    check(fixer_yes.copy_writes().get("chat:rebuild", {}).keys() == {"brain_agent.py"} and fu.work_meta()["by"]["brain_agent.py"] == "chat:rebuild", "another chat throws the copy away and makes it anew")
+    with kernel_says(ASKS):
+        frames, _, _ = talk([[mine], [INSTALL], "Asked."], text="go on", slot="chat:A7")
+        check(len(spawned) == 1 and waiting() and "Includes changes from another chat: desktop/brain_agent.py." in words(frames), f"...and the first one is asked, naming it: {words(frames)}")
+    # what work that goes on by itself writes, in the same chat too
+    failed("chat:A8")
+    job = fixer_work._OwnCode("chat:A8", "", lambda f: None).give({}, {})
+    job.change(theirs[1])
+    with kernel_says(PASSES):
+        frames, _, _ = by_itself([[INSTALL], "Asked."], "chat:A8")
+        check(len(spawned) == 1 and waiting() and "Changed outside the answers your yes was for" in words(frames), f"written by a piece of work of the same chat: asked: {words(frames)}")
+    # a file the change did not have is not taken away on the old yes
+    (ROOT / "helper_old.py").write_text("Y = 1\n", encoding="utf-8")
+    try:
+        failed("chat:A9")
+        with kernel_says(PASSES):
+            frames, _, _ = by_itself([[("change_code", {"path": "desktop/helper_old.py", "delete": True})], [INSTALL], "Asked."], "chat:A9")
+            check(fu.work_gone() == ["helper_old.py"] and len(spawned) == 1 and waiting() and "It deletes a file that was not in the change." in words(frames),
+                  f"a retry that deletes a file the change did not have asks: {words(frames)}")
+    finally:
+        (ROOT / "helper_old.py").unlink()
     fresh()
 
 
@@ -1755,7 +1910,7 @@ def case_asked_before_this_update():
 
 for case in (case_stays_inside, case_reads_what_runs, case_change_is_a_copy, case_install_when_clean, case_his_yes_is_good,
              case_asks_instead_of_refusing, case_ask_after_web_off, case_questions_side_by_side, case_asked_before_this_update,
-             case_the_owners_files_and_parts, case_put_right, case_put_right_has_limits, case_not_the_changes_fault, case_undo, case_discard, case_kernel_word_and_exit_code, case_packages, case_services, case_what_became_of_it,
+             case_the_owners_files_and_parts, case_put_right, case_put_right_has_limits, case_another_writes_after_his_yes, case_not_the_changes_fault, case_undo, case_discard, case_kernel_word_and_exit_code, case_packages, case_services, case_what_became_of_it,
              case_outline, case_read_by_name, case_search_shows_around, case_record, case_notes, case_job,
              case_approval_across_parts):
     try:

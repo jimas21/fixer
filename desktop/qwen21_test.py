@@ -2129,6 +2129,7 @@ def case_added_faults():
                                            "diffusion_models")))
         leaked = [x for x in ("\u202e", "\u2028", "model!", "yes,", "#1", "Twin!", "Twin#", raw[-30:]) if x in said]
         check(not leaked, f"nothing of a raw file name is said anywhere ({leaked!r})")
+        check(fd._kept("MOSS-Image\u3164\u115f\u1160\uffa0") == "MOSS-Image", "letters that show as nothing are left out of a name")
         twins = {i for i in rows if i.startswith("added:Twin")}
         check("added:Twin" in twins and len(twins) == 3, f"two that clean alike are both listed, the plain one by its own id ({twins})")
         add_model("Twin$.safetensors", KREA2_SIGNS)

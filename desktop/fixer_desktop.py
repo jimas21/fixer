@@ -12245,8 +12245,9 @@ def _set_picture(file: str, key: str, value) -> None:
 
 def _kept(stem: str) -> str:
     """What of a file's name may be said: letters, digits, spaces, - _ . and brackets. Control, direction and
-    line-break characters and everything else are left out."""
-    return "".join(c for c in unicodedata.normalize("NFC", stem) if c.isalnum() or c in " -_.()[]")
+    line-break characters and everything else are left out, the letters that show as nothing too."""
+    return "".join(c for c in unicodedata.normalize("NFC", stem)
+                   if (c.isalnum() and c not in "\u115f\u1160\u3164\uffa0") or c in " -_.()[]")
 
 
 def _id_stem(stem: str) -> str:

@@ -10063,13 +10063,15 @@ def _comfy_paths() -> dict[str, list]:
     mo, km, kr = _snapshot(MOSS_REPO), _snapshot(KROMOSS_REPO), _snapshot(KREA2_REPO)
     def added(kind):                                     # 12-25: what the chat put there (fixer_place.py)
         return PICTURES_ADDED / kind if (PICTURES_ADDED / kind).is_dir() else None
+    # 12-27: Kromoss's recommended add-on, in models\added or at the top of its download; named only once it is there
+    rec = [x for x in (PICTURES_ADDED / "loras", km) if x and (x / KROMOSS_REC).is_file()]
     paths = {
         "diffusion_models": [added('diffusion_models'), wan / 'split_files' / 'diffusion_models' if wan else None, qe, q21 / 'diffusion_models' if q21 else None, *(x / 'diffusion_models' for x in (mo, km, kr) if x)],
         "text_encoders": [added('text_encoders'), wan_te / 'split_files' / 'text_encoders' if wan_te else None, qb / 'split_files' / 'text_encoders' if qb else None, q21te, q21te_bf, *(x / 'text_encoders' for x in (mo, kr) if x)],
         "upscale_models": [added('upscale_models'), up],
         "vae": [added('vae'), COMFY_VAE, wan / 'split_files' / 'vae' if wan else None, qb / 'split_files' / 'vae' if qb else None, q21 / 'vae' if q21 else None, *(x / 'vae' for x in (mo, kr) if x)],
         "checkpoints": [added('checkpoints'), *(qa / v for v in QWEN_AIO_VERSIONS if qa and (qa / v).is_dir()), song / 'checkpoints' if song else None],
-        "loras": [COMFY_LORAS, wan / 'split_files' / 'loras' if wan else None, wan_x, q21x, ang, mo / 'loras' if mo else None, km / 'experimental' if km else None]}
+        "loras": [COMFY_LORAS, *rec, wan / 'split_files' / 'loras' if wan else None, wan_x, q21x, ang, mo / 'loras' if mo else None, km / 'experimental' if km else None]}
     return {kind: [Path(x) for x in folders if x] for kind, folders in paths.items()}
 
 
@@ -12277,6 +12279,7 @@ MOSS_NEGATIVE = "worst quality, bad anatomy, watermark, jpeg artifact"    # the 
 KROMOSS_REPO = "lodestones/Kromoss"
 KROMOSS_UNET = "kromoss_int8_convrot_OPD-priming.safetensors"
 KROMOSS_TURBO = "opd-priming-8-steps-dmd-lora_cfg-static_46000.safetensors"
+KROMOSS_REC = "8-steps-dmd-lora.safetensors"             # the maker's recommended one, for two test entries only (12-27)
 KREA2_REPO = "Comfy-Org/Krea-2"
 KREA2_UNETS = {"nvfp4": "krea2_turbo_nvfp4.safetensors", "fp8": "krea2_turbo_fp8_scaled.safetensors",
                "int8": "krea2_turbo_int8_convrot.safetensors"}
@@ -12362,8 +12365,10 @@ def _chain_loras(wf: dict, model: list, loras, first: int = 0) -> list:
 
 def _moss_workflow(prompt: str, negative: str, w: int, h: int, seed: int, steps: int = 25, cfg: float = 2.5,
                    sampler: str = "er_sde", scheduler: str = "simple", loras: list | None = None,
-                   kromoss: bool = False, unet: str | None = None) -> dict:
-    """MOSS-Image SFT (or Kromoss + its turbo LoRA) text to image, as ComfyUI's template builds it."""
+                   kromoss: bool = False, unet: str | None = None, turbo: tuple | None = None,
+                   skip_layers: str = "") -> dict:
+    """MOSS-Image SFT (or Kromoss + its turbo LoRA) text to image, as ComfyUI's template builds it. A test entry may
+    give Kromoss another (turbo file, strength), or name layers that the "Leave out" side skips."""
     neg = negative or ""
     if getattr(_TL, "safe", False) and "nsfw" not in neg.lower():
         neg = ("nsfw, " + neg).strip(", ")              # 18+ off: the template's own "nsfw" negative comes back
@@ -12382,8 +12387,13 @@ def _moss_workflow(prompt: str, negative: str, w: int, h: int, seed: int, steps:
         "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
         "10": {"class_type": "SaveImageWebsocket", "inputs": {"images": ["9", 0]}},
     }
-    first = [(KROMOSS_TURBO, 1.0)] if kromoss else []
+    first = [turbo or (KROMOSS_TURBO, 1.0)] if kromoss else []
     wf["8"]["inputs"]["model"] = _chain_loras(wf, ["1", 0], first + list(loras or []))
+    if skip_layers:                                      # MOSS has single blocks alone; over every step
+        wf["11"] = {"class_type": "SkipLayerGuidanceDiTSimple",
+                    "inputs": {"model": wf["8"]["inputs"]["model"], "double_layers": "", "single_layers": skip_layers,
+                               "start_percent": 0.0, "end_percent": 1.0}}
+        wf["8"]["inputs"]["model"] = ["11", 0]
     return wf
 
 
@@ -12620,6 +12630,32 @@ def _trial_qwen21() -> dict:
     return e
 
 
+def _trial_moss_list() -> dict:
+    """MOSS-Image at 25 steps with its standing "leave out" list in the box. The other entries that carry the list draw
+    without it: _apply_left_out returns an empty box as it was unless the words name something to leave out."""
+    e = _trial("MOSS-Image, 25 steps, standing list", "moss", MOSS_UNET, MOSS_REPO, _MOSS_PARTS,
+               25, 2.5, "er_sde", "simple", **_MOSS_LEFT_OUT)
+    e["defaults"]["negative"] = MOSS_NEGATIVE
+    return e
+
+
+def _kromoss_rec_there() -> bool:
+    return _added("loras", KROMOSS_REC) or _has(KROMOSS_REPO, KROMOSS_REC)
+
+
+def _trial_kromoss(name: str, cfg: float, turbo: str, strength: float, there) -> dict:
+    """Kromoss at 8 steps with that speed add-on at that strength, ready when `there()` says the add-on is."""
+    e = _trial(name, "kromoss", KROMOSS_UNET, KROMOSS_REPO, _MOSS_PARTS, 8, cfg, "euler", "simple",
+               turbo=(turbo, strength))
+    files = e["ready"]
+    e["ready"] = lambda: files() and there()
+    return e
+
+
+def _kromoss_46000_there() -> bool:
+    return _has(KROMOSS_REPO, f"experimental/{KROMOSS_TURBO}")
+
+
 TRIAL_RECIPES = {
     "trial-krea2": _trial("Krea 2 Turbo int8", "krea2", KREA2_UNETS["int8"], KREA2_REPO, _KREA2_PARTS,
                           8, 1.0, "euler", "simple"),
@@ -12627,10 +12663,19 @@ TRIAL_RECIPES = {
                            25, 2.5, "er_sde", "simple", **_MOSS_LEFT_OUT),
     "trial-moss50": _trial("MOSS-Image, 50 steps", "moss", MOSS_UNET, MOSS_REPO, _MOSS_PARTS,
                            50, 2.5, "er_sde", "simple", **_MOSS_LEFT_OUT),
+    # 12-27: settings of one model against each other (blind_makers, one list a model). The card's numbers are the
+    # maker's (model card and user guide); its schedule, and the steps the layer is skipped over, the maker doesn't say
+    "trial-moss-card": _trial("MOSS-Image, maker's card", "moss", MOSS_UNET, MOSS_REPO, _MOSS_PARTS,
+                              50, 3.0, "euler", "simple", skip_layers="22"),
+    "trial-moss-list": _trial_moss_list(),
     "trial-kromoss": {**_trial("Kromoss", "kromoss", KROMOSS_UNET, KROMOSS_REPO, _MOSS_PARTS, 8, 1.0, "euler", "simple"),
                       "ready": lambda: _comfy_version() >= (0, 46, 0) and _has(KROMOSS_REPO, f"experimental/{KROMOSS_TURBO}")
                       and all(_added(kind, f) or _has(at, f"{kind}/{f}") for kind, f, at in (
                           ("diffusion_models", KROMOSS_UNET, KROMOSS_REPO), *_MOSS_PARTS))},
+    "trial-kromoss-rec46": _trial_kromoss("Kromoss, maker's settings", 1.75, KROMOSS_TURBO, 0.70, _kromoss_46000_there),
+    "trial-kromoss-rec32": _trial_kromoss("Kromoss, maker's settings and file", 1.75, KROMOSS_REC, 0.70,
+                                          _kromoss_rec_there),
+    "trial-kromoss-fast32": _trial_kromoss("Kromoss, maker's file", 1.0, KROMOSS_REC, 1.0, _kromoss_rec_there),
     "trial-krealens2": _trial("Big Love KreaLens2", "krea2", "BigLoveKreaLens2_txt2img_int8.safetensors", None,
                               _KREA2_PARTS, 8, 1.0, "er_sde", "beta"),
     "trial-yogi": _trial("Realism by Stable Yogi, MOSS v2.5", "moss",
@@ -14523,7 +14568,8 @@ def _recipe_workflow(r: dict, v: dict, w: int, h: int, seed: int, loras: list | 
                                 unet=r.get("unet"), own=r.get("mine"))
     if builder in ("moss", "kromoss"):
         return _moss_workflow(prompt, negative or "", w, h, seed, v["steps"], v["cfg"], v["sampler"], v["scheduler"],
-                              loras, kromoss=builder == "kromoss", unet=r.get("unet"))
+                              loras, kromoss=builder == "kromoss", unet=r.get("unet"), turbo=r.get("turbo"),
+                              skip_layers=r.get("skip_layers", ""))
     if builder == "krea2":
         return _krea2_workflow(prompt, w, h, seed, v["steps"], v["sampler"], v["scheduler"], loras, unet=r.get("unet"),
                                cfg=r["defaults"]["cfg"])     # (no guidance control: only a file's own setting moves it)
@@ -17946,8 +17992,23 @@ class _BlindHost:
         return _trials_on()
 
     def makers(self) -> list[str]:
+        if (groups := self.groups()) is not None:
+            return [m for g in groups for m in g]
         only = _local_config().get("blind_makers")         # a round may name its makers (a list of their ids); unset: all of them
         return [m for m in TRIAL_RECIPES if not isinstance(only, list) or m in only]
+
+    def groups(self) -> list[list[str]] | None:
+        """"blind_makers" as a list of lists: each is judged on sheets of its own, against itself alone. None: the flat
+        list. A maker stays in the first group that names it."""
+        only = _local_config().get("blind_makers")
+        if not isinstance(only, list) or not any(isinstance(g, list) for g in only):
+            return None
+        out, seen = [], set()
+        for g in only:
+            mine = [m for m in (g if isinstance(g, list) else [g]) if isinstance(m, str) and m in TRIAL_RECIPES]
+            out.append([m for m in dict.fromkeys(mine) if m not in seen])
+            seen.update(mine)
+        return out
 
     def ready(self, rid: str) -> bool:
         return _recipe_ready(TRIAL_RECIPES[rid])

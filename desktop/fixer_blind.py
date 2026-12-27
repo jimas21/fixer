@@ -13,6 +13,9 @@ The words to draw are not in this repository. On the PC, before or during a test
     python fixer_blind.py edits <file.json>        [{"source": "4/C" or "pick", "instruction": .., "adult": false}, ..]
 
 An adult subject may have no text: the owner types it on the phone, from an 18+ mode.
+
+local.json "blind_makers" names the makers: a list, all on one sheet, or a list of lists. Each list of the second form
+has sheets of its own, so its makers are judged against each other alone.
 """
 from __future__ import annotations
 
@@ -69,6 +72,11 @@ def _complete(sheet: dict) -> bool:
 
 def _unjudged(sheet: dict) -> bool:
     return bool(sheet["letters"]) and sheet["pick"] is None
+
+
+def _words_key(sheet: dict, who: str) -> str:
+    """Whose writing of the words a cell draws from: its maker's, or in a grouped round its whole sheet's."""
+    return f"{sheet['s']}:g{sheet['g']}" if "g" in sheet else f"{sheet['s']}:{who}"
 
 
 def _letter_up(sheet: dict) -> None:
@@ -217,12 +225,26 @@ class Blind:
         if d["makers"] is not None or not self.host.trials_on():
             return
         ready = [m for m in self.host.makers() if self.host.ready(m)]
-        if not ready:
+        sets, alone = self._sets(ready)
+        if not sets:
             return
-        d["makers"] = ready
+        # which group is drawn first is left to chance: the order sheets arrive in says nothing of which is which
+        turn = list(range(len(sets)))
+        secrets.SystemRandom().shuffle(turn)
+        d["makers"] = [m for g in turn for m in sets[g]]
         d["left"] = [self.host.name(m) for m in self.host.makers() if m not in ready]
-        d["sheets"] += [_new_sheet("makers", s["name"], s["adult"], ready, s=i, k=k)
-                        for k in range(len(SEEDS)) for i, s in enumerate(d["subjects"])]
+        d["alone"] = [self.host.name(m) for m in alone]
+        grouped = self.host.groups() is not None
+        d["sheets"] += [_new_sheet("makers", s["name"], s["adult"], sets[g], s=i, k=k, **({"g": g} if grouped else {}))
+                        for k in range(len(SEEDS)) for i, s in enumerate(d["subjects"]) for g in range(len(sets))]
+
+    def _sets(self, ready: list) -> tuple[list[list], list]:
+        """(the makers that share sheets, group by group, the ready ones that have nothing to be set against)."""
+        groups = self.host.groups()
+        if groups is None:
+            return [ready] if ready else [], []
+        sets = [[m for m in g if m in ready] for g in groups]
+        return [s for s in sets if len(s) > 1], [m for s in sets if len(s) == 1 for m in s]
 
     def _editors_decided(self, d: dict) -> None:
         """Once, when the first edit is due. None ready: no edit round, and reveal says so."""
@@ -297,7 +319,7 @@ class Blind:
                     continue
                 if sheet["kind"] == "makers":
                     block = 2 if sheet["k"] else 0 if sheet["s"] in first else 1
-                    key = (cell.get("n", 0), 0, block, at, sheet["s"])
+                    key = (cell.get("n", 0), 0, block, d["makers"].index(m), sheet["s"])   # (not the place in its sheet)
                 else:
                     key = (cell.get("n", 0), 1, 0, sheet["case"], at)
                 found.append((key, sheet, m))
@@ -311,8 +333,8 @@ class Blind:
                 "image": source, "image_mode": "edit", "prompt": sheet["title"], "editor": who, "plain_paint": True,
                 "seed": SEEDS[0], "count": 1, "toggles": [], "realism": 0, "loras": []}}
         subject = d["subjects"][sheet["s"]]
-        # one writing of the words per subject and maker: the second seed is drawn from the same ones
-        words = d["words"].get(f"{sheet['s']}:{who}")
+        # one writing of the words per subject and maker (per group, so a sheet's cells share it): both seeds use it
+        words = d["words"].get(_words_key(sheet, who))
         return "image", {**common, "prompt": words or subject["text"], "model_choice": who, "width": 1024, "height": 1536,
                          "longest": 1536, "seed": SEEDS[sheet["k"]],
                          "enhance": bool(subject.get("enhance", True)) and not words}
@@ -410,7 +432,7 @@ class Blind:
                 if job.started and job.finished:
                     cell["secs"] = round(job.finished - job.started, 1)
                 if not edits:
-                    d["words"].setdefault(f"{sheet['s']}:{who}", job.enhanced or payload["prompt"])
+                    d["words"].setdefault(_words_key(sheet, who), job.enhanced or payload["prompt"])
                 log.info("compare: a picture is stored")
             _letter_up(sheet)
             self._save(d)
@@ -436,7 +458,9 @@ class Blind:
     def _sheets_total(self, d: dict) -> int:
         made = sum(1 for s in d["sheets"] if s["letters"] != {})
         if d["makers"] is None:
-            made += len(d["subjects"]) * len(SEEDS)
+            sets = 1 if self.host.groups() is None else len(self._sets(
+                [m for m in self.host.makers() if self.host.ready(m)])[0])
+            made += len(d["subjects"]) * len(SEEDS) * sets
         if d["editors"] != []:
             made += sum(1 for c in d["edits"] or [] if not c.get("state"))
         return made
@@ -557,7 +581,8 @@ class Blind:
                 return (0, s["number"], 0, 0)
             if s["kind"] == "edits":
                 return (2, s["case"], 0, 0)
-            return (1, 2 if s["k"] else 0 if s["s"] in first else 1, s["s"], 0)
+            # (the groups of one subject tie: their random ids order them)
+            return (1, 2 if s["k"] else 0 if s["s"] in first else 1, s["s"], s["id"] if "g" in s else "")
         ready = sorted((s for s in d["sheets"] if _unjudged(s) and s["id"] not in have and self._servable(s, level, safe)),
                        key=order)
         if ready:
@@ -635,7 +660,8 @@ class Blind:
             for letter, m in sheet["letters"].items():
                 name = f"Edit: {EDITORS[m]}" if edits else self.host.name(m)
                 name += " (adult)" if sheet["adult"] else ""
-                row = rows.setdefault((edits, sheet["adult"], name), {"name": name, "best": 0.0, "unusable": 0, "shown": 0})
+                row = rows.setdefault((edits, sheet.get("g", 0), sheet["adult"], name),
+                                      {"name": name, "best": 0.0, "unusable": 0, "shown": 0})
                 row["shown"] += 1
                 if edits:
                     grade = pick["grades"].get(letter)
@@ -651,14 +677,17 @@ class Blind:
                     per[mark] = per.get(mark, 0) + 1
         for row in rows.values():
             row["best"] = round(row["best"], 2)
-        out = [rows[k] for k in sorted(rows, key=lambda k: (k[0], k[1], -rows[k]["best"], k[2]))]
+        # (the rows of one group together, in the order of the setting; names hold commas, so ";" parts them)
+        out = [rows[k] for k in sorted(rows, key=lambda k: (*k[:3], -rows[k]["best"], k[3]))]
         notes = []
         if d["left"] or d["editors_left"]:
-            notes.append("Left out, files missing: " + ", ".join(d["left"] + d["editors_left"]) + ".")
+            notes.append("Left out, files missing: " + "; ".join(d["left"] + d["editors_left"]) + ".")
+        if d.get("alone"):
+            notes.append("Left out, nothing ready to set it against: " + "; ".join(d["alone"]) + ".")
         if d["stopped"]:
-            notes.append("Stopped early, another one drew in its place: " + ", ".join(d["stopped"]) + ".")
+            notes.append("Stopped early, another one drew in its place: " + "; ".join(d["stopped"]) + ".")
         if d["failures"]:
-            notes.append("Failed tries: " + ", ".join(f"{n} {c}" for n, c in sorted(d["failures"].items())) + ".")
+            notes.append("Failed tries: " + "; ".join(f"{n} {c}" for n, c in sorted(d["failures"].items())) + ".")
         notes += [f"Marks, {n}: " + ", ".join(f"{m} {per[m]}" for m in MARKS if m in per) + "."
                   for n, per in sorted(marks.items())]
         if ok:
@@ -670,7 +699,7 @@ class Blind:
                     secs.setdefault(EDITORS[m] if sheet["kind"] == "edits" else self.host.name(m), []).append(c["secs"])
         if secs:
             notes.append("Seconds a picture (middle one): "
-                         + ", ".join(f"{n} {sorted(v)[len(v) // 2]:.0f}" for n, v in sorted(secs.items())) + ".")
+                         + "; ".join(f"{n} {sorted(v)[len(v) // 2]:.0f}" for n, v in sorted(secs.items())) + ".")
         if skipped:
             notes.append(f"Skipped sheets: {skipped}.")
         undrawn = [s["name"] for s in d["subjects"] if s["adult"] and (not s["text"] or d["level"] != 2)]

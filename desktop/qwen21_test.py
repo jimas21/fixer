@@ -1615,12 +1615,26 @@ TRIALS = {
     "trial-krea2": ("krea2_turbo_int8_convrot.safetensors", "krea2", 8, 1.0, "euler", "simple"),
     "trial-moss25": ("moss_image_sft_int8_convrot.safetensors", "moss", 25, 2.5, "er_sde", "simple"),
     "trial-moss50": ("moss_image_sft_int8_convrot.safetensors", "moss", 50, 2.5, "er_sde", "simple"),
+    "trial-moss-card": ("moss_image_sft_int8_convrot.safetensors", "moss", 50, 3.0, "euler", "simple"),
+    "trial-moss-list": ("moss_image_sft_int8_convrot.safetensors", "moss", 25, 2.5, "er_sde", "simple"),
     "trial-kromoss": ("kromoss_int8_convrot_OPD-priming.safetensors", "moss", 8, 1.0, "euler", "simple"),
+    "trial-kromoss-rec46": ("kromoss_int8_convrot_OPD-priming.safetensors", "moss", 8, 1.75, "euler", "simple"),
+    "trial-kromoss-rec32": ("kromoss_int8_convrot_OPD-priming.safetensors", "moss", 8, 1.75, "euler", "simple"),
+    "trial-kromoss-fast32": ("kromoss_int8_convrot_OPD-priming.safetensors", "moss", 8, 1.0, "euler", "simple"),
     "trial-krealens2": ("BigLoveKreaLens2_txt2img_int8.safetensors", "krea2", 8, 1.0, "er_sde", "beta"),
     "trial-yogi": ("Realism By Stable Yogi Moss V2.5 Extended INT8-ConvRot C97.safetensors", "moss", 10, 1.5, "er_sde",
                    "beta"),
     "trial-qwen21": ("qwen_image_2.1_turbo_int8_convrot.safetensors", "qwen21", 8, 1.0, "euler", None),
     "trial-ming": ("ming_image_0.2_design_int8_convrot.safetensors", "ming", 12, 1.0, "euler", "simple"),
+}
+
+
+# what each entry has in front of the model: (speed add-on, strength)
+TRIAL_ADDONS = {
+    "trial-kromoss": [("opd-priming-8-steps-dmd-lora_cfg-static_46000.safetensors", 1.0)],
+    "trial-kromoss-rec46": [("opd-priming-8-steps-dmd-lora_cfg-static_46000.safetensors", 0.70)],
+    "trial-kromoss-rec32": [("8-steps-dmd-lora.safetensors", 0.70)],
+    "trial-kromoss-fast32": [("8-steps-dmd-lora.safetensors", 1.0)],
 }
 
 
@@ -1642,6 +1656,29 @@ def install_trials():
     add_file("vae", fd.MING_VAE)
     add_file("text_encoders", fd.QWEN21_TE)
     add_file("vae", fd.QWEN21_VAE)
+    add_file("loras", "8-steps-dmd-lora.safetensors")
+
+
+def trial_settings_extras(draw, run):
+    """Words that name a thing to leave out, and the recommended add-on file: in neither place, then in each."""
+    draw(model_choice="trial-moss-card", prompt="a red fox, no snow")
+    check(run.graphs[-1]["5"]["inputs"]["text"] == "", "trial-moss-card: its box stays empty")
+    draw(model_choice="trial-moss-list", prompt="a red fox, no snow")
+    check(run.graphs[-1]["5"]["inputs"]["text"] == fd.MOSS_NEGATIVE + ", snow", "trial-moss-list: the list, then the thing")
+    name, two = "8-steps-dmd-lora.safetensors", ("trial-kromoss-rec32", "trial-kromoss-fast32")
+    added, top = fd.PICTURES_ADDED / "loras", fd._snapshot(fd.KROMOSS_REPO)
+
+    def ready() -> list:
+        return [fd._recipe_ready(fd.TRIAL_RECIPES[rid]) for rid in two]
+    (added / name).unlink()
+    paths = fd._comfy_paths()["loras"]
+    check(ready() == [False, False] and fd._recipe_ready(fd.TRIAL_RECIPES["trial-kromoss-rec46"])
+          and added not in paths and top not in paths, "without the file the two wait, and the engine is told nothing new")
+    for where in (added, top):
+        (where / name).write_bytes(b"x")
+        check(ready() == [True, True] and where in fd._comfy_paths()["loras"], f"ready, and the engine finds it: {where.name}")
+        (where / name).unlink()
+    (added / name).write_bytes(b"x")
 
 
 def case_trial_makers():
@@ -1674,7 +1711,7 @@ def case_trial_makers():
         return [f for f in out if f.get("t") == "image"][-1]
     try:
         check(set(fd.TRIAL_RECIPES) == set(TRIALS) and not set(TRIALS) & set(fd.CREATE_RECIPES),
-              "the eight test entries, none of them in the phone's table")
+              "the thirteen test entries, none of them in the phone's table")
         install_trials()
         # off: nothing is different
         for rid in TRIALS:
@@ -1699,8 +1736,20 @@ def case_trial_makers():
                   f"{rid}: the result says which entry drew, with the seed sent")
             check(g["1"]["inputs"]["unet_name"] == unet and not links(g)
                   and all(class_known(n["class_type"]) is not False for n in g.values()), f"{rid}: its own model file, real nodes")
-            loras = [n["inputs"]["lora_name"] for n in g.values() if n["class_type"] == "LoraLoaderModelOnly"]
-            check(loras == ([fd.KROMOSS_TURBO] if rid == "trial-kromoss" else []), f"{rid}: no add-on joins ({loras})")
+            loras = [(n["inputs"]["lora_name"], n["inputs"]["strength_model"]) for n in g.values()
+                     if n["class_type"] == "LoraLoaderModelOnly"]
+            check(loras == TRIAL_ADDONS.get(rid, []), f"{rid}: its own speed add-on and no other ({loras})")
+            if rid.startswith("trial-moss"):
+                left = fd.MOSS_NEGATIVE if rid == "trial-moss-list" else ""
+                model = g["8"]["inputs"]["model"]
+                if rid == "trial-moss-card":
+                    skip = g[model[0]]
+                    check(skip["class_type"] == "SkipLayerGuidanceDiTSimple" and skip["inputs"] == {
+                        "model": ["1", 0], "double_layers": "", "single_layers": "22", "start_percent": 0.0,
+                        "end_percent": 1.0}, f"{rid}: the maker's layer is skipped on the 'Leave out' side ({skip})")
+                else:
+                    check(model == ["1", 0] and len(g) == 9, f"{rid}: the plain model ({model})")
+                check(g["5"]["inputs"]["text"] == left, f"{rid}: what it leaves out")
             sizes = [(n["inputs"]["width"], n["inputs"]["height"]) for n in g.values()
                      if n["class_type"].startswith("Empty")]
             check(sizes == [(1024, 1536)], f"{rid}: the size asked for ({sizes})")
@@ -1718,6 +1767,7 @@ def case_trial_makers():
                       and g["8"]["inputs"]["sampler_name"] == sampler and g["9"]["inputs"]["noise_seed"] == 7
                       and g["30"]["inputs"]["width"] == 1024 and g["30"]["inputs"]["height"] == 1536,
                       f"{rid}: ComfyUI's template settings")
+        trial_settings_extras(draw, run)
         check(draw(model_choice="trial-moss25", seed=0)["seed"] == 0, "a seed of 0 is the one drawn")
         out: list = []
         msg = raises_user_facing(fd.job_comfy_image, {"prompt": "x", "model_choice": "trial-krea2", "safe": True},

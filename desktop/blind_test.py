@@ -61,6 +61,7 @@ fd.COMFY.free = lambda: None
 fd._parked = lambda repo: False
 fd._figures = lambda: {}
 NAMES = [r["name"] for r in fd.TRIAL_RECIPES.values()]
+NAMES_OF = {m: r["name"] for m, r in fd.TRIAL_RECIPES.items()}
 EDIT_NAMES = list(fb.EDITORS.values())
 MISSING = {"trial-ming"}
 PAIRED = {"p1", "p2"}
@@ -546,6 +547,132 @@ async def case_no_editor():
     finally:
         HOST.editor_ready = saved
         fd.BLIND.erase()
+
+
+# ------------------------------------------------------------------ one model against itself (12-27)
+
+GROUPS = [["trial-moss25", "trial-moss-card", "trial-moss-list"],
+          ["trial-kromoss", "trial-kromoss-rec46", "trial-kromoss-rec32", "trial-kromoss-fast32"]]
+
+
+@contextlib.contextmanager
+def makers_named(value, missing=()):
+    """local.json names these makers; `missing` of them are not on the computer. Every writing of the words differs."""
+    real, writer, writes = fd._local_config, fd._enhance_job, [0]
+
+    def written(job):
+        writes[0] += 1
+        job.enhanced, job.enhance_state = f"{job.payload['prompt']}, writing {writes[0]}", "on"
+        job.enhance_done.set()
+    fd._local_config, fd._enhance_job = lambda: {**real(), "blind_makers": value}, written
+    MISSING.update(missing)
+    try:
+        yield
+    finally:
+        fd._local_config, fd._enhance_job = real, writer
+        MISSING.difference_update(missing)
+        fd.BLIND.erase()
+
+
+def made_up_judging(best: tuple, unusable: tuple) -> list[dict]:
+    seen = []
+    while h := header(ask("next")):
+        who = sheet_of(h["id"])["letters"]
+        ask("pick", sheet=h["id"], best=[x for x, m in who.items() if m in best],
+            unusable=[x for x, m in who.items() if m in unusable], marks={})
+        seen.append({**h, "makers": set(who.values())})
+    return seen
+
+
+def named(rows) -> list[tuple]:
+    return [(r["name"], r["best"], r["unusable"], r["shown"]) for r in rows]
+
+
+async def case_each_model_against_itself():
+    every = GROUPS[0] + GROUPS[1]
+    with makers_named(GROUPS):
+        seal_file("subjects", SUBJECTS[:2])
+        check(HOST.makers() == every and fd.BLIND.holds() == every, f"the makers, list by list: {HOST.makers()}")
+        SETTINGS["trial_makers"] = 0
+        check(state()["total"] == 2 * 2 * 2, "before the first picture: a sheet per subject, seed and list")
+        SETTINGS["trial_makers"] = 1
+        n, said = len(DRAWN), len(SAID)
+        async with line():
+            state()
+            await draw()
+            jobs = [p for _, p in DRAWN[n:]]
+            sheets = index()["sheets"]
+            seen = made_up_judging(("trial-moss-card", "trial-kromoss-rec32"), ("trial-moss-list",))
+            res = ask("reveal", keep=False)[-1]["results"]
+        check(len(jobs) == 2 * 2 * 7 and len(sheets) == 8 and [set(s["cells"]) for s in sheets].count(set(GROUPS[0])) == 4
+              and [set(s["cells"]) for s in sheets].count(set(GROUPS[1])) == 4, "a sheet holds one list's makers alone")
+        for i in (1, 2):
+            for group in GROUPS:
+                mine = [p for p in jobs if p["model_choice"] in group and f"number {i}" in p["prompt"]]
+                cells = {s: [p for p in mine if p["seed"] == s] for s in fb.SEEDS}
+                check(len(mine) == 2 * len(group) and len({p["prompt"] for p in mine}) == 1
+                      and all(len(c) == len(group) for c in cells.values())
+                      and {(p["width"], p["height"], p["longest"]) for p in mine} == {(1024, 1536, 1536)},
+                      f"subject {i}: the same words, seed and size for every cell of a sheet")
+        turns = [p["model_choice"] in GROUPS[0] for p in jobs if p["seed"] == fb.SEEDS[0]]
+        check(sum(a != b for a, b in zip(turns, turns[1:])) == 1, f"one model is drawn, then the other: {turns}")
+        check(len(seen) == 8 and all(h["title"] in ("Subject 1", "Subject 2") and h["of"] == 8 and set(h) == {
+            "id", "number", "of", "kind", "title", "letters", "has_source", "makers"} for h in seen)
+            and sorted({len(h["letters"]) for h in seen}) == [3, 4], "the title is the subject's name, and nothing more")
+        text = json.dumps([f for f in SAID[said:] if f.get("t") != "image"])
+        check(not [x for x in (*NAMES, "trial-", "MOSS", "group") if x in text], "nothing before reveal says which")
+        for group in GROUPS:
+            h = next(h for h in seen if h["makers"] == set(group))
+            print(f"  one sheet of {h['title']}: {h['letters']} = " + "; ".join(sorted(NAMES_OF[m] for m in h["makers"])))
+        for row in named(res["rows"]):
+            print("  result row:", row)
+        check(named(res["rows"]) == [
+            ("MOSS-Image, maker's card", 4, 0, 4), ("MOSS-Image, 25 steps", 0, 0, 4),
+            ("MOSS-Image, 25 steps, standing list", 0, 4, 4),
+            ("Kromoss, maker's settings and file", 4, 0, 4), ("Kromoss", 0, 0, 4), ("Kromoss, maker's file", 0, 0, 4),
+            ("Kromoss, maker's settings", 0, 0, 4)],
+            f"each list's rows together, in the setting's order, counted on its own sheets: {named(res['rows'])}")
+
+
+async def case_lists_short_of_makers():
+    files = ("trial-kromoss-rec32", "trial-kromoss-fast32")
+    with makers_named(GROUPS, files):
+        seal_file("subjects", SUBJECTS[:1])
+        async with line():
+            state()
+            await draw()
+            check([set(s["cells"]) for s in index()["sheets"]].count({"trial-kromoss", "trial-kromoss-rec46"}) == 2,
+                  "a maker that isn't ready is left out of its list")
+            made_up_judging((), ())
+            res = ask("reveal", keep=False)[-1]["results"]
+        check(f"Left out, files missing: {NAMES_OF[files[0]]}; {NAMES_OF[files[1]]}." in res["notes"],
+              f"and it is said: {res['notes']}")
+    with makers_named(GROUPS, (*files, "trial-kromoss-rec46")):
+        seal_file("subjects", SUBJECTS[:1])
+        async with line():
+            check(state()["total"] == 2, "a list with one ready maker makes no sheets")
+            await draw()
+            check([set(s["cells"]) for s in index()["sheets"]] == [set(GROUPS[0])] * 2, "the other list is judged")
+            made_up_judging((), ())
+            res = ask("reveal", keep=False)[-1]["results"]
+        check("Left out, nothing ready to set it against: Kromoss." in res["notes"] and len(res["rows"]) == 3,
+              f"said as what it is: {res['notes']}")
+    with makers_named([["trial-kromoss"], ["trial-moss25", "trial-ming"]]):
+        seal_file("subjects", SUBJECTS[:1])
+        async with line():
+            s = state()
+            check(await draw() == 0 and index()["makers"] is None and s["total"] == 0 and not s["drawing"]
+                  and fd.BLIND.holds() == ["trial-kromoss", "trial-moss25", "trial-ming"],
+                  f"no list with two ready: nothing is decided or drawn ({s})")
+    with makers_named(["trial-moss25"]):                  # the flat list is as it was: one maker alone is drawn
+        seal_file("subjects", SUBJECTS[:1])
+        async with line():
+            state()
+            check(await draw() == 2 and "g" not in index()["sheets"][0] and HOST.groups() is None, "a flat list")
+    with makers_named([["trial-moss25", "trial-moss-card", "trial-moss25"], ["trial-moss-card", "no-such", 3, []],
+                       "trial-kromoss"]):
+        check(HOST.groups() == [["trial-moss25", "trial-moss-card"], [], ["trial-kromoss"]],
+              f"a maker is in one list, once: {HOST.groups()}")
 
 
 async def case_erase_while_drawing():

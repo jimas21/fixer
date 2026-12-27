@@ -375,6 +375,49 @@ enum Agent {
                 info.change = info.words
                 chat.commitVideo(data, made: info, into: job?.conversation)
                 shown.video = true
+
+            case .workflow(let w):
+                // Only the computer has the workflow: this iPhone never stands in for it.
+                guard pc else { throw ToolError.model("Workflows need Fixer Desktop on your computer.") }
+                let start = w.photo ? photoNow : nil
+                if w.photo, start == nil { throw noPhoto() }
+                r.status("Running \(w.title)…")
+                let f = w.photo ? rules.editFilter : rules.newFilter
+                let words = w.prompt.isEmpty ? nil : w.prompt
+                var kept = 0
+                var blocked = 0
+                try await Desktop.shared.workflow(w, start: start, mode: homeNow(), slot: r.slot, queued: r.queued,
+                                                  status: { msg in Task { @MainActor in r.status(msg) } },
+                                                  progress: r.progress, preview: r.preview, result: { got in
+                    if let cg = got.image {
+                        if await ContentGate.blocks(cg, f) { blocked += 1; return }
+                        var info = Made(action: w.photo ? "edit" : "make", words: words)
+                        info.did = "workflow"
+                        info.change = words
+                        info.enhanced = got.words?.isEmpty == false ? got.words : nil
+                        info.fromPhoto = w.photo
+                        info.origin = got.origin
+                        info.tool = got.tool
+                        info.seed = got.seed
+                        chat.commit(cg, caption: got.caption, made: info, into: job?.conversation)
+                        shown.pictures.append((image: cg, fresh: !w.photo))
+                        infoNow = PCChange(words: info.enhanced ?? "", fromPhoto: w.photo)
+                        photoNow = cg
+                        kept += 1
+                    } else if let data = got.video {
+                        if await ContentGate.blocksVideo(data, f) { blocked += 1; return }
+                        var info = Made(action: w.photo ? "animate" : "video", words: words)
+                        info.did = "workflow"
+                        info.change = words
+                        info.origin = got.origin
+                        info.tool = got.tool
+                        info.seed = got.seed
+                        chat.commitVideo(data, made: info, into: job?.conversation)
+                        shown.video = true
+                        kept += 1
+                    }
+                })
+                if kept == 0, blocked > 0 { throw ToolError.blocked }
             }
             if job == nil { chat.progress = nil }
         }
@@ -430,6 +473,7 @@ enum Agent {
             case .cutout: return "Cutting out"
             case .upscale: return "Sharpening and enlarging"
             case .video(_, let fromPhoto): return fromPhoto ? "Animating the photo" : "Making a video"
+            case .workflow(let w): return "Running " + w.title
             default: continue
             }
         }

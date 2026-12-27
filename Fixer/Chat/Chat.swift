@@ -1290,7 +1290,9 @@ final class Chat: ObservableObject {
             guard let i = c.messages.firstIndex(where: { $0.id == answer }) else { return }
             // the picture or clip it put here says what it was and which model did it
             let made = c.messages.last { video ? $0.video != nil : $0.image != nil && $0.role == .fixer }
-            let changed = !video && !["make", "more", ""].contains(made?.did ?? "")
+            // a workflow is an edit when the computer says it worked on a photo
+            let changed = !video && (made?.did == "workflow" ? made?.origin == "edited"
+                                     : !["make", "more", ""].contains(made?.did ?? ""))
             let step = WorkStep(kind: video ? .video : .picture,
                                 title: video ? "Made a Video" : changed ? "Edited a Picture" : "Made a Picture",
                                 detail: made?.tool ?? "", seconds: took)
@@ -1661,6 +1663,7 @@ final class Chat: ObservableObject {
             switch first {
             case .redraw, .remove, .cutout, .upscale: made.base = small
             case .video(_, let fromPhoto): if fromPhoto { made.base = small }
+            case .workflow(let w): if w.photo { made.base = small }
             case .make, .search, .queueCancel, .queueMove, .stopAll, .freeMemory: break
             }
         }
@@ -1673,7 +1676,13 @@ final class Chat: ObservableObject {
         let number = jobsStarted[conv] ?? 0
         jobTasks[job.id] = Task {
             var ended: Carried?                             // what a model waiting to see this is told
-            let wantsVideo = plan.actions.contains { if case .video = $0 { return true } else { return false } }
+            let wantsVideo = plan.actions.contains { a in
+                switch a {
+                case .video: return true
+                case .workflow(let w): return w.video
+                default: return false
+                }
+            }
             do {
                 let shown = try await Agent.run(plan, chat: self, job: ctx)
                 if !Task.isCancelled, !shown.pictures.isEmpty || shown.video {
@@ -2309,7 +2318,7 @@ final class Chat: ObservableObject {
                 let action = (kind == "edit" || kind == "change") ? "edit" : kind == "upscale" ? "upscale" : "make"
                 let how = f["how"] as? String ?? ""
                 var made = Made(action: action, words: note)
-                made.did = how == "more" ? "more" : action
+                made.did = f["did"] as? String ?? (how == "more" ? "more" : action)
                 made.origin = f["origin"] as? String
                 made.tool = f["tool"] as? String
                 if action == "make" || how == "fresh", let drawn = f["words"] as? String, !drawn.isEmpty {
@@ -2317,10 +2326,14 @@ final class Chat: ObservableObject {
                     made.fromPhoto = false
                     made.maker = f["recipe"] as? String
                 }
-                commit(cg, caption: "", made: made, into: conv, mode: mine)
+                commit(cg, caption: f["caption"] as? String ?? "", made: made, into: conv, mode: mine)
             case "video":
                 if await ContentGate.blocksVideo(data, filter) { continue }
-                commitVideo(data, made: Made(action: "video", words: note), into: conv, mode: mine)
+                var clip = Made(action: "video", words: note)
+                clip.did = f["did"] as? String
+                clip.origin = f["origin"] as? String
+                clip.tool = f["tool"] as? String
+                commitVideo(data, made: clip, into: conv, mode: mine)
             default: break
             }
         }

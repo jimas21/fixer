@@ -14,9 +14,18 @@ struct Plan {
     static func moreStrength(_ words: String) -> Double? {
         words == moreSubtle ? 0.35 : words == moreStrong ? 0.6 : nil
     }
+    /// A saved workflow of mine the computer says to run. `run` is the computer's own: it goes back as it came.
+    struct Workflow {
+        var title: String
+        var photo: Bool
+        var video: Bool
+        var prompt: String
+        var run: [String: Any]
+    }
     enum Action {
         case remove([Target]), cutout([Target]), redraw(String, [Target]), upscale, make(String), search(String)
         case video(String, fromPhoto: Bool)
+        case workflow(Workflow)
         case queueCancel([String]), queueMove(String, to: Int), stopAll, freeMemory      // 11-17: the computer's line
 
         /// Managing the computer's line: quick, runs before any picture work, never waits.
@@ -188,6 +197,11 @@ struct Plan {
             case "video", "animate", "make_video":
                 let fromPhoto = a["from_photo"] as? Bool ?? (a["tool"] as? String == "animate")
                 if !prompt.isEmpty || fromPhoto { actions.append(.video(prompt, fromPhoto: fromPhoto)) }
+            case "workflow":
+                guard let run = a["run"] as? [String: Any] else { break }
+                actions.append(.workflow(Workflow(title: a["title"] as? String ?? "Workflow",
+                                                  photo: a["photo"] as? Bool ?? false,
+                                                  video: a["video"] as? Bool ?? false, prompt: prompt, run: run)))
             case "queue_cancel", "cancel_job":
                 let ids = (a["ids"] as? [String]) ?? (a["id"] as? String).map { [$0] } ?? []
                 if !ids.isEmpty { actions.append(.queueCancel(ids)) }

@@ -5,6 +5,8 @@ struct PicturesPage: View {
     @ObservedObject private var rules = Rules.shared
     @ObservedObject private var desktop = Desktop.shared
     @State private var compare = false           // the computer has a blind comparison to judge
+    @State private var workflows = false         // the computer can run my saved workflows
+    @State private var workflowsOn = false
 
     /// Standard: what the chosen picture model (or this iPhone) starts with.
     private var quality: String {
@@ -27,6 +29,9 @@ struct PicturesPage: View {
                 FxLinkRow("Content Filter", value: filtered ? "On" : "Off") { FilterSettings() }
                 FxToggleRow("Auto-Fix Pictures", isOn: $rules.lookAtResults)
                 FxToggleRow("Exact Wording", isOn: $rules.useMyWords)
+                if desktop.isOn, workflows {
+                    FxLinkRow("Saved Workflows", value: workflowsOn ? "On" : "Off") { WorkflowsPage() }
+                }
                 if desktop.isOn, compare {
                     FxLinkRow("Compare") { ComparePage() }
                 }
@@ -39,7 +44,11 @@ struct PicturesPage: View {
                 }
             }
         }
-        .onAppear { compare = Desktop.keepsCompare }
+        .onAppear {
+            compare = Desktop.keepsCompare
+            workflows = Desktop.keepsWorkflows
+            workflowsOn = Desktop.workflowsOn
+        }
     }
 }
 

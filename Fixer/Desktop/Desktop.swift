@@ -236,7 +236,19 @@ final class Desktop: ObservableObject {
         get { UserDefaults.standard.bool(forKey: "pc.compare") }
         set { UserDefaults.standard.set(newValue, forKey: "pc.compare") }
     }
+    /// The computer can run my saved workflows (info.config.workflows, there whether its switch is on or off).
+    nonisolated static var keepsWorkflows: Bool {
+        get { UserDefaults.standard.bool(forKey: "pc.workflows") }
+        set { UserDefaults.standard.set(newValue, forKey: "pc.workflows") }
+    }
+    /// That switch, as the computer last said it.
+    nonisolated static var workflowsOn: Bool {
+        get { UserDefaults.standard.bool(forKey: "pc.workflowsOn") }
+        set { UserDefaults.standard.set(newValue, forKey: "pc.workflowsOn") }
+    }
     nonisolated static func noteModes(_ config: [String: Any]) {
+        keepsWorkflows = config["workflows"] != nil
+        workflowsOn = (config["workflows"] as? NSNumber)?.intValue == 1
         keepsRecords = (config["record"] as? NSNumber)?.intValue == 1
         keepsCasebook = (config["casebook"] as? NSNumber)?.intValue == 1
         keepsCompare = (config["compare"] as? NSNumber)?.intValue == 1
@@ -254,6 +266,8 @@ final class Desktop: ObservableObject {
         Self.keepsRecords = false
         Self.keepsCasebook = false
         Self.keepsCompare = false
+        Self.keepsWorkflows = false
+        Self.workflowsOn = false
         unreached = false
         Task {
             await Self.routeMemory.clear()             // the new addresses race fresh
@@ -268,6 +282,8 @@ final class Desktop: ObservableObject {
         Self.keepsRecords = false
         Self.keepsCasebook = false
         Self.keepsCompare = false
+        Self.keepsWorkflows = false
+        Self.workflowsOn = false
         try? FileManager.default.removeItem(at: Self.recipeFile)      // 11-19: that computer's recipe list
     }
 
@@ -541,7 +557,9 @@ final class Desktop: ObservableObject {
         // "original": this phone can go back to my own photo.
         // "work": this phone knows work that goes on by itself as its own kind.
         // "steps": this phone shows what an answer did from the computer's step frames.
-        payload["caps"] = ["queue", "agent", "files", "pick", "original", "work", "steps"] + (rules.lookAtResults ? ["carry"] : [])
+        // "workflows": this phone can run a saved workflow of mine.
+        payload["caps"] = ["queue", "agent", "files", "pick", "original", "work", "steps", "workflows"]
+            + (rules.lookAtResults ? ["carry"] : [])
             + (Voices.shared.here ? ["voices"] : [])
         if let carry { payload["carry"] = carry }
         payload["mode"] = mode.room
@@ -789,13 +807,7 @@ final class Desktop: ObservableObject {
             if !change.fromPhoto, let maker = change.maker { payload["made_with"] = maker }
         }
         if let start {
-            // A big noisy photo as PNG can pass the computer's upload limit: send it as a high-quality JPEG instead.
-            let packed = await Self.away { () -> String? in
-                guard let png = Desktop.png(start) else { return nil }
-                guard png.utf8.count > 20_000_000 else { return png }
-                return Desktop.jpeg(start, longest: CGFloat(max(start.width, start.height)), quality: 0.95) ?? png
-            }
-            guard let packed else { throw PCError.bad }
+            guard let packed = await Self.fullPhoto(start) else { throw PCError.bad }
             payload["image"] = packed
             let extra: [CGImage] = Array(others.prefix(2))
             let more: [String] = await Self.away { extra.compactMap { Desktop.jpeg($0, longest: 1536, quality: 0.92) } }
@@ -1724,6 +1736,59 @@ final class Desktop: ObservableObject {
         }
     }
 
+    /// Runs a saved workflow of mine. `w.run` goes back as it came; `result` gets each picture, or the clip, as it
+    /// comes.
+    func workflow(_ w: Plan.Workflow, start: CGImage?, mode: AppMode, slot: String? = nil,
+                  queued: @escaping @Sendable (String) -> Void = { _ in },
+                  status: @escaping @Sendable (String) -> Void,
+                  progress: @escaping @Sendable (Double) -> Void,
+                  preview: @escaping @Sendable (Data) -> Void = { _ in },
+                  result: (PCWorkflowResult) async throws -> Void) async throws {
+        guard let link else { throw PCError.notPaired }
+        var payload: [String: Any] = ["run": w.run, "prompt": w.prompt, "mode": mode.room, "mode_level": mode.level,
+                                      "safe": !mode.adult]          // 11-19: see image()
+        if let start {
+            guard let packed = await Self.fullPhoto(start) else { throw PCError.bad }
+            payload["image"] = packed
+        }
+        try Task.checkCancellation()
+        var came = false
+        for try await f in jobStream("workflow", payload, slot: slot, link: link, queued: queued) {
+            var got = PCWorkflowResult(seed: (f["seed"] as? NSNumber)?.intValue, words: f["words"] as? String,
+                                       origin: f["origin"] as? String, tool: f["tool"] as? String,
+                                       caption: f["caption"] as? String ?? "")
+            switch f["t"] as? String {
+            case "progress": progress(f["v"] as? Double ?? 0)
+            case "status": status(f["v"] as? String ?? "")
+            case "preview":
+                if let b = f["v"] as? String, let d = Data(base64Encoded: b) { preview(d) }
+            case "image":
+                guard let b64 = f["v"] as? String, let cg = await Self.away({ Desktop.picture(b64) }) else { throw PCError.bad }
+                got.image = cg
+                came = true
+                try await result(got)
+            case "video":
+                guard let b64 = f["v"] as? String, let data = Data(base64Encoded: b64) else { throw PCError.bad }
+                got.video = data
+                came = true
+                try await result(got)
+            default: break
+            }
+        }
+        if !came { throw PCError.server("Nothing came back. Try again.") }
+    }
+
+    /// The computer's saved workflows and its switch: "list", or "set" with `on`. Both answer with the whole state.
+    func workflows(_ action: String, on: Bool? = nil) async throws -> PCWorkflows {
+        var payload: [String: Any] = ["action": action, "safe": !Modes.shared.current.adult]
+        if let on { payload["on"] = on }
+        let said = try await skillOp("workflows", payload)
+        guard let d = said["workflows"] as? [String: Any] else { throw PCError.bad }
+        let state = PCWorkflows(d)
+        Self.workflowsOn = state.on
+        return state
+    }
+
     private var lastWarmUp: Date?
     private var lastMakeWarmUp: Date?
 
@@ -1886,7 +1951,7 @@ final class Desktop: ObservableObject {
         let first = resume.map { call("queue", ["action": "watch", "id": $0.id, "after": $0.after], link: link) }
             ?? call(op, p, link: link)
         let mark = payload["mode"] as? String
-        let single = op != "chat" && op != "hunt" && op != "voice" && op != "work" && op != "comfy_run" && op != "album" && op != "song" && op != "video_scan"   // an album sends one song per track; a song may send its artwork after it
+        let single = op != "chat" && op != "hunt" && op != "voice" && op != "work" && op != "comfy_run" && op != "album" && op != "song" && op != "video_scan" && op != "workflow"   // an album sends one song per track; a song may send its artwork after it
         return AsyncThrowingStream { continuation in
             let task = Task {
                 var jobID: String? = resume?.id
@@ -2110,6 +2175,16 @@ final class Desktop: ObservableObject {
 
     nonisolated static func png(_ cg: CGImage) -> String? { UIImage(cgImage: cg).pngData()?.base64EncodedString() }
 
+    /// The photo at full size. A big noisy photo as PNG can pass the computer's upload limit: it goes as a high-quality
+    /// JPEG instead.
+    nonisolated static func fullPhoto(_ cg: CGImage) async -> String? {
+        await away { () -> String? in
+            guard let png = Desktop.png(cg) else { return nil }
+            guard png.utf8.count > 20_000_000 else { return png }
+            return Desktop.jpeg(cg, longest: CGFloat(max(cg.width, cg.height)), quality: 0.95) ?? png
+        }
+    }
+
     /// Encoding and decoding pictures takes up to a second: never on the main thread.
     nonisolated static func away<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
         await Task.detached(priority: .userInitiated) { work() }.value
@@ -2238,6 +2313,36 @@ struct PCImageInfo: Sendable {
     var anew: Bool {
         if let origin { return origin == "made" || origin == "redrawn" }
         return how == "fresh" || how == "redraw"
+    }
+}
+
+/// One result of a saved workflow: a picture or a clip, with what the computer said about it.
+struct PCWorkflowResult {
+    var image: CGImage? = nil
+    var video: Data? = nil
+    var seed: Int?
+    var words: String?
+    var origin: String?
+    var tool: String?
+    var caption: String
+}
+
+/// The computer's saved workflows as its page shows them: its switch, and each one's name and state.
+struct PCWorkflows {
+    struct Item: Identifiable {
+        let id: String
+        let name: String
+        let state: String
+    }
+    var on: Bool
+    var items: [Item]
+
+    init(_ d: [String: Any]) {
+        on = d["on"] as? Bool ?? false
+        items = (d["items"] as? [[String: Any]] ?? []).compactMap { item -> Item? in
+            guard let id = item["id"] as? String, let name = item["name"] as? String else { return nil }
+            return Item(id: id, name: name, state: item["state"] as? String ?? "")
+        }
     }
 }
 

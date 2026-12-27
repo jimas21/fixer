@@ -403,6 +403,8 @@ class Desk:
         self.quiet = quiet                               # a hunt beside the chat: its finds don't replace the photo in use
         self.elsewhere = None                            # starts a hunt as a job of its own; None = hunt within this answer
         self.sent = 0
+        self.kept_made = None                            # records the addresses of a file made here (None: fixer_self.mark_made)
+        self.on_made = None                              # told them as well: the answer under way (brain_agent.run)
         self.lock = threading.Lock()
 
     def tools(self, every: bool = False) -> list[dict]:
@@ -1060,7 +1062,18 @@ class Desk:
                 sheets([(n, c["items"][n]["data"]) for n in shown], 4, 3, 256))
 
     # ---- files
-    def _contents(self, name: str, data: bytes) -> tuple[str, list[str]]:
+    def _keep_made(self, name: str, data: bytes, content: str) -> None:
+        """The addresses in a file the model wrote are kept (fixer_self.keep_delivered); a file that can't be noted is not sent."""
+        try:
+            import fixer_self
+            forms = fixer_self.keep_delivered(name, data, content, keep=self.kept_made)
+        except Exception:                                # noqa: BLE001
+            raise Trouble("the computer couldn't note what is in it")
+        if self.on_made:
+            self.on_made(forms)
+
+    @staticmethod
+    def _contents(name: str, data: bytes) -> tuple[str, list[str]]:
         """(the words of a file, page pictures when it has no words)."""
         ext = Path(name).suffix.lower()
         try:
@@ -1167,9 +1180,39 @@ class Desk:
             raise Trouble(f"the computer is missing the part that writes {ext} files")
         except Exception as e:                           # noqa: BLE001
             raise Trouble(f"the {ext} file couldn't be built ({type(e).__name__})")
+        self._keep_made(name, data, content)             # first: once it has left, nothing may stop the record (a Stop, a crash)
         self._out(name, data, "file")
         self.shelf.chat(self.slot)["files"][name] = data
         return f"Delivered: {name} ({len(data) // 1024 + 1} KB) is in the chat now." + "".join("\n" + x for x in notes)
+
+
+def delivered_words(name: str, data: bytes, same: dict | None = None) -> tuple[list[str], bool]:
+    """What a file gives when it comes back attached, read as a chat reads it (Desk._contents): its name and its words, and for a zip
+    the name and words of each file in it. A file in the zip that is byte for byte the one of that name in `same` is named only.
+    False = some of it can have words and could not be read here, so it is not known what it holds."""
+    words, whole = [str(name)], True
+
+    def read(n: str, d: bytes) -> None:
+        nonlocal whole
+        if Path(n).suffix.lower() in PICTURE_KINDS:      # a picture comes back as a picture: it has no words
+            return
+        try:
+            words.append(Desk._contents(n, d)[0])
+        except Exception:                                # noqa: BLE001
+            ext = Path(n).suffix.lower()
+            if ext in TEXT_KINDS or ext in (".pdf", ".docx", ".xlsx", ".xlsm", ".zip") or b"\0" not in d[:4096]:
+                whole = False
+    read(name, data)
+    if Path(name).suffix.lower() == ".zip":
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                for i in z.infolist():
+                    words.append(i.filename)
+                    if not i.is_dir() and (d := z.read(i)) != (same or {}).get(i.filename):
+                        read(i.filename, d)
+        except Exception:                                # noqa: BLE001
+            whole = False
+    return words, whole
 
 
 # ------------------------------------------------------------------------------------------------ making things

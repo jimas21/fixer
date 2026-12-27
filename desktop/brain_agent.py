@@ -844,6 +844,7 @@ class Links:
         self.over: set[str] = set()                      # what I typed without http: it and the folders above it may be opened, no more
         self.marks: set[str] = set()                     # those with a part after "#", as they stood
         self.wrote: list[str] = []                       # what the model wrote in this answer that a later result can bring back
+        self.made = ""                                   # the bare forms of the addresses in files it delivered, each on its own line
         self.went: dict = {}                             # (tool, page) -> how far each part of it got
         self.sent: set[str] = set()                      # what was opened in this answer, letter for letter
         self.put: list[str] = []                         # what the model typed into web pages in this chat and can be an address,
@@ -939,11 +940,13 @@ class Links:
         return re.sub(r"[^\w./]|_", "", unicodedata.normalize("NFKC", text).replace("\\", "/")).casefold()
 
     @classmethod
-    def _stood(cls, link: str, wrote: list[str]) -> bool:
-        """Did this address, or what is left of it, stand in what the model wrote?"""
+    def _stood(cls, link: str, wrote: list[str], made: str = "") -> bool:
+        """Did this address, or what is left of it, stand in what the model wrote? `made`: more of that, a bare form to a line (none
+        holds a line break), asked all at once as there can be many."""
         for piece in {link, re.split(r"\u2026|\.{3}", link)[0]}:
             c = re.sub(r"^(?:https?//)?(?:www\.)?", "", cls._bare(piece, True)).strip("./")
-            if c and any("//" + c in w or "www." + c in w or w.startswith(c) or "/" in c and c in w for w in wrote):
+            if c and (any("//" + c in w or "www." + c in w or w.startswith(c) or "/" in c and c in w for w in wrote)
+                      or "//" + c in made or "www." + c in made or "\n" + c in made or "/" in c and c in made):
                 return True
         return False
 
@@ -952,10 +955,13 @@ class Links:
         self.wrote += [w for x in self.leaves(args) if "http" in (w := self._bare(x)) or "www." in w]
 
     @classmethod
-    def made_forms(cls, args) -> list[str]:
-        """The bare form of each address in what a make_file call wrote. Kept owner-wide and sealed (fixer_self.mark_made) and fed back
-        into `wrote` of a later answer, so an address the model wrote into a delivered file is no address of anyone's, across chats."""
-        out = [w for x in cls.leaves(args) for u in cls.FIND.findall(x) if "http" in (w := cls._bare(u)) or "www." in w]
+    def made_forms(cls, args, read=()) -> list[str]:
+        """The bare forms of the addresses in a file the model wrote, kept owner-wide and sealed (fixer_self.keep_delivered) and given
+        to later answers as `made`, so one it wrote is no address of anyone's, across chats. `args`: what it wrote for the file: each
+        whole text as `heard` takes it, and each address in it. `read`: the words the delivered file gives back
+        (brain_files.delivered_words): each address in them, however the file was put together. Nothing is cut."""
+        out = [w for x in cls.leaves(args) if "http" in (w := cls._bare(x)) or "www." in w]
+        out += [w for x in cls.leaves([args, read]) for u in cls.FIND.findall(x) if "http" in (w := cls._bare(u)) or "www." in w]
         return list(dict.fromkeys(out))
 
     def typed_out(self, texts) -> None:
@@ -1006,6 +1012,7 @@ class Links:
         not known because it came back. `all_of_it`: nor what the model wrote in the calls before (`heard`)."""
         raw = self.leaves(wrote if isinstance(wrote, (dict, list, tuple)) else [wrote])
         own = [w for x in raw if (w := self._bare(x))] + (self.wrote if all_of_it else []) + self._put
+        made = self.made if all_of_it else ""
         # an address that was known before is not the model's: another page of the same list may be a shorter form of it
         before = {self._key(x) for r in raw for u in self.FIND.findall(r) if self.opens(u) for x in (u, whole(u, u)) if x} if own else ()
         new = size = 0
@@ -1013,8 +1020,8 @@ class Links:
             u = m[0]
             if len(u) > 8000 or (key := self._key(u)) in self.by and "#" not in u:
                 continue
-            if own and ("#" in u or not any(x.startswith(key) for x in before)) and (
-                    self._stood(u, own) or self._put and (c := self._bare(u)) and any("/" in w.strip("/") and w in c for w in self._put)):
+            if (own or made) and ("#" in u or not any(x.startswith(key) for x in before)) and (
+                    self._stood(u, own, made) or self._put and (c := self._bare(u)) and any("/" in w.strip("/") and w in c for w in self._put)):
                 continue
             new, size = new + 1, size + len(u)
             if new > self.MOST or size > self.CHARS:
@@ -1242,9 +1249,10 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     work_on. `his`: the links in the messages I typed myself (None: every link in a message of mine counts as mine).
     `rest(name)`: "" or why that tool can't work right now. `hidden`: words added to my message that are not mine, so no
     link in them counts as one I gave. `book`: the answer's brain_memory.Casebook. `steps`: tells the phone what was done (Steps).
-    `made`: the bare form of every address make_file has delivered for this owner (Links.made_forms), across chats; an attached file's
-    addresses that match are no address of anyone's. None = that sealed record can't be read, so no attached file's addresses are
-    trusted. `kept_made(forms)`: records the addresses of a file make_file delivers now, so a later answer refuses them the same way."""
+    `made`: the bare forms of the addresses in every file the model wrote that was delivered to this owner (Links.made_forms), across
+    chats; an attached file's addresses that match are no address of anyone's. None = that sealed record can't be read or is not
+    complete, so no attached file's addresses are trusted. `kept_made(forms)`: what the desk records a file's addresses with, before
+    the file leaves (fixer_self.mark_made when not given)."""
     steps = steps or Steps(emit, False)
     msgs = list(messages)
     names = {t["function"]["name"] for t in tools}
@@ -1273,7 +1281,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         if made is None:                                 # the sealed record of what make_file delivered can't be read: trust no attached file's addresses
             known.unsure = True
         else:                                            # an address the model wrote into any file it delivered, in any chat, is no address of anyone's
-            known.wrote += [str(x) for x in made]
+            known.made = "".join("\n" + str(x) for x in made) + "\n"
     earlier: dict = {}                                   # the calls of earlier answers: id -> what the model wrote in them
     for m in msgs if not resume else ():
         words = m["content"] if isinstance(m["content"], str) else "\n".join(x.get("text") or "" for x in m["content"] or [] if x.get("type") == "text")
@@ -1301,10 +1309,15 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         spent, read_web, seen_outside, known, asked_which = (resume[k] for k in (
             "spent", "read_web", "seen_outside", "known", "asked_which"))
         closed_making = bool(resume.get("closed"))
+
+    def heard_made(forms) -> None:                       # a file that leaves now: refused for the rest of this answer as well
+        known.made = (known.made or "\n") + "".join(x + "\n" for x in forms)
+    if desk:                                             # the desk records before the bytes leave, so a Stop drops nothing
+        desk.kept_made, desk.on_made = kept_made, heard_made
     went_back = bool(resume and resume.get("went_back"))  # my original is the open photo: the plan says so first
     if went_back:
         original = None
-    made: list[str] = []                                 # the making calls that started, and whether one wants to come back
+    started: list[str] = []                              # the making calls that started, and whether one wants to come back
     wanted, parked = False, ""
 
     def live(name: str, args: dict) -> dict | None:
@@ -1582,12 +1595,12 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 results[c["id"]] = "Shown."
             elif name in MAKING and closed_making:
                 results[c["id"]] = NO_MORE
-            elif name in MAKING and carried and made:    # going on, it gets one try each time, however many it asks for
+            elif name in MAKING and carried and started:    # going on, it gets one try each time, however many it asks for
                 results[c["id"]] = NOT_RUN
             elif name in PLAN:
                 back = args.pop("come_back", None) is True   # never part of the phone's action
                 if name in MAKING:
-                    made.append(c["id"])
+                    started.append(c["id"])
                     wanted = wanted or back
                 new = actions_for(name, args)
                 if name == "edit_photo":
@@ -1667,7 +1680,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                     spent += len(msgs[-1]["content"])
                 if shown:
                     msgs.append(_pictures(shown))
-                parked = keep({"msgs": msgs, "tools": tools, "pending": made, "spent": spent, "read_web": read_web,
+                parked = keep({"msgs": msgs, "tools": tools, "pending": started, "spent": spent, "read_web": read_web,
                                "seen_outside": seen_outside, "known": known, "asked_which": asked_which, "minds": minds})
             break                                        # the phone takes it from here
         if drafts:
@@ -1732,8 +1745,6 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 got = f.result() or "Nothing found."
                 if w[1] == "make_file":
                     known.heard(w[2])
-                    if kept_made and str(got[0] if isinstance(got, tuple) else got).startswith("Delivered") and (forms := Links.made_forms(w[2])):
-                        kept_made(forms)                 # a file that really went out: refuse its addresses in any later answer
                     parsed[w[0]] = Links.file_kept(w[2])
                 if isinstance(got, tuple):
                     got, pictures = got

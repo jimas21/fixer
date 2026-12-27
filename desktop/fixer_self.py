@@ -750,10 +750,13 @@ def is_outside(slot) -> bool:
     return c is None or str(slot or "chat") in c or str(slot or "chat") in _MARKED
 
 
-# ---- addresses make_file has delivered (12-26): owner-wide and sealed, so one the model wrote into a file in one chat can never
-# become a known address when the owner attaches that file to another. Never read out, never sent to the phone.
-_MADE_MEM: set[str] = set()                              # delivered addresses that couldn't be sealed: kept until the server ends
+# ---- addresses in files the model wrote that were delivered (12-26): owner-wide and sealed, so one it wrote into a file in one chat can
+# never become a known address when the owner attaches that file to another. Never read out, never sent to the phone. Nothing here is
+# cut or let go to make room: what can't be kept is said (_MADE_LOST), and then no attached file's address is trusted.
+_MADE_MEM: set[str] = set()                              # what couldn't be sealed: held until the server ends
 _MADE_LOCK = threading.Lock()
+MADE_CHARS = 16_000_000                                  # of all that is kept
+_MADE_LOST = "!"                                         # a key no bare form can be: something was not kept
 
 
 def _made_file():
@@ -761,32 +764,57 @@ def _made_file():
 
 
 def mark_made(forms) -> None:
-    """Record the bare form of every address a delivered make_file carried. `forms` comes from brain_agent.Links.made_forms."""
-    forms = [str(f)[:1024] for f in forms if str(f).strip()][:2000]
+    """Keeps the bare forms (brain_agent.Links.made_forms), each whole. Past MADE_CHARS a form is not kept and _MADE_LOST is, until
+    Clear everything. Raises when the record can't be written: the file they came from is then not sent."""
+    forms = [str(f) for f in forms if str(f).strip()]
     if not forms:
         return
 
     def put(d):
-        now = int(time.time())
+        now, held = int(time.time()), sum(map(len, d))
         for f in forms:
+            if f not in d:
+                if held + len(f) > MADE_CHARS:
+                    f = _MADE_LOST
+                else:
+                    held += len(f)
             d[f] = now
-        for k in sorted(d, key=lambda k: d[k])[:-5000]:
-            del d[k]
     try:
         sec.update_json(_made_file(), put, indent=None)
     except Exception as e:                               # noqa: BLE001
         fu._log("a delivered file was not recorded: " + type(e).__name__)
         with _MADE_LOCK:
             _MADE_MEM.update(forms)
+        raise
+
+
+def keep_delivered(name: str, data: bytes, wrote=(), originals=(), keep=None) -> list[str]:
+    """Before a file the model wrote leaves this computer: the addresses in it are kept (mark_made), read out of the delivered bytes
+    the way a chat reads them when the file comes back. `wrote`: what the model gave for it. `originals`: [(name, bytes)] of the files
+    as they were before the model touched them: what stood there is not the model's. Returns what was kept; raises when it can't be."""
+    import brain_agent                                   # (they import this file)
+    import brain_files
+    was = dict(originals)
+    words, whole = brain_files.delivered_words(name, data, was)
+    theirs: set[str] = set()
+    for n, d in was.items():
+        theirs.update(brain_agent.Links.made_forms((), brain_files.delivered_words(n, d)[0]))
+    forms = [f for f in brain_agent.Links.made_forms([name, wrote], words) if f not in theirs]
+    if not whole:
+        forms.append(_MADE_LOST)
+    if forms:
+        (keep or mark_made)(forms)
+    return forms
 
 
 def made_links() -> list[str] | None:
-    """The sealed record of what make_file has delivered, for brain_agent to refuse as known addresses. None = it can't be read, so
-    no attached file's addresses are trusted at all."""
+    """The sealed record of the addresses in delivered files, for brain_agent to refuse as known ones. None = it can't be read or is
+    not complete, so no attached file's addresses are trusted at all."""
     try:
         with _MADE_LOCK:
             mem = list(_MADE_MEM)
-        return list(sec.load_json_object(_made_file())) + mem
+        got = list(sec.load_json_object(_made_file())) + mem
+        return None if _MADE_LOST in got else got
     except Exception:                                    # noqa: BLE001
         return None
 
@@ -1920,7 +1948,7 @@ class Turn:
         """The changed files and a readable list of the changes: as a zip to the phone, and the same zip sealed inside the
         install (self/handover/<stamp>.sealed; the owner reads it with fixerctl handover). Never as readable files on
         the PC. Nothing is installed. `asked`: he was just asked to install exactly this, so it is only there to read."""
-        changes, out = [], {}
+        changes, out, before = [], {}, []
         named = {ref: name for name, (kind, ref) in self.view().items() if kind == "mine"}   # as view() names them
         mine = {r: named.get(r, "desktop/" + r.rsplit("/", 1)[-1]) for r in self.touched}
         gone = {p: r for r, p in mine.items() if r in fu.work_gone()}
@@ -1931,6 +1959,7 @@ class Turn:
             old, new = raw.replace("\r\n", "\n"), new.replace("\r\n", "\n")
             if new == old:
                 continue
+            before.append((path, old.encode("utf-8")))
             changes += difflib.unified_diff(old.splitlines(), new.splitlines(), "before/" + path, "after/" + path, lineterm="")
             if path not in gone:
                 out[path] = (new.replace("\n", "\r\n") if "\r\n" in raw else new).encode("utf-8")
@@ -1942,12 +1971,21 @@ class Turn:
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             for f, data in out.items():
                 z.writestr(f, data)
-        self.emit({"t": "file", "name": f"Fixer changes {stamp}.zip", "v": base64.b64encode(buf.getvalue()).decode()})
+        try:                                             # what it wrote is noted before the zip leaves, or the zip doesn't
+            keep_delivered(f"Fixer changes {stamp}.zip", buf.getvalue(), originals=before)
+            sent = True
+        except Exception:                                # noqa: BLE001
+            sent = False
+        if sent:
+            self.emit({"t": "file", "name": f"Fixer changes {stamp}.zip", "v": base64.b64encode(buf.getvalue()).decode()})
         try:
             sec.write_text(fu.SELF / "handover" / f"{stamp}.sealed", base64.b64encode(buf.getvalue()).decode())
             where = f"Your PC keeps only a sealed copy, inside my own folder ({stamp})."
         except Exception:                                # noqa: BLE001 - not sealed means not saved, never saved in the clear
             where = "No copy was kept on your PC."
+        if not sent:
+            self.emit({"t": "text", "v": f"\n\n**The zip was not sent:** the computer couldn't note what is in it. Nothing was installed by this. {where}"})
+            return
         if asked:                                        # not "files ready, not installed": that read as a refusal
             self.emit({"t": "text", "v": f"\n\nEvery changed line is in CHANGES.txt in the zip. {where}"})
             return

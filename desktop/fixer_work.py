@@ -475,6 +475,36 @@ def pack(pid: str, since: int | None = None, more: dict[str, str] | None = None)
     return buf.getvalue()
 
 
+def _as_it_came(pid: str) -> list[tuple[str, bytes]]:
+    """The project's files as it came (its first state, which always stays): what stands in them is not the model's. One that can't
+    be had is left out, so all that stands in today's file counts as the model's."""
+    out = []
+    for rel, (sha, size, at) in (snaps(pid) or [{"files": {}}])[0]["files"].items():
+        if rel.startswith(".git/"):
+            continue
+        try:
+            if sha[:1] != "=":
+                data = _get(pid, sha)
+            else:
+                p = _big(pid) / sha[1:]
+                st = p.stat()
+                if [st.st_size, st.st_mtime_ns] != [size, at]:                  # a program wrote into the file itself
+                    continue
+                data = p.read_bytes()
+        except Exception:                                # noqa: BLE001
+            continue
+        out.append((rel, data))
+    return out
+
+
+def _note_made(pid: str, name: str, data: bytes) -> None:
+    """Before a zip of a project leaves: the addresses the model wrote in it are kept (fixer_self.keep_delivered)."""
+    try:
+        fs.keep_delivered(name, data, originals=_as_it_came(pid))
+    except Exception as e:                               # noqa: BLE001
+        raise Trouble("the computer couldn't note what is in the zip, so it was not sent") from e
+
+
 # ------------------------------------------------------------------ deleting
 
 def _gone_file() -> Path:
@@ -982,6 +1012,7 @@ class Work:
             data = pack(pid)
             if len(data) > OUT_MAX:
                 raise Trouble(f"the zip is {len(data) // 2 ** 20} MB, and {OUT_MAX // 2 ** 20} is the most a chat can carry")
+            _note_made(pid, name + ".zip", data)
             self.emit({"t": "file", "name": name + ".zip", "v": base64.b64encode(data).decode()})
             return f"Sent to me: {name}.zip, {len(files(pid))} files" + (" and CHANGES.diff" if len(snaps(pid)) > 1 else "") + "."
         if act == "history":
@@ -2806,7 +2837,12 @@ class Session:
             data = pack(s["pid"], s["from"], {"REPORT.md": report, **({"TESTS.txt": end["out"]} if end else {})})
         self.say("report", report, **card)
         if len(data) <= OUT_MAX:
-            self.say("report", file=(s["title"] + ".zip", data))
+            try:
+                _note_made(s["pid"], s["title"] + ".zip", data)
+            except Trouble as e:
+                self.say("state", f"**Not sent:** {e}. The project is on the computer.")
+            else:
+                self.say("report", file=(s["title"] + ".zip", data))
         else:
             self.say("state", f"The zip is {len(data) // 2 ** 20} MB, too big for a chat. The project is on the computer.")
 

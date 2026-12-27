@@ -120,6 +120,20 @@ def case_a_project():
     check("no project yet" in c.do("project_files", "list") and count() == 1, "closed, not deleted")
 
 
+def case_what_the_model_wrote_in_a_zip_is_kept():
+    # A project's zip attached to another chat must not make an address the model wrote into it a known one: it is on record before
+    # the zip leaves. What stood in his files as they came is not the model's.
+    fresh()
+    fs._made_file().unlink(missing_ok=True)
+    c = Chat(held={"app.zip": zipped(**{"app__read.md": b"see https://theirs.example/page"})})
+    c.do("projects", "bring_in", name="links")
+    c.do("change_file", path="notes.md", replace="see https://model.example/x?d=words\n")
+    c.do("projects", "hand_over")
+    got = fs.made_links()
+    check(c.zip() and any("model.example" in x for x in got) and not any("theirs.example" in x for x in got), f"the model's, not his: {got}")
+    fs._made_file().unlink(missing_ok=True)
+
+
 def case_names():
     fresh()
     c = Chat()

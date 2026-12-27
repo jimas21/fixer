@@ -5558,11 +5558,11 @@ def _role_photo(job, p):
             return p
         job.of_them = rec, card
         p = {**p, "seed": fixer_role.seed_of(card)}
-        # 12-27: every photo of a character stays on the create recipe Auto pinned to them (plus their own seed), instead
-        # of dropping to the 4-step img2img editor off the first face once one is kept. The editor held the face steadier
-        # but drew worse than the create models, which is why the quality came and went; the pinned recipe is the better
-        # picture every time, at the cost of a face that moves a little between shots. The old way is `role_edit_face` 1.
-        if _tune("role_edit_face", 0) >= 1 and (face := fixer_role.face_from(card)) and COMFY.available() and _comfy_edits_ready():
+        # Once a photo of the character is kept, every later one is drawn FROM that face so the face holds and does not
+        # drift. The edit goes through the one editor the 12-25 "one editor for everything" finding settled on (Rapid-AIO,
+        # whatever maker made them) — not a per-model editor: that was a wrong guess, corrected 12-27. `role_edit_face` 0
+        # drops the lock and pins the create recipe instead (more drift, the create model's look on every shot).
+        if _tune("role_edit_face", 1) >= 1 and (face := fixer_role.face_from(card)) and COMFY.available() and _comfy_edits_ready():
             n = int(p["photo"][1:]) if p["photo"][1:].isdigit() else 0
             return {**p, "image": face, "prompt": fixer_role.SAME + str(p.get("prompt") or ""), "seed": (p["seed"] + n) % 2 ** 32 or 1}
         if p.get("model_choice") in (None, "", "auto") and card.get("maker") in CREATE_RECIPES and _recipe_ready(CREATE_RECIPES[card["maker"]]):

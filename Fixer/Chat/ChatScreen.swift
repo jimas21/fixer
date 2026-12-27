@@ -181,69 +181,84 @@ struct ChatScreen: View {
                 drafts = [:]; shutDraft = nil; below = nil
             }
             .onChange(of: hidden) { _, now in
-                if now { viewer = nil; plusOpen = false; showOptions = false; showVoice = false; typing = false; roleOpen = nil }
+                if now { closeAll() }
             }
             .sensoryFeedback(.success, trigger: chat.doneCount)
             .sensoryFeedback(.error, trigger: chat.errorCount)
             .sensoryFeedback(.impact, trigger: chat.sendCount)
-            .onChange(of: picks) { _, items in
-                guard !items.isEmpty else { return }
-                let generation = cleared
-                Task {
-                    var loaded: [UIImage] = []
-                    for item in items {
-                        if let data = try? await item.loadTransferable(type: Data.self), let ui = UIImage(data: data) {
-                            loaded.append(ui)
-                        }
-                    }
-                    if generation == cleared, !loaded.isEmpty {     // not if "clear everything" ran meanwhile
-                        add(loaded)
-                        focusSoon()                              // next: say what to change
-                    }
-                    picks = []
+            .onChange(of: picks) { _, items in loadPicked(items) }
+    }
+
+    private func closeAll() {
+        viewer = nil; plusOpen = false; showOptions = false; showVoice = false; typing = false; roleOpen = nil
+    }
+
+    private func loadPicked(_ items: [PhotosPickerItem]) {
+        guard !items.isEmpty else { return }
+        let generation = cleared
+        Task {
+            var loaded: [UIImage] = []
+            for item in items {
+                if let data = try? await item.loadTransferable(type: Data.self), let ui = UIImage(data: data) {
+                    loaded.append(ui)
                 }
             }
+            if generation == cleared, !loaded.isEmpty {     // not if "clear everything" ran meanwhile
+                add(loaded)
+                focusSoon()                              // next: say what to change
+            }
+            picks = []
+        }
     }
 
     /// What is typed stays in its mode, and none of it shows while Fixer is locked.
     private var walled: some View {
         watched
-            .onChange(of: modes.room) { _, now in
-                if below?.movedUp != chat.movedUp { below = nil }   // it moved up with a send: the bar is the higher mode's
-                // Up with the open chat: the bar stays the chat's own. This mode's stored draft waits for it.
-                if chat.wentUp, modes.mode(in: now).level > modes.mode(in: draftRoom).level {
-                    if below == nil { below = (room: draftRoom, draft: bar, movedUp: chat.movedUp) }
-                } else {
-                    giveBack()
-                    drafts[draftRoom] = bar
-                    fill(drafts.removeValue(forKey: now) ?? Draft())
-                    picks = []
-                    cleared += 1                               // photos still loading were for the other mode
-                }
-                draftRoom = now
-                viewer = nil
-                plusOpen = false
-                showOptions = false
-                roleOpen = nil
-            }
+            .onChange(of: modes.room) { _, now in follow(now) }
             .onChange(of: chat.sentBack) { _, _ in giveBack() }        // the shown chat was left without a mode change
-            .onChange(of: router.tab) { _, tab in Speaker.shared.chatOnScreen = tab == .chat || tab == .roleplay }
-            .onChange(of: lock.sessionHidden) { _, shut in
-                if shut {
-                    shutDraft = (room: draftRoom, draft: bar)
-                    fill(Draft())
-                    showMemory = false
-                } else if let kept = shutDraft {
-                    shutDraft = nil
-                    guard kept.room == draftRoom else {
-                        drafts[kept.room] = merged(drafts[kept.room] ?? Draft(), kept.draft)
-                        return
-                    }
-                    input = [kept.draft.input, input].filter { !$0.isEmpty }.joined(separator: "\n")
-                    attachments = Array((kept.draft.attachments + attachments).prefix(QuietComposer.maxPhotos))
-                    files = kept.draft.files + files
-                }
+            .onChange(of: router.tab) { _, tab in noteTab(tab) }
+            .onChange(of: lock.sessionHidden) { _, shut in cover(shut) }
+    }
+
+    private func noteTab(_ tab: RootTab) {
+        let inChat: Bool = tab == .chat || tab == .roleplay
+        Speaker.shared.chatOnScreen = inChat
+    }
+
+    private func follow(_ now: String) {
+        if below?.movedUp != chat.movedUp { below = nil }   // it moved up with a send: the bar is the higher mode's
+        // Up with the open chat: the bar stays the chat's own. This mode's stored draft waits for it.
+        if chat.wentUp, modes.mode(in: now).level > modes.mode(in: draftRoom).level {
+            if below == nil { below = (room: draftRoom, draft: bar, movedUp: chat.movedUp) }
+        } else {
+            giveBack()
+            drafts[draftRoom] = bar
+            fill(drafts.removeValue(forKey: now) ?? Draft())
+            picks = []
+            cleared += 1                               // photos still loading were for the other mode
+        }
+        draftRoom = now
+        viewer = nil
+        plusOpen = false
+        showOptions = false
+        roleOpen = nil
+    }
+
+    private func cover(_ shut: Bool) {
+        if shut {
+            shutDraft = (room: draftRoom, draft: bar)
+            fill(Draft())
+            showMemory = false
+        } else if let kept = shutDraft {
+            shutDraft = nil
+            guard kept.room == draftRoom else {
+                drafts[kept.room] = merged(drafts[kept.room] ?? Draft(), kept.draft)
+                return
             }
+            input = [kept.draft.input, input].filter { !$0.isEmpty }.joined(separator: "\n")
+            attachments = Array((kept.draft.attachments + attachments).prefix(QuietComposer.maxPhotos))
+            files = kept.draft.files + files
+        }
     }
 
     private var bar: Draft { Draft(input: input, attachments: attachments, files: files) }
@@ -295,21 +310,25 @@ struct ChatScreen: View {
 
     private var header: some View {
         let switched = modes.switched
-        return Group {
-            if let onBack {
-                RoleHeader(tag: hidden ? nil : chat.conversation.role, away: desktop.linkState != .on,
-                           onBack: { typing = false; onBack() }, onOpen: { roleOpen = $0 })
-            } else {
-                ModeHeader(subtitle: subtitle, menuOpen: $modeOpen) { headerButtons }
-            }
-        }
-        .onReceive(Desktop.notesRemoved) { n in chat.notice = n == 1 ? "1 Note Removed" : "\(n) Notes Removed" }
+        return headerRow
+            .onReceive(Desktop.notesRemoved) { n in chat.notice = n == 1 ? "1 Note Removed" : "\(n) Notes Removed" }
         .fxToast(noticeToast)
         .fxToast(switchToast, onAction: {
             // the line clears itself before its action runs: put back what it undoes
             if let switched { modes.switched = switched }
             modes.undoSwitch()
         })
+    }
+
+    private var shownRole: RoleTag? { hidden ? nil : chat.conversation.role }
+
+    @ViewBuilder private var headerRow: some View {
+        if let onBack {
+            RoleHeader(tag: shownRole, away: desktop.linkState != .on,
+                       onBack: { typing = false; onBack() }, onOpen: { roleOpen = $0 })
+        } else {
+            ModeHeader(subtitle: subtitle, menuOpen: $modeOpen) { headerButtons }
+        }
     }
 
     @ViewBuilder private var headerButtons: some View {

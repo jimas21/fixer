@@ -27,6 +27,7 @@ import urllib.parse
 from pathlib import Path
 
 import brain_agent
+import fixer_ask
 import brain_files
 import fixer_secure as sec
 import fixer_tunnel
@@ -77,6 +78,9 @@ def clean_name(name: str) -> str:
     return (stem[:80 - len(end) - 1].rstrip(". ") or "file") + ("." + end if end else "")
 
 
+_PROGRAMS = frozenset(".exe .msi .msix .appx .bat .cmd .ps1 .vbs .jar .dll".split())        # (of these a question says when no checksum is published)
+
+
 def size_words(n) -> str:
     if not n:
         return "size not known"
@@ -95,10 +99,16 @@ def site_of(link: str) -> str:
     return host[:120]
 
 
-def link_words(link: str) -> str:
+def link_words(link: str, most: int = 1500) -> str:
     """A link as he is shown it: all of it, so that nothing it carries is hidden."""
     link = "".join(c for c in link if c.isprintable() and unicodedata.category(c)[0] != "C").replace("`", "%60")
-    return f"`{link[:1500]}`" + (f" (and {len(link) - 1500:,} more characters)" if len(link) > 1500 else "")
+    return f"`{link[:most]}`" + (f" (and {len(link) - most:,} more characters)" if len(link) > most else "")
+
+
+def link_line(link: str) -> str:
+    """A link the model put together, in one line of a question: all of it when it fits, else both its ends and how long it is."""
+    link = "".join(c for c in link if c.isprintable() and unicodedata.category(c)[0] != "C").replace("`", "%60")
+    return f"`{link}`" if len(link) <= 100 else f"a link of {len(link):,} characters: `{fixer_ask.middle(link, 70)}`"
 
 
 def checksum_words(card: dict) -> str:
@@ -834,7 +844,7 @@ def tools() -> list[dict]:
                 "throw it away. It waits in a holding place under an id; place puts it where it belongs. "
                 "The computer asks me when a yes is needed: never ask for it yourself.", {
                     "action": {"type": "string", "enum": ["get", "list", "stop", "drop"]},
-                    "link": _s("the whole https link"),
+                    "link": _s("the whole https link"), "why": {"type": "string"},
                     "item": _s("a file name from a list, the id of something fetched, or a known tool")}, ["action"])]
 
 
@@ -900,7 +910,7 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
     if not source and not fixer_yes.always("site", site_of(link)):
         c = new_card(ctx.slot, ctx.mode, ctx.phone, link=link, url="", site=site_of(link), name=clean_name(want or urllib.parse.unquote(
             urllib.parse.urlsplit(link).path.rstrip("/").rsplit("/", 1)[-1]) or site_of(link)), want=want, grant=ctx.grant_kept())
-        ctx.need({"do": "get", "item": c["id"]}, "link", f"{link_words(link)}\nThis link was not in a message, a search or a page.",
+        ctx.need(_asked(c, args), "link", f"{link_words(link, 20_000)}\nThis link was not in a message, a search or a page.",
                  saves=[["site", site_of(link)]], ok=["link:" + brain_agent.Links._key(link)])
         return _WAITS.format(id=c["id"]), False
     c = known(link, want, source, ctx)
@@ -909,9 +919,14 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
     own = source == "him" and (ctx.asked_for(link) or not ctx.said(link))
     if c["size"] >= ctx.env.tune("fetch_ask_bytes", ASK_FROM) and not own and not fixer_yes.always("site", c["site"]):
         room_for(c, ctx.env)
-        ctx.need({"do": "get", "item": c["id"]}, "size", "", saves=[["site", c["site"]]])
+        ctx.need(_asked(c, args), "size", "", saves=[["site", c["site"]]])
         return _WAITS.format(id=c["id"]) + f" It is {c['name']}, {size_words(c['size'])}.", True
     return start(c, ctx)
+
+
+def _asked(c: dict, args: dict) -> dict:
+    """Its part of a question."""
+    return {"do": "get", "item": c["id"], **({"why": str(args["why"])[:300]} if args.get("why") else {})}
 
 
 def _tools():
@@ -1010,6 +1025,29 @@ def describe(part: dict, ctx) -> list[str]:
     if not c["url"]:
         return []                                        # nothing is known before it is opened: the link itself is shown
     return [f"`{c['name']}`, {size_words(whole_size(c))}, from {c['site']}. {checksum_words(c)} {size_words(ctx.env.free())} free on the disk."]
+
+
+def summed(parts: list[dict], ctx) -> "fixer_ask.Sum":
+    """The one question for what waits to be fetched."""
+    cards = [c for p in parts if (c := load(p["item"]))]
+    if not cards:
+        return fixer_ask.Sum("Download it?", where=["Fixer's folder"], must=True)
+    unseen = [c for c in cards if not c["url"]]
+    sized = [c for c in cards if c["url"]]
+    total, n = sum(whole_size(c) for c in sized), len(cards)
+    name = fixer_ask.clean(cards[0]["name"], 60)
+    what = []
+    if sized:
+        amount = fixer_ask.count(n, total) if n > 1 else fixer_ask.size(total)
+        what.append(f"{amount}. {fixer_ask.size(ctx.env.free())} is free")
+    what += [link_line(c["link"]) for c in unseen]
+    loose = any(os.path.splitext(c["name"])[1].lower() in _PROGRAMS and not c.get("sha") for c in sized)
+    deciding = "" if not unseen else ("the link was" if n == 1 else "1 link was" if len(unseen) == 1 else f"{len(unseen)} links were") + " not in a message, a search or a page"
+    words = fixer_ask.said(next((p["why"] for p in parts if p.get("why")), ""))
+    return fixer_ask.Sum(f"Download {name}?" if n == 1 else f"Download {n} files?", what=what, where=["Fixer's folder. Nothing runs"],
+                         source=fixer_ask.sources([c["site"] for c in cards], "No checksum" if loose else ""),
+                         why=fixer_ask.why(ctx.read(), deciding, words, "it is a large download"), must=bool(unseen), more=True,
+                         line=("Download", f"{name if n == 1 else f'{n} files'}, {fixer_ask.size(total)} from {fixer_ask.clean(cards[0]['site'], 40)}"))
 
 
 def approved(part: dict, ctx, then: dict | None = None) -> str:

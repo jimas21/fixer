@@ -111,7 +111,7 @@ SUITES = "checks"                # the test suites, beside the code in the insta
 # 12-26: every file may be changed. These are the deep ones: a change to one of them is always asked about, with what it guards
 PROTECTED = {"fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_self.py", "fixer_secure.py", "pair.py",
              "comfy_guard.py", "uninstall.ps1", "run_tests.py", "skill_store.py", "fixer_box.py", "fixer_work.py",
-             "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_courier.py",
+             "fixer_yes.py", "fixer_hands.py", "fixer_ask.py", "fixer_fetch.py", "fixer_place.py", "fixer_courier.py",
              "fixer_wall.py", "tray.py", "fixer_tools.py", "fixer_engines.py", "fixer_knobs.py", "fixer_term.py", "fixer_code.py", "fixer_learn.py", "fixer_links.py", "fixer_anchor.py", "fixer_drill.py",
              "brain_memory.py", "seal_back.py", "fixer_tunnel.py", "fixer_role.py"}          # 12-25: his yes, and what it lets out
 KERNEL_FILES = ("fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_secure.py", "pair.py", "fixer_anchor.py", "fixer_drill.py",
@@ -120,7 +120,7 @@ GUARDS = {"fixer_update.py": "installing changes and going back", "fixerctl.py":
           "fixer_self.py": "how Fixer changes its own code", "fixer_secure.py": "how files are sealed, and where Fixer may write", "pair.py": "pairing a phone",
           "tray.py": "starting the server and watching it", "comfy_guard.py": "the lock on the picture engine", "uninstall.ps1": "uninstalling", "run_tests.py": "running the tests",
           "skill_store.py": "which skills come in", "fixer_box.py": "shutting in the code of projects", "fixer_work.py": "what a long piece of work may do",
-          "fixer_yes.py": "what counts as your yes", "fixer_hands.py": "when you are asked", "fixer_fetch.py": "what is fetched from the web",
+          "fixer_yes.py": "what counts as your yes", "fixer_hands.py": "when you are asked", "fixer_ask.py": "what a question says", "fixer_fetch.py": "what is fetched from the web",
           "fixer_place.py": "where fetched files go", "fixer_courier.py": "files outside Fixer", "fixer_wall.py": "the wall around programs",
           "fixer_tools.py": "which programs are installed", "fixer_knobs.py": "which settings ask", "fixer_term.py": "what the terminal may do",
           "fixer_learn.py": "which skills are kept", "fixer_engines.py": "how the chat engine is started",
@@ -132,7 +132,7 @@ NEEDED = {"fixer_desktop.py", "tray.py", "fixer_self.py", *KERNEL_FILES}      # 
 # changes them; what no longer holds is listed in the question
 PINNED = {"explicit_safe_test.py", "guard_test.py", "session_test.py", "lookup_test.py", "tray_test.py", "uninstall_test.py",
           "update_test.py", "anchor_test.py", "recovery_test.py", "recovery_cuts_test.py", "resealed_test.py", "self_test.py", "probe_test.py", "song_test.py", "browser_test.py",
-          "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py", "work_session_test.py", "fetch_test.py", "knobs_test.py", "learn_test.py", "links_test.py", "tools_test.py", "engines_test.py", "wall_test.py", "term_test.py", "code_mode_test.py",     # 12-25: alone in testing _blocked
+          "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py", "work_session_test.py", "fetch_test.py", "ask_test.py", "knobs_test.py", "learn_test.py", "links_test.py", "tools_test.py", "engines_test.py", "wall_test.py", "term_test.py", "code_mode_test.py",     # 12-25: alone in testing _blocked
           "tunnel_test.py", "vpn_leak_test.py", "vpn_test_fakes.py"}
 NOT_SUITES = {"client_test.py", "trace_test.py", "video_scan_e2e.py"}      # tools that need the live server
 # A run of code that is not installed yet is always behind the wall. This suite can't be: it sets up the box for projects, and Windows gives a

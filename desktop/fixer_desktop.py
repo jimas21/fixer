@@ -7820,7 +7820,7 @@ def _yes_sources(p: dict, emit, cancel) -> list:
             steps = _steps_for(p, emit, None, brain_memory.RECORDS.chats.get(chat), 0)
             gets = {x.get("item") for x in ask["parts"] if x["do"] == "get"}
             runs = [x for x in ask["parts"] if x["do"] == "get" or x.get("item") not in gets]
-            if runs and fixer_yes.answers(text) in ("yes", "always"):       # (the first one Hands.answer carries out)
+            if runs and not ask.get("more") and fixer_yes.answers(text) in ("yes", "always"):       # (the first one Hands.answer carries out)
                 call = fixer_hands._call_of(min(runs, key=lambda x: 0 if fixer_hands._switch(x) else 2 if x.get("kind") in ("install", "undo") else 1))
                 early.append((call, steps.begin(brain_agent.step_of(*call))))
         got = _hands({**p, "slot": slot}, me, emit, cancel, work := _work_on(p, me, emit, cancel), "", True)

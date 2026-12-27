@@ -322,9 +322,9 @@ def case_places():
     got = c.sh(f"Set-Content '{HIS}\\code\\a.txt' changed")
     check(got == term.WAITS and (HIS / "code" / "a.txt").read_text() == "his", f"a folder of his asks: {got}")
     text, back = c.yes()
-    check(text.startswith("**Let a command write in ") and "**What:** runs `Set-Content " in text and f"**Where:** `{HIS}\\code` (everything in it)" in text
-          and "with no undo" in text and "\n**Why:** the command names it\n" in text and "Reply **yes**, **always** or **no**. Always: this project in this folder." in text,
-          f"the question: {text}")
+    check(text.startswith("**Let a command write in code?**") and "**What:** " in text and "Replaces or moves files" in text
+          and f"**Where:** `{HIS}\\code` (everything in it)" in text and "can change and delete anything in it, with no undo" in text
+          and "\n**Why:** the command names it\n" in text and "**details**" in text and "Always: this project in this folder." in text, f"the question: {text}")
     check("Exit code 0" in back and (HIS / "code" / "a.txt").read_text().strip() == "changed", f"his yes runs it: {back}")
     check("Exit code 0" in c.sh(f"Add-Content '{HIS}\\code\\a.txt' more") and not c.hands.needs, "the same folder is not asked again in this job")
     check(c.sh("ls", where=str(HIS / "desktop")) == term.WAITS, "another one is")
@@ -350,7 +350,7 @@ def case_places():
     c = Chat()
     check(c.sh("echo hi") == term.WAITS and c.do("run_code", what="words", text="print(1)") == term.WAITS, "after the web it asks first")
     text, back = c.yes()
-    check("Run these?" in text and "Runs: `echo hi`" in text and "read your files and use the internet" in text and "Exit code 0" in back, f"{text} {back}")
+    check("**Run 2 commands?**" in text and "`echo hi`" in text and "Programs can read your files and go online" in text and "Exit code 0" in back, f"{text} {back}")
     check("Exit code 0" in Chat().sh("echo hi"), "once a job")
 
 

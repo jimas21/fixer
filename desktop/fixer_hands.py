@@ -1,8 +1,8 @@
 """The hands of the chat (12-25): the one place the tools that act on this computer are joined to an answer.
 
 Each hand is a module of its own: `NAMES`, `tools()` (as capabilities.py), `call(name, args, ctx) -> (text, outside)` (outside: words
-from outside came back), `describe(part)` (its lines in a question) and `approved(part, ctx) -> str` (carries out what he said
-yes to). A module that is not there is skipped. brain_agent.run and fixer_desktop have one connection each, to `Hands`.
+from outside came back), `describe(part)` (everything about it, for the details of a question), `summed(parts, ctx)` (the short
+question for them, fixer_ask.Sum) and `approved(part, ctx) -> str` (carries out what he said yes to). A module that is not there is skipped. brain_agent.run and fixer_desktop have one connection each, to `Hands`.
 
 The question before anything that needs his yes is put together here from what the computer knows, one for a whole answer, and
 shown under it. The model never writes it, and it is told so. Changes to its own code (fixer_self.py), skills (skill_store.py) and
@@ -16,11 +16,14 @@ import importlib
 import threading
 
 import brain_agent
+import fixer_ask
 import fixer_self as fs
 import fixer_yes
 
 MODULES = ("fixer_fetch", "fixer_place", "fixer_term", "fixer_knobs", "fixer_links", "fixer_learn")
 ASKERS = ("fixer_self", "fixer_work", "skill_store")
+# these have no `summed` yet and keep the question they had, with every line in it: cutting it could drop what decides the answer
+SAYS_ALL = ("fixer_knobs", "fixer_links", "fixer_self", "fixer_work", "skill_store", "capabilities")
 
 
 def _load(names=MODULES) -> list:
@@ -132,6 +135,10 @@ class Hands:
         """Must the job be asked about because this chat read outside things (Ask After Web)?"""
         return (self.read_outside or not self.me.clean) and self.web_asks()
 
+    def read(self) -> list | None:
+        """What this chat has read from outside, for the question; None: nothing yet, so the model's words may be shown."""
+        return list(fs._SAW.get(self.slot) or []) if self.read_outside or not self.me.clean else None
+
     def web_asks(self) -> bool:
         """The switch is on, and he has not said yes to it in this job."""
         return fixer_yes.after_web() and not fixer_yes.agreed(self.slot, "web", self.pid)
@@ -196,32 +203,92 @@ class Hands:
         for n in needs:
             parts += [n["part"]] if n["part"] not in parts else []
             ok += [x for x in n["ok"] if x not in ok]
-        lines = []
-        for item in dict.fromkeys(p.get("item") or p.get("path") for p in parts):
-            mine = [p for p in parts if (p.get("item") or p.get("path")) == item]
-            lines += [x for p in mine for x in _hand(p["do"]).describe(p, self)]
-        lines += [n["text"] for n in needs if n["text"]]
         whys = {n["why"] for n in needs}
         if "web" in whys or any(p["do"] in ("get", "place", "set", "link", "link_use") and not _switch(p) for p in parts):       # (a folder for a program says nothing of the web)
             ok.insert(0, "web")
-        if "web" in whys and (saw := fs._SAW.get(self.slot)):
-            lines.append("Read in this chat: " + ", ".join(saw) + ".")
         saves: list = []                                 # (no "always" where an old file goes, a stranger's program comes in, or it is deep)
         for x in (x for n in needs for x in n["saves"]) if not (whys & {"replace", "program", "deep"} or self._deep(parts)) else ():
             saves += [x] if x not in saves else []
-        tail = "\n\nReply **yes** or **no**."
-        if writes := [w.partition("|")[0] for k, w in saves if k == "writes"]:           # a folder of his for a program
-            who = writes[0] if len(set(writes)) == 1 else "these programs"
-            who = "this project" if who.startswith("project:") else "this chat" if ":" in who else who
-            tail = f"\n\nReply **yes**, **always** or **no**. Always: {who} in {'this folder' if len(writes) == 1 else 'these folders'}."
-            tail += " Also turns Ask After Web off." if any(k == "after_web" for k, _ in saves) else ""
-        elif saves:
-            off = ["turns Ask After Web off" if k == "after_web" else f"stops these questions for {w.partition('@')[0] if k == 'link' else w}" for k, w in saves]
-            tail = f"\n\nReply **yes**, **always** or **no**. Always {' and '.join(off)}."
-        head = self._head(parts)
-        text = f"**{head}**\n" + "\n".join(dict.fromkeys(lines)) + tail
-        fixer_yes.ask(self.slot, parts, text, head, saves, ok, self.pid, at)
-        return text
+        texts, head, details = self._question(parts, needs, saves, "web" in whys)
+        fixer_yes.ask(self.slot, parts, texts[0], head, saves, ok, self.pid, at, details, texts[1:])
+        return texts[0]
+
+    def _question(self, parts: list[dict], needs: list[dict], saves: list, web: bool) -> tuple[list[str], str, str]:
+        """(the question in its parts, its first line, what "details" prints)."""
+        placed = {p.get("item") for p in parts if p["do"] == "place" and p.get("item")}
+        own = next((_hand(p["do"]) for p in parts if p["do"] == "self"), None)
+
+        def of(p):                                       # the switch goes with the install, a download with its place
+            if _switch(p) and own:
+                return own
+            return _hand("place" if p["do"] == "get" and p.get("item") in placed else p["do"])
+        lines: list = []
+        groups: dict = {}                                # hand -> (its parts, their lines)
+        for item in dict.fromkeys(p.get("item") or p.get("path") for p in parts):
+            for p in (x for x in parts if (x.get("item") or x.get("path")) == item):
+                said = _hand(p["do"]).describe(p, self)
+                mine = groups.setdefault(of(p), ([], []))
+                mine[0].append(p)
+                mine[1].extend(said)
+                lines += said
+        for n in needs:
+            if n["text"]:
+                lines.append(n["text"])
+                groups[of(n["part"])][1].append(n["text"])
+        saw = fs._SAW.get(self.slot)
+        read = ["Read in this chat: " + ", ".join(saw) + "."] if web and saw else []
+        sums: list = []
+        whole, says = [], []                             # the parts, and the lines, of those that say all of it
+        for m, (mine, said) in groups.items():
+            try:
+                if m.__name__ not in SAYS_ALL:
+                    got = m.summed(mine, self) if hasattr(m, "summed") else fixer_ask.short(self._head(mine), said)
+                    sums += got if isinstance(got, list) else [got]
+                    continue
+            except Exception as e:                       # noqa: BLE001 - he is still asked, with every line
+                fs.fu._log("a question was not summed up: " + type(e).__name__)
+            whole += mine
+            says += said
+        head = self._head(whole) if whole else ""
+        rows = list(dict.fromkeys([*says, *read])) if whole else []
+        if not sums:                                     # as it was: every line, under the first
+            tail = "\n\nReply **yes** or **no**."
+            if any(k == "writes" for k, _ in saves):
+                tail = "\n\nReply **yes**, **always** or **no**. " + self._always(saves, parts)
+            elif saves:
+                off = ["turns Ask After Web off" if k == "after_web" else f"stops these questions for {w.partition('@')[0] if k == 'link' else w}" for k, w in saves]
+                tail = f"\n\nReply **yes**, **always** or **no**. Always {' and '.join(off)}."
+            return [f"**{head}**\n" + "\n".join(rows) + tail], head, ""
+        always = self._always(saves, parts)
+        made = None if whole else fixer_ask.together(sums, fixer_ask.why(self.read()) if self.read() is not None else "", always)
+        if made is None:
+            made = [b for x in sums for b in fixer_ask.bodies(x, always)]
+            made += [(head, rows, False)] if whole else []
+        head = made[0][0]
+        return fixer_ask.pages(made, always), head, "\n".join([f"**Details:** {head}", *lines, *read])
+
+    @staticmethod
+    def _always(saves: list, parts: list[dict]) -> str:
+        """The sentence that says what "always" is for ("" = it is not offered)."""
+        if not saves:
+            return ""
+        if [k for k, _ in saves] == ["after_web"]:
+            return fixer_ask.AFTER_WEB_ALWAYS
+        writes = [w.partition("|")[::2] for k, w in saves if k == "writes"]                # (who, folder)
+        named, folders = [], sum(k in ("folder", "run_folder", "copy_folder") for k, _ in saves)
+        if len({who for who, _ in writes}) > 1:
+            named.append("each program in the folders named for it")
+        elif writes:                                     # (a folder that is shown and was said yes to before is not in it)
+            who, own = writes[0][0], list(dict.fromkeys(f for _, f in writes))
+            all_of = not folders and set(own) == {f for p in parts for f in p.get("folders") or []}
+            named.append((_hand("terminal").writer(who) or ("this project" if who.startswith("project:") else "this chat")) + " in "
+                         + (("this folder" if len(own) == 1 else "these folders") if all_of else " and ".join(map(fixer_ask.folder, own))))
+        for k, w in saves:
+            if k in ("folder", "run_folder", "copy_folder"):
+                named.append(fixer_ask.folder(w) if writes else "this folder" if folders == 1 else "these folders")
+            elif k not in ("after_web", "writes"):
+                named.append(fixer_ask.clean(w.partition("@")[0] if k == "link" else w, 60))
+        return "Always: " + ", ".join(dict.fromkeys(named)) + "." + (" Also turns Ask After Web off." if any(k == "after_web" for k, _ in saves) else "")
 
     @staticmethod
     def _deep(parts: list[dict]) -> bool:
@@ -230,31 +297,30 @@ class Hands:
 
     @staticmethod
     def _head(parts: list[dict]) -> str:
+        """The first line for hands that sum nothing up: their own, where they have one."""
         if (mine := [p for p in parts if not _switch(p)]) and len(mine) < len(parts):
             return "Updating itself is off. Turn it on and " + ("install?" if [p.get("kind") for p in mine] == ["install"] else "go on?")
-        does, runs = {p["do"] for p in parts}, sum(p["do"] == "terminal" for p in parts)
-        if runs:
-            return "Go ahead with these?" if len(does) > 1 else _hand("terminal").head(parts) or ("Run this?" if runs == 1 else "Run these?")
         own = [_hand(p["do"]) for p in parts]            # (a hand may have a heading of its own)
         if any(hasattr(m, "head") for m in own):
             return own[0].head(parts) if all(m is own[0] for m in own) else "Do these?"
-        one = len({p.get("item") or p.get("path") for p in parts}) == 1
-        what = "this" if one else "these"
-        if len(does) > 1:
-            return f"Get and use {what}?" if any(p.get("use") for p in parts) else f"Get {what} and put {'it' if one else 'them'} in place?"
-        return f"Get {what}?" if "get" in does else f"Use {what}?" if all(p.get("use") for p in parts) else f"Put {what} in place?"
+        return f"Go ahead with {len(parts)} steps?" if len(parts) > 1 else f"Go ahead with one step of {fixer_ask.clean(parts[0]['do'], 40)}?"
 
     def answer(self, text: str, ask: dict, always: bool):
-        """His yes or no to a question of the hands, before any model runs (fixer_yes.Source)."""
-        fixer_yes.close(ask["id"])                       # used once, whatever comes of it
+        """His yes or no to a question of the hands, before any model runs (fixer_yes.Source). Of a question in parts, only the yes
+        to the last carries anything out."""
         parts, no = ask["parts"], fs._plain(text) in fs.NO_WORDS
+        moved = not no and any(m.changed(p, parts) for p in parts if hasattr(m := _hand(p["do"]), "changed"))
+        if not no and not moved and ask.get("more") and (more := fixer_yes.next_part(ask["id"])):
+            self.emit({"t": "text", "v": more})
+            return True
+        fixer_yes.close(ask["id"])                       # used once, whatever comes of it
         if no:
             for p in parts:
                 if dropped := getattr(_hand(p["do"]), "dropped", None):
                     dropped(p, self)
             self.emit({"t": "text", "v": "Dropped.\n\n"})
             return False
-        if any(m.changed(p, parts) for p in parts if hasattr(m := _hand(p["do"]), "changed")):
+        if moved:
             return self._renew(ask)
         if always and not self._deep(parts):
             for kind, what in ask["saves"]:

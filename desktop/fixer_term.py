@@ -27,6 +27,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import brain_agent
+import fixer_ask
 import fixer_box as box
 import fixer_secure as sec
 import fixer_self as fs
@@ -793,7 +794,7 @@ def tools() -> list[dict]:
                "shell": {"type": "string", "enum": ["powershell", "cmd", "bash"]},
                "minutes": {"type": "number", "description": f"{FORE} unless it needs more, {LONG} at most"},
                "background": {"type": "boolean"}, "window": {"type": "boolean", "description": "true: I asked to see or use its window on my PC"},
-               "input": s("what it reads as typed input")}, ["command"]),
+               "input": s("what it reads as typed input"), "why": {"type": "string"}}, ["command"]),
         fn("terminal_jobs", "Runs of terminal: list them, read any part of an output, type a line into one in the background, stop one.", {
             "action": {"type": "string", "enum": ["list", "read", "type", "stop"]}, "id": s("the job"), "text": s("type: the line"),
             "from_line": {"type": "integer", "description": "read: the first line; without it the start and the end"}}, ["action"])]
@@ -838,7 +839,8 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
     his = [p for p in named if p not in shut]
     part = {"do": "terminal", "path": pid or "chat", "folders": his, "who": who_writes(command, top, cwd, pid, ctx.slot),
             "files": [p for p in his if p in files], "where": there, "shut": [[p, why] for p, why in shut.items() if os.path.isdir(p)],
-            "args": {k: args[k] for k in ("command", "where", "shell", "minutes", "background", "input", "window") if args.get(k) not in (None, "")}}
+            "args": {k: args[k] for k in ("command", "where", "shell", "minutes", "background", "input", "window") if args.get(k) not in (None, "")},
+            **({"why": str(args["why"])[:300]} if args.get("why") else {})}
     if asks(part, ctx):
         return WAITS, False
     return _go(part, ctx)
@@ -881,48 +883,206 @@ def asks(part: dict, ctx) -> bool:
     return any(n["part"] is part for n in ctx.needs)
 
 
-def _short(folder: str) -> str:
-    home = os.environ.get("USERPROFILE", "")
-    return os.path.relpath(folder, home) if home and _under(folder, home) and not _under(home, folder) else folder
+# ---- what of it is said in a question (fixer_ask.py). The patterns name what they find and nothing else: none says a command is safe
+
+_DOES = tuple((words, re.compile(p, re.I)) for words, p in (
+    ("deletes files", r"(?<![\w$-])(?:remove-item|ri|rm|rmdir|rd|del|erase|rimraf|unlink|shred|clear-content|clear-recyclebin)(?![\w-])|\.delete\(|"
+                      r"\brobocopy\b[^\n;|&]*/(?:mir|purge|move)|\bgit\s+(?:clean|rm|reset\s+--hard)|\s-delete\b|\bos\.(?:remove|unlink|rmdir)\b|"
+                      r"\.(?:unlink|rmdir)\(|\brmtree\b|send2trash"),
+    ("replaces or moves files", r"(?<![\w$.-])(?:move-item|mv|move|mi|rename-item|ren|rni|set-content|out-file|copy-item|cp|copy|cpi|xcopy|robocopy|"
+                                r"expand-archive)(?![\w-])|(?<![-=<>])>(?![>=&])(?!\s*(?:\$null|/dev/null|nul\b))|\bos\.(?:replace|rename)\b|"
+                                r"\bshutil\.(?:move|copy\w*)|\.rename\(|\bwrite_(?:text|bytes)\(|\bopen\([^)\n]*[\"'][wa]b?\+?[\"']"),
+    ("runs hidden code", r"(?<![\w-])-(?:e|ec|en|enc\w*)\s+[\"']?[A-Za-z0-9+/=]{16,}|frombase64string|\bbase64\s+(?:-d|--decode)\b|b64decode|"
+                         r"(?<![\w-])(?:iex|invoke-expression|eval)(?![\w-])|\bexec\(|\[scriptblock\]::create|\bcertutil\b[^\n]*-decode"),
+    ("downloads", FETCHES.pattern),
+    ("installs packages", r"\b(?:pip3?|uv|npm|pnpm|yarn|cargo|winget|choco|scoop|gem|apt|apt-get)(?:\.exe|\.cmd)?\s+(?:pip\s+)?(?:install|i|add)(?![\w-])|"
+                          r"\binstall-(?:module|package|script)\b")))
+_NEVER_LEFT = 3                                          # the first of _DOES: what is said of a command also when it is shown
+# words that stand where a program would and are none: of the shells themselves
+_OWN_WORDS = frozenset("""if else elseif elif fi then do done for foreach while until switch case esac break continue function filter param
+    return exit throw try catch finally begin process end in class trap data cd chdir sl pushd popd pwd ls dir gci cat type gc echo write printf
+    mkdir md ni cp copy cpi mv move mi rm del erase rmdir rd ri ren rni sc ac sleep select where sort measure ft fl fw group tee ii
+    iex irm iwr set export source test true false read rem title cls clear pause call start local unset shift wait kill ps gps spps saps
+    man help new touch head tail grep findstr find wc cut tr sed awk xargs chmod chown ln du df env which alias ver setlocal endlocal goto
+    color chcp more and or not eval exec""".split())
+_VERBS = frozenset("""add approve assert backup block checkpoint clear close compare compress confirm connect convert convertfrom convertto copy
+    debug deny disable disconnect dismount enable enter exit expand export find foreach format get grant group hide import initialize install
+    invoke join limit lock measure merge mount move new open optimize out pop protect publish push read receive register remove rename repair
+    request resolve restart restore resume revoke save search select send set show skip sort split start step stop submit suspend switch sync
+    tee test trace unblock uninstall unlock unprotect unpublish unregister update use wait watch where write""".split())
 
 
-def head(parts: list[dict]) -> str:
-    """The first line of a question about folders of his, "" = none is in it."""
-    mine = [p for p in parts if p.get("do") == "terminal" and p.get("folders")]
-    if not mine:
-        return ""
-    folders = list(dict.fromkeys(f for p in mine for f in p["folders"]))
-    whos = {p.get("who") or ":" for p in mine}
-    who = whos.pop() if len(whos) == 1 else ""
-    who = who if who and ":" not in who else "a command"         # (a program's name; else it is for a project or a chat)
-    if len(folders) > 1:
-        return f"Let {who[:30]} write in {len(folders)} of your folders?"
-    got = f"Let {who} write in {_short(folders[0])}?"
-    return got if len(got) <= 80 else f"Let {who[:30]} write in a folder of yours?"
+def _does(text: str) -> list[str]:
+    """What the patterns find, with the sites named in it: words sent to a site are not only in the details."""
+    does = [words for words, p in _DOES if p.search(text)]
+    hosts = list(dict.fromkeys(h.lower() for h in re.findall(r"(?i)\b(?:https?|ftp|wss?)://(?:[^\s/@'\"]*@)?([\w.-]+)", text)))
+    if hosts:
+        named = fixer_ask.clean(hosts[0], 40) + (f" and {len(hosts) - 1} more sites" if len(hosts) > 1 else "")
+        if "downloads" in does:
+            does[does.index("downloads")] = f"downloads from {named}"
+        else:
+            does.append(f"names {named}")
+    return does
 
 
-def _write_lines(part: dict, ctx) -> list[str]:
-    """What, Where and Why, for a run that may write in a folder of his."""
-    what = " ".join(part["args"]["command"].replace("`", "'").split())
-    out = ["**What:** runs `" + what[:300] + "`" + (f" (and {len(what) - 300:,} more characters)" if len(what) > 300 else "")]
-    tags = [f"`{f}`" + (" (new folder)" if not os.path.isdir(f) else " (everything in it)" if f in (part.get("files") or []) else "")
-            for f in part["folders"]]
-    far = ". It is on another computer, where a program can't be held to one folder" if any(wall.another_computer(f) for f in part["folders"]) else ""
-    may = f"It can change and delete anything {'in it' if len(tags) == 1 else 'there'}, with no undo{far}"
-    out += [f"**Where:** {tags[0]}. {may}"] if len(tags) == 1 else ["**Where:**", *tags, may]
-    why = "it runs there" if part.get("where") else "the command names " + ("it" if len(tags) == 1 else "them")
-    return out + ["**Why:** " + why + (". Programs can read your files and go online" if ctx.web() else "")]
+def _starts(command: str) -> list[str]:
+    """The programs it starts by name, three at most."""
+    text = re.sub(r"(?m)^\s*(?:#|::|rem\s).*$", "", command)
+    found = [a or b or c for a, b, c in re.findall(r"""(?i)(?:\bstart-process\s+(?:-filepath\s+)?|(?<!&)&\s+)(?:"([^"\n]+)"|'([^'\n]+)'|([\w.\\/:~-]+))""", text)]
+    text = re.sub(r""""[^"\n]*"|'[^'\n]*'""", '""', text)
+    for part in re.split(r"\n|;|\|\|?|&&|[{}]|\$\w+\s*=", text):
+        m = re.match(r"\s*([A-Za-z~.\\/][\w.+:\\/~-]*)(?=\s|$)", part)
+        found += [m[1]] if m else []
+    out = []
+    for x in found:
+        name = re.sub(r"(?i)\.(?:exe|cmd|bat)$", "", x.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1])
+        low = name.lower()
+        if re.fullmatch(r"[A-Za-z][\w+.-]*", name) and low not in _OWN_WORDS and low.partition("-")[0] not in _VERBS and low not in [o.lower() for o in out]:
+            out.append(name[:24])
+    return out[:3]
+
+
+def _and_does(what: str, does: list[str]) -> str:
+    words = ", ".join(does)
+    return f"{what}. {words[0].upper()}{words[1:]}" if words else what
+
+
+def summed_command(command: str, shell: str = "") -> str:
+    """A command in one line: itself when it is one short line, else what kind, how long, and what the patterns find in it."""
+    one, does = command.strip(), _does(command)
+    if "\n" not in one and len(one) <= 100:
+        return _and_does(fixer_ask.code(one), [x for x, _ in _DOES[:_NEVER_LEFT] if x in does and x != "replaces or moves files"])
+    lines = sum(bool(x.strip()) for x in command.splitlines())
+    kind = {"bash": "bash", "cmd": "cmd"}.get(shell, "PowerShell")
+    what = f"a {kind} script of {lines:,} lines" if lines > 1 else f"a long {kind} command of {len(one):,} characters"
+    starts = _starts(command)                            # (named as far as the line has room)
+    while starts and len(_and_does(what, [*does, f"starts {', '.join(starts)}"])) > 110:
+        starts.pop()
+    return _and_does(what, [*does, *([f"starts {', '.join(starts)}"] if starts else [])])
+
+
+def writer(who: str) -> str:
+    """The program a yes to write in a folder is for; "" = it is for a project or a chat (who_writes)."""
+    return "" if ":" in who or who in ("", "chat") else fixer_ask.clean(who, 30)
+
+
+def _tagged(folder: str, part: dict) -> str:
+    """A folder of his in full, and what of it he might not expect."""
+    said = [x for x, on in (("on another computer", wall.another_computer(folder)), ("new folder", not os.path.isdir(folder)),
+                            ("everything in it", folder in (part.get("files") or []))) if on]
+    return fixer_ask.path(folder) + (f" ({', '.join(said[:2])})" if said else "")
+
+
+def _writes(parts: list[dict], things: list[str]) -> tuple[str, list, str, str]:
+    """(the first line, the lines of Where, what follows them, why it asks) for runs that may write in folders of his. `things`: what each
+    part is called. Every program is named with the folders that are its own."""
+    mine = [(p, thing) for p, thing in zip(parts, things) if p.get("folders")]
+    rest = [thing for p, thing in zip(parts, things) if not p.get("folders")]
+    groups: dict = {}                                    # who writes -> {folder: how it is said}
+    for p, _ in mine:
+        groups.setdefault(p.get("who") or "", {}).update({f: _tagged(f, p) for f in p["folders"]})
+    folders = list(dict.fromkeys(f for g in groups.values() for f in g))
+    who = (writer(next(iter(groups))) if len(groups) == 1 else "") or (mine[0][1] if len(mine) == 1 else f"{len(mine)} commands")
+    lead = "Let" if not rest else f"Run {rest[0] if len(rest) == 1 else f'{len(rest)} commands'} and let"
+    head = f"{lead} {who} write in " + (f"{len(folders)} of your folders?" if len(folders) > 1 else f"{fixer_ask.folder(folders[0])}?")
+    if len(head) > fixer_ask.HEAD:
+        head = f"{lead} {who} write in a folder of yours?"
+    where: list = []
+    for w, own in groups.items():                        # as many on a line as fit, each in full
+        name, first = f"{writer(w) or 'a command'}: " if len(groups) > 1 else "", True
+        for said in own.values():
+            if not first and len(where[-1]) + 2 + len(said) <= 108:
+                where[-1] = fixer_ask.Exact(f"{where[-1]}, {said}")
+            else:
+                where.append(fixer_ask.Exact(name + said))
+            first = False
+    if any(wall.another_computer(f) for f in folders):
+        where.append("On another computer a program can't be held to one folder")
+    after = f"{'It' if len(mine) == 1 else 'They'} can change and delete anything {'in it' if len(folders) == 1 else 'there'}, with no undo"
+    soft = "it runs there" if all(p.get("where") for p, _ in mine) else "the command names " + ("it" if len(folders) == 1 else "them")
+    return head, where, after, soft
+
+
+def _python(part: dict, ctx) -> tuple[str, str]:
+    """(what it is called in a first line, its line) for a run of the project's Python (run_code)."""
+    a = part["args"]
+    kind, path = str(a.get("what") or "tests"), str(a.get("path") or "")
+    if kind == "words":
+        code = str(a.get("text") or "")
+        lines = sum(bool(x.strip()) for x in code.splitlines())
+        does = _does(code) + (["starts programs"] if re.search(r"\bsubprocess\b|\bos\.(?:system|startfile|popen)\b", code) else [])
+        return "a Python script", _and_does(f"Python code of {lines} line{'' if lines == 1 else 's'}", does)
+    if kind == "file":
+        return "a Python script", f"the project's file {fixer_ask.code(path, 60)}"
+    return "the project's tests", "the project's tests" + (f" in {fixer_ask.code(path, 60)}" if path else "")
+
+
+def summed(parts: list[dict], ctx) -> "fixer_ask.Sum":
+    """The one question for the runs and packages that wait."""
+    work = ctx.work
+    name = fixer_ask.clean(work.turn.name, 30) if work and work.turn.pid else ""
+    project = f"the {name} project" if name else "the project"
+    read, words = ctx.read(), fixer_ask.said(next((p["why"] for p in parts if p.get("why")), ""))
+    if all(p.get("kind") == "packages" for p in parts):
+        names = [fixer_ask.clean(x, 40) for p in parts for x in p["args"].get("packages") or []]
+        return fixer_ask.Sum(f"Add {names[0] if len(names) == 1 else f'{len(names)} packages'} to {project}?", what=[", ".join(names)],
+                             where=[f"only {project}"], source="the package index", why=fixer_ask.why(read, words=words),
+                             more=len(", ".join(names)) > 100, line=("Add", f"{len(names)} packages to {project}"))
+    folders = any(p.get("folders") for p in parts)
+    things, what, whole, does = [], [], True, []
+    for p in parts:
+        a = p["args"]
+        if p.get("kind") == "code":
+            thing, line = _python(p, ctx)
+            whole = False
+        elif p.get("kind") == "packages":
+            thing, line = "a command", "installs " + ", ".join(fixer_ask.clean(x, 40) for x in a.get("packages") or [])
+        else:
+            command = str(a.get("command") or "")
+            thing = "a script" if "\n" in command.strip() else "a command"
+            line = summed_command(command, str(a.get("shell") or ""))
+            whole = whole and "\n" not in command.strip() and len(command.strip()) <= 100
+            does += _does(command)
+        more = [x for x, on in (("keeps running in the background", a.get("background") is True), ("shows its window on your screen", a.get("window") is True),
+                                ("is given typed input", bool(a.get("input")))) if on]
+        whole = whole and not a.get("input")
+        things.append(thing)
+        what.append(_and_does(line, more))
+    if len(parts) > 3:
+        what = [_and_does(f"{len(parts)} commands and scripts", [x for x, _ in _DOES if x in does])]
+        whole = False
+    thing = things[0] if len(parts) == 1 else f"{len(parts)} commands"
+    if not folders:
+        head = f"Run {thing}?"
+        where, after, soft = [f"the {name} project, in Fixer's folder" if name else "Fixer's folder"], "", ""
+    else:
+        head, where, after, soft = _writes(parts, things)
+    return fixer_ask.Sum(head, what=what, where=where, after=after, why=fixer_ask.why(read, words=words, soft=soft, tail="Programs can read your files and go online"
+                         if read is not None else ""), must=bool(folders or does), more=not whole, line=("Run", what[0] if len(what) == 1 else f"{len(parts)} commands"))
 
 
 def describe(part: dict, ctx) -> list[str]:
-    """The computer's lines about it in a question."""
-    if part.get("folders"):
-        return _write_lines(part, ctx)
+    """Everything about it, for the details of a question: the whole command or script, with its line breaks."""
     a = part["args"]
-    what = a.get("command") or ("the project's own code" if part.get("kind") == "code" else "pip install " + " ".join(map(str, a.get("packages") or [])))
-    what = " ".join(what.replace("`", "'").split())
-    out = ["Runs: `" + what[:1500] + "`" + (f" (and {len(what) - 1500:,} more characters)" if len(what) > 1500 else "")]
-    return [*out, "Programs run as you: they can read your files and use the internet."]
+    if part.get("kind") == "packages":
+        out = ["From the package index:", fixer_ask.block("pip install " + " ".join(map(str, a.get("packages") or [])))]
+    elif part.get("kind") == "code":
+        kind, path = str(a.get("what") or "tests"), fixer_ask.clean(a.get("path") or "")
+        if kind == "words":
+            out = ["The Python code:", fixer_ask.block(a.get("text"))]
+        else:
+            out = [f"Runs the project's file `{path}`." if kind == "file" else "Runs the project's tests" + (f" in `{path}`." if path else ".")]
+        if a.get("args"):
+            out += ["Its arguments:", fixer_ask.block("\n".join(map(str, a["args"])))]
+    else:
+        out = ["The command:", fixer_ask.block(a.get("command"))]
+    if a.get("input"):
+        out += ["What it is given as typed input:", fixer_ask.block(a["input"])]
+    out += ["It keeps running in the background."] if a.get("background") is True else []
+    out += ["Its window shows on your screen."] if a.get("window") is True else []
+    if part.get("folders"):
+        out.append("Writes in: " + ", ".join(_tagged(f, part) for f in part["folders"]) + ". It can change and delete anything there, with no undo.")
+    return [*out, "Programs can read your files and go online."]
 
 
 def approved(part: dict, ctx) -> str:

@@ -132,6 +132,7 @@ manage the computer's work and only opens links it was given.
 | `video_scan.py` | finds what the owner asks for inside videos from a link |
 | `fixer_work.py` | code projects: from attached files or a public repository, changed with undo, run, handed back as a zip |
 | `fixer_hands.py` | the one place the tools that act on this PC are joined to a chat answer, and the one question before what needs a yes |
+| `fixer_ask.py` | what a question says: one short shape, and the details behind it |
 | `fixer_term.py` | the terminal: a project's programs, run for real, in front or in the background |
 | `fixer_wall.py` | the write wall every such program runs behind: it may read what the owner can, and write only where it was let |
 | `fixer_fetch.py` | downloads any file by its link, with resume and checksums; large ones as a side job |
@@ -184,6 +185,9 @@ itself in `self\kernels`.
   same chat installs it. With it off, it installs. Packages, services and changes to the files that guard Fixer ask every time.
   "Fixer may update itself" being off is part of the same question: one yes turns it on and installs. Several questions can wait
   (`self/yes.json`); a yes is for the newest, and only for what he was shown. His no, or a day, drops one.
+- **What a question says** (`fixer_ask.py`): what will happen, where, from where and why, in a few short lines. "details"
+  prints everything behind it and the question again, and carries nothing out. What does not fit is asked in parts, and nothing
+  is done before the last yes. Once a chat has read outside things, the reason is the computer's own, never the model's.
 - **Undo:** say "undo the last update", use the tray, or `fixerctl.py undo`. `fixerctl.py self off` (or the tray) stops
   Fixer installing by itself. `fixerctl.py own` and `history` show the state.
 

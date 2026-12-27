@@ -795,7 +795,7 @@ def case_a_made_up_link_asks():
     got, _ = talk([[("fetch", {"action": "get", "link": "https://guess.example/tool.zip"})]], "find me the tool", hands=h)
     q = h.question()
     check("waits for my yes" in got and not site.asked, "nothing is opened before his yes")
-    check("https://guess.example/tool.zip" in q and "**always**" in q and "**Get this?**" in q, f"he sees the whole link: {q}")
+    check("https://guess.example/tool.zip" in q and "**always**" in q and "**Download tool.zip?**" in q and "not in a message, a search or a page" in q, f"he sees the whole link: {q}")
     check(h.question() == "", "once")
     check(answers("yes", "chat:b", h.env)[0] is False and not site.asked, "a yes in another chat does nothing")
     check(answers("what is that?", env=h.env)[0] is False and fy.open_asks(CHAT), "a question of his cancels nothing")
@@ -824,7 +824,8 @@ def case_large_ones():
     h = chat("find a good model", site, page=f"here: {link}")
     said = use(h, "fetch", action="get", link=link)
     q = h.question()
-    check("waits for my yes" in said and "14.2 GB" in q and "site.example" in q and "No checksum published" in q and "500.0 GB free" in q, f"over 5 GB from a page: asked: {q}")
+    check("waits for my yes" in said and "14.2 GB" in q and "site.example" in q and "500 GB is free" in q and "No checksum published" in answers("details", env=h.env)[1],
+          f"over 5 GB from a page: asked: {q}")
     env = Env(site)
     env.jobs_on = True
     h = chat(f"get {link}", env=env)
@@ -1042,7 +1043,7 @@ def case_a_chat_model():
     h = chat("ok put it in", env=env)
     use(h, "place", item=i, use=True, **{"as": "chat_model"})
     q = h.question()
-    check("**Use this?**" in q and "used for **" in q and "always" not in q and "basalt/New-2" not in fd._chat_packs(), f"using it when he did not say so asks: {q}")
+    check("**Use New-2.basalt?**" in q and "Used for " in q and "always" not in q and "basalt/New-2" not in fd._chat_packs(), f"using it when he did not say so asks: {q}")
     got, _ = answers("yes", env=env)
     name = fd._slot_for("")["name"]
     check("uses it from the next message" in got and slots()[name] == "basalt/New-2" and sum(m == "basalt/New-2" for m in slots().values()) == 1, f"and his yes switches this mode only: {slots()}")
@@ -1110,7 +1111,7 @@ def case_after_the_web():
     use(h, "fetch", action="get", link="https://guess.example/C.basalt")
     use(h, "place", item=only()["id"], use=True, **{"as": "chat_model"})
     q = h.question()
-    check("**Get and use this?**" in q and q.count("Reply ") == 1 and "https://guess.example/C.basalt" in q, f"one question: {q}")
+    check("**Download and use C.basalt?**" in q and q.count("Reply ") == 1 and "https://guess.example/C.basalt" in q, f"one question: {q}")
     got, _ = answers("yes", env=env)
     check("basalt/C" in fd._chat_packs() and "uses it" in got, f"one yes does both: {got}")
 
@@ -1134,7 +1135,7 @@ def case_his_folders():
     check("Fetched" in use(h, "fetch", action="get", item=i) and ff.held_file(ff.load(i)).read_bytes() == b"%PDF one", "for another place it is fetched again")
     use(h, "place", item=i, to="documents", **{"as": "pc_folder"})
     q = h.question()
-    check("**Put this in place?**" in q and "Documents" in q and not (DESK.parent / "Documents").exists(), f"another folder asks: {q}")
+    check("**Save notes.pdf in Documents?**" in q and str(DESK.parent / "Documents") in q and not (DESK.parent / "Documents").exists(), f"another folder asks: {q}")
     answers("no", env=env)
     h = chat("put it there again", env=env)
     site.put("https://f.example/v2/notes.pdf", b"%PDF two")
@@ -1142,7 +1143,7 @@ def case_his_folders():
     j = got_in(h2, site, "https://f.example/v2/notes.pdf")
     use(h2, "place", item=j, to="desktop", **{"as": "pc_folder"})
     q = h2.question()
-    check("Replaces `notes.pdf`" in q and "always" not in q and (DESK / "notes.pdf").read_bytes() == b"%PDF one", f"a file that is there asks, every time: {q}")
+    check("**Save notes.pdf in Desktop?**" in q and "`notes.pdf`" in q and "Replaces the file there" in q and "always" not in q and (DESK / "notes.pdf").read_bytes() == b"%PDF one", f"a file that is there asks, every time: {q}")
     answers("yes", env=env)
     try:
         check(not os.listdir(fu.SELF / "undo"), "the kept ones can't be listed")

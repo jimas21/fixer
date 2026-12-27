@@ -456,7 +456,7 @@ def case_get_llama_cpp():
     check("Fetched" in said and [x for x, _ in site.asked if "/download/b" in x] == [top + n for n in list(files)[:2]] and ff.held_file(c, 1).read_bytes() == libs, f"with NVIDIA's libraries, both by their checksums: {said}")
     check("Waits for my yes" in place(h, c["id"], "tool") and not ft.in_use(), "it is an engine, whatever it is called")
     q = h.question()
-    check("To: the chat engines" in q and "the others stay with Basalt" in q, f"always asks: {q}")
+    check("Fixer's chat engines" in q and "the others stay with Basalt" in q, f"always asks: {q}")
     real = ft.behind
     up, runs = [False], []
 

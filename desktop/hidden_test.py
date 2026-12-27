@@ -335,7 +335,7 @@ def case_made():
     try:
         got = c.hands.call("place", {"item": "out/style.safetensors", "as": "add_on", "to": family}, True)[0]
         text = c.hands.question()
-        check("Waits for my yes" in got and "`trains`" not in text and "out/style.safetensors" in text and "from the project" in text, f"after web reading he is asked, as for any other: {got} {text}")
+        check("Waits for my yes" in got and "`trains`" not in text and "**From:** the project's out/style.safetensors" in text, f"after web reading he is asked, as for any other: {got} {text}")
     finally:
         fh.Hands.web_asks = asks
 

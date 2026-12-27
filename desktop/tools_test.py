@@ -172,7 +172,7 @@ def case_two_versions_and_back():
     said = place(h, i)
     q = h.question()
     check("Waits for my yes" in said and not (TOOLS / "hop").exists(), "a program is not run before he said yes, also from his own link")
-    check("**Put this in place?**" in q and "as `hop`" in q and "No checksum published" in q and "read your files" in q and "always" not in q and " I " not in q, f"the question: {q}")
+    check("**Install hop 1.0?**" in q and "tools\\hop`" in q and "No checksum" in q and "read your files" in q and "always" not in q and " I " not in q, f"the question: {q}")
     got, _ = yes(env)
     d = TOOLS / "hop" / "1.0"
     card = json.loads((d / "tool.json").read_text(encoding="utf-8"))
@@ -228,7 +228,7 @@ def case_what_does_not_answer():
     link = "https://t.example/bsd.exe"
     h = chat(f"get {link}", env=env)
     place(h, t.got_in(h, site, link, TAR.read_bytes()), name="Win Tar")
-    check("as `win-tar`" in h.question(), "a name of his own")
+    check("**Install win-tar?**" in h.question(), "a name of his own")
     yes(env)
     check((TOOLS / "win-tar" / ft.in_use()[0]["version"] / "win-tar.exe").is_file(), "a single program is a tool too")
     h = chat(f"get {link}", env=env)
@@ -274,7 +274,7 @@ def case_install_node():
         h = chat("install node", env=env, page=other)
         place(h, t.got_in(h, site, other))
         q = h.question()
-        check("Not from the maker's own address: nodejs.org" in q and "mirror.example" in q and "Read in this chat" in q, f"from another address it asks: {q}")
+        check("not the maker's own address (nodejs.org)" in q and "mirror.example" in q and "this chat read mirror.example" in q, f"from another address it asks: {q}")
         yes(env, "no")
         check("24.9.0" == ft.in_use()[0]["version"], "his no changes nothing")
     finally:
@@ -338,7 +338,7 @@ def case_an_installer():
         i = t.got_in(h, site, link, b"MZ" + b"\0" * 2 ** 20 + b'<requestedExecutionLevel level="requireAdministrator"/>')
         place(h, i)
         q = h.question()
-        check("It can change anything on this PC and is not held to any folder." in q and "ask for node by its name" in q and "**always**" not in q and not started,
+        check("not held to any folder. It can change anything on this PC" in q and "It needs administrator rights" in q and "ask for node by its name" in q and "**always**" not in q and not started,
               f"it says so, and names the portable one: {q}")
         got, _ = yes(env)
         time.sleep(0.2)
@@ -380,7 +380,7 @@ def case_an_installer_without_administrator_rights():
         i = t.got_in(h, site, link, b"MZ" + b"\0" * 4096)
         place(h, i)
         q = h.question()
-        check("It runs inside Fixer's folder" in q and "as `paint`, and nowhere else." in q and "anything on this PC" not in q and not ran, f"the question: {q}")
+        check("Fixer's tools, as `paint`. It writes only in Fixer's projects and tools" in q and "anything on this PC" not in q and not ran, f"the question: {q}")
         got, _ = yes(env)
         inside = TOOLS / "paint" / "installed"
         check(len(ran) == 1 and not started and ran[0]["grant"] is None and ran[0]["env"]["USERPROFILE"] == str(inside)
@@ -406,13 +406,13 @@ def case_an_installer_without_administrator_rights():
             yes(env)
         finally:
             fp.fixer_courier.PRIVATE.add("appdata")
-        check(f"and in `{mine}` (everything in it)" in q and os.path.normcase(str(ran[-1]["grant"])) == os.path.normcase(str(mine)), f"to: {q} {ran[-1]['grant']}")
+        check(f"**Where:** `{mine}` (everything in it)" in q and "change and delete anything in it, with no undo" in q and "as `draw`" in q and os.path.normcase(str(ran[-1]["grant"])) == os.path.normcase(str(mine)), f"to: {q} {ran[-1]['grant']}")
         # an .msi that can't be unpacked needs Windows' installer: asked about as such, the next time
         link = "https://t.example/thing.msi"
         h = chat(f"get {link} and install it", env=env)
         i = t.got_in(h, site, link, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 4096)
         place(h, i)
-        check("It runs inside Fixer's folder" in h.question(), "first as any installer")
+        check("It writes only in Fixer's projects and tools" in h.question(), "first as any installer")
         got, _ = yes(env)
         check("administrator rights" in got and not started and len(ran) == 3, f"not started: {got}")
         h = chat("install it then", env=env)
@@ -452,7 +452,7 @@ def case_an_engine():
     h = chat(f"get {link} and use that engine", env=env)
     place(h, t.got_in(h, site, link, data), "engine")
     q = h.question()
-    check("To: the chat engines" in q and "all your rights" in q and "Checksum published" in q and env.engine_now() == old, f"an engine always asks: {q}")
+    check("Fixer's chat engines" in q and "all your rights" in q and "Checksum published" in q and env.engine_now() == old, f"an engine always asks: {q}")
     got, _ = yes(env)
     new = env.engine_now()
     check(new != old and new.name.startswith("basalt-v3.") and f"`{old.name}` stays" in got, f"it is the newest, the old one stays: {got} {new}")

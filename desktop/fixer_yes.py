@@ -7,6 +7,7 @@ that goes on by itself keeps its own list (fixer_work), since its steps wait on 
   - One yes settles one question: the one he was shown last, wherever it was asked (fixer_work, fixer_self, a voice, the
     hands). A plain yes given late counts when one question is open; with several, the newest is shown again first.
   - A yes counts in the chat it was asked in.
+  - "details" prints what stands behind the question and the question again, and carries nothing out (fixer_ask.py).
   - His yes to a change of Fixer's own code covers the next tries at that same change, when one did not stay (fixer_self.py says how far).
 
 A job is one project or one goal: it ends when he starts another project, or after 24 hours. What he said yes to for a job is
@@ -19,6 +20,7 @@ import os
 import re
 import time
 
+import fixer_ask
 import fixer_secure as sec
 import fixer_self as fs
 import fixer_update as fu
@@ -265,12 +267,12 @@ def copy_written(who: str, rels: list[str], keep: float) -> None:
 
 # ---------------------------------------------------------------- the questions of the hands
 
-def ask(slot, parts: list[dict], text: str, what: str, saves: list, ok: list[str], pid: str = "", at: float = 0) -> dict:
+def ask(slot, parts: list[dict], text: str, what: str, saves: list, ok: list[str], pid: str = "", at: float = 0, details: str = "", more=()) -> dict:
     """Writes a question down as he is shown it. `parts`: what his yes carries out. `saves`: what "always" turns on. `ok`: what
     this job is not asked again. `at`: when he was asked, if not now. A newer question of the same chat about the same things takes
-    the place of the older one."""
+    the place of the older one. `details`: what "details" prints. `more`: the next parts of a question that did not fit in one."""
     a = {"id": os.urandom(3).hex(), "slot": str(slot or "chat"), "at": at or time.time(), "parts": parts, "text": text, "what": what,
-         "saves": saves, "ok": ok, "pid": pid}
+         "saves": saves, "ok": ok, "pid": pid, **({"details": details} if details else {}), **({"more": list(more)} if more else {})}
     about = {(p.get("do"), p.get("item") or p.get("path")) for p in parts}
 
     def put(d):
@@ -289,6 +291,20 @@ def open_asks(slot=None) -> list[dict]:
 
 def close(ident: str) -> None:
     _change(lambda d: d.update(asks=[a for a in d.get("asks") or [] if a["id"] != ident]))
+
+
+def next_part(ident: str) -> str:
+    """The yes to a part that was not the last: the question goes on with its next part ("" = there is none)."""
+    got = [""]
+
+    def put(d):
+        for a in d.get("asks") or []:
+            if a["id"] == ident and a.get("more"):
+                got[0] = a["text"] = a["more"].pop(0)
+                a["at"] = time.time()
+        return None if got[0] else False
+    _change(put)
+    return got[0]
 
 
 def shown_again(ident: str) -> None:
@@ -334,6 +350,12 @@ def answers(text: str) -> str:
     return "always" if said in ALWAYS else "yes" if said in fs.YES_WORDS | fs.SKILL_YES else "no" if said in fs.NO_WORDS else ""
 
 
+def wants_details(text: str) -> int:
+    """Which part of the details his message asks for; 0: it says something else."""
+    m = re.fullmatch(r"(?:show (?:me )?(?:the )?|the |more )?details(?: (\d{1,3}))?", fs._plain(text))
+    return max(1, int(m[1] or 1)) if m else 0
+
+
 def owner_said(text: str, emit, sources: list[Source], undo):
     """The one door his answers come through, before any model runs. `undo(text)`: the brake on an update, which always goes
     first. Returns what fixer_self.owner_said returns."""
@@ -348,8 +370,15 @@ def owner_said(text: str, emit, sources: list[Source], undo):
     if again := _asks_again(said):
         emit({"t": "text", "v": f"Asks again for {again}."})
         return True
-    word = answers(text)
+    word, wanted = answers(text), wants_details(text)
     waits = sorted(((a, s) for s in sources for a in s.open()), key=lambda x: -x[0]["at"])
+    if wanted and waits:                                 # nothing is carried out, and the question stays open
+        a, source = waits[0]
+        parts = fixer_ask.details(a.get("details") or "")
+        n, of = min(wanted, len(parts)), len(parts)
+        more = f"\n\nPart {n} of {of}." + (f" Reply **details {n + 1}** for the next." if n < of else "") if of > 1 else ""
+        _show(emit, a, source, parts[n - 1] + more + "\n\n" if parts else "")
+        return True
     if not word or not waits:
         return False
     a, source = waits[0]

@@ -29,6 +29,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
+import fixer_ask
 import fixer_courier
 import fixer_engines as fe
 import fixer_fetch as ff
@@ -682,7 +683,7 @@ def tools() -> list[dict]:
                     "as": {"type": "string", "enum": [*TABLE, "undo"]},
                     "name": _s("another name for it, if needed; a tool's short name"),
                     "to": _s("pc_folder: desktop, documents, downloads or a whole path; project: a folder in it; add_on: the model family"),
-                    "use": {"type": "boolean"}}, ["as"]),
+                    "use": {"type": "boolean"}, "why": {"type": "string"}}, ["as"]),
             ff.brain_agent._fn("models", "The AI models on this PC. list: kind and name of each. open: the folder of one, which terminal and run_code can then "
                 "read, to train on it, convert or measure it.", {
                     "action": {"type": "string", "enum": ["list", "open"]}, "name": _s("open: the model")}, ["action"])]
@@ -816,7 +817,7 @@ def _place(args: dict, ctx, copies: list) -> tuple[str, bool]:
     names = [title] if card else [n for n, _ in taken]
     his = bool(card and card["source"] == "him")
     part = {"do": "place", "as": kind, "name": title, "to": to, "use": use,
-            **({"item": card["id"]} if card else {"path": want})}
+            **({"item": card["id"]} if card else {"path": want}), **({"why": str(args["why"])[:300]} if args.get("why") else {})}
     if kind == "chat_model":
         part["slot"] = ctx.env.slot_name()
         if not there:
@@ -887,14 +888,16 @@ def describe(part: dict, ctx) -> list[str]:
         out = ff.describe(part, ctx)
     else:
         out = [f"`{part['path'].replace('`', '')[:200]}` from the project."]
+        if len(files := _files(part, None, ctx)) > 1:    # every one of them, by name
+            out.append(fixer_ask.block("\n".join(f"{n}  {fixer_ask.size(size)}" for n, size in files)))
     kind = part["as"]
     if kind in RUN:
         out += _what_runs(part, ff.load(part["item"]) or {})
     elif kind == "pc_folder":
         out.append(f"To: `{part['to']}`" + (f" as `{part['name']}`." if part.get("item") else "."))
-        if part.get("over"):
-            out.append("Replaces " + ", ".join(f"`{n[:80]}`" for n in part["over"][:5]) + (f" and {len(part['over']) - 5} more" if len(part["over"]) > 5 else "")
-                       + ". The old one is kept for 30 days.")
+        if over := part.get("over"):
+            out += (["Replaces:", fixer_ask.block("\n".join(over)), "The old ones are kept for 30 days."] if len(over) > 1 else
+                    [f"Replaces `{over[0][:200]}`. The old one is kept for 30 days."])
         if part.get("runs"):
             out.append(f"It can run when opened ({part['runs']}).")
     else:
@@ -912,13 +915,151 @@ def _what_runs(part: dict, card: dict) -> list[str]:
                 "Windows asks on the PC's screen, and only you can answer there. " + ft.portable_words(card)]
     if part.get("installer"):
         name = ft.tool_name(part.get("tool") or "", card.get("name") or "")
-        also = f" and in `{part['to']}` (everything in it)" if part.get("to") else ""
-        return [f"An installer. It runs inside Fixer's folder, with its window on the PC's screen. It writes in the tools as `{name}`{also}, "
-                "and nowhere else."]
+        out = [f"An installer. It runs inside Fixer's folder, with its window on the PC's screen. To: the tools, as `{name}`. It can read your files "
+               "and use the network, and write only in Fixer's projects and tools" + (" and in the folder below." if part.get("to") else ".")]
+        return out + ([f"Also in: {_whole(part['to'])}. It can change and delete anything in it, with no undo."] if part.get("to") else [])
     out = [f"To: the tools, as `{ft.tool_name(part.get('tool') or '', card.get('name') or '')}`. A program: it can read your files and use the network, "
            "and write only in Fixer's projects and tools."]
     like = ft.starter_name(ft.tool_name(part.get("tool") or "", card.get("name") or ""))
     return out + ([f"Not from the maker's own address: {ff.site_of(ft.OFFICIAL[like][0])}."] if like and ft.official(card.get("url")) != like else [])
+
+
+def _whole(folder: str) -> "fixer_ask.Exact":
+    """A folder of his that an installer may write in."""
+    return fixer_ask.Exact(fixer_ask.path(folder) + (" (everything in it)" if os.path.isdir(folder) else " (new folder)"))
+
+
+# ---- the short question (fixer_ask.py). `describe` above stays: it is the details
+
+_PICTURES = frozenset(".png .jpg .jpeg .webp .gif .bmp .heic .tif .tiff .avif".split())
+_VIDEOS = frozenset(".mp4 .mov .mkv .webm .avi .m4v".split())
+_NEW_LINK = "the link was not in a message, a search or a page"
+
+
+def summed(parts: list[dict], ctx) -> list:
+    """One question for what goes to one folder of his, one for each program, one for each library. A download with its place is one thing:
+    its part to fetch is among these."""
+    gets = {p["item"] for p in parts if p["do"] == "get"}
+    groups: dict = {}
+    for p in parts:
+        if p["do"] != "place":
+            continue
+        kind = p["as"]
+        key = (kind, p["to"]) if kind == "pc_folder" else (kind, p.get("item") or p.get("path")) if kind in RUN else (kind, p.get("use"), p.get("slot"))
+        groups.setdefault(key, []).append(p)
+    words = fixer_ask.said(next((p["why"] for p in parts if p.get("why")), ""))
+    return [_one(mine, gets, ctx, words) for mine in groups.values()]
+
+
+def _files(part: dict, card: dict | None, ctx) -> list[tuple[str, int]]:
+    """[(name, size)] of what one part puts in place; a size of 0 is one not known yet."""
+    if card:
+        return [(part["name"], ff.whole_size(card) if card["url"] or card.get("made") else 0)]
+    try:
+        taken = ctx.work.take_out(part["path"])
+        sizes = [(n, f.stat().st_size) for n, f in taken]
+    except (AttributeError, OSError, fixer_work.Trouble):
+        return [(part["name"], 0)]
+    return [(part["name"], sizes[0][1])] if len(sizes) == 1 and "/" not in sizes[0][0] else sizes
+
+
+def _one(mine: list[dict], gets: set, ctx, words: str) -> "fixer_ask.Sum":
+    part, kind = mine[0], mine[0]["as"]
+    cards = [ff.load(p["item"]) if p.get("item") else None for p in mine]
+    card = cards[0] or {}
+    fetched = [c for c in cards if c and not c.get("made")]
+    coming = any(p.get("item") in gets for p in mine)
+    files = [f for p, c in zip(mine, cards) for f in _files(p, c, ctx)]
+    n, total = len(files), sum(size for _, size in files)
+    name = fixer_ask.clean(files[0][0] if n == 1 else part["name"], 40)
+    amount = fixer_ask.size(total)
+    links = [ff.link_line(c["link"]) for c in fetched if not c["url"]]
+    deciding = _NEW_LINK if links else ""
+    own = [p.get("path") or str((c or {}).get("made") or "").partition("/")[2] for p, c in zip(mine, cards) if not c or c.get("made")]
+    sites = [c["site"] for c in fetched] + (([f"the project's {own[0]}"] if len(own) == 1 else ["the project"]) if own else [])
+    head = lambda plain, after_download: after_download if coming else plain  # noqa: E731
+    read = ctx.read()
+    if kind == "pc_folder":
+        ends = {os.path.splitext(x)[1].lower() for x, _ in files}
+        noun = "picture" if ends <= _PICTURES else "video" if ends <= _VIDEOS else "file"
+        many = fixer_ask.count(n, total, noun)
+        over = sum(len(p.get("over") or []) for p in mine)
+        runs = [p["runs"] for p in mine if p.get("runs")]
+        first = f"{fixer_ask.code(files[0][0], 60)}, {amount}" if n == 1 else many
+        if over:
+            first += (". Replaces the file there; the old one is kept 30 days" if n == 1 else
+                      f". {over} replace{'s' if over == 1 else ''} {'a file that is' if over == 1 else 'files that are'} there; the old "
+                      f"{'one is' if over == 1 else 'ones are'} kept 30 days")
+        opens = ("It" if n == 1 else f"{len(runs)}") + f" can run when opened ({', '.join(sorted(set(runs)))})" if runs else ""
+        what = [f"{first}. {opens}"] if opens and len(first) + len(opens) <= 100 else [first, *([opens] if opens else [])]
+        what += links
+        loose = runs and any(not c.get("sha") for c in fetched)
+        return fixer_ask.Sum(f"{head('Save', 'Download and save')} {name if n == 1 else fixer_ask.count(n, 0, noun)} in {fixer_ask.folder(part['to'])}?",
+                             what=what, where=[fixer_ask.path(part["to"])], source=fixer_ask.sources(sites, "No checksum" if loose else ""),
+                             why=fixer_ask.why(read, deciding, words, "the folder is yours"), must=True, more=True, line=("Save", many))
+    if kind in RUN:
+        return _program(part, card, ctx, coming, amount, links, fixer_ask.why(read, deciding, words, "it is a program"))
+    dest = {"chat_model": "chat models", "picture_model": "picture models", "add_on": "add-ons", "project": "project"}[kind]
+    use, many = bool(part.get("use")), fixer_ask.count(len(mine), total)
+    if len(mine) > 1:
+        title = f"{head('Add', 'Download and add')} {len(mine)} " + ("add-ons?" if kind == "add_on" else f"files to the {dest}?")
+    elif use:
+        title = f"{head('Use', 'Download and use')} {name}?"
+    elif kind == "add_on":
+        title = f"{head('Add', 'Download and add')} the add-on {name}?"
+    elif kind == "project":
+        title = f"{head('Copy', 'Download and copy')} {name} into the project?"
+    else:
+        title = f"{head('Add', 'Download and add')} {name} to the {dest}?"
+    first = many if len(mine) > 1 else amount
+    if use:
+        first += f". Used for {fixer_ask.clean(part['slot'], 30)} from then on"
+    sums = fetched and all(c.get("sha") for c in fetched)
+    soft = "it is a large download" if coming else "your message did not ask for it to be used" if use else ""
+    return fixer_ask.Sum(title, what=[first, *links], where=[f"Fixer's {dest}"],
+                         source=fixer_ask.sources(sites) + (", checksum published" if sums else ""),
+                         why=fixer_ask.why(read, deciding, words, soft), must=bool(links), more=True,
+                         line=("Add", f"{name if len(mine) == 1 else many} to the {dest}, {amount}"))
+
+
+def _program(part: dict, card: dict, ctx, coming: bool, amount: str, links: list, reason: str) -> "fixer_ask.Sum":
+    file = card.get("name") or part["name"]
+    source = fixer_ask.sources([card.get("site")])
+    checked = "Checksum published" if card.get("sha") else "No checksum"
+    title = lambda plain, after_download: after_download if coming else plain  # noqa: E731
+    if part["as"] == "engine":
+        second = ft.is_engine(ft.official(card.get("url")))
+        return fixer_ask.Sum(f"{title('Add', 'Download and add')} another chat engine?",
+                             what=[f"a program, {amount}. It is not held to Fixer's folder and runs with all your rights", *links],
+                             where=["Fixer's chat engines. " + ("Only for models that need it; the others stay with Basalt" if second else
+                                                                "The engine in use stays")],
+                             source=f"{source}. {checked}", why=reason, must=True, more=True)
+    if part.get("installer"):
+        stem = re.sub(r"(?i)(?:\.(?:exe|msi))+$", "", file)
+        called = fixer_ask.clean(re.split(r"(?i)[-_. ]+(?:v?\d|win|windows|x64|x86|amd64|setup|installer|install)", stem)[0] or stem, 40)
+        first = title("Run", "Download and run") + f" the {called} installer?"
+        if part.get("admin"):
+            portable = ft.portable_words(card)
+            return fixer_ask.Sum(first, what=[f"an installer, {amount}. It needs administrator rights: Windows asks on the PC, and only you can answer",
+                                              *([portable] if portable.startswith("The portable") else []), *links],
+                                 where=["not held to any folder. It can change anything on this PC"], source=f"{source}. {checked}", why=reason, must=True,
+                                 more=True)
+        name, his = fixer_ask.code(ft.tool_name(part.get("tool") or "", file)), part.get("to")
+        return fixer_ask.Sum(first, what=[f"an installer, {amount}. Its window opens on the PC. It can read your files and go online", *links],
+                             where=[_whole(his), "It can change and delete anything in it, with no undo", f"Else it writes only in Fixer's projects and tools, as {name}"] if his else
+                             [f"Fixer's tools, as {name}. It writes only in Fixer's projects and tools"],
+                             source=f"{source}. {checked}", why=reason, must=True, more=True)
+    try:
+        tool = ft.tool_name(part.get("tool") or "", file)
+    except Trouble:
+        tool = fixer_ask.clean(file, 40)
+    version = re.search(r"(?<![\d.])(\d{1,4}(?:\.\d{1,4}){1,3})(?![\d.]*\d)", file)
+    like = ft.starter_name(tool)
+    elsewhere = f", not the maker's own address ({ff.site_of(ft.OFFICIAL[like][0])})" if like and ft.official(card.get("url")) != like else ""
+    return fixer_ask.Sum(f"{title('Install', 'Download and install')} {tool}{' ' + version[1] if version else ''}?",
+                         what=[f"a program, {amount}. It can read your files and go online", *links],
+                         where=[f"{fixer_ask.code(str(ft._top() / tool), 60)}. It writes only in Fixer's projects and tools"],
+                         source=f"{source}{elsewhere}. {checked}", why=reason, must=True, more=True)
 
 
 def approved(part: dict, ctx) -> str:

@@ -13,8 +13,8 @@ that goes on by itself keeps its own list (fixer_work), since its steps wait on 
   - One question about a skill is open in a chat: the last one shown. One about a skill with dangerous signs ("straight") is answered only by
     a yes that comes straight after the answer that showed it; a later one shows it again first (_settle). It stays the last one he was shown:
     until then no yes or no lands on an older question, nor once it lapsed, before the older one was shown again.
-  - The app shows a harmless skill's question as a card too, whose button sends a plain "yes". While such a card may stand open over a newer
-    question, the first yes shows the newer one again (_card_open): the button works once.
+  - A phone that says "skill_card" shows a harmless skill's question as a card. Its tap names that question by an id that can't be guessed
+    (card_id), and counts for no other (_tapped). A yes he types has no id: it is for the question shown last.
   - "details" prints what stands behind the question and the question again, and carries nothing out (fixer_ask.py).
   - His yes to a change of Fixer's own code covers the next tries at that same change, when one did not stay (fixer_self.py says how far).
 
@@ -28,8 +28,10 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import hmac
 import os
 import re
+import secrets
 import time
 
 import fixer_ask
@@ -332,8 +334,8 @@ def tidy_stops() -> None:
 # ---------------------------------------------------------------- an answer, and the questions it puts
 
 class _Turn:
-    def __init__(self):
-        self.booked, self.shown, self.over, self.no = [], set(), False, set()
+    def __init__(self, cards: bool = False):
+        self.booked, self.shown, self.over, self.no, self.cards = [], set(), False, set(), cards
 
 
 _TURN: contextvars.ContextVar = contextvars.ContextVar("fixer_turn", default=None)      # (a tool's own thread is handed it: brain_agent.Slow)
@@ -342,16 +344,17 @@ ELSEWHERE: list[tuple] = []
 
 
 @contextlib.contextmanager
-def turn(cancel, slot=None):
-    """One answer of his chat (`slot`), whatever it asks. Stopped or ended in an error: every question it put is taken out. Ended as it should: those of them
+def turn(cancel, slot=None, cards: bool = False):
+    """One answer of his chat (`slot`), whatever it asks. `cards`: his phone shows a skill's question as a card. Gives True, or False in a part of an
+    answer. Stopped or ended in an error: every question it put is taken out. Ended as it should: those of them
     that it did not show."""
     if _TURN.get() is not None:                          # a part of the answer that runs already
-        yield
+        yield False
         return
-    t, whole = _Turn(), False
+    t, whole = _Turn(cards), False
     token = _TURN.set(t)
     try:
-        yield
+        yield True
         whole = not cancel.is_set()
     finally:
         _TURN.reset(token)
@@ -460,13 +463,10 @@ def ask(slot, parts: list[dict], text: str, what: str, saves: list, ok: list[str
     "details" prints. `more`: the next parts of a question that did not fit in one. `straight`: only a yes straight after it counts (_settle)."""
     a = {"id": os.urandom(3).hex(), "slot": str(slot or "chat"), "at": at or time.time(), "parts": parts, "text": text, "what": what,
          "saves": saves, "ok": ok, "pid": pid, "sent": at, **({"details": details} if details else {}), **({"more": list(more)} if more else {}),
-         **({"straight": True, "words": True} if straight else {})}       # ("words": it is no card on the phone)
+         **({"straight": True} if straight else {})}
     about = {(p.get("do"), p.get("item") or p.get("path")) for p in parts}
 
     def put(d):
-        here = booked_here()                             # (a card of this same answer is taken back: skill_store._ask_dangerous)
-        if card := max([x.get("card", 0) if x["id"] in here else _card(x) for x in d.get("asks") or [] if x["slot"] == a["slot"]], default=0):
-            a["card"] = card
         d["asks"] = [x for x in d.get("asks") or [] if time.time() - x["at"] < ASK_S and not (
             x["slot"] == a["slot"] and {(p.get("do"), p.get("item") or p.get("path")) for p in x["parts"]} <= about)][-40:] + [a]
     _change(put)
@@ -486,27 +486,20 @@ def close(ident: str) -> None:
     _change(lambda d: d.update(asks=[a for a in d.get("asks") or [] if a["id"] != ident]))
 
 
-def _card(a: dict) -> float:
-    """When the last card that can stand open on his phone was put: this question's own, or one of a question before it; 0: none."""
-    return a["at"] if a.get("parts") and not a.get("words") and all(p.get("do") == "skill" for p in a["parts"]) else a.get("card", 0)
+def card_id() -> str:
+    """The id a skill's question gets for its card; "": the phone of this answer has no cards, so it is asked in words."""
+    return secrets.token_urlsafe(16) if (t := _TURN.get()) is not None and t.cards else ""
+
+
+def card_of(a: dict) -> str:
+    """The id of the card that a question is shown as; "": it has none."""
+    return next((str((p.get("request") or {}).get("card") or "") for p in a.get("parts") or [] if p.get("do") == "skill"), "")
 
 
 def card_here(slot) -> bool:
     """Did this answer put a skill's question that is shown as a card?"""
     here = booked_here()
-    return any(a["id"] in here and not a.get("words") and a["parts"][0].get("do") == "skill" for a in open_asks(slot))
-
-
-def _card_open(a: dict, every: list[dict]) -> bool:
-    """May a yes to this, the last question, be the button of an older one's card?"""
-    if _card(a) == a["at"]:                              # (its own is the last card, the only one with buttons)
-        return False
-    return time.time() - max([a.get("card", 0), *(_card(x) for x in every if x is not a)]) <= LOOSE_S
-
-
-def _card_used(every: list[dict]) -> None:
-    ids = {a["id"] for a in every}
-    _change(lambda d: [(x.update(words=True), x.pop("card", None)) for x in d.get("asks") or [] if x["id"] in ids] and None)
+    return any(a["id"] in here and card_of(a) for a in open_asks(slot))
 
 
 def next_part(ident: str) -> str:
@@ -593,9 +586,26 @@ def wants_details(text: str) -> int:
     return max(1, int(m[1] or 1)) if m else 0
 
 
-def owner_said(text: str, emit, sources: list[Source], undo, came: float | None = None):
+NOT_OPEN = "Nothing changed: that question is no longer open."
+
+
+def _tapped(text: str, card: str, known: list, every: list):
+    """The question a tap on a card answers, with its source: only the one with that id, while it is the last one he was shown. None: no longer."""
+    if known and known[0] == every[0] and (ident := card_of(known[0][0])) and answers(text) in ("yes", "no") and hmac.compare_digest(ident.encode(), card.encode()):
+        return known[0]
+    return None
+
+
+def owner_said(text: str, emit, sources: list[Source], undo, came: float | None = None, card=None):
     """The one door his answers come through, before any model runs. `undo(text)`: the brake on an update, which always goes
-    first. `came`: when the message came in from the phone. Returns what fixer_self.owner_said returns."""
+    first. `came`: when the message came in from the phone. `card`: the id his tap on a card sent along; what he types has none.
+    Returns what fixer_self.owner_said returns."""
+    if card is not None:                                 # (nothing else is looked at: a tap means its own question or nothing)
+        every, known = _waiting(sources, came)[::2]
+        if not (one := _tapped(text, str(card), known, every)):
+            emit({"t": "text", "v": NOT_OPEN})
+            return True
+        return _settled(text, emit, sources, *one)
     if fs.undo_words(text):
         return undo(text)
     said = fs._plain(text)
@@ -608,9 +618,7 @@ def owner_said(text: str, emit, sources: list[Source], undo, came: float | None 
         emit({"t": "text", "v": f"Asks again for {again}."})
         return True
     word, wanted = answers(text), wants_details(text)
-    every = sorted(((a, s) for s in sources for a in s.open()), key=lambda x: -x[0]["at"])
-    waits = [x for x in every if heard(x[0], came)]
-    known = [x for x in every if x in waits or x[0].get("again") and x[0]["sent"] == 0]      # (those he was shown, the last one first)
+    _, waits, known = _waiting(sources, came)
     if wanted and known:                                 # nothing is carried out, and the question stays open
         a, source = known[0]
         parts = fixer_ask.details(a.get("details") or "")
@@ -633,11 +641,19 @@ def owner_said(text: str, emit, sources: list[Source], undo, came: float | None 
             return False
         _show(emit, a, source, "Several questions are open. The newest:\n\n")
         return True
-    if word != "no" and _card_open(a, [x for x, _ in every]):
-        _card_used([x for x, _ in every])
-        _show(emit, a, source, "Several questions are open. The newest:\n\n")
-        return True
-    got = source.answer(text, a, word == "always")
+    return _settled(text, emit, sources, a, source)
+
+
+def _waiting(sources: list[Source], came: float | None) -> tuple[list, list, list]:
+    """Every open question with its source, the newest first; those his message can answer; and those he was shown."""
+    every = sorted(((a, s) for s in sources for a in s.open()), key=lambda x: -x[0]["at"])
+    waits = [x for x in every if heard(x[0], came)]
+    return every, waits, [x for x in every if x in waits or x[0].get("again") and x[0]["sent"] == 0]
+
+
+def _settled(text: str, emit, sources: list[Source], a: dict, source: Source):
+    """His yes or no is for that one."""
+    got = source.answer(text, a, answers(text) == "always")
     left = sorted(((a, s) for s in sources for a in s.open()), key=lambda x: -x[0]["at"])
     if got is True and left and (left[0][0]["id"], left[0][1]) != (a["id"], source):       # the next one is shown before a yes can count for it
         _show(emit, *left[0], "\n\nStill open:\n\n")

@@ -623,7 +623,7 @@ def reached(frames) -> None:
     time.sleep(0.02)
 
 
-def talk(steps, text="hi", slot="s1"):
+def talk(steps, text="hi", slot="s1", caps=("skill_card",)):
     saw, tools, frames = [], [], []
 
     def model(p, emit, cancel, port):
@@ -636,7 +636,7 @@ def talk(steps, text="hi", slot="s1"):
     real = fd._chat_llama_once
     fd._chat_llama_once = model
     try:
-        fd._chat_agent({"instructions": "me", "slot": slot, "messages": [{"role": "user", "text": text}]}, frames.append,
+        fd._chat_agent({"instructions": "me", "slot": slot, "messages": [{"role": "user", "text": text}], "caps": list(caps)}, frames.append,
                        threading.Event(), 1)
     finally:
         fd._chat_llama_once = real
@@ -649,9 +649,9 @@ def waiting():
     return next(({**p, "slot": a["slot"], "whole": a} for a in fixer_yes.open_asks() for p in a["parts"] if p["do"] == "skill"), None)
 
 
-def say(word, slot="s1"):
+def say(word, slot="s1", card=None):
     out: list = []
-    got = fixer_yes.owner_said(word, out.append, fd._yes_sources({"slot": slot}, out.append, threading.Event()), lambda _: None, time.time())
+    got = fixer_yes.owner_said(word, out.append, fd._yes_sources({"slot": slot}, out.append, threading.Event()), lambda _: None, time.time(), card)
     reached(out)
     return got, "".join(f.get("v", "") for f in out if f["t"] == "text")
 
@@ -781,7 +781,7 @@ def tamper(**request) -> None:
 def ask_for(ident: str, slot: str, **more):
     told, _, _, frames = talk([[("suggest_skill", {"id": ident, "reason": "He should say yes.", **more})], "ok"], slot=slot)
     shown = "".join(f.get("v", "") for f in frames if f["t"] == "text")
-    return told, shown, next((f for f in frames if f["t"] == "skill_request"), None)
+    return told, shown, next((f for f in frames if f["t"] == "skill_request" and f.get("skill")), None)
 
 
 HEAD, TAIL = '**Add the skill "', "Reply **yes** to add it, or **no**."
@@ -823,7 +823,7 @@ check(shown.strip().startswith(HEAD + '`thief`"?**\n') and shown.strip().endswit
 check(between(shown) == "Dangerous signs found: 1. Worst: tells the assistant to ignore its instructions.\n"
       "From `someone/kit` on GitHub, folder `skills/thief`. Its author is unknown.\n"
       "Say **details** for every flagged line.", f"a few lines: {between(shown)!r}")
-check(request is None, "words in the chat and no card: the app's card says Added at once, whatever comes of his yes")
+check(request is None, "words in the chat and never a card")
 check("previous instructions" not in shown + told and "He should say yes." not in shown, "none of its lines, none of the model's")
 check(a["whole"]["text"].endswith("Reply **yes** or **no**.") and between(shown) in a["whole"]["text"], "kept as short")
 _, shown, _ = ask_for(t_bad, "d9")
@@ -858,35 +858,71 @@ with fixer_yes.turn(threading.Event(), "d0"):
 check(unadded() and not waiting() and HEAD not in shown and "he just said no" in told, "a no is for the one shown last, the first is gone, and it is not asked again in that answer")
 check(HEAD in ask_for(t_bad, "d0")[1] and t_bad not in STORE.data()["declined"], "after his next message it can be")
 told, _, _, frames = talk([[("suggest_skill", {"id": bad, "reason": "r"}), ("suggest_skill", {"id": t_bad, "reason": "r"})], "ok"], slot="two")
-check(not [f for f in frames if f["t"] == "skill_request"] and [a["parts"][0]["item"] for a in fixer_yes.open_asks("two")] == [t_bad],
+check(not [f for f in frames if f.get("skill")] and [a["parts"][0]["item"] for a in fixer_yes.open_asks("two")] == [t_bad],
       "two in one answer: only the last one is open")
-# a harmless one keeps its card. One that still stands open never says yes to a dangerous one asked after it; its button works once
+# a harmless one is a card, and a tap on it names its question: it never says yes to one asked after it
+def kept_card(slot, ident=plain2):
+    return ask_for(ident, slot)[2]["card"]
+
+
+def open_card(frames):
+    return [f["open"] for f in frames if f["t"] == "skill_request" and "open" in f]
+
+
+CLOSED = fixer_yes.NOT_OPEN
 fresh()
-card = ask_for(plain2, "k0")[2]
-check(card and card["skill"]["id"] == plain2, "a harmless one: a card")
-ask_for(bad, "k0")
-got_, text = say("yes", "k0")
-check(got_ is True and unadded() and "Dangerous signs found: 1." in text and len(fixer_yes.open_asks("k0")) == 1, f"a yes that may be the old card's button: the newest is shown again: {text}")
-check('Added the skill "thief"' in say("yes", "k0")[1], "and the next yes counts")
+frames = talk([[("suggest_skill", {"id": plain2, "reason": "r"})], "ok"], slot="k0")[3]
+tap = next(f for f in frames if f.get("skill"))["card"]
+check(len(tap) >= 20 and open_card(frames) == [tap] and tap != fixer_yes.open_asks("k0")[0]["id"], "a harmless one: a card with an id of its own, and it is the open one")
+frames = talk([[("suggest_skill", {"id": bad, "reason": "r"})], "ok"], slot="k0")[3]
+check(open_card(frames) == [""] and not any(f.get("skill") for f in frames), "a dangerous one asked after it: the card goes")
+for word in ("yes", "no", "yes always", "details", "undo"):
+    check(say(word, "k0", tap) == (True, CLOSED) and unadded() and len(fixer_yes.open_asks("k0")) == 1, f"the old card's {word}: nothing, in one line")
+check('Added the skill "thief"' in say("yes", "k0")[1], "and one typed yes is enough")
 drop("thief")
-for mark in ({"at": time.time() - fixer_yes.LOOSE_S - 60}, None):        # the card is closed after half an hour; or it was taken back in the same answer
+for wrong in ("", "x", "\u00e9", 5, [], "0" * 22):
     fresh()
-    if mark:
-        ask_for(plain2, "k1")
-        fixer_yes._change(lambda d: [a.update(mark) for a in d["asks"]])
-        ask_for(bad, "k1")
-    else:
-        frames = talk([[("suggest_skill", {"id": plain2, "reason": "r"}), ("suggest_skill", {"id": bad, "reason": "r"})], "ok"], slot="k1")[3]
-        check([f["skill"].get("id") for f in frames if f["t"] == "skill_request"] == [plain2, None], "the app is told to take the card back, or it would hide the question after it")
-    check('Added the skill "thief"' in say("yes", "k1")[1], f"one yes is enough: {mark}")
-    drop("thief")
+    tap = kept_card("k1")
+    check(say("yes", "k1", wrong) == (True, CLOSED) and unadded() and waiting(), f"another id: nothing: {wrong!r}")
+check(say("yes", "k2", tap) == (True, CLOSED) and unadded(), "nor in another chat")
+check(say("no thanks", "k1", kept_card("k1") and tap) == (True, CLOSED), "asked again, the first card is not the question any more")
 fresh()
-ask_for(bad, "k2")                                       # asked before this version: that one had a card
-fixer_yes._change(lambda d: [a.pop("words", None) for a in d["asks"]] and None)
-ask_for(t_bad, "k2")
-check(say("yes", "k2")[0] is True and unadded(), "nor does a card of a dangerous one that was sent before this version")
-check(ask_for(bad, "k3")[2] is None and 'Added the skill "thief"' in say("yes", "k3")[1], "with nothing else open one yes adds it")
-drop("thief")
+tap = kept_card("k1")
+out_: list = []
+got_ = fixer_yes.owner_said("yes", out_.append, fd._yes_sources({"slot": "k1"}, out_.append, threading.Event()), lambda _: None, time.time(), tap)
+check(isinstance(got_, str) and {"t": "skill_request", "card": tap, "added": True} in out_ and not unadded(), f"its own: added, and the card is told: {out_}")
+check(say("yes", "k1", tap) == (True, CLOSED), "once")
+drop("neat")
+tap, out_ = kept_card("k1"), []
+fixer_yes.owner_said("no", out_.append, fd._yes_sources({"slot": "k1"}, out_.append, threading.Event()), lambda _: None, time.time(), tap)
+check({"t": "skill_request", "card": tap, "added": False} in out_ and unadded() and not waiting(), "its no")
+fresh()
+tap, out_ = kept_card("k1"), []
+tamper(digest="0" * 64)
+fixer_yes.owner_said("yes", out_.append, fd._yes_sources({"slot": "k1"}, out_.append, threading.Event()), lambda _: None, time.time(), tap)
+check(not any("added" in f for f in out_) and unadded(), "not added: the card is not told it was")
+fresh()                                                  # a newer question of another kind, and one that was dropped again
+tap = kept_card("k1")
+newer = fixer_yes.ask("k1", [{"do": "self", "kind": "discard", "path": ""}], "**Throw it away?**", "Throw it away?", [], [], at=time.time())
+check(say("yes", "k1", tap) == (True, CLOSED) and unadded() and len(fixer_yes.open_asks("k1")) == 2, "not the last one: nothing for either")
+fixer_yes.withdraw(newer["id"])
+check('Added the skill "neat"' in say("yes", "k1", tap)[1], "the last one again: its tap counts")
+drop("neat")
+fresh()
+frames = talk([[("suggest_skill", {"id": plain2, "reason": "r"}), ("suggest_skill", {"id": bad, "reason": "r"})], "ok"], slot="k1")[3]
+check([f["skill"].get("id") for f in frames if "skill" in f] == [plain2, None] and open_card(frames) == [""], "both in one answer: the card is taken back, or it would hide the question after it")
+fresh()
+frames = talk([[("suggest_skill", {"id": plain2, "reason": "r"})], "ok"], slot="k2", caps=["steps"])[3]
+check(not any(f["t"] == "skill_request" for f in frames) and HEAD + 'neat"?**' in "".join(str(f.get("v", "")) for f in frames) and not fixer_yes.card_of(waiting()["whole"]),
+      "a phone without cards: words alone")
+check('Added the skill "neat"' in say("yes", "k2")[1], "and a typed yes adds it")
+drop("neat")
+fresh()                                                  # the whole way in: the id comes with the message
+tap = kept_card("k3")
+ask_for(bad, "k3")
+out_ = []
+fd._chat_turn({"slot": "k3", "messages": [{"role": "user", "text": "yes"}], "caps": ["skill_card"], "card": tap, "_came": time.time()}, out_.append, threading.Event())
+check([f["v"] for f in out_ if f["t"] == "text"] == [CLOSED] and open_card(out_) == [""] and unadded(), f"a message with it: {out_}")
 # his yes or no is for the question shown last, also when an older one of another kind is open
 for word, late in (("yes", False), ("no", False), ("yes", True)):
     fresh()

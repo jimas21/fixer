@@ -1492,12 +1492,15 @@ class Store:
         if len(card["text"]) > len(shown):
             parts.append(f"{len(card['text']) - len(shown)} more characters are not shown here.")
         parts.append(ASK_TAIL)
+        if tap := fixer_yes.card_id():
+            request["card"] = tap
         asked = fixer_yes.ask(slot, [{"do": "skill", "item": ident, "request": request}],
                               parts[0] + "\n\nReply **yes** or **no**.", f'Add the skill "{folder}"?', [], [])      # (shown again: without its text)
         fixer_self.passed(slot, "suggest_skill", {"id": ident})
         if emit:
             emit({"t": "text", "v": "\n\n" + "\n\n".join(parts) + "\n\n"})
-            emit({"t": "skill_request", "skill": card, "reason": reason})
+            if tap:
+                emit({"t": "skill_request", "skill": card, "reason": reason, "card": tap})
             fixer_yes.show(emit, asked["id"])
         return ("He has been shown the skill, its check and its text, and asked for his yes, by me, the computer. Don't repeat "
                 "it and don't ask again: say in one sentence why it fits, and stop.")
@@ -1519,8 +1522,8 @@ class Store:
         return card["verdict"] in ("dangerous", "caution") and card["why_not"] == self._policy(card["verdict"], card["trust"], True, "")
 
     def _ask_dangerous(self, kept: dict, request: dict, have: str | None, slot: str, emit) -> str:
-        """The short question about a dangerous one, with no line of a stranger's in it: those are its "details". Words only, no card: the app's
-        card says "Added" as soon as it is tapped, and this yes may not add anything."""
+        """The short question about a dangerous one, with no line of a stranger's in it: those are its "details". Words only, never a
+        card: his yes to it is one he types."""
         card, every = kept["card"], kept["flagged"]
         mine = digest_of(self.local_files(have)) if have else ""
         edited = bool(have) and mine != self.records_by_name()[have].get("digest")
@@ -1554,6 +1557,7 @@ class Store:
             emit({"t": "text", "v": "Not added: its text changed since the question. Ask for it again to see the new one."})
             return True
         name = got["installed"]["name"]
+        _card_says(a, True, emit)
         done = ("Updated", "updated") if a.get("over") else ("Added", "added and switched on")
         emit({"t": "text", "v": f'{done[0]} the skill "{name}".\n\n'})
         return f'The skill "{name}" is {done[1]}. Open it with open_skill if it helps with what I was after.'
@@ -1578,7 +1582,14 @@ def approved(part: dict, ctx) -> str:
     return fixer_hands.Done("Not added.") if got is True else str(got)
 
 
+def _card_says(request: dict, added: bool, emit) -> None:
+    """The card of that question on his phone shows what came of it."""
+    if request.get("card"):
+        emit({"t": "skill_request", "card": request["card"], "added": added})
+
+
 def dropped(part: dict, ctx) -> None:
+    _card_says(part["request"], False, ctx.emit)
     if part["request"].get("dangers"):                   # only the chat can add it, so it may be asked again: not in this answer
         fixer_yes.refused(part["item"])
     else:

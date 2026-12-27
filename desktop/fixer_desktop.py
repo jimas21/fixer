@@ -59,6 +59,11 @@ Protocol (version "fixer1"):
                   result is in the chat the phone sends chat with "messages":[] and "carry":{"turn":id,"outcome":
                   shown|blocked|failed,"why","images":[up to 3 JPEG],"video"} and the same answer goes on; a turn that
                   is no longer there answers {"t":"info","carry":"gone"}.
+  chat "caps":["skill_card"] shows a harmless skill's question as a card: {"t":"skill_request","skill":{...},"reason","card":id}
+                  ("skill":{} takes this answer's card back). Its buttons send yes or no with "card":id in the payload, which
+                  counts for that question only. {"t":"skill_request","card":id,"added":true|false} = what came of it;
+                  {"t":"skill_request","open":id} after each answer = the one card still open ("": none). Any other phone,
+                  and a dangerous skill, gets the question in words alone.
   chat reply      {"t":"read","v":"Read desktop/pair.py, all 210 lines"}, at most once, near the end: what the computer
                   recorded as read of Fixer's own code for this answer. Absent = nothing was read. Never sent back.
   11-18 additions:
@@ -5940,13 +5945,26 @@ def _asked_kind(ask: dict) -> str:
     return ", ".join(sorted(kinds)) or ("voice" if ask.get("id") == "voice" else "work")
 
 
+def _card_frame(p: dict, emit, cancel) -> None:
+    """After an answer: the one card whose question is still open and the last one ("": none). The phone takes the others away."""
+    try:
+        asks = [] if p.get("_played") else _open_questions(p, emit, cancel)
+        emit({"t": "skill_request", "open": fixer_yes.card_of(asks[0]) if asks else ""})
+    except Exception as e:                               # noqa: BLE001 - a tap on a card that stays is still only for its own question
+        log.warning("the phone was not told which card is open: %s", e.__class__.__name__)
+
+
 def _a_turn(does):
     """12-27: a question that an answer puts in the yes book counts for a yes only once it reached the phone, and goes when the answer did not show it
     (fixer_yes.turn)."""
     @functools.wraps(does)
     def run(p, emit, cancel, *more):
-        with fixer_yes.turn(cancel, p.get("slot") or "chat"):
-            return does(p, emit, cancel, *more)
+        cards = "skill_card" in (p.get("caps") or [])
+        with fixer_yes.turn(cancel, p.get("slot") or "chat", cards) as whole:
+            got = does(p, emit, cancel, *more)
+        if whole and cards and not cancel.is_set():
+            _card_frame(p, emit, cancel)
+        return got
     return run
 
 
@@ -5962,6 +5980,10 @@ def _chat_turn(p: dict, emit, cancel):
     alone = p.get("_alone")                              # the computer began it (_begin_try): there is no message of his in it
     stepped = ""                                         # he spoke past a character, to the assistant
     if found := _role_of(p, emit):                       # before his words are looked at: a yes to a character is no approval
+        p["_played"] = True
+        if p.get("card") is not None:                    # nor is a tap on a card from before it, and it is no word to them
+            emit({"t": "text", "v": fixer_yes.NOT_OPEN})
+            return None
         stepped = _role_chat(p, *found, emit, cancel)
         if not stepped or cancel.is_set():
             return None
@@ -5992,7 +6014,7 @@ def _chat_turn(p: dict, emit, cancel):
         log.info("his answer: %s to %s", word, about)
         emit({"t": "status", "v": "Working…"})
     try:
-        said = False if alone or stepped else fixer_yes.owner_said(mine, emit, asked_by, lambda _: bool(fixer_self.undo_now(emit)), p.get("_came"))
+        said = False if alone or stepped else fixer_yes.owner_said(mine, emit, asked_by, lambda _: bool(fixer_self.undo_now(emit)), p.get("_came"), p.get("card"))
     finally:
         if answering:
             log.info("his answer: %s to %s done in %.1f s", word, about, time.monotonic() - answering)

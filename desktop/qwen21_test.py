@@ -1607,6 +1607,165 @@ def case_area_reaches_the_editor():
         fd._enhance_port, fd._chat_llama = saved
 
 
+# ------------------------------------------------------------------ test-only picture makers (12-26)
+
+# entry: (model file, graph kind, steps, cfg, sampler, scheduler)
+TRIALS = {
+    "trial-krea2": ("krea2_turbo_int8_convrot.safetensors", "krea2", 8, 1.0, "euler", "simple"),
+    "trial-moss25": ("moss_image_sft_int8_convrot.safetensors", "moss", 25, 2.5, "er_sde", "simple"),
+    "trial-moss50": ("moss_image_sft_int8_convrot.safetensors", "moss", 50, 2.5, "er_sde", "simple"),
+    "trial-kromoss": ("kromoss_int8_convrot_OPD-priming.safetensors", "moss", 8, 1.0, "euler", "simple"),
+    "trial-krealens2": ("BigLoveKreaLens2_txt2img_int8.safetensors", "krea2", 8, 1.0, "er_sde", "beta"),
+    "trial-yogi": ("Realism By Stable Yogi Moss V2.5 Extended INT8-ConvRot C97.safetensors", "moss", 10, 1.5, "er_sde",
+                   "beta"),
+    "trial-qwen21": ("qwen_image_2.1_turbo_int8_convrot.safetensors", "qwen21", 8, 1.0, "euler", None),
+    "trial-ming": ("ming_image_0.2_design_int8_convrot.safetensors", "ming", 12, 1.0, "euler", "simple"),
+}
+
+
+def add_file(kind: str, name: str):
+    f = fd.PICTURES_ADDED / kind / name
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_bytes(b"x")
+
+
+def install_trials():
+    shutil.rmtree(MODELS, ignore_errors=True)
+    snap(fd.KREA2_REPO, {f"diffusion_models/{fd.KREA2_UNETS['int8']}": 1, f"text_encoders/{fd.KREA2_TE}": 1,
+                         f"vae/{fd.KREA2_VAE}": 1})
+    snap(fd.MOSS_REPO, {f"diffusion_models/{fd.MOSS_UNET}": 1, f"text_encoders/{fd.MOSS_TE}": 1, f"vae/{fd.MOSS_VAE}": 1})
+    snap(fd.KROMOSS_REPO, {f"diffusion_models/{fd.KROMOSS_UNET}": 1, f"experimental/{fd.KROMOSS_TURBO}": 1})
+    for rid in ("trial-krealens2", "trial-yogi", "trial-qwen21", "trial-ming"):
+        add_file("diffusion_models", TRIALS[rid][0])
+    add_file("text_encoders", fd.MING_TE)
+    add_file("vae", fd.MING_VAE)
+    add_file("text_encoders", fd.QWEN21_TE)
+    add_file("vae", fd.QWEN21_VAE)
+
+
+def case_trial_makers():
+    from PIL import Image
+    saved = (fd._tune, fd._comfy_version, fd._comfy_run, fd._lora_entries, fd._adult_models, fd.COMFY.available,
+             fd.COMFY.ensure, fd.COMFY.ensure_current, fd._room_for_pictures, fd._worker_alive, fd.PICTURES_ADDED)
+    on = [0]
+    real_tune = saved[0]
+    fd._tune = lambda k, d: on[0] if k == "trial_makers" else real_tune(k, d)
+    fd._comfy_version = lambda: (0, 49, 0)
+    fd.PICTURES_ADDED = MODELS / "added"
+    run = FakeRun()
+    fd._comfy_run = run
+    fd.COMFY.available = lambda: True
+    fd.COMFY.ensure = fd.COMFY.ensure_current = lambda status=None: None
+    fd._room_for_pictures = lambda: None
+    fd._worker_alive = lambda: False
+    fd._lora_entries = lambda: [{"file": f"always-{f}.safetensors", "family": f, "always_on": True, "triggers": ["zz"]}
+                                for f in ("krea2", "moss", "qwen21", "unknown")]
+    fd._adult_models = lambda: {*saved[4](), "qwen21"}     # even a 2.1 marked 18+ gets no add-on as a test entry
+
+    def draw(**p) -> dict:
+        out: list = []
+        fd._TL.rec = fd._new_timing_record("picture")
+        try:
+            fd.job_comfy_image({"prompt": "a red fox", "width": 1024, "height": 1536, "longest": 1536, "seed": 7,
+                                "explicit": True, **p}, out.append, threading.Event())
+        finally:
+            fd._TL.rec = None
+        return [f for f in out if f.get("t") == "image"][-1]
+    try:
+        check(set(fd.TRIAL_RECIPES) == set(TRIALS) and not set(TRIALS) & set(fd.CREATE_RECIPES),
+              "the eight test entries, none of them in the phone's table")
+        install_trials()
+        # off: nothing is different
+        for rid in TRIALS:
+            p = {"prompt": "a cat", "model_choice": rid, "explicit": False}
+            check(fd._trial_choice(p) is None and fd._picture_recipe(p) is fd._picture_recipe({**p, "model_choice": "no-such"})
+                  and fd._recipe_id(fd.TRIAL_RECIPES[rid]) is None, f"{rid}: off, it is a name like any unknown one")
+        spot = {"values": {"image_mode": "paint", "image": "i", "mask": "m", "change": "a hat", "plain_paint": True}}
+        check(fd._paint_values("comfy_run", spot) is spot["values"], "off: plain_paint means nothing")
+        # on
+        on[0] = 1
+        check(fd._paint_values("comfy_run", spot) is None, "on: a plain_paint spot is never planned by the chat model")
+        check(fd._paint_values("comfy_run", {"values": {**spot["values"], "plain_paint": False}}) is not None,
+              "on: any other painted spot is planned as before")
+        check(fd._job_loras(None, "moss")[0] == [("always-moss.safetensors", 1.0)],
+              "the always-on add-ons of the families are there to join")
+        check(fd.Job("comfy_run", spot, "").enhance is False, "on: such a job asks the chat model for nothing")
+        for rid, (unet, kind, steps, cfg, sampler, scheduler) in TRIALS.items():
+            img = draw(model_choice=rid)
+            g = run.graphs[-1]
+            check(img["recipe"] == rid and img["seed"] == 7 and img["explicit"] is False
+                  and img["tool"] == fd.TRIAL_RECIPES[rid]["name"] and fd._recipe_id(fd.TRIAL_RECIPES[rid]) == rid,
+                  f"{rid}: the result says which entry drew, with the seed sent")
+            check(g["1"]["inputs"]["unet_name"] == unet and not links(g)
+                  and all(class_known(n["class_type"]) is not False for n in g.values()), f"{rid}: its own model file, real nodes")
+            loras = [n["inputs"]["lora_name"] for n in g.values() if n["class_type"] == "LoraLoaderModelOnly"]
+            check(loras == ([fd.KROMOSS_TURBO] if rid == "trial-kromoss" else []), f"{rid}: no add-on joins ({loras})")
+            sizes = [(n["inputs"]["width"], n["inputs"]["height"]) for n in g.values()
+                     if n["class_type"].startswith("Empty")]
+            check(sizes == [(1024, 1536)], f"{rid}: the size asked for ({sizes})")
+            if kind in ("moss", "krea2"):
+                k = g["8"]["inputs"]
+                got = (k["steps"], k["cfg"], k["sampler_name"], k["scheduler"], k["seed"], g["4"]["inputs"]["text"])
+                check(got == (steps, cfg, sampler, scheduler, 7, "a red fox"), f"{rid}: its own settings {got}")
+                check(g["2"]["inputs"]["type"] == ("krea2" if kind == "krea2" else "moss_image"), f"{rid}: its family's reader")
+            elif kind == "qwen21":
+                check(g["7"]["inputs"]["sigmas"] == fd.QWEN21_SIGMAS and g["11"]["inputs"]["cfg"] == 1.0
+                      and g["9"]["inputs"]["noise_seed"] == 7, f"{rid}: the fixed schedule")
+            else:
+                check(g["2"]["inputs"]["clip_name"] == fd.MING_TE and g["3"]["inputs"]["vae_name"] == fd.MING_VAE
+                      and (g["7"]["inputs"]["steps"], g["7"]["inputs"]["scheduler"]) == (steps, scheduler)
+                      and g["8"]["inputs"]["sampler_name"] == sampler and g["9"]["inputs"]["noise_seed"] == 7
+                      and g["30"]["inputs"]["width"] == 1024 and g["30"]["inputs"]["height"] == 1536,
+                      f"{rid}: ComfyUI's template settings")
+        check(draw(model_choice="trial-moss25", seed=0)["seed"] == 0, "a seed of 0 is the one drawn")
+        out: list = []
+        msg = raises_user_facing(fd.job_comfy_image, {"prompt": "x", "model_choice": "trial-krea2", "safe": True},
+                                 out.append, threading.Event())
+        check(msg and "18+" in msg and not out, "18+ off: no test entry, and nothing else in its place")
+        # a missing file: a plain error, never Auto, never the old helper
+        for rid, (unet, *_) in TRIALS.items():
+            install_trials()
+            for f in MODELS.rglob(unet):
+                f.unlink()
+            drawn = len(run.graphs)
+            msg = raises_user_facing(draw, model_choice=rid)
+            check(msg and "isn't all on your computer" in msg and len(run.graphs) == drawn,
+                  f"{rid}: its model file missing is said, and nothing is drawn")
+            check(fd._target("image", {"prompt": "x", "model_choice": rid}) is fd.job_comfy_image,
+                  f"{rid}: still routed to the job that says so")
+        fd.COMFY.available = lambda: False
+        check(fd._target("image", {"prompt": "x", "model_choice": "trial-ming"}) is fd.job_comfy_image,
+              "a test entry never goes to the old helper, which would draw with another model")
+    finally:
+        (fd._tune, fd._comfy_version, fd._comfy_run, fd._lora_entries, fd._adult_models, fd.COMFY.available,
+         fd.COMFY.ensure, fd.COMFY.ensure_current, fd._room_for_pictures, fd._worker_alive, fd.PICTURES_ADDED) = saved
+        shutil.rmtree(MODELS, ignore_errors=True)
+
+
+def case_21_from_added():
+    """12-26: 2.1 whose three files are in models\\added works when named; the phone's lists are not given it."""
+    saved = fd.PICTURES_ADDED
+    fd.PICTURES_ADDED = MODELS / "added"
+    try:
+        shutil.rmtree(MODELS, ignore_errors=True)
+        r = fd.CREATE_RECIPES["qwen21"]
+        files = (("diffusion_models", fd.QWEN21_UNET), ("vae", fd.QWEN21_VAE), ("text_encoders", fd.QWEN21_TE))
+        for kind, name in files[:2]:
+            add_file(kind, name)
+        check(not fd._qwen21_ready() and not fd._recipe_ready(r), "two of the three files are not enough")
+        add_file(*files[2])
+        check(fd._qwen21_ready() and fd._recipe_ready(r) and fd._qwen21_te() == fd.QWEN21_TE,
+              "ready with all three in models\\added and no download folder")
+        check(fd._picture_recipe({"model_choice": "qwen21", "prompt": "x"}) is r, "it draws when named")
+        check(not fd._listed(r), "and is not given to the phone's lists")
+        install_21()
+        add_file("vae", fd.QWEN21_VAE)
+        check(fd._listed(r), "a downloaded 2.1 is listed as before")
+    finally:
+        fd.PICTURES_ADDED = saved
+        shutil.rmtree(MODELS, ignore_errors=True)
+
+
 if __name__ == "__main__":
     try:
         for name, case in list(globals().items()):

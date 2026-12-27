@@ -95,6 +95,45 @@ ALLOWED = frozenset((
     "ImageUpscaleWithModel", "ImageSharpen", "ImageBlur", "ImageBlend", "ImageCrop", "ImageInvert", "ImageCompositeMasked",
 ))
 
+# The engine ignores an input a node doesn't declare, so one could stand there for Fixer alone to read. These are the types whose
+# inputs Fixer's own graphs write out: any other input on one of them is refused.
+DECLARED = {cls: frozenset(names.split()) for cls, names in {
+    "UNETLoader": "unet_name weight_dtype", "CLIPLoader": "clip_name type device", "VAELoader": "vae_name",
+    "CheckpointLoaderSimple": "ckpt_name", "LoraLoaderModelOnly": "model lora_name strength_model",
+    "LoadImage": "image upload",                          # (an export may carry the upload button's value)
+    "CLIPTextEncode": "text clip", "TextEncodeQwenImageEditPlus": "prompt clip vae image1 image2 image3",
+    "TextEncodeQwenImage21": "clip vae prompt negative_prompt resolution",
+    "TextEncodeMOSSImageEdit": "clip vae prompt edit_format image_strength",
+    "ConditioningZeroOut": "conditioning", "FluxKontextMultiReferenceLatentMethod": "conditioning reference_latents_method",
+    "WanImageToVideo": "positive negative vae width height length batch_size start_image",
+    "ModelSamplingAuraFlow": "model shift", "ModelSamplingFlux": "model max_shift base_shift width height",
+    "ModelSamplingSD3": "model shift", "CFGNorm": "model strength", "DifferentialDiffusion": "model strength",
+    "QwenImage21Cache": "model device dtype",
+    "KSampler": "model seed steps cfg sampler_name scheduler positive negative latent_image denoise",
+    "KSamplerAdvanced": "model add_noise noise_seed steps cfg sampler_name scheduler positive negative latent_image "
+                        "start_at_step end_at_step return_with_leftover_noise",
+    "SamplerCustomAdvanced": "noise guider sampler sigmas latent_image", "KSamplerSelect": "sampler_name",
+    "BasicScheduler": "model scheduler steps denoise", "SplitSigmasDenoise": "sigmas denoise", "RandomNoise": "noise_seed",
+    "BasicGuider": "model conditioning", "CFGGuider": "model positive negative cfg",
+    "EmptyLatentImage": "width height batch_size", "EmptySD3LatentImage": "width height batch_size",
+    "EmptyFlux2LatentImage": "width height batch_size", "VAEEncode": "pixels vae", "VAEDecode": "samples vae",
+    "SetLatentNoiseMask": "samples mask", "ImageScale": "image upscale_method width height crop",
+    "ImageScaleToTotalPixels": "image upscale_method megapixels resolution_steps",
+}.items()}
+GROWN = ("TextEncodeQwenImage21", "TextEncodeMOSSImageEdit")          # these also take images.image_N, as many as given
+# The inputs of the other allowed types aren't written out anywhere here: on those, no name that could say how many come.
+COUNT_NAMES = frozenset(("batch_size", "amount", "count", "repeat"))
+# The only nodes that make a batch (from their batch_size), and for each node that passes pictures on, what they come in by.
+MAKERS = frozenset(("EmptyLatentImage", "EmptySD3LatentImage", "EmptyFlux2LatentImage", "EmptyHunyuanLatentVideo",
+                    "Wan22ImageToVideoLatent", "WanImageToVideo", "WanFirstLastFrameToVideo"))
+CARRIES = {**{c: ("latent_image",) for c in SAMPLERS},
+           **{c: ("samples",) for c in ("VAEDecode", "VAEDecodeTiled", "SetLatentNoiseMask", "LatentUpscale", "LatentUpscaleBy")},
+           **{c: ("pixels",) for c in ("VAEEncode", "VAEEncodeTiled", "VAEEncodeForInpaint", "InpaintModelConditioning")},
+           **{c: ("image",) for c in ("ImageScale", "ImageScaleBy", "ImageScaleToTotalPixels", "FluxKontextImageScale",
+                                      "ImageUpscaleWithModel", "ImageSharpen", "ImageBlur", "ImageCrop", "ImageInvert")},
+           "ImageBlend": ("image1", "image2"), "ImageCompositeMasked": ("destination",),
+           SOCKET: ("images",), FRAMES: ("images",)}
+
 
 class Unusable(Exception):
     """Why a workflow isn't run: a key of REASONS."""
@@ -325,6 +364,21 @@ def _allow_rule(run: dict, roots: list) -> None:
             raise Unusable("unsupported")
 
 
+def _input_rule(run: dict, roots: list) -> None:
+    """No input the node's type doesn't declare; where its inputs aren't known here, none that could say how many come."""
+    for k, n in run.items():
+        if k in roots:
+            continue
+        cls, known = n["class_type"], DECLARED.get(n["class_type"])
+        for name in n["inputs"]:
+            if known is None:
+                wrong = name in COUNT_NAMES and not (name == "batch_size" and cls in MAKERS)
+            else:
+                wrong = name not in known and not (cls in GROWN and re.fullmatch(r"images\.image_[0-9]{1,2}", name))
+            if wrong:
+                raise Unusable("value")
+
+
 def _built(run: dict) -> set:
     """The nodes whose text is put together by the engine, straight or through primitives."""
     built = {k for k, n in run.items() if n["class_type"] == JOINER}
@@ -471,12 +525,12 @@ def _batches(run: dict, roots: list) -> list:
             if k in seen:
                 continue
             seen.add(k)
-            if "batch_size" in run[k]["inputs"]:
+            cls = run[k]["class_type"]
+            if cls in MAKERS:
                 v = _source(run, k, "batch_size")[1]
                 most = max(most, int(v)) if _number(v) else most
             else:
-                todo += [from_ for name, from_, _ in _links(run[k])
-                         if name.startswith(("image", "samples", "latent", "pixels", "destination"))]
+                todo += [from_ for name, from_, _ in _links(run[k]) if name in CARRIES.get(cls, ())]
         out.append(most)
     return out
 
@@ -579,7 +633,7 @@ def find_fields(run: dict, video: bool, batches: list):
         if "add-on strength" in settings and "strength_clip" in run[addons[0]]["inputs"]:
             if _source(run, addons[0], "strength_clip")[1] == settings["add-on strength"]["now"]:
                 places["add-on strength"] = places["add-on strength"] + [(addons[0], "strength_clip")]
-    if not video and (sized := [(k, "batch_size") for k, n in run.items() if "batch_size" in n["inputs"]]):
+    if not video and (sized := [(k, "batch_size") for k, n in run.items() if n["class_type"] in MAKERS and "batch_size" in n["inputs"]]):
         places["batch"] = sized
     fields = {"words": bool(words), "seed": bool(seeds), "photo": any(n["class_type"] == "LoadImage" for n in run.values()),
               "count": not video and bool(seeds or any(batches)), "settings": settings}
@@ -629,6 +683,7 @@ def _judge(flow: Flow, path: str, size: int, mtime: int, nodes, files, held, fre
         if any(x.replace("\\", "/").rsplit("/", 1)[-1].casefold() in held for x in names.values()):
             raise Unusable("test")
         _size_rule(run, flow.video)
+        _input_rule(run, roots)
         flow.adult, flow.graph, flow.roots, flow.files = adult, run, roots, names
         flow.batches = _batches(run, roots)
         flow.fields, flow.places = find_fields(run, flow.video, flow.batches)

@@ -567,15 +567,14 @@ def case_18():
     def adult(g) -> bool:
         return one(g).adult
 
-    def ck(name):
-        return with_(base(), "8", x=["60", 0]) | {"60": node("CheckpointLoaderSimple", ckpt_name=name)}
+    def ck(name):                                        # (hung on an input the node does declare)
+        return with_(base(), "8", vae=["60", 2]) | {"60": node("CheckpointLoaderSimple", ckpt_name=name)}
 
     def lora(name):
-        return with_(base(), "8", x=["60", 0]) | {"60": node("LoraLoaderModelOnly", lora_name=name, strength_model=1.0)}
+        return with_(base(), "7", model=["60", 0]) | {"60": node("LoraLoaderModelOnly", model=["1", 0], lora_name=name, strength_model=1.0)}
     check(not adult(base()), "the built-in maker's own files are everyday")
     check(not adult(lora("detail.safetensors")) and not adult(lora(fd.ANGLE_FILE)) and not adult(lora("stored.safetensors")), "an everyday add-on")
-    g = adds(lora("stored.safetensors"), n8=node("VAEDecode", samples=["7", 0], vae=["3", 0]))
-    g["7"]["inputs"]["model"] = ["60", 0]
+    g = lora("stored.safetensors")
     filled = json.dumps(ff.fill(one(g)))
     check("stored-1a2b3c4d.safetensors" in filled and '"stored.safetensors"' not in filled, f"the app's name for a stored add-on: {filled}")
     for what, g in (("the explicit merge", ck(AIO)), ("the Wan add-on", lora(fd.WAN_EXPLICIT[0])), ("2.1's explicit repo", lora(fd.QWEN21_LORA_FILE)),
@@ -602,7 +601,7 @@ def case_18():
     finally:
         fd._adult_models, fd._file_family = real
     put(fd.PICTURES_ADDED / "upscale_models" / fd.UPSCALER[1])
-    up = with_(base(), "8", x=["60", 0]) | {"60": node("UpscaleModelLoader", model_name=fd.UPSCALER[1])}
+    up = with_(base(), "8", vae=["60", 0]) | {"60": node("UpscaleModelLoader", model_name=fd.UPSCALER[1])}
     check(adult(up), "18+: a known name in models added is not the built-in file")
     shutil.rmtree(fd.PICTURES_ADDED)
     put(fd.PICTURES_ADDED / "vae" / VAE)
@@ -1039,11 +1038,73 @@ def case_values():
               f"{what}: {f.reason} {sorted(set(built))[:3]}")
 
 
+def case_batches():
+    """A batch is read only where a node makes one: the engine ignores an input a node doesn't declare."""
+    switch(True)
+    four = with_(base(), "6", batch_size=4)
+    three = adds(with_(four, "8", batch_size=1), n60=node("SaveImage", images=["8", 0]), n61=node("ImageScale", image=["8", 0], width=64, height=64),
+                 n62=node("SaveImage", images=["61", 0]))
+    for what, g in (("decode says 1, latent 4", with_(four, "8", batch_size=1)), ("sampler says 1, latent 4", with_(four, "7", batch_size=1)),
+                    ("the same with two outputs", three), ("decode says 4, latent 1", with_(base(), "8", batch_size=4)),
+                    ("sampler says 4, latent 1", with_(base(), "7", batch_size=4))):
+        check(said(g) == "Unsupported Value", f"{what}: {said(g)}")
+    for what, g, comes in (("latent 4", four, 4), ("latent 1", base(), 1)):
+        for nid in ("7", "8"):
+            run, _, _, roots = ff.outputs(with_(g, nid, batch_size=5 - comes), NODES)
+            check(ff._batches(run, roots) == [comes], f"{what}, the walk alone, node {nid}: {ff._batches(run, roots)}")
+
+    # Every name the count could read, on every node of the ordinary graph that doesn't declare it
+    big = {"70": node("EmptyLatentImage", width=64, height=64, batch_size=4)}
+    tried = 0
+    for nid in "12345678":
+        cls = base()[nid]["class_type"]
+        for name in (*sorted(ff.COUNT_NAMES), "image", "images", "samples", "latent", "pixels", "destination"):
+            if name in ff.DECLARED[cls]:
+                continue
+            for v in (1, 4) if name in ff.COUNT_NAMES else (["70", 0],):
+                g = with_(base() if v != 1 else four, nid, **{name: v}) | big
+                tried += 1
+                check(said(g) == "Unsupported Value", f"{cls}.{name}={v!r}: {said(g)}")
+    check(tried > 80, f"{tried} tried")
+    check(said(with_(four, "9", batch_size=1)) == "Ready" and one(with_(four, "9", batch_size=1)).batches == [4], "a saving node is Fixer's own")
+
+    # A type whose inputs aren't listed: no name that counts, and nothing followed but what it passes pictures on by
+    more = {**NODES, **{c: NODES["VAEDecode"] for c in ("ImageInvert", "VAEDecodeTiled", "EmptyHunyuanLatentVideo")}}
+
+    def after(g, **inputs):
+        return with_(adds(g, n60=node("ImageInvert", image=["8", 0])) | {"70": big["70"]}, "9", images=["60", 0]) | {
+            "60": node("ImageInvert", image=["8", 0], **inputs)}
+    for name in sorted(ff.COUNT_NAMES):
+        f = one(after(four, **{name: 1}), more)
+        check(f.reason == "value", f"ImageInvert.{name}: {f.reason}")
+    for name in ("image2", "images", "samples", "latent", "pixels", "destination"):
+        f = one(after(base(), **{name: ["70", 0]}), more)
+        check(f.reason == "" and f.batches == [1], f"ImageInvert.{name} is not followed: {f.reason} {f.batches}")
+    check(one(after(four), more).batches == [4], "a batch comes through it")
+    tiled = adds(four, n8=node("VAEDecodeTiled", samples=["7", 0], vae=["3", 0]))
+    check(one(tiled, more).batches == [4], "and through a tiled decode")
+    check(said(with_(tiled, "8", batch_size=1), more) == "Unsupported Value", "which makes none")
+    video = adds(base(), n6=node("EmptyHunyuanLatentVideo", width=64, height=64, length=1, batch_size=3))
+    f = one(video, more)
+    check(f.reason == "" and f.batches == [3] and ff.shape(f, None, [])[1] == 3, f"a maker without a list keeps its batch: {f.reason} {f.batches}")
+
+    check(set(ff.DECLARED) | ff.MAKERS | set(ff.CARRIES) - {ff.SOCKET, ff.FRAMES} <= ff.ALLOWED, "the tables name allowed nodes")
+    for cls, names in ff.CARRIES.items():
+        check(cls not in ff.DECLARED or set(names) <= ff.DECLARED[cls], f"{cls} passes pictures on by inputs it declares")
+    grown = {"1": node("TextEncodeQwenImage21", prompt="a", **{"images.image_3": "x"}), "2": node("TextEncodeQwenImage21", **{"images.image_x": 1})}
+    for k, ok in (("1", True), ("2", False)):
+        try:
+            ff._input_rule({k: grown[k]}, [])
+            check(ok, f"{grown[k]}: taken")
+        except ff.Unusable:
+            check(not ok, f"{grown[k]}: refused")
+
+
 def main() -> int:
     install()
     for case in (case_off_changes_nothing, case_tool_words, case_refusals, case_fields, case_fill_and_outputs, case_folder, case_names,
                  case_18, case_action, case_echo, case_job, case_server,
-                 case_counts, case_paths, case_small, case_values):
+                 case_counts, case_paths, case_small, case_values, case_batches):
         try:
             case()
         except Exception:                                # noqa: BLE001

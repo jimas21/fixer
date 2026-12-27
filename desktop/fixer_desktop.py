@@ -14651,8 +14651,8 @@ def _recipe_controls(r: dict) -> list[dict]:
         c.insert(next(i for i, x in enumerate(c) if x["key"] == "count") + 1, ctl)
     if r.get("negative"):
         c.insert(1, {"key": "negative", "label": "Leave out", "kind": "text", "advanced": True,
-                     "help": "Things to keep out of the picture (e.g. 'text, blurry, extra fingers'). Empty uses the "
-                             "model's own recommended list."})
+                     "help": "Things to keep out of the picture (e.g. 'text, blurry, extra fingers'). When empty, no "
+                             "standard list is added. Realism, a style tip or 'no ...' in the description adds one."})
     if not r.get("uses_shift", True):
         c = [x for x in c if x["key"] != "shift"]
     if not r.get("uses_scheduler", True):
@@ -14664,6 +14664,34 @@ def _recipe_controls(r: dict) -> list[dict]:
     if not r.get("uses_cfg", True):                    # 12-19: distilled models (Kromoss, Krea 2): no guidance to set
         c = [x for x in c if x["key"] != "cfg"]
     return c
+
+
+def _allowed_settings(r: dict, sent: dict) -> dict:
+    """A job's sent values without the settings recipe `r` does not allow, so the recipe's own are used: one it has no
+    control for, a sampler or schedule not in its list, a number outside its range. Nothing is refused."""
+    controls, out = {c["key"]: c for c in _recipe_controls(r)}, dict(sent)
+    for k in ("steps", "cfg", "shift", "realism", "sampler", "scheduler", "negative", "seed"):
+        if k not in out:
+            continue
+        c, x = controls.get(k), out[k]
+        try:
+            if k == "seed":                              # (none, "" and -1 ask for a random one)
+                ok = x in (None, "") or -1 <= int(x) < 2 ** 64
+            elif c is None:
+                ok = False
+            elif c["kind"] == "menu":
+                ok = _menu_value(x) in [_menu_value(o) for o in c["options"]]
+            elif c["kind"] == "text":
+                ok = isinstance(x, str)
+            else:
+                ok = not isinstance(x, bool) and c["min"] <= float(x) <= c["max"]
+                if ok:
+                    out[k] = int(float(x)) if c["kind"] == "int" else float(x)
+        except (TypeError, ValueError, OverflowError):
+            ok = False
+        if not ok:
+            del out[k]
+    return out
 
 
 PROMPT_TOGGLES = ROOT / "prompt_toggles.json"     # the Create screen's prompt helpers; read fresh every time
@@ -15057,7 +15085,7 @@ def job_comfy_run(p: dict, emit, cancel):
     r = _recipes().get(recipe)
     if not r:
         raise UserFacing("That recipe isn't on your computer.")
-    v = {**r["defaults"], **(p.get("values") or {})}
+    v = {**r["defaults"], **_allowed_settings(r, p.get("values") or {})}
     plan = v.pop("paint_plan", None)
     v.pop("spot_editor", None)
     spot = None

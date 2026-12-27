@@ -2202,6 +2202,68 @@ def case_added_faults():
         shutil.rmtree(MODELS, ignore_errors=True)
 
 
+def case_foreign_settings():
+    """12-27: a sent setting the model's recipe does not allow is left out, so the model draws with its own."""
+    saved = (fd._comfy_version, fd._comfy_run, fd._lora_entries, fd.COMFY.available, fd.COMFY.ensure,
+             fd.COMFY.ensure_current, fd._room_for_pictures, fd._worker_alive, fd.PICTURES_ADDED)
+    fd._comfy_version = lambda: (0, 49, 0)
+    fd.PICTURES_ADDED = MODELS / "added"
+    run = FakeRun()
+    fd._comfy_run = run
+    fd.COMFY.available = lambda: True
+    fd.COMFY.ensure = fd.COMFY.ensure_current = lambda status=None: None
+    fd._room_for_pictures = lambda: None
+    fd._worker_alive = lambda: False
+    fd._lora_entries = lambda: []
+
+    def draw(rid, **values) -> str:
+        """The graph one Make job draws from, or what it was refused with."""
+        try:
+            fd.job_comfy_run({"recipe": rid, "values": {"prompt": "a red fox", "seed": 7, **values}}, lambda o: None,
+                             threading.Event())
+        except Exception as e:                           # noqa: BLE001
+            return json.dumps({"8": {"inputs": {}}, "refused": e.__class__.__name__})
+        return json.dumps(run.graphs[-1], sort_keys=True)
+
+    def sampled(rid, **values) -> dict:
+        return json.loads(draw(rid, **values))["8"]["inputs"]
+
+    foreign = [  # each set: nothing in it is allowed for any model
+        {"sampler": "uni_pc", "scheduler": "karras", "steps": 500, "cfg": 40, "shift": 99, "realism": 5},
+        {"sampler": "no_such", "scheduler": "", "steps": 0, "cfg": 0, "shift": None, "realism": -1},
+        {"sampler": None, "scheduler": "exponential (softer)", "steps": "many", "cfg": float("nan"), "realism": "x"},
+    ]
+    try:
+        install_21()
+        snap(fd.KREA2_REPO, {f"diffusion_models/{fd.KREA2_UNETS['int8']}": 1, f"text_encoders/{fd.KREA2_TE}": 1,
+                             f"vae/{fd.KREA2_VAE}": 1})
+        snap(fd.MOSS_REPO, {f"diffusion_models/{fd.MOSS_UNET}": 1, f"text_encoders/{fd.MOSS_TE}": 1,
+                            f"vae/{fd.MOSS_VAE}": 1})
+        snap(fd.KROMOSS_REPO, {f"diffusion_models/{fd.KROMOSS_UNET}": 1, f"experimental/{fd.KROMOSS_TURBO}": 1})
+        add_model("Fine_Fox.safetensors", KREA2_SIGNS)
+        add_model("Plain-Moss.safetensors", MOSS_SIGNS)
+        for rid in ("moss", "kromoss", "krea2", "qwen21", "added:Fine_Fox", "added:Plain-Moss"):
+            plain = draw(rid)
+            extra = {} if fd._recipes()[rid].get("negative") else {"negative": "blurry"}   # no 'Leave out' there
+            off = [i for i, values in enumerate(foreign) if draw(rid, **values, **extra) != plain]
+            check(not off, f"{rid}: settings it does not allow change nothing (sets {off})")
+        check(sampled("kromoss", cfg=2.5).get("cfg") == 1.0 and sampled("krea2", sampler="er_sde").get("sampler_name") == "euler",
+              "another model's guidance and sampler stay behind")
+        unread = sampled("moss", seed="abc").get("seed")
+        check(isinstance(unread, int) and unread != 7, "an unreadable seed is a random one, not a refusal")
+        got = sampled("moss", sampler="dpmpp_2m (sharp)", scheduler="beta", steps=30.0, cfg="3.5", shift=7, negative=5)
+        check((got.get("sampler_name"), got.get("scheduler"), got.get("steps"), got.get("cfg"))
+              == ("dpmpp_2m", "beta", 30, 3.5),
+              f"what the model allows is still used, and a 'Leave out' that is no text is left out: {got}")
+        help_said = {c["key"]: c for c in fd._recipe_controls(fd.CREATE_RECIPES["moss"])}["negative"]["help"]
+        check(json.loads(draw("moss"))["5"]["inputs"]["text"] == "" and "no standard list is added" in help_said,
+              f"an empty 'Leave out' leaves nothing out, and its help says so: {help_said}")
+    finally:
+        (fd._comfy_version, fd._comfy_run, fd._lora_entries, fd.COMFY.available, fd.COMFY.ensure,
+         fd.COMFY.ensure_current, fd._room_for_pictures, fd._worker_alive, fd.PICTURES_ADDED) = saved
+        shutil.rmtree(MODELS, ignore_errors=True)
+
+
 if __name__ == "__main__":
     try:
         for name, case in list(globals().items()):

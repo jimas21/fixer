@@ -91,6 +91,7 @@ import itertools
 import json
 import re
 import logging
+import math
 import os
 import secrets
 import shutil
@@ -247,6 +248,7 @@ import fixer_knobs  # noqa: E402
 import fixer_links  # noqa: E402
 import fixer_term  # noqa: E402
 import fixer_code  # noqa: E402
+import fixer_flows  # noqa: E402
 import fixer_place  # noqa: E402
 brain_memory.RECORDS.disk = brain_memory.Disk(ROOT / "self" / "memory")   # 12-25: chats, sealed under the phone's key
 fixer_self.BOOKS = brain_memory.RECORDS
@@ -5831,7 +5833,7 @@ def _fits(entry: dict, record: str) -> bool:
 
 # 12-25: what a picture in the history was, by the phone's own word for it, else by the caption an older app gave it.
 PAST_TOOLS = {"make": "make_image", "edit": "edit_photo", "more": "another_take", "remove": "remove_from_photo",
-              "cutout": "cut_out", "upscale": "upscale_photo"}
+              "cutout": "cut_out", "upscale": "upscale_photo", "workflow": "run_workflow"}
 PAST_CAPTIONS = ((r"Edited ", "edit_photo"), (r"More like it\.", "another_take"), (r"Removed ", "remove_from_photo"),
                  (r"Cut out ", "cut_out"), (r"Upscaled to \d", "upscale_photo"))
 UNDONE = "(Added automatically: I went back to the version before that change. That one is the open picture now.)"
@@ -5851,7 +5853,7 @@ def _went_back(m: dict, rest: str) -> str:
 def _past_tool(m: dict, rest: str, video: bool) -> str:
     """Which call made this picture ("" = not known)."""
     if video:
-        return "make_video"
+        return "run_workflow" if m.get("did") == "workflow" else "make_video"
     said = PAST_TOOLS.get(m["did"], "") if isinstance(m.get("did"), str) else ""
     return said or next((t for words, t in PAST_CAPTIONS if re.match(words, rest)), "")
 
@@ -5877,7 +5879,7 @@ def _drawn_anew(m: dict, hit: dict | None) -> str:
 
 def _became(tool: str, caption: str) -> str:
     """For the model: a change that did not come back as an edit ("" = it did, or none was asked for)."""
-    if tool in ("make_image", "make_video", "another_take"):
+    if tool in ("make_image", "make_video", "another_take", "run_workflow"):
         return ""
     return ("It was not edited: a new picture was drawn from words." if caption.startswith(NEW_PICTURE) else
             "It was not edited: a picture model drew over it, so more than the change may differ." if caption.startswith(REDRAWN)
@@ -6221,6 +6223,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     in_code = _in_code(p)
     # 12-25: the linked notes of this chat's mode. Only with the phone's key.
     book = brain_memory.RECORDS.casebook(chatrec, foreign) if chatrec and _tune("casebook", 1) >= 1 else None
+    flows = _flow_offer(p)                               # [] unless saved workflows are on and this chat can run one
     memory = p.pop("memory", None)
     if _mode_of(p) != brain_memory.DEFAULT and not _says_mode(p):
         memory = None                                    # an older app would file a new note without its mark, as Default's
@@ -6241,7 +6244,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         settings = brain_memory.print_of(p.get("instructions"), memory is not None, bool(memory and memory.get("locked")),
                                          bool(memory and memory.get("auto")), p.get("exact_words") is True, listed,
                                          [t["function"]["name"] for t in skills.tools()], _effort(_turn_asks(p), cfg),
-                                         _mode_of(p), hands, "carry" in (p.get("caps") or []), "original" in (p.get("caps") or []), book is not None, *(["code"] if in_code else []))
+                                         _mode_of(p), hands, "carry" in (p.get("caps") or []), "original" in (p.get("caps") or []), book is not None, *(["code"] if in_code else []),
+                                         *([flows[0]["function"]["description"]] if flows else []))
         why = ("new" if not front else "engine" if front.get("engine") != engine
                else "new" if front.get("settings") != settings else "")
     notes = brain_memory.Notes(memory, turn_.get("text") or "", foreign, emit, mine=brain_memory.my_words(history),
@@ -6361,12 +6365,12 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
             rest, _, record = text[made.end():].partition("Drawn from: ")
             record, change = record.strip(), str(m.get("change") or "").strip()
             tool = _past_tool(m, rest, made.group(1) == "a video")
-            changed = tool not in ("", "make_image", "make_video")
+            changed = tool not in ("", "make_image", "make_video", "run_workflow")
             by = (change if tool == "edit_photo" else "") if changed else record      # what tells its call from the others
             entries = [e for e in list(MADE) if e["slot"] == slot and (e["tool"] == tool if tool else e["tool"] != "make_video")]
             hit = next((e for e in reversed(entries) if e["asked"] == asked and _fits(e, by)), None)
             tool = tool or (hit or {}).get("tool") or "make_image"
-            changed = tool not in ("make_image", "make_video")
+            changed = tool not in ("make_image", "make_video", "run_workflow")
             if changed and (anew := _drawn_anew(m, hit)):
                 rest = anew                              # not the phone's own words for it ("Edited the photo.")
             # A picture can finish after I have said something else: it must not become the call of that later answer.
@@ -6374,7 +6378,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
             follows = before_it in ("user", "on_it", "belonged") or (before_it == "reply" and not owed)
             owed = False
             if hit or (follows and not (by and any(_fits(e, by) for e in entries))):
-                args = (_past_args(tool, change, hit) if changed else
+                args = (_past_args(tool, change, hit) if changed else (hit or {}).get("args") or {"name": NOT_RECORDED}
+                        if tool == "run_workflow" else
                         {"prompt": record or (hit or {}).get("prompt") or NOT_RECORDED})
                 said = " ".join(x for x in ("Done: it is shown in the chat.", _became(tool, rest.strip()), rest.strip(),
                                             f"The picture's description: {record}" if record else "") if x) if changed else (
@@ -6518,7 +6523,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     if _pw.is_dir() and any((d / "pwrecover.py").is_file() for d in _pw.iterdir() if d.is_dir()):
         cap_on = cap_on | {"pwrecover"}
     tools = tools + capabilities.extra_tools(cap_on) + ([VOICE_TOOL] if _voices_on(p) else []) + _project_tools() \
-        + (fixer_hands.tools(str(turn_.get("text") or ""), p.get("slot")) if _hands_on(p) else []) + notes.tools() + skills.tools()
+        + (fixer_hands.tools(str(turn_.get("text") or ""), p.get("slot")) if _hands_on(p) else []) + notes.tools() + skills.tools() \
+        + brain_agent._with_back(flows, back)
     if in_code:
         tools = fixer_code.tools(tools)
 
@@ -6916,12 +6922,13 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             planned[0] = True
             for a in frame["v"]["actions"]:
                 area = a.pop("area", None)               # for the computer: what the chat model boxed in the whole photo
+                run_as = a.pop("asked", None)            # ...and what a saved workflow was asked with
                 # an edit comes back as "(a picture)" too, and in my words it must not be enhanced either
                 if tool := next((t for t in brain_agent.MAKING if brain_agent.PLAN[t] == a.get("tool")), None):
                     words = str(a.get("prompt") or "").strip()
                     MADE.append({"slot": slot, "asked": now, "tool": tool, "prompt": words,
-                                 "args": {**({"change" if tool == "edit_photo" else "prompt": words} if words else {}),
-                                          **({"targets": a["targets"]} if a.get("targets") else {})},
+                                 "args": run_as or {**({"change" if tool == "edit_photo" else "prompt": words} if words else {}),
+                                                    **({"targets": a["targets"]} if a.get("targets") else {})},
                                  "exact": p.get("exact_words") is True, "at": time.time(), "area": _area_words(area)})
                     ctx["made"].append(MADE[-1])
         elif frame.get("t") == "text" and brain_agent.DRAFT in frame["v"]:
@@ -6972,7 +6979,8 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                    original=ctx.get("original"), sees=bool(LLAMA.vision), unseen=unseen,
                                    look_first=_tune("look_before_edit", 1) >= 1,      # 0 = off: one short round less a change
                                    work_on=ctx.get("work_on"), steps=steps, hands=ctx.get("hands"), his=_his_links(p),
-                                   made=made_before, kept_made=fixer_self.mark_made)
+                                   made=made_before, kept_made=fixer_self.mark_made,
+                                   plans={"run_workflow": lambda args: _flow_action(args, p, ctx)})
             if not more or cancel.is_set() or broke[0]:
                 break
             note = me.next_part()
@@ -10038,8 +10046,8 @@ def _snapshot(repo: str) -> Path | None:
     return max(found, key=lambda d: (d.stat().st_mtime, d.name)) if found else None   # else the newest one
 
 
-def _comfy_paths_yaml() -> str:
-    """Points ComfyUI at the files already in Fixer's capped model folder (no second copy)."""
+def _comfy_paths() -> dict[str, list]:
+    """{kind: [the folders of the install ComfyUI is given for it, in order]}."""
     up = _snapshot("Comfy-Org/Real-ESRGAN_repackaged")
     q21, q21te = _snapshot(QWEN21_REPO), _snapshot(QWEN21_TE_REPO)
     q21te_bf = _snapshot(QWEN21_TE_FALLBACK[0])
@@ -10051,19 +10059,24 @@ def _comfy_paths_yaml() -> str:
     song = _snapshot(SONG_REPO)
     ang = _snapshot(ANGLE_REPO)
     mo, km, kr = _snapshot(MOSS_REPO), _snapshot(KROMOSS_REPO), _snapshot(KREA2_REPO)
-    def block(paths):
-        return "|\n" + "".join(f"    {Path(x).as_posix()}\n" for x in paths if x)
     def added(kind):                                     # 12-25: what the chat put there (fixer_place.py)
         return PICTURES_ADDED / kind if (PICTURES_ADDED / kind).is_dir() else None
+    paths = {
+        "diffusion_models": [added('diffusion_models'), wan / 'split_files' / 'diffusion_models' if wan else None, qe, q21 / 'diffusion_models' if q21 else None, *(x / 'diffusion_models' for x in (mo, km, kr) if x)],
+        "text_encoders": [added('text_encoders'), wan_te / 'split_files' / 'text_encoders' if wan_te else None, qb / 'split_files' / 'text_encoders' if qb else None, q21te, q21te_bf, *(x / 'text_encoders' for x in (mo, kr) if x)],
+        "upscale_models": [added('upscale_models'), up],
+        "vae": [added('vae'), COMFY_VAE, wan / 'split_files' / 'vae' if wan else None, qb / 'split_files' / 'vae' if qb else None, q21 / 'vae' if q21 else None, *(x / 'vae' for x in (mo, kr) if x)],
+        "checkpoints": [added('checkpoints'), *(qa / v for v in QWEN_AIO_VERSIONS if qa and (qa / v).is_dir()), song / 'checkpoints' if song else None],
+        "loras": [COMFY_LORAS, wan / 'split_files' / 'loras' if wan else None, wan_x, q21x, ang, mo / 'loras' if mo else None, km / 'experimental' if km else None]}
+    return {kind: [Path(x) for x in folders if x] for kind, folders in paths.items()}
+
+
+def _comfy_paths_yaml() -> str:
+    """Points ComfyUI at the files already in Fixer's capped model folder (no second copy)."""
     _ensure_lora_store()
     COMFY_VAE.mkdir(parents=True, exist_ok=True)
-    return ("fixer:\n"
-            f"  diffusion_models: {block([added('diffusion_models'), wan / 'split_files' / 'diffusion_models' if wan else None, qe, q21 / 'diffusion_models' if q21 else None, *(x / 'diffusion_models' for x in (mo, km, kr) if x)])}"
-            f"  text_encoders: {block([added('text_encoders'), wan_te / 'split_files' / 'text_encoders' if wan_te else None, qb / 'split_files' / 'text_encoders' if qb else None, q21te, q21te_bf, *(x / 'text_encoders' for x in (mo, kr) if x)])}"
-            f"  upscale_models: {block([added('upscale_models'), up])}"
-            f"  vae: {block([added('vae'), COMFY_VAE, wan / 'split_files' / 'vae' if wan else None, qb / 'split_files' / 'vae' if qb else None, q21 / 'vae' if q21 else None, *(x / 'vae' for x in (mo, kr) if x)])}"
-            f"  checkpoints: {block([added('checkpoints'), *(qa / v for v in QWEN_AIO_VERSIONS if qa and (qa / v).is_dir()), song / 'checkpoints' if song else None])}"
-            f"  loras: {block([COMFY_LORAS, wan / 'split_files' / 'loras' if wan else None, wan_x, q21x, ang, mo / 'loras' if mo else None, km / 'experimental' if km else None])}")
+    return "fixer:\n" + "".join(f"  {kind}: |\n" + "".join(f"    {x.as_posix()}\n" for x in folders)
+                                for kind, folders in _comfy_paths().items())
 
 
 # ---- Real timings, from real use (11-17). Memory only (never disk), no prompt text, the last 100 finished
@@ -11688,6 +11701,7 @@ class Comfy:
         self.key = ""                        # 12-24: this start's key; every request carries it
         self.ram_gb = 0.0                    # 12-25: RAM the picture models held at the last order to the guard
         self.frames_ok: bool | None = None   # 12-25: this start has FRAMES_NODE (None = not asked yet)
+        self.nodes: dict | None = None       # 12-27: this start's list of nodes (node_list; None = not asked yet)
 
     def available(self) -> bool:
         return COMFY_ON and (COMFY_DIR / "main.py").is_file() and (COMFY_DIR / ".venv").is_dir()
@@ -11734,7 +11748,7 @@ class Comfy:
             self.paths = _comfy_paths_yaml()
             (COMFY_PRIVATE / "paths.yaml").write_text(self.paths, encoding="utf-8")
             _put_frames_node()
-            self.frames_ok = None
+            self.frames_ok = self.nodes = None
             status("Starting the picture engine…")
             if not COMFY_GUARD.is_file():
                 log.warning("ComfyUI host guard missing; not starting ComfyUI")
@@ -11866,6 +11880,22 @@ class Comfy:
             return False
         r = self._order(False, gb)
         return bool(r and r["done"])
+
+    def node_list(self) -> dict | None:
+        """The engine's nodes, asked once per start and only of one that runs (fixer_flows.reduce_nodes: class names, their
+        module and category, which inputs take an upload). Kept beside the engine for when it isn't running. None = not known."""
+        if not self.running():
+            return None
+        if self.nodes is None:
+            try:
+                self.nodes = fixer_flows.reduce_nodes(self._get("/object_info", timeout=60)) or None
+                if self.nodes:
+                    f = COMFY_DIR / "fixer_nodes.json"
+                    f.with_suffix(".new").write_text(json.dumps({"version": list(_comfy_version()), "nodes": self.nodes}), encoding="utf-8")
+                    os.replace(f.with_suffix(".new"), f)
+            except Exception as e:                     # noqa: BLE001
+                log.info("workflows: the engine's node list could not be read or kept (%s)", type(e).__name__)
+        return self.nodes
 
     def raw_frames(self) -> bool:
         """12-25: does a video's frames come back as plain pixels? Asked once per start. video_raw_frames 0 = as PNG."""
@@ -14652,6 +14682,7 @@ def _phone_config_for_send() -> dict:
     if SPEAKER.available():
         cfg["speech"] = _speech_said()            # 12-25: absent = this computer doesn't speak
     cfg["modes"] = 1                                     # 12-25: this computer keeps the modes apart (and knows forget_chat)
+    cfg["workflows"] = 1 if _flows_on() else 0           # 12-27: the key says this computer has saved workflows
     if not cfg.get("history_chars"):                     # his own value in the file wins
         cfg["history_chars"] = _history_chars()
     cfg["mode_up"] = 1                                   # 12-25: a chat may go on in a more sensitive mode
@@ -15465,6 +15496,10 @@ async def _comfy_forgets(s):
         await asyncio.shield(tidy())
 
 
+class _EngineSaid(UserFacing):
+    """The engine's own words about a job, which can name files."""
+
+
 class _NoRawFrames(RuntimeError):
     """FRAMES_NODE didn't deliver. Its text is for the log: a fixed phrase or an error's class name."""
 
@@ -15501,7 +15536,7 @@ async def _comfy_run(workflow: dict, emit, cancel, previews: bool = False, frame
                 if r.status != 200 or "prompt_id" not in body:
                     if raw is not None:
                         raise _NoRawFrames("the job was refused")
-                    raise UserFacing("The picture engine refused the job: " + str(body.get("error", body))[:200])
+                    raise _EngineSaid("The picture engine refused the job: " + str(body.get("error", body))[:200])
                 pid = body["prompt_id"]
             started = False
             deadline = time.monotonic() + (2400 if frames else 900)   # a video's first load reads ~34 GB
@@ -15545,7 +15580,7 @@ async def _comfy_run(workflow: dict, emit, cancel, previews: bool = False, frame
                         if is21 and str(d.get("node_id")) == "2":
                             raise UserFacing("The Qwen-Image 2.1 text reader didn't load on your computer. "
                                              "Nothing was made.")
-                        raise UserFacing("The picture engine failed: " + str(d.get("exception_message", ""))[:200])
+                        raise _EngineSaid("The picture engine failed: " + str(d.get("exception_message", ""))[:200])
                     elif m["type"] in ("execution_success",) or (m["type"] == "executing" and d.get("node") is None):
                         break
                 elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
@@ -17952,6 +17987,427 @@ JOBS["vpn"] = job_vpn
 JOBS["web_lookup"] = job_web_lookup
 
 
+# ---- Saved workflows (12-27: "essentially make but as a workflow in chat"). ComfyUI workflow files of mine, in the API format, in
+# "My workflows" beside My skills. With the switch on, a chat can run one by its title and fill in only what it exposes
+# (fixer_flows.py reads, checks and fills). The phone carries the run out, as for Make: it sends the plan's "run" back unread, and
+# nothing in it is trusted. My files are read, never written; off, the folder is neither made nor read.
+
+_FLOW_BAD: dict = {}                                     # (id, size, time of the file) -> what only the running engine showed
+
+
+def _flows_on() -> bool:
+    return _tune("workflows", 0) >= 1
+
+
+def _flows_dir() -> Path:
+    return sec.at(ROOT, "skills/My workflows")           # looked up on each use: the hidden folder's name is its own
+
+
+def _make_flows_folder() -> None:
+    try:
+        _flows_dir().mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        log.warning("the workflows folder could not be made: %s", e.__class__.__name__)
+
+
+def _flow_nodes(ask: bool = True) -> dict | None:
+    """The engine's nodes: as it runs now, else as last seen with this version of it, else not known. Never starts it.
+    `ask` off: the running engine is not asked (on the line's own thread, which must not wait)."""
+    if live := (COMFY.node_list() if ask else COMFY.nodes):
+        return live
+    try:
+        saved = json.loads((COMFY_DIR / "fixer_nodes.json").read_text(encoding="utf-8"))
+        return saved["nodes"] if saved["version"] == list(_comfy_version()) and saved["nodes"] else None
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
+def _flow_files():
+    """files(kind, name) for fixer_flows: (the name the engine or the app has for that file of the install, is it 18+), None
+    when it isn't there. A file nothing is known about is 18+."""
+    paths, roots, seen = _comfy_paths(), [Path(x).resolve() for x in (ROOT, MODELS, COMFY_LORAS)], {}
+    snaps = [x for x in (_snapshot(_tune_text("qwen21_explicit_repo", QWEN21_LORA_REPO)), _snapshot(WAN_EXPLICIT_REPO)) if x]
+    known = {  # the files of the built-in makers and helpers, by kind and name; with the maker's id where 18+ goes by it
+        **{("diffusion_models", f): rid for f, rid in ((QWEN21_UNET, "qwen21"), (MOSS_UNET, "moss"), (KROMOSS_UNET, "kromoss"),
+                                                       *((f, "krea2") for f in KREA2_UNETS.values()), (QWEN_EDIT_UNET, ""),
+                                                       (WAN14_FILES["high"], ""), (WAN14_FILES["low"], ""))},
+        **{("text_encoders", f): "" for f in (QWEN21_TE, QWEN21_TE_FALLBACK[1], MOSS_TE, KREA2_TE, QWEN_TE, WAN14_FILES["te"])},
+        **{("vae", f): "" for f in (QWEN21_VAE, MOSS_VAE, KREA2_VAE, QWEN_VAE, WAN14_FILES["vae"])},
+        ("upscale_models", UPSCALER[1]): "",
+        **{("loras", f): "" for f in (ANGLE_FILE, WAN14_FILES["lora_high"], WAN14_FILES["lora_low"], KROMOSS_TURBO, MOSS_EDIT_LORA)}}
+    known = {(kind, f.casefold()): rid for (kind, f), rid in known.items()}
+
+    def index(folder, deep: bool) -> dict:
+        if (folder, deep) not in seen:
+            found = seen[(folder, deep)] = {}
+            for top, dirs, files in os.walk(folder):
+                dirs[:] = sorted(dirs) if deep else []
+                for f in sorted(files):
+                    found.setdefault(f.casefold(), os.path.relpath(os.path.join(top, f), folder))
+        return seen[(folder, deep)]
+
+    def inside(f: Path) -> bool:
+        return f.is_file() and any(f.resolve().is_relative_to(x) for x in roots)
+
+    def adult(kind: str, f: Path) -> bool:
+        name = f.name.casefold()
+        if any(f.is_relative_to(x) for x in snaps) or (kind == "checkpoints" and name == _aio()[1].casefold()):
+            return True
+        if f.is_relative_to(COMFY_VAE):
+            return name != "ae.safetensors"
+        if f.is_relative_to(PICTURES_ADDED):             # a name of a built-in file is not that file here
+            if kind == "diffusion_models":
+                family = _file_family(f)
+                return not family or family in _adult_models()
+            return kind not in ("text_encoders", "vae") or (kind, name) not in known
+        rid = known.get((kind, name))
+        return rid is None or bool(rid and rid in _adult_models())
+
+    def addon(name: str):
+        mine = sec.addons(COMFY_LORAS)                   # by the names I know them by; their files have others
+        got = [x for x in mine if x == name] or [x for x in mine if x.casefold() == name.casefold()]
+        if not got:                                      # as Fixer names one it stores: <name>-<8 hex>
+            stem = re.escape(name.rsplit(".", 1)[0].casefold())
+            got = [x for x in mine if re.fullmatch(stem + r"-[0-9a-f]{8}\.safetensors", x.casefold())]
+            if len(got) > 1:
+                return None
+        if got:
+            f = _lora_path(got[0])
+            return (got[0], _lora_is_explicit(got[0], _lora_lib().get(got[0]))) if f is not None and f.is_file() else None
+        for folder in paths["loras"]:
+            if folder == COMFY_LORAS:                    # (what is in the store is only ever named by my name for it)
+                continue
+            if rel := index(folder, False).get(name.casefold()):
+                f = Path(folder) / rel
+                return (rel, adult("loras", f)) if inside(f) else None
+        return None
+
+    def files(kind: str, name: str):
+        if kind == "loras":
+            return addon(name)
+        for folder in paths.get(kind, ()):
+            if rel := index(folder, True).get(name.casefold()):
+                f = Path(folder) / rel
+                return (rel, adult(kind, f)) if inside(f) else None      # the first folder that has it counts
+        return None
+    return files
+
+
+def _flows(safe: bool, nodes: dict | None = None, only: str = "", fresh: bool = False) -> list:
+    """The workflows that may be named: with 18+ off (`safe`), none that is 18+. None at all with the switch off."""
+    if not _flows_on():
+        return []
+    try:
+        rows = fixer_flows.survey(_flows_dir(), nodes or _flow_nodes(), _flow_files(), _held_files(), _kept, _words_explicit,
+                                  _FLOW_BAD, only, fresh)
+    except Exception as e:                               # noqa: BLE001 - a chat goes on without them
+        log.warning("the workflows could not be read: %s", e.__class__.__name__)
+        return []
+    return [f for f in rows if not (safe and f.adult)]
+
+
+def _flow_offer(p: dict) -> list[dict]:
+    """[run_workflow] when this chat has it: the switch on, an app that can carry it out, and one usable workflow. Else []."""
+    if not (_flows_on() and "workflows" in (p.get("caps") or [])) or _in_code(p):
+        return []
+    rows = _flows(p.get("safe") is not False)
+    if all(f.reason for f in rows):
+        return []
+    return [fixer_flows.tool(rows, brain_agent.PROMPT_OWN_WORDS if p.get("exact_words") is True else "", brain_agent._INSTEAD)]
+
+
+def _flow_words(text) -> str:
+    """Words on their way into a workflow: no control characters, 4000 at most, and never "embedding:", which the engine
+    reads as a file's name."""
+    s = "".join(" " if c in "\r\n\t" else c for c in str(text or "") if c in "\r\n\t" or unicodedata.category(c) != "Cc")
+    n = 1
+    while n:                                             # (taking one out can put another together)
+        s, n = re.subn("embedding:", "", s, flags=re.IGNORECASE)
+    return s[:4000].strip()
+
+
+def _flow_action(args: dict, p: dict, ctx: dict) -> tuple[str, dict | None]:
+    """(why it is not started, said to the model; else "" and the phone's action) for one run_workflow call."""
+    desk = ctx.get("desk")
+    offered = _flows_on() and "workflows" in (p.get("caps") or []) and not _in_code(p)
+    rows = [f for f in _flows(p.get("safe") is not False) if not f.reason] if offered else []
+    asked = str(args.get("name") or "").strip().casefold()
+    flow = next((f for f in rows if f.title.casefold() == asked), None)
+    if flow is None:
+        return f"There is no workflow with that name. There are: {', '.join(f.title for f in rows) or 'none'}.", None
+    fields, title = flow.fields, flow.title
+    if fields["photo"] and not (ctx.get("has_photo") or (desk and (desk.photos or desk.fresh))):
+        return brain_agent.CANT_PHOTO, None
+
+    def no(what: str):
+        return f"Not started: {title} doesn't take {what}.", None
+
+    def whole(x):
+        if isinstance(x, str) and re.fullmatch(r"\s*-?\d{1,20}\s*", x):
+            return int(x)
+        return int(x) if type(x) in (int, float) and x == x and abs(x) < 1e20 and x == int(x) else None
+    words = _flow_words(args.get("words"))
+    if words and not fields["words"]:
+        return no("words")
+    seed, count, setting = args.get("seed"), args.get("count"), str(args.get("setting") or "").strip().lower()
+    values = args.get("values")
+    values = [] if values is None else values if isinstance(values, list) else [values]
+    if seed is not None:
+        if not fields["seed"]:
+            return no("a seed")
+        if (seed := whole(seed)) is None:
+            return "Not started: a seed is a whole number.", None
+        seed %= 2 ** 32
+    if count is not None:
+        count = whole(count)
+        if flow.video:
+            if count != 1:
+                return "Not started: a video is made one at a time.", None
+            count = None
+        elif count is None or not 1 <= count <= 4:
+            return "Not started: count goes from 1 to 4.", None
+        elif not fields["count"]:
+            if count > 1:
+                return no("a count")
+            count = None
+    if setting and setting not in fields["settings"]:
+        return no("that setting")
+    if bool(setting) != bool(values):
+        return "Not started: give the setting and its values.", None
+    if setting:
+        lo, hi = fixer_flows.SETTINGS[setting]
+        if len(values) > fixer_flows.MOST_PICTURES:
+            return "Not started: at most 8 pictures at once.", None
+        try:
+            values = [math.nan if isinstance(x, bool) else float(x) for x in values]
+        except (TypeError, ValueError, OverflowError):
+            values = [math.nan]
+        if not all(lo <= x <= hi for x in values):
+            return f"Not started: {setting} goes from {lo:g} to {hi:g}.", None
+        values = [int(x) if x == int(x) else x for x in values]
+    if len(values or [1]) * (count or 1) > fixer_flows.MOST_PICTURES:
+        return "Not started: at most 8 pictures at once.", None
+    if flow.video and len(values) > 1:
+        return "Not started: a video is made one at a time.", None
+    more = {**({"seed": seed} if seed is not None else {}), **({"count": count} if count else {}),
+            **({"setting": setting, "values": values} if setting else {})}
+    return "", {"tool": "workflow", "title": title, "photo": fields["photo"], "video": flow.video, "prompt": words,
+                "run": {"id": flow.id, **more}, "line_up": args.get("instead") is not True,
+                "asked": {"name": title, **({"words": words} if words else {}), **{k: v for k, v in more.items() if k != "seed"}}}
+
+
+def _flow_run(run, words: str, flow) -> tuple | None:
+    """(seed or None, count or None, setting, values) of the "run" a phone sent back, None when it no longer fits."""
+    if not isinstance(run, dict) or set(run) - {"id", "seed", "count", "setting", "values"}:
+        return None
+    seed, count, setting, values = run.get("seed"), run.get("count"), run.get("setting"), run.get("values")
+    fields = flow.fields
+    if words and not fields["words"]:
+        return None
+    if "seed" in run and not (fields["seed"] and type(seed) is int and 0 <= seed < 2 ** 64):
+        return None
+    if "count" in run and not (fields["count"] and type(count) is int and 1 <= count <= 4):
+        return None
+    if "setting" in run or "values" in run:
+        if not (isinstance(setting, str) and setting in fields["settings"] and isinstance(values, list)
+                and 1 <= len(values) <= (1 if flow.video else fixer_flows.MOST_PICTURES)):
+            return None
+        lo, hi = fixer_flows.SETTINGS[setting]
+        if not all(type(x) in (int, float) and lo <= x <= hi for x in values):
+            return None
+    else:
+        setting, values = "", []
+    return (seed, count, setting, values) if len(values or [1]) * (count or 1) <= fixer_flows.MOST_PICTURES else None
+
+
+def _flow_kind(p: dict) -> str:
+    """The kind a workflow's job goes by, from its file."""
+    try:
+        run = p.get("run")
+        got = fixer_flows.peek(_flows_dir(), run["id"], _flow_nodes(ask=False)) if _flows_on() else None
+        if got:
+            video, photo, batch = got
+            values, count = run.get("values"), run.get("count")
+            many = (len(values) if isinstance(values, list) else 1) * (count if type(count) is int else batch)
+            return "video" if video else "edit" if photo else "pictures" if many > 1 else "picture"
+    except Exception:                                    # noqa: BLE001 - the job says what is wrong
+        pass
+    return "picture"
+
+
+_FLOW_GONE = "That workflow isn't there any more."
+
+
+def job_workflow(p: dict, emit, cancel):
+    """One saved workflow (op "workflow"). Everything is read and checked again here: the file, the engine's nodes, 18+, and
+    every value the phone sent back."""
+    if not _flows_on():
+        raise UserFacing("Saved Workflows is off.")
+    safe = p.get("safe") is not False                    # anything but a plain no counts as 18+ off
+    _TL.safe = safe
+    run, words = p.get("run"), _flow_words(p.get("prompt"))
+
+    def find(nodes=None):
+        got = _flows(safe, nodes, str(run.get("id")) if isinstance(run, dict) else "?", fresh=True)
+        if not got:
+            raise UserFacing(_FLOW_GONE)
+        flow = got[0]
+        if flow.reason:
+            log.info("workflow %s: not run, %s", flow.id, flow.reason)
+            if flow.reason in ("node", "added"):
+                _FLOW_BAD[flow.stamp] = flow.reason
+            raise UserFacing(fixer_flows.REASONS[flow.reason][1])
+        if (asked := _flow_run(run, words, flow)) is None:
+            raise UserFacing("That workflow has changed. Ask for it again.")
+        if flow.fields["photo"] and not p.get("image"):
+            raise UserFacing("Add a photo first.")
+        return flow, asked
+    flow, _ = find()
+    if not COMFY.available():
+        raise UserFacing("The picture engine isn't set up on your computer.")
+    status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
+    video = flow.video
+    if video:
+        VIDEO_BUSY.set()                                 # a chat meanwhile answers from RAM, not the full card
+    try:
+        if video:
+            _room_for_video(status)
+        else:
+            _room_for_pictures()
+        if _worker_alive():
+            WORKER.stop()
+        COMFY.ensure_current(status)
+        if not (nodes := COMFY.node_list()):
+            raise UserFacing("The picture engine didn't answer. Try again.")
+        flow, asked = find(nodes)
+        if flow.video != video:
+            raise UserFacing("That workflow has changed. Ask for it again.")
+        _flow_pictures(flow, asked, words, p, emit, cancel, status)
+    except _EngineSaid:                                  # what the engine says can name my files
+        raise UserFacing("That workflow failed on the picture engine.") from None
+    finally:
+        if video:
+            VIDEO_BUSY.clear()
+            if LLAMA.running() and not LLAMA.on_gpu:
+                LLAMA.stop()
+
+
+def _flow_pictures(flow, asked: tuple, words: str, p: dict, emit, cancel, status) -> None:
+    """The runs of one checked workflow, and what they make, sent as it comes."""
+    import uuid
+    seed, count, setting, values = asked
+    fields = flow.fields
+    if seed is None and fields["seed"]:
+        seed = int.from_bytes(os.urandom(4), "big")       # the file's own would give the same picture every time
+    runs = count if count and fields["seed"] else 1
+    jobs = [(value, k) for value in (values or [None]) for k in range(runs)]
+    title = flow.title
+    photo = ""
+    log.info("workflow %s: %d runs", flow.id, len(jobs))
+    try:
+        if fields["photo"]:
+            try:
+                img = _image_in(p["image"])
+            except Exception:                            # noqa: BLE001
+                raise UserFacing("That photo can't be read.") from None
+            from PIL import Image
+            photo = f"wf_{uuid.uuid4().hex}.png"
+            (COMFY_PRIVATE / "input").mkdir(parents=True, exist_ok=True)
+            img.resize(_fit(*img.size, 1536), Image.LANCZOS).save(COMFY_PRIVATE / "input" / photo, format="PNG")
+        _timing(model="Workflow")                        # never its title: timings are shown outside the modes' walls
+        COMFY.last_recipe = None
+        shown, sent = [0.0], 0
+        for i, (value, k) in enumerate(jobs):
+            if cancel.is_set() or sent >= fixer_flows.MOST_PICTURES:
+                return
+            used = (seed + k) % 2 ** 64 if seed is not None else None
+            graph = fixer_flows.fill(flow, words, used, count, setting, value, photo)
+            label = f"Running {title}…" + (f" {i + 1} of {len(jobs)}" if len(jobs) > 1 else "")
+            if len(jobs) > 1:
+                status(label)
+
+            def part(o, _i=i):
+                if o.get("t") == "progress":             # one bar over the whole job, never backwards
+                    shown[0] = max(shown[0], round((_i + o["v"]) / len(jobs) * (0.96 if flow.video else 1), 3))
+                    emit({"t": "progress", "v": shown[0]})
+                elif o.get("t") in ("preview", "status"):
+                    emit(o)
+            if flow.video:
+                _flow_video(flow, graph, used or 0, part, emit, cancel, label, status)
+                continue
+            got = asyncio.run(_comfy_run(graph, part, cancel, previews=True, frames=True, label=label))
+            if cancel.is_set() or not got:
+                return
+            caption = f"{setting[:1].upper() + setting[1:]} {value:g}" if len(values) > 1 else ""
+            for png in got[:fixer_flows.MOST_PICTURES - sent]:
+                emit({"t": "image", "v": base64.b64encode(png).decode(), "seed": used or 0, "index": sent, "words": words,
+                      "how": "", "note": "", "origin": "edited" if fields["photo"] else "made", "tool": title,
+                      "did": "workflow", "caption": caption})
+                sent += 1
+    finally:
+        COMFY.last_recipe = None                         # the engine holds this workflow's models now
+        if photo:
+            (COMFY_PRIVATE / "input" / photo).unlink(missing_ok=True)
+
+
+def _flow_video(flow, graph: dict, seed: int, part, emit, cancel, label: str, status) -> None:
+    """A workflow that ends in a video: its frames as they are when the engine can send them so, packed here into an MP4."""
+    import numpy as np
+    from PIL import Image
+    plain = {k: {**n, "class_type": fixer_flows.SOCKET} if n["class_type"] == FRAMES_NODE else n for k, n in graph.items()}
+    run = lambda g: asyncio.run(_comfy_run(g, part, cancel, previews=True, frames=True, label=label))  # noqa: E731
+    frames = None
+    if COMFY.raw_frames():
+        try:
+            frames = run(graph)
+        except _NoRawFrames as e:
+            COMFY.no_raw_frames(str(e))
+    if frames is None and not cancel.is_set():
+        frames = run(plain)
+    if cancel.is_set() or not frames:
+        return
+    writer = _Mp4Writer(max(1, round(flow.fps)))
+    try:
+        status("Finishing video…")
+        for b in frames:
+            if cancel.is_set():
+                writer.discard()
+                return
+            if isinstance(b, bytes):
+                writer.add(np.asarray(Image.open(io.BytesIO(b)).convert("RGB")), png=b)
+            else:
+                writer.add(b)
+        made, w, h = writer.n, writer.w, writer.h
+        mp4 = writer.finish()
+    except BaseException:
+        writer.discard()
+        raise
+    emit({"t": "progress", "v": 1.0})
+    emit({"t": "video", "v": base64.b64encode(mp4).decode(), "seconds": round((made - 1) / writer.fps, 2), "width": w,
+          "height": h, "seed": seed, "origin": "made", "tool": flow.title, "did": "workflow", "caption": ""})
+
+
+def job_workflows(p: dict, emit, cancel):
+    """The app's Saved Workflows page (op "workflows"): the switch, and each workflow with "Ready" or why it can't run."""
+    action = p.get("action")
+    if action == "set":
+        if not isinstance(p.get("on"), bool):
+            raise UserFacing("Saved Workflows is either on or off, so nothing was changed.")
+        _change_local(lambda d: d.__setitem__("workflows", 1 if p["on"] else 0))
+    elif action != "list":
+        raise UserFacing("Your computer doesn't know that request.")
+    on = _flows_on()
+    if on:
+        _make_flows_folder()
+    items = [{"id": f.id, "name": f.title, "ok": not f.reason, "state": fixer_flows.REASONS[f.reason][0] if f.reason else "Ready"}
+             for f in _flows(p.get("safe") is not False)]
+    emit({"t": "info", "workflows": {"on": on, "items": items}})
+
+
+JOBS["workflow"] = job_workflow
+JOBS["workflows"] = job_workflows
+
+
 async def blind_runner(app):
     """Draws the blind test's pictures, one at a time, while nothing else is wanted."""
     task = asyncio.create_task(BLIND.run())
@@ -17962,6 +18418,7 @@ async def blind_runner(app):
 IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_recipes", "chat", "installed", "model_settings", "chat_slots", "skills",
              "skills_search", "skills_inspect", "skills_get", "skills_update", "skills_options",
              "song_write", "uninstall", "macros_get", "voices", "casebook", "code",
+             "workflows",                                   # 12-27: the switch and the list
              "lora_search", "lora_thumb", "lora_inspect",   # 11-21: read-only lookups, never queue behind a job
              "compare",                                     # 12-26: the blind test's sheets and picks
              "vpn", "web_lookup",                           # 12-27: the switch, the sign-in and the phone's lookups never wait
@@ -18002,7 +18459,7 @@ SIDE_OPS = {"chat", "hunt", *KEPT_OPS}   # 12-23: run beside the line (they need
 CHAT_TYPES = {"text", "thought", "step", "ask", "agent", "plan", "started", "info", "memory", "read"}      # a reply's frames, all kept until it is collected
 HIDDEN_OPS = {"warm"}                 # make warm-ups: never listed, never noted, never wait
 QUEUED_OPS = {"image", "video", "cutout", "upscale", "comfy_run", "remove_model", "warm", "song", "album", "artwork",
-              "video_scan", "voice"}   # warm: for "make" only
+              "video_scan", "voice", "workflow"}   # warm: for "make" only
 RESULT_TYPES = {"image", "video", "mask", "audio", "cover", "album", "voice_take",
                 "scan_video", "file", "scan_candidates"}      # 12-20: a video scan's pictures and report, kept for a phone that was away
 STOP_TEXT = {"replaced": "Stopped: a newer request from the same place replaced it.", "cancelled": "Stopped.",
@@ -18030,6 +18487,8 @@ def _job_kind(op: str, p: dict) -> str:
         return "remove"
     if op == "image":
         return "edit" if p.get("image") else "picture"
+    if op == "workflow":
+        return _flow_kind(p)
     v = p.get("values") or {}                            # comfy_run
     if v.get("image_mode") == "paint":
         return "change"
@@ -18509,7 +18968,7 @@ def instruction_sections() -> list[dict]:
     every: dict[str, dict] = {}
     for t in (brain_agent.toolbox(True, False, True, True, original=True) + brain_agent.toolbox(True, True, True, True) + brain_files.TOOLS + brain_memory.TOOLS
               + brain_agent.RECORD + brain_memory.CASEBOOK + brain_skills.TOOLS + skill_store.TOOLS + capabilities.extra_tools({"browser"}) + [VOICE_TOOL] + fixer_hands.tools() + fixer_work.tools()
-              + fixer_work._start_tools()):
+              + fixer_work._start_tools() + [fixer_flows.tool([], "", brain_agent._INSTEAD, whole=True)]):
         every.setdefault(t["function"]["name"], t)
     S = lambda group, title, note, text: {"group": group, "title": title, "note": note, "text": str(text)}  # noqa: E731
     out = [
@@ -20149,6 +20608,8 @@ def main():
         brain_skills.make_first(SKILLS_DIR)              # the first time only, with the two examples
     except Exception as e:                               # noqa: BLE001
         log.warning("the skills folder could not be made: %s", e.__class__.__name__)
+    if _flows_on():
+        _make_flows_folder()
     if not hidden or SHOWN:
         log.warning("some folders could not be hidden (run: %s, lasting ones: %d); tried again at the next start", hidden, len(SHOWN))
     lower_priority()

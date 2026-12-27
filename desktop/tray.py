@@ -416,6 +416,11 @@ class Tray:
             except Exception:                            # noqa: BLE001
                 pass
 
+    def open_workflows(self, *_):
+        folder = sec.at(ROOT, "skills/My workflows")   # the server makes it when Saved Workflows is switched on
+        if folder.is_dir():
+            os.startfile(str(folder))
+
     def quit(self, *_):
         self.stop_all(True)                             # the server first, then the icon
 
@@ -436,6 +441,7 @@ class Tray:
             pystray.MenuItem("Fixer may update itself", self.toggle_self_update, checked=lambda i: self.may_self_update()),
             pystray.MenuItem("Undo Fixer's last update", self.undo_update, visible=lambda i: self.own_update()),
             pystray.MenuItem("My skills", self.open_skills),
+            pystray.MenuItem("My workflows", self.open_workflows, visible=lambda i: sec.at(ROOT, "skills/My workflows").is_dir()),
             pystray.MenuItem("Open folder", self.open_folder),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", self.quit),

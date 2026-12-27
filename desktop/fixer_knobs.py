@@ -123,6 +123,7 @@ _TABLE = {
         Row("file_hold_s", "Filing After Leaving", 120, I, 0, 1800, "seconds"),
     ),
     "Pictures": (
+        Row("workflows", "Saved Workflows", 0, S, what="workflow files of mine can be run from a chat"),
         Row("face_strength", "Sharpen Faces Strength", 0.4, N, 0, 1),
         Row("face_max", "Faces Sharpened", 3, I, 0, 20, "at most, in one picture"),
         Row("face_small", "Small Face", 0.16, N, 0.02, 1, "of the picture's height; larger ones are left as they are"),

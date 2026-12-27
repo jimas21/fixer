@@ -838,6 +838,17 @@ with mock.patch.object(tray.subprocess, "Popen") as pop:
 check([Path(c.args[0][1]).name for c in pop.call_args_list] == ["fixer_links.py", "pair.py"] and all(c.args[0][2:] == ["--window"] for c in pop.call_args_list),
       "Add Key and Pair a phone open their own windows")
 
+# 12-27: "My workflows" is there once the folder is (the server makes it when Saved Workflows is on), and opens it
+item = next(x for x in t9.menu().items if isinstance(x, tuple) and x[0][0] == "My workflows")
+with mock.patch.object(tray, "ROOT", Path(TMP) / "flows"), mock.patch.object(tray.os, "startfile", create=True) as opened:
+    hidden = item[1]["visible"](None)
+    item[0][1]()
+    check(hidden is False and not opened.call_args_list and not (Path(TMP) / "flows").exists(), "no folder: no item, and nothing is made")
+    sec.at(Path(TMP) / "flows", "skills/My workflows").mkdir(parents=True)
+    item[0][1]()
+    check(item[1]["visible"](None) is True and Path(opened.call_args.args[0]) == sec.at(Path(TMP) / "flows", "skills/My workflows"),
+          "with the folder: the item opens it")
+
 # 12-26: the switch for its own updates, sealed once the version that is installed and the recovery code can open it
 own = Path(TMP) / "switch"
 (own / "self").mkdir(parents=True)

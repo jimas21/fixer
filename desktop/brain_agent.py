@@ -314,12 +314,13 @@ def _starts(name: str, args: dict, said) -> bool:
 PLAN = {"make_image": "make", "make_video": "video", "edit_photo": "redraw", "remove_from_photo": "remove",
         "cut_out": "cutout", "upscale_photo": "upscale", "another_take": "more", "watch_video": "watch_video",
         "scan_control": "scan_control", "cancel_jobs": "queue_cancel", "move_job": "queue_move",
-        "stop_everything": "stop_all", "free_memory": "free_memory"}
+        "stop_everything": "stop_all", "free_memory": "free_memory", "run_workflow": "workflow"}
 
 
 # 12-24: seeing what it made and carrying on. A making call may ask to "come back"; the turn is parked on the computer and
 # goes on when the phone says how it went (fixer_desktop.CARRY). Offered only to an app that can do that.
-MAKING = frozenset({"make_image", "make_video", "edit_photo", "remove_from_photo", "cut_out", "upscale_photo", "another_take"})
+MAKING = frozenset({"make_image", "make_video", "edit_photo", "remove_from_photo", "cut_out", "upscale_photo", "another_take",
+                    "run_workflow"})
 WORDS_STAY = frozenset(PLAN) | {SHOW}                    # what is said along with these is the answer, not a run-up to a look-up
 GO_ON = ("(Added automatically: what you wrote before this look-up is already on my screen as the start of your answer. Carry on "
          "from its last words; don't open again and don't repeat it.)")
@@ -1248,7 +1249,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         skills=None, keep=None, resume: dict | None = None, job=None, record=None, rest=None, hidden: str = "",
         original: list | None = None, sees: bool = True, look_first: bool = True,
         unseen: set | None = None, book=None, work_on=None, steps=None, hands=None, his=None,
-        made=(), kept_made=None) -> dict | None:
+        made=(), kept_made=None, plans=None) -> dict | None:
     """One answer. `turn(messages, tools, closed)` streams the model's words to the phone itself and returns (text, tool calls),
     each call {"id", "name", "arguments"}, and after those, if it has it, the thinking behind them. The rest are the helpers behind the research tools (text in, text out).
     `photo`: the open pictures as message parts (photo 1 first), shown when the model asks to look or is about to change one.
@@ -1268,7 +1269,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     `made`: the bare forms of the addresses in every file the model wrote that was delivered to this owner (Links.made_forms), across
     chats; an attached file's addresses that match are no address of anyone's. None = that sealed record can't be read or is not
     complete, so no attached file's addresses are trusted. `kept_made(forms)`: what the desk records a file's addresses with, before
-    the file leaves (fixer_self.mark_made when not given)."""
+    the file leaves (fixer_self.mark_made when not given). `plans`: {tool: function(args) -> (why it is not started, the phone's
+    action)} for making tools whose plan the server puts together."""
     steps = steps or Steps(emit, False)
     msgs = list(messages)
     names = {t["function"]["name"] for t in tools}
@@ -1641,6 +1643,16 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 results[c["id"]] = NO_MORE
             elif name in MAKING and carried and started:    # going on, it gets one try each time, however many it asks for
                 results[c["id"]] = NOT_RUN
+            elif plans and name in plans:
+                back = args.pop("come_back", None) is True
+                why, a = plans[name](args)
+                if why:
+                    results[c["id"]] = why
+                else:
+                    started.append(c["id"])
+                    wanted = wanted or back
+                    actions.append({**a, "line_up": True} if carried else a)
+                    results[c["id"]] = "Started."
             elif name in PLAN:
                 back = args.pop("come_back", None) is True   # never part of the phone's action
                 if name in MAKING:
@@ -1960,7 +1972,9 @@ def _step_of(name: str, args: dict) -> dict:
     get = lambda k: args.get(k) if isinstance(args.get(k), str) else ""  # noqa: E731
     many = lambda k: ", ".join(_site(x) if re.match(r"https?://", str(x), re.I) else str(x)  # noqa: E731
                                for x in (args.get(k) if isinstance(args.get(k), list) else [args.get(k)]) if x)
-    if name == "web_search":
+    if name == "run_workflow":
+        got = ("picture", "Starting a Workflow", "Started a Workflow", get("name"))
+    elif name == "web_search":
         got = ("web", "Searching the Web", "Searched the Web", get("query"))
     elif name in ("read_page", "render_page", "page_screenshot", "page_dom"):
         got = ("page", "Reading a Page", "Read a Page", _site(args.get("url")), args.get("url"))

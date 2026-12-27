@@ -62,7 +62,7 @@ import fixer_secure as sec
 import fixer_update as fu
 
 OWN = {"my_code", "change_code", "update_myself", "look_up"}      # their results are my own code or my own computer
-MAKES = {"make_image", "make_video", "cancel_jobs", "move_job", "stop_everything", "free_memory"}   # bring nothing in
+MAKES = {"make_image", "make_video", "run_workflow", "cancel_jobs", "move_job", "stop_everything", "free_memory"}   # bring nothing in
 KINDS = {".py", ".swift", ".md", ".json", ".yml", ".sh", ".ps1", ".html", ".txt"}
 NEVER = re.compile(r"(token|secret|credential|passw|api[_-]?key|private[_-]?key|local[.]json|keys[.]json|macros[.]json|"
                    r"tray[.]json|[.]env)", re.I)
@@ -306,7 +306,7 @@ def places() -> list[tuple[str, str]]:
         ("basalt/engine/, basalt/model/", "the chat engine; the chat models (.basalt, .gguf)"),
         ("models/", "hidden: downloaded picture, video and other models"),
         (".fixer-private/", "hidden: picture and video add-ons (LoRAs), also those Fixer trains, and downloaded skills"),
-        (sec.SKILLS.split("/")[0] + "/", "hidden: the owner's skills"),
+        (sec.SKILLS.split("/")[0] + "/", "hidden: the owner's skills and saved workflows"),
         ("comfyui/", "the picture and video engine"),
         ("voice/", "the speaking tools, and the voices made"),
         ("browsers/", "the headless browser"),

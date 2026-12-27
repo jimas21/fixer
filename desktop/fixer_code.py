@@ -33,7 +33,7 @@ Trouble = fw.Trouble
 LEFT_OUT = frozenset((                                   # picture, video and voice tools: they leave their room to code
     "make_image", "make_video", "edit_photo", "remove_from_photo", "cut_out", "upscale_photo", "another_take", brain_agent.BACK_TO,
     brain_agent.SHOW, "watch_video", "scan_control", "find_pictures", "hunt_pictures", "get_from_video", "scan_pictures",
-    "work_on_picture", "voices"))
+    "work_on_picture", "voices", "run_workflow"))
 GUIDE = (
     "CODE. This chat is for work on code. Keep answers short: what was changed, what a run showed, what is still open. Code that is in "
     "a file already is not repeated in the answer. Read the files a change touches first, run the project's own checks after it, and "

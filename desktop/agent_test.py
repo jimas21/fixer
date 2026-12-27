@@ -676,7 +676,7 @@ def case_carry_is_off_without_an_app_that_can():
         check("come_back" not in json.dumps(ba.MAKE), "the tools themselves are untouched")
         photo = {t["function"]["name"] for t in ba.toolbox(True, False, False, back="x")
                  if "come_back" in t["function"]["parameters"]["properties"]}
-        check(photo == set(ba.MAKING), f"every making tool: {photo}")
+        check(photo == set(ba.MAKING) - {"run_workflow"}, f"every making tool: {photo}")    # (that one is the server's: flows_test)
         for vision, dense, said in ((True, False, ba.COME_BACK), (False, False, ba.COME_BACK_BLIND),
                                     (False, True, ba.COME_BACK_BLIND + ba.COME_BACK_SLOW)):
             SPECS.clear()

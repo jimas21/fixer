@@ -301,8 +301,15 @@ FROM_OUTSIDE = frozenset(("web_search", "read_page", "find_pictures", "hunt_pict
 # results that can hold the model's own words from before: no link in them becomes one that may be opened
 OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place", "models", "settings", "terminal", "terminal_jobs", "keep_skill", "connections",
                             "projects", "start_work", "work"))        # (12-26: names it gave files, a step of work by itself, its report)
-# what can put words into the files of a project. 12-26: work that goes on by itself does so with no call of the chat's, and reports in its own words
-WRITES_FILES = frozenset(("change_file", "run_code", "terminal", "terminal_jobs", "place", "start_work", "work"))
+# what can put words into the files of a project (work that goes on by itself does so as well: _starts, fixer_work.Work.worked_alone)
+WRITES_FILES = frozenset(("change_file", "run_code", "terminal", "terminal_jobs", "place"))
+STOPPED = "Stopped while it ran: what it did is not known."     # on record for a call whose result Stop or an error took away
+
+
+def _starts(name: str, args: dict, said) -> bool:
+    """Did this call start work that goes on by itself, or take one up again? A refused one did not; one whose answer is not known
+    may have."""
+    return (name == "start_work" or name == "work" and args.get("action") == "resume") and not str(said).startswith("Not done")
 # tool -> the phone's name for it. (`edit_photo` also turns "change" into the phone's "prompt".)
 PLAN = {"make_image": "make", "make_video": "video", "edit_photo": "redraw", "remove_from_photo": "remove",
         "cut_out": "cutout", "upscale_photo": "upscale", "another_take": "more", "watch_video": "watch_video",
@@ -973,7 +980,7 @@ class Links:
                 self.put.append(x)
                 self._put += pieces
 
-    def recall(self, name: str, args, looked) -> None:
+    def recall(self, name: str, args, looked, said=None) -> None:
         """A call of an earlier answer, as the record has it. What the model wrote then is not known now either."""
         try:
             args = json.loads(args or "{}") if isinstance(args, str) else args
@@ -986,7 +993,7 @@ class Links:
                 self.put_on.add(str(args["not_kept"]))
         elif name in ("connections", "use_connection"):
             self.typed_out(self.leaves(args))
-        self.unsure = self.unsure or name in WRITES_FILES or name == "make_file" and bool(args.get("not_kept"))
+        self.unsure = self.unsure or name in WRITES_FILES or _starts(name, args, said) or name == "make_file" and bool(args.get("not_kept"))
         if name not in looked and name != "use_page":    # (a whole link in what a picture tool was given was let through by the guard then)
             self.heard({k: v for k, v in args.items() if not _linked(name, {k: v})})
 
@@ -995,7 +1002,7 @@ class Links:
         try:
             rec = record.record
             for e in [e for es in list(rec.work.values()) for e in es]:
-                self.recall(e["tool"], e["args"], looked)
+                self.recall(e["tool"], e["args"], looked, e["result"])
             # calls that are no longer kept: of the oldest messages, or of an answer he had made again
             self.unsure = self.unsure or rec.since > 1 or rec.next_r - 1 > sum(map(len, rec.work.values()))
             return True
@@ -1283,6 +1290,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
     # be carried out inside a link.
     known = Links(his or ())
     looked = {"web_search", "read_page"} | set(cap_web)
+    # work that goes on by itself writes with no call of the chat's: the computer says whether there is any here
+    alone = getattr(work_on, "worked_alone", None) or (lambda: False)
     if not resume:
         on_record = known.recall_all(record, looked)     # first: what it wrote then is no address of anyone else
         if not on_record:
@@ -1291,6 +1300,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             known.unsure = True
         else:                                            # an address the model wrote into any file it delivered, in any chat, is no address of anyone's
             known.made = "".join("\n" + str(x) for x in made) + "\n"
+        known.unsure = known.unsure or alone()
     earlier: dict = {}                                   # the calls of earlier answers: id -> what the model wrote in them
     for m in msgs if not resume else ():
         words = m["content"] if isinstance(m["content"], str) else "\n".join(x.get("text") or "" for x in m["content"] or [] if x.get("type") == "text")
@@ -1338,6 +1348,17 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
 
     def slowly(name: str, args: dict, call):
         return slow(call, step_of(name, args)["title"], steps.count())
+
+    def writing(name: str, args: dict, call):
+        """`slowly` for a call that can leave files behind. When Stop or an error takes its result away (None) it goes on record
+        all the same: what it wrote stays."""
+        got = None
+        try:
+            got = slowly(name, args, call)
+        finally:
+            if got is None and record:
+                record.kept(name, args, STOPPED, False)
+        return got
 
     def lighten(keep: int) -> int:
         """The thinking of all but the last rounds goes, and no longer counts. Returns the characters that frees."""
@@ -1481,11 +1502,18 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                         and c["name"] not in (SHOW, LOOK_BACK, brain_memory.BOOK) and c["id"] not in refused):
                     used(c["name"])
         told: set[str] = set()                           # calls that did something outside the pool below: each is a step
+
+        def record_them(ids):
+            for c in calls:
+                if record and c["id"] in ids:
+                    record.kept(c["name"], parsed[c["id"]], STOPPED if results[c["id"]] is None else results[c["id"]],
+                                c["name"] in FROM_OUTSIDE or c["name"] in cap_web or c["id"] in strange or c["id"] in foreign
+                                or bool(c["name"] in brain_skills.NAMES and skills and skills.outside(parsed[c["id"]])))
         for c in calls:
             name, args = c["name"], parsed[c["id"]]
             at, step = time.monotonic(), None
             # 12-26: from this call on, not from the next round on: a file it puts together here can be read back by the call after it
-            known.unsure = known.unsure or name in WRITES_FILES
+            known.unsure = known.unsure or name in WRITES_FILES or alone()
             if name in ("connections", "use_connection"):
                 known.typed_out(Links.leaves(args))
             steps.now, steps.live = (name if name in names else "unknown", args or {}), None
@@ -1554,12 +1582,13 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 share = max(1500, min(RESULT_CHARS, room - spent - sum(map(len, results.values()))))
                 at_work = at_work or name in ("change_file", "run_code")
                 step = live(name, args)
-                got = slowly(name, args, lambda: work_on.call(name, {**args, "_room": share}, read_web or seen_outside))
-                if cancel.is_set():
+                got = writing(name, args, lambda: work_on.call(name, {**args, "_room": share}, read_web or seen_outside))
+                if got is None:
                     return
                 results[c["id"]], outside = got
                 spent += len(c["arguments"] or "")
                 ran.add(c["id"])
+                known.unsure = known.unsure or alone() or _starts(name, args, results[c["id"]])     # (it may just have opened or begun)
                 if outside:
                     read_web = seen_outside = True
                     foreign.add(c["id"])
@@ -1569,8 +1598,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 running = name in ("terminal", "terminal_jobs")
                 at_work, rounds = at_work or running, CODE_ROUNDS if running else max(rounds, DESK_ROUNDS)
                 step = live(name, args)
-                got = slowly(name, args, lambda: hands.call(name, args, read_web or seen_outside, known))
-                if cancel.is_set():
+                got = writing(name, args, lambda: hands.call(name, args, read_web or seen_outside, known))
+                if got is None:
                     return
                 results[c["id"]], outside = got
                 spent += len(c["arguments"] or "")
@@ -1655,7 +1684,9 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 else:
                     seen[key] = ""
                     work.append((c["id"], name, args))
-            if cancel.is_set():                          # nothing of a stopped answer is recorded, and nothing after it begins
+            if c["id"] in ran:                           # at once: an answer that is stopped or breaks leaves what ran on record
+                record_them({c["id"]})
+            if cancel.is_set():                          # nothing after it begins
                 return
             if step:                                     # it was shown while it ran
                 steps.end(step, results[c["id"]], not _worked(name, args, results[c["id"]]))
@@ -1664,14 +1695,6 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
             if (step or c["id"] in told or c["id"] in ran) and not _worked(name, args, results[c["id"]]) and not results[c["id"]].startswith("Waits for my yes"):
                 steps.fails(name, args, results[c["id"]])
         steps.now = steps.live = None
-
-        def record_them(ids):
-            for c in calls:
-                if record and c["id"] in ids:
-                    record.kept(c["name"], parsed[c["id"]], results[c["id"]],
-                                c["name"] in FROM_OUTSIDE or c["name"] in cap_web or c["id"] in strange or c["id"] in foreign
-                                or bool(c["name"] in brain_skills.NAMES and skills and skills.outside(parsed[c["id"]])))
-        record_them(ran)
         if hands and ran:                                # a tool that counts only after work like this (fixer_learn.py)
             late, hint = hands.late([(c["name"], parsed[c["id"]] or {}, results[c["id"]]) for c in calls if c["id"] in ran])
             if late := [t for t in late if t["function"]["name"] not in names]:
@@ -1811,7 +1834,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         for c in calls:
             msgs.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": results[c["id"]]})
             spent += len(results[c["id"]])
-            if c["id"] in brought and c["name"] not in ("run_code", "change_file"):      # (those say what the model wrote or worked out)
+            if c["id"] in brought and c["name"] not in ("run_code", "change_file", "start_work", "work"):   # (those say the model's words)
                 known.add(results[c["id"]], "search" if c["name"] == "web_search" else "page", parsed[c["id"]] or {}, c["name"] not in looked)
         if text.strip() and not quiet:                   # those words are on the phone: the next round goes on from them
             msgs[-1]["content"] += "\n\n" + GO_ON

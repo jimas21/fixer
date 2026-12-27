@@ -58,10 +58,11 @@ class swapped:
 
 class Record:
     def __init__(self):
-        self.rows = []
+        self.rows, self.said = [], []
 
     def kept(self, tool, args, result, outside):
         self.rows.append(tool)
+        self.said.append(result)
 
 
 class Tools:
@@ -124,7 +125,7 @@ def go(script, does=lambda n, a, h: "Exit code 0 after 0.1 s.", cancel=None, too
         return words, [{"id": f"c{len(saw)}_{i}", "name": n, "arguments": json.dumps(a)} for i, (n, a) in enumerate(calls)], mind
     back = ba.run([{"role": "user", "content": "do it"}], [spec(n) for n in tools], turn, None, None, None, emit, cancel,
                   hands=hands, record=record, steps=ba.Steps(emit), **more)
-    return types.SimpleNamespace(back=back, saw=saw, closed=closed, frames=hands.frames, record=record.rows, began=hands.began, cancel=cancel,
+    return types.SimpleNamespace(back=back, saw=saw, closed=closed, frames=hands.frames, record=record.rows, kept=record.said, began=hands.began, cancel=cancel,
                                  text="".join(f["v"] for f in frames if f["t"] == "text"), hands=hands,
                                  status=[f["v"] for f in hands.frames if f["t"] == "status"], steps=[f["v"] for f in hands.frames if f["t"] == "step"])
 
@@ -151,7 +152,9 @@ def case_stop_frees_the_answer():
     time.sleep(0.4)
     check(took < 3 and got.back is None, f"the answer is free at once: {took:.1f} s")
     check(got.began == ["terminal"] and len(got.saw) == 1, f"what was next in line never begins: {got.began}")
-    check(got.record == [] and not any("seconds" in s for s in got.steps), f"nothing is recorded: {got.record} {got.steps}")
+    # 12-26: the call that was running is on record, so what it wrote stays unknown to later answers; nothing of what it gave
+    check(got.record == ["terminal"] and got.kept == [ba.STOPPED] and not any("seconds" in s for s in got.steps),
+          f"it is on record as stopped: {got.record} {got.kept} {got.steps}")
     check(len(got.frames) == n and "too late" not in got.status, "and what is left behind is not heard any more")
     check("Finished" not in got.text and "circles" not in got.text, f"no closing words after Stop: {got.text!r}")
     cancel = threading.Event()
@@ -160,7 +163,7 @@ def case_stop_frees_the_answer():
         cancel.set()
         return "Stopped."
     got = go([[RUN], "never"], ends_with_stop, cancel)
-    check(got.record == [] and len(got.saw) == 1, "a tool that comes back with the Stop is not recorded either")
+    check(got.record == ["terminal"] and got.kept == [ba.STOPPED] and len(got.saw) == 1, "also one that comes back with the Stop")
 
 
 def case_what_runs_is_said():

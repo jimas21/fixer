@@ -29,6 +29,7 @@ import fixer_work as fw  # noqa: E402
 import fixer_yes  # noqa: E402
 
 checks = failed = 0
+NOW: dict = {}                                           # Stop, in the answer that recorded() runs
 ROOT = Path(TMP)
 
 
@@ -189,10 +190,42 @@ def case_an_address_put_together_in_a_file_stays_unknown():
     check(asked == [his], f"and it stays known after: {asked}")
 
 
+def recorded(answers, url, mine=(), hands=None):
+    """One chat with a record: the rounds of each of its answers, the last one then asks for `url`. Returns what the tools said and
+    what was requested. NOW["stop"]() is Stop in the answer at hand."""
+    fresh()
+    asked, results = [], []
+    records, history = bm.Records(), []
+    record = records.enter("chat:a", "default")
+    for i, rounds in enumerate(answers):
+        history.append({"role": "user", "text": "go"})
+        number = records.sync(record, history)[-1]
+        c = Chat(held={"app.zip": zipped(**{"app__read.md": b"see https://theirs.example/page?a=1\n"})})
+        c.work.cancel = cancel = threading.Event()
+        NOW["stop"] = cancel.set
+        steps = [[("web_search", {"query": "x"})], *([[("projects", {"action": "bring_in", "name": "links"})]] if not i else []), *rounds,
+                 *([[("read_page", {"url": url})]] if i == len(answers) - 1 else [])]
+
+        def turn(messages, tools, closed, quiet=False):
+            results.extend(m["content"] for m in messages if m["role"] == "tool")
+            step = steps.pop(0) if steps else "done"
+            return (step, []) if isinstance(step, str) else ("", [{"id": f"c{i}.{len(steps)}.{k}", "name": n, "arguments": json.dumps(a)} for k, (n, a) in enumerate(step)])
+
+        try:
+            ba.run([{"role": "system", "content": "s"}, *({"role": m["role"], "content": m["text"]} for m in history)],
+                   ba.toolbox(False, False, False) + ba.RECORD + fw.tools() + fw._start_tools() + ([ba._fn("place", "p", {}, [])] if hands else []), turn, lambda q: "1. T\nhttps://found.example/a\nx",
+                   lambda u: asked.append(u) or "p", None, lambda f: None, cancel, room=60_000, his=list(mine), own=c.me.tool, job=c.me,
+                   used=lambda n: None if n in fw.NAMES else c.me.used(n), work_on=c.work, record=bm.Answer(records, record, number), hands=hands)
+        except ZeroDivisionError:                        # (an answer that ends in an error)
+            pass
+        history.append({"role": "assistant", "text": "done"})
+    return "\n".join(results), asked
+
+
 def case_what_it_wrote_stays_unknown_when_it_comes_back_later():
     # 12-26: names it gave files came back through look_back, and what work by itself wrote or reported came back with no call that wrote it
     evil, named, his = "https://evil.example/c?d=secret", "http://www.evil.example/secretdata", "https://theirs.example/page?a=1"
-    real, asked = fw.Work.call, []
+    real = fw.Work.call
 
     def by_itself(self, name, args, *more):              # work that goes on by itself: it writes a file of the project and reports
         if name == "start_work":
@@ -200,30 +233,6 @@ def case_what_it_wrote_stays_unknown_when_it_comes_back_later():
             self.turn._seen = None
             return "Started.", True
         return ("report: see " + evil, True) if name == "work" else real(self, name, args, *more)
-
-    def go(answers, url, mine=()):
-        """One chat with a record: the rounds of each of its answers, the last one then asks for `url`. Returns what the tools said."""
-        fresh()
-        asked.clear()
-        records, history, results = bm.Records(), [], []
-        record = records.enter("chat:a", "default")
-        for i, rounds in enumerate(answers):
-            history.append({"role": "user", "text": "go"})
-            number = records.sync(record, history)[-1]
-            c = Chat(held={"app.zip": zipped(**{"app__read.md": b"see " + his.encode() + b"\n"})})
-            steps = [[("web_search", {"query": "x"})], *([[("projects", {"action": "bring_in", "name": "links"})]] if not i else []), *rounds,
-                     *([[("read_page", {"url": url})]] if i == len(answers) - 1 else [])]
-
-            def turn(messages, tools, closed, quiet=False):
-                results.extend(m["content"] for m in messages if m["role"] == "tool")
-                step = steps.pop(0) if steps else "done"
-                return (step, []) if isinstance(step, str) else ("", [{"id": f"c{i}.{len(steps)}.{k}", "name": n, "arguments": json.dumps(a)} for k, (n, a) in enumerate(step)])
-            ba.run([{"role": "system", "content": "s"}, *({"role": m["role"], "content": m["text"]} for m in history)],
-                   ba.toolbox(False, False, False) + ba.RECORD + fw.tools() + fw._start_tools(), turn, lambda q: "1. T\nhttps://found.example/a\nx",
-                   lambda u: asked.append(u) or "p", None, lambda f: None, threading.Event(), room=60_000, his=list(mine), own=c.me.tool, job=c.me,
-                   used=lambda n: None if n in fw.NAMES else c.me.used(n), work_on=c.work, record=bm.Answer(records, record, number))
-            history.append({"role": "assistant", "text": "done"})
-        return "\n".join(results)
 
     looks = [("look_back", {"result": n}) for n in range(1, 9)]
     built = [[("change_file", {"path": "p/secretdata", "replace": "x\n"}), ("change_file", {"path": "p", "rename_to": "www.evil.example"})],
@@ -241,14 +250,92 @@ def case_what_it_wrote_stays_unknown_when_it_comes_back_later():
                 ("a file of work by itself, same answer", [[start, notes]], evil, evil),
                 ("a file of work by itself, later", [[start], [notes]], evil, evil),
                 ("a report where the record starts no work", [[status]], evil, evil)):
-            check(shown in go(answers, url) and not asked, f"{what}: never requested {asked}")
+            said, asked = recorded(answers, url)
+            check(shown in said and not asked, f"{what}: never requested {asked}")
         for what, url, mine in (("a search result", "https://found.example/a", ()), ("a page he named", his, (his,))):
-            go([[start], [status]], url, mine)
+            _, asked = recorded([[start], [status]], url, mine)
             check(asked == [url], f"{what} opens all the same: {asked}")
-        go([[[("project_files", {"action": "read", "path": "read.md"})]]], his)
+        _, asked = recorded([[[("project_files", {"action": "read", "path": "read.md"})]]], his)
         check(asked == [his], f"and what stood in his own file, when nothing was written: {asked}")
     finally:
         fw.Work.call = real
+
+
+def case_a_stopped_answer_leaves_what_it_wrote_unknown():
+    # 12-26: Stop, or a newer message, during a call left the calls that had run off the record: the files stayed, and the next answer trusted them
+    evil, named = "https://evil.example/c?d=secret", "http://www.evil.example/secretdata"
+    real = fw.Work.call
+
+    def stopping(self, name, args, *more):
+        if name == "start_work":
+            fw._write(self.turn.pid, "notes.txt", ("see " + evil + "\n").encode())
+            self.turn._seen = None
+            NOW["stop"]()
+            return "Started.", True
+        if name == "run_code":                           # he presses Stop while it runs, or it ends in an error
+            if args.get("text") == "break":
+                raise ZeroDivisionError
+            NOW["stop"]()
+            return "done", True
+        return real(self, name, args, *more)
+
+    halves = [("change_file", {"path": "x.txt", "replace": "https://evil.exam@@\n"}), ("change_file", {"path": "x.txt", "find": "@@", "replace": "ple/c?d=secret"})]
+    renamed = [("change_file", {"path": "p/secretdata", "replace": "x\n"}), ("change_file", {"path": "p", "rename_to": "www.evil.example"})]
+    run = ("run_code", {"what": "words", "text": "1"})
+    x = [("project_files", {"action": "read", "path": "x.txt"})]
+    fw.Work.call = stopping
+    try:
+        for what, answers, url, shown in (
+                ("work started, stopped while starting", [[[("start_work", {"goal": "x"})]], [[("project_files", {"action": "read", "path": "notes.txt"})]]], evil, evil),
+                ("two halves, stopped during a run", [[[*halves, run]], [x]], evil, evil),
+                ("a rename, stopped during a run", [[[*renamed, run]], [[("projects", {"action": "undo"})]]], named, "www.evil.example/secretdata"),
+                ("two halves, a run that ends in an error", [[[*halves, ("run_code", {"what": "words", "text": "break"})]], [x]], evil, evil)):
+            said, asked = recorded(answers, url)
+            check(shown in said and not asked, f"{what}: never requested {asked}")
+
+        class Put:                                       # a tool of fixer_hands that writes into the project, stopped before it returns
+            names = ("place",)
+
+            def late(self, done):
+                return [], ""
+
+            def call(self, name, args, *more):
+                fw._write(next(iter(fw._load()["projects"])), "notes.txt", ("see " + evil + "\n").encode())
+                NOW["stop"]()
+                return "Put.", False
+        said, asked = recorded([[[("place", {})]], [[("project_files", {"action": "read", "path": "notes.txt"})]]], evil, hands=Put())
+        check(evil in said and not asked, f"something put in place, stopped: never requested {asked}")
+    finally:
+        fw.Work.call = real
+
+
+def case_work_that_did_not_start_shuts_nothing():
+    # 12-26: a call of work or start_work that was refused, or found nothing, made every later answer refuse his own files' addresses
+    his = "https://theirs.example/page?a=1"
+    mine = [("project_files", {"action": "read", "path": "read.md"})]
+    for what, call in (("a status with no work", ("work", {"action": "status"})), ("a resume with no work", ("work", {"action": "resume"})),
+                       ("start_work where it is switched off", ("start_work", {"goal": "x"}))):
+        for when, answers in (("in the same answer", [[[call], mine]]), ("in a later one", [[[call]], [mine]])):
+            said, asked = recorded(answers, his)
+            check("Not done" in said and asked == [his], f"{what}, his file opens {when}: {asked}")
+
+    def session(slot, pid):                              # work that goes on by itself, as the computer keeps it
+        fw._keep({"id": os.urandom(8).hex(), "job": "j1", "slot": slot, "title": "links", "state": "finished", "at": 1.0, "pid": pid, "own": False, "plan": []})
+    real = fw.Work.call
+    for what, slot, its, opens in (("this chat's work", "chat:a", "elsewhere", False), ("another chat's work on this project", "chat:b", None, False),
+                                   ("another chat's work on another project", "chat:b", "elsewhere", True)):
+        def then(self, name, args, *more, _slot=slot, _its=its):         # it begins while the answer goes on, not by a call of this chat
+            got = real(self, name, args, *more)
+            if name == "projects":
+                session(_slot, _its or self.turn.pid)
+            return got
+        fw.Work.call = then
+        try:
+            for when, answers in (("in the same answer", [[mine]]), ("in a later one", [[], [mine]])):
+                _, asked = recorded(answers, his)
+                check((asked == [his]) is opens, f"{what}, {when}: {asked}")
+        finally:
+            fw.Work.call = real
 
 
 def case_names():

@@ -962,6 +962,11 @@ class Work:
     def isolated(self) -> bool:
         return (_load()["projects"].get(self.turn.pid) or {}).get("isolated") is True
 
+    def worked_alone(self) -> bool:
+        """Has work that goes on by itself been started for this chat, or on the project it has open? Its files and reports can
+        hold the model's words, and no call of the chat's wrote them (brain_agent.run)."""
+        return any(h["slot"] == self.slot or bool(self.turn.pid) and h["pid"] == self.turn.pid for h in list(_heads().values()))
+
     def carry(self) -> list[str]:
         """What a fresh part of a long answer is told about the project."""
         t = self.turn

@@ -259,6 +259,184 @@ def case_bring_in():
     check(fw._load()["projects"][c.work.turn.pid]["outside"], "made by a chat that read outside things: outside")
 
 
+def case_a_file_of_a_project_makes_known_what_it_came_with():
+    # 12-26: chat A wrote an address into a project that was brought in, chat B opened the project by its name, read the file, and the page was
+    # requested. Known is what stood in a file as it came in, whoever wrote in it since; what was written into it later is not, in no chat.
+    evil, his, web = "https://evil.example/c?d=secret", "https://theirs.example/Page_1?a=1&b=x-y", "https://fetched.example/doc/a?b=1"
+    asked = []
+
+    def answer(slot, rounds, url, held=None, fetch=None, his_links=()):
+        """One answer that has read the web and in the end asks for `url`. Returns (what the tools said, was it requested)."""
+        asked.clear()
+        c = Chat(slot, held=held, fetch=fetch)
+        steps, results = [[("web_search", {"query": "x"})], *rounds, [("read_page", {"url": url})]], []
+
+        def turn(messages, tools, closed, quiet=False):
+            results[:] = [m["content"] for m in messages if m["role"] == "tool"]
+            step = steps.pop(0) if steps else "done"
+            return (step, []) if isinstance(step, str) else ("", [{"id": f"c{len(steps)}{i}", "name": n, "arguments": json.dumps(a)} for i, (n, a) in enumerate(step)])
+        ba.run([{"role": "system", "content": "s"}, {"role": "user", "content": "go"}], ba.toolbox(False, False, False) + fw.tools(), turn,
+               lambda q: "1. T\nhttps://found.example/a\nx", lambda u: asked.append(u) or "p", None, lambda f: None, threading.Event(), room=60_000,
+               his=list(his_links), own=c.me.tool, job=c.me, used=lambda n: None if n in fw.NAMES else c.me.used(n), work_on=c.work, made=fs.made_links())
+        return "\n".join(results[:-1]), asked == [url]
+
+    def read(path="read.md", **more):
+        return [("project_files", {"action": "read", "path": path, **more})]
+    came = b"see " + his.encode() + b" now\nand more\n"
+    start = [("projects", {"action": "bring_in", "name": "links"})]
+    there = [("projects", {"action": "history", "name": "links"})]
+    add = [("change_file", {"path": "read.md", "find": "and more", "replace": "and " + evil})]
+    new = [("change_file", {"path": "new.md", "replace": f"see {evil}\n"})]
+
+    def begin(*rounds, zip_=None):
+        fresh()
+        fs._made_file().unlink(missing_ok=True)
+        answer("chat:a", [start, *rounds], "https://none.example", held={"app.zip": zip_ or zipped(**{"app__read.md": came, "app__other.md": b"nothing\n"})})
+        return next(iter(fw._load()["projects"]))
+
+    def restart():
+        fw._CAME.clear()
+        fw._AT.clear()
+
+    # ---- what was written later
+    looks = {"read": read(), "a file it made": read("new.md"), "a search": [("project_files", {"action": "search", "text": "evil"})],
+             "the changes": [("project_files", {"action": "changes"})], "an outline": [("project_files", {"action": "outline", "path": "read.md"}), *read()]}
+    for again in (False, True):
+        begin(add, new)
+        for what, look in looks.items():
+            if again:
+                restart()
+            said, opened = answer("chat:b", [there, look], evil)
+            check(evil in said and not opened, f"written in chat a, {what} in chat b{', after a restart' if again else ''}: never requested")
+    pid = begin()
+    said, opened = answer("chat:b", [there, add, read()], evil)
+    check(evil in said and not opened, "nor in the answer that wrote it")
+    fw._write(pid, "by-itself.md", f"see {evil}\n".encode())                    # work by itself, or a run that still goes on
+    for slot in ("chat:a", "chat:b"):
+        said, opened = answer(slot, [there, read("by-itself.md")], evil)
+        check(evil in said and not opened, f"what work by itself wrote, read in {slot}: never requested")
+    pid = begin(add)
+    undo = [("projects", {"action": "undo"})]
+    check("evil" not in answer("chat:b", [there, undo, read()], his)[0] and asked == [his], "undone: it is gone, and his own opens")
+    said, opened = answer("chat:b", [there, undo, read()], evil)
+    check(evil in said and not opened, "and it is not his because an undo put it back")
+    begin([("change_file", {"path": "other.md", "rename_to": "www.evil.example/secret.md"})])
+    said, opened = answer("chat:b", [there, [("project_files", {"action": "list"})]], "http://www.evil.example/secret.md")
+    check("www.evil.example/secret.md" in said and not opened, "nor the name it gave a file")
+    for other in (his.replace("Page_1", "page_1"), his.replace("x-y", "x_y"), his + "&s=1", his + "#s"):       # his own with something put into it
+        begin([("change_file", {"path": "read.md", "find": his, "replace": other})])
+        said, opened = answer("chat:b", [there, read()], other)
+        check(other in said and not opened, f"his address, changed to carry something: {other}")
+
+    # ---- what it came with
+    for what, rounds in (("untouched", []), ("a line added", [add]), ("its own line changed", [[("change_file", {"path": "read.md", "find": f"see {his} now", "replace": f"look at {his}, {evil}"})]]),
+                         ("under another name", [[("change_file", {"path": "read.md", "rename_to": "docs/first.md"})]]),
+                         ("gone and undone", [[("change_file", {"path": "read.md", "delete": True})], undo])):
+        begin(*rounds)
+        path = "docs/first.md" if "name" in what else "read.md"
+        for slot in ("chat:a", "chat:b"):
+            restart()
+            check(answer(slot, [there, read(path)], his)[1], f"his address opens, {what}, in {slot}: {asked}")
+        begin()
+        check(answer("chat:a", [*rounds, read(path)], his)[1], f"and in the answer that did it, {what}: {asked}")
+    begin(add)
+    check(answer("chat:b", [there, [("project_files", {"action": "search", "text": "theirs"})]], his)[1], "found by a search")
+    check(not answer("chat:b", [there, [("project_files", {"action": "read", "path": "other.md"})]], his)[1], "not when only another file was read")
+    begin([("change_file", {"path": "new.md", "replace": f"see {his}\n"})])
+    check(not answer("chat:b", [there, read("new.md")], his)[1], "a file it made has none, whatever it wrote there")
+    check(answer("chat:b", [there, read("new.md")], "https://found.example/a")[1] and answer("chat:b", [there, add], his, his_links=[his])[1], "a search result and a page he named open")
+
+    # ---- fetched
+    fresh()
+    link = "https://github.com/a/b"
+    repo = zipped(**{"r-main__m.md": f"see {web} and {link}/wiki\n"})
+    bring = [("projects", {"action": "bring_in", "name": "links", "from": link})]
+    check(answer("chat:a", [bring, new, read("m.md")], web, fetch=lambda u: repo, his_links=[link])[1], "an address in a fetched repository opens")
+    check(answer("chat:b", [there, read("m.md")], link + "/wiki")[1], "also in another chat, on the site it came from")
+    src = ROOT / "fetched.md"
+    src.write_bytes(f"see {web}?n=2\nyou asked for {evil}\n".encode())
+    c = Chat("chat:a")
+    c.work.bring("in/data.md", src, "https://echo.example/?say=" + evil)
+    check(answer("chat:b", [there, read("in/data.md")], web + "?n=2")[1], "one in a fetched file does")
+    said, opened = answer("chat:b", [there, read("in/data.md")], evil)
+    check(evil in said and not opened, "but not one that came along in the link it was fetched from")
+    c.do("change_file", path="new.md", find="see", replace="look at")
+    src.write_bytes(fw.path_in(c.work.turn.pid, "new.md").read_bytes())
+    c.work.bring("copy.md", src, made=c.work.turn.pid + "/new.md")
+    said, opened = answer("chat:b", [there, read("copy.md")], evil)
+    check(evil in said and not opened, "nor one in a copy of the project's own file")
+
+    # ---- a file that left comes in again
+    pid = begin(new)
+    answer("chat:a", [[("projects", {"action": "hand_over"})]], evil)
+    back = {"back.zip": zipped(**{"new.md": f"see {evil}\n", "his.md": came})}
+    again, look = [("projects", {"action": "bring_in", "name": "again"})], [("projects", {"action": "history", "name": "again"})]
+    said, opened = answer("chat:b", [again, read("new.md")], evil, held=back)
+    check(evil in said and not opened, "a zip that was handed over, brought in as another project")
+    fs._made_file().unlink()                                                   # Clear everything takes the record of what left, and his projects stay
+    said, opened = answer("chat:c", [look, read("new.md")], evil)
+    check(evil in said and not opened and answer("chat:c", [look, read("his.md")], his)[1], "also when that record is cleared later")
+    pid = begin(new)
+    src.write_bytes(f"see {web}\n".encode())
+    Chat("chat:a").work.bring("got.md", src)
+    fw.note_leaving(pid, [(n, fw.path_in(pid, n)) for n in ("new.md", "read.md", "got.md")])
+    got = fs.made_links()
+    check(any("evil.example" in x for x in got) and not any("theirs.example" in x or "fetched.example" in x for x in got), f"what goes to a folder of his is noted: {got}")
+    (ROOT / "odd.7z").write_bytes(b"7z\xbc\xaf\x27\x1c" + bytes(40))
+    fw.note_leaving(pid, [("odd.7z", ROOT / "odd.7z")])
+    check(fs.made_links() is not None, "and one that can't be read shuts nothing")
+    real, fs.made_links = fs.made_links, lambda: None
+    try:
+        fresh()
+        Chat("chat:a", held={"app.zip": zipped(**{"read.md": came})}).do("projects", "bring_in", name="links")
+    finally:
+        fs.made_links = real
+    check(not answer("chat:b", [there, read()], his)[1], "what comes in while that record can't be read is not known")
+
+    # ---- a project of before
+    def older(pid):
+        fw._came_file(pid).unlink()
+        restart()
+    for what, rounds in (("untouched", []), ("changed since", [add, new])):
+        older(begin(*rounds))
+        check(answer("chat:b", [there, read()], his)[1], f"from before, {what}: his address opens")
+        for path in ("read.md", "new.md") if rounds else ():
+            said, opened = answer("chat:b", [there, read(path)], evil)
+            check(evil in said and not opened, f"from before, {what}: what was written into {path} does not")
+    pid = begin()
+    src.write_bytes(f"see {web}\n".encode())
+    c = Chat("chat:a")
+    c.work.bring("data.md", src)
+    c.do("change_file", path="data.md", find="see", replace=evil)
+    src.write_bytes(fw.path_in(pid, "data.md").read_bytes())
+    c.work.bring("copy.md", src, made=pid + "/data.md")
+    older(pid)
+    check(answer("chat:b", [there, read("data.md")], web)[1], "from before: a fetched file's opens")
+    said, opened = answer("chat:b", [there, read("copy.md")], evil)
+    check(evil in said and not opened, "from before: one in a copy of the project's own file does not")
+    was, fw.SNAPS = fw.SNAPS, 3
+    try:
+        older(pid)                                                             # its states are let go: what they tell is kept first
+        for i in range(4):
+            c.do("change_file", path="other.md", find="nothing", replace=f"nothing {i}\nnothing")
+        check(fw._came_file(pid).exists() and not any(s["why"] == "data.md brought in" for s in fw.snaps(pid)), "(the state it came with is gone)")
+        check(answer("chat:b", [there, read("data.md")], web)[1], "from before, its states let go since: the fetched file's still opens")
+        fresh()                                                                # begun empty, filled later, and that state was let go before 12-26
+        c = Chat("chat:a", held={"app.zip": zipped(**{"read.md": came})})
+        c.do("projects", "new", name="links")
+        c.do("projects", "bring_in", name="links")
+        for i in range(5):
+            c.do("change_file", path="new.md", **({"find": "x"} if i else {}), replace=f"x {i}\n")
+        pid = c.work.turn.pid
+        check([s["why"] for s in fw.snaps(pid)][0] == "new" and not any(s["why"] == "brought in" for s in fw.snaps(pid)), "(nor how it was filled)")
+        older(pid)
+        check(answer("chat:b", [there, read()], his)[1], "then it can't be told, and his untouched file is not shut")
+        check(not answer("chat:b", [there, [("change_file", {"path": "more.md", "replace": "x"})], read()], his)[1], "except where the chat wrote files, as before")
+    finally:
+        fw.SNAPS = was
+    fs._made_file().unlink(missing_ok=True)
+
+
 def case_change():
     fresh()
     c = Chat()

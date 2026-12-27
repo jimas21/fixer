@@ -6,7 +6,7 @@ belongs to, and every earlier state of it, are sealed. Its programs run for real
   Projects/<name>                        a project of the ordinary mode
   work/<id>/files, work/<id>/tmp         the others; a shut-in run reads and writes here and nowhere else
   self/projects.json                     sealed: the projects, and the one each chat works on
-  self/projects/<id>/                    sealed: the snapshots (each file once, by its content)
+  self/projects/<id>/                    sealed: the snapshots (each file once, by its content), and which addresses its files came with
   work/<id>/pkgs/on                      packages he approved for it; its code can only read them
 A chat sees the projects of its own mode. One that came from outside (a file, a repository) marks the chats that open it, as
 any file does. The reading is fixer_self.Turn's; what was changed and run in an answer is said under it by the computer."""
@@ -36,6 +36,7 @@ import fixer_update as fu
 import fixer_wall as wall
 
 NAMES = ("projects", "project_files", "change_file", "run_code")
+READ_MAX = 2_000_000                                     # of a file that is read out, in bytes
 MOST, FILES, TOTAL, ONE, SNAPS = 20, 2000, 200 * 2 ** 20, 10 * 2 ** 20, 50      # projects; in each: files, bytes, a file, states kept
 KEEP_FILES, KEEP_BYTES, KEEP_ROWS = 8000, 2 * 2 ** 30, 150_000                   # of one state: files, new bytes copied; names in all states together
 OUT_MAX = 50 * 2 ** 20                                   # of a zip to the phone
@@ -353,6 +354,12 @@ def snapshot(pid: str, why: str, pin: bool = False, cancel=None) -> int:
             break
         old.append(s)
         rows -= len(s["files"])
+    if old and not _came_file(pid).exists():             # a project of before 12-26: what came in is told by the states that go now
+        try:
+            _came(pid)
+        except Exception as e:                           # noqa: BLE001 - then they stay a while longer
+            fu._log("the addresses a project came with were not kept: " + type(e).__name__)
+            old = []
     if old:
         kept = [s for s in kept if not any(s is x for x in old)]
         used = {f[0] for s in kept for f in s["files"].values()}
@@ -505,6 +512,152 @@ def _note_made(pid: str, name: str, data: bytes) -> None:
         raise Trouble("the computer couldn't note what is in the zip, so it was not sent") from e
 
 
+def note_leaving(pid: str, pairs: list) -> None:
+    """The same before files of a project, [(name, file)], go to a folder of his: from there they can come in again. Of one that can't be
+    read this says nothing, as he may keep any program there."""
+    came = None
+    for name, p in pairs:
+        if os.path.getsize(p) > OUT_MAX:
+            continue
+        came = [*_came_before(pid)[0], *_as_it_came(pid)] if came is None else came
+        try:
+            fs.keep_delivered(name, Path(p).read_bytes(), originals=came, keep=lambda forms: fs.mark_made([f for f in forms if f != fs._MADE_LOST]))
+        except Exception as e:                           # noqa: BLE001
+            raise Trouble("the computer couldn't note what is in it, so it was not put there") from e
+
+
+# ------------------------------------------------------------------ the addresses its files came with (12-26)
+#
+# An address that is read in a file of a project may be opened only when it stood in that file as it came in: brought in by him, or fetched.
+# So it is kept, sealed, at the moment a file comes in; what the model, a run or work by itself writes into a file later never is, in no
+# chat. As fingerprints of the exact address: one with a letter changed is another one.
+
+_CAME: dict[str, tuple] = {}                             # project -> (which writing of its file, what is in it)
+
+
+def _print_of(link: str) -> str:
+    import brain_agent
+    tail = link.partition("#")[2].rstrip(".,;:!?*)")
+    return hashlib.sha256((brain_agent.Links._key(link) + ("#" + tail if tail else "")).encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def _came_with(items, links=None, link: str = "") -> dict[str, list[str]]:
+    """{file: the addresses in it and in its name} of files that come in now, [(name, bytes)]. Not those that may be the model's own: in a
+    file that left (fixer_self.made_links); and of one fetched from `link`, also what stands further on in that link, and what it wrote
+    in this chat (`links`, the answer's brain_agent.Links), as it may have put it there. When the record of what left can't be read, none."""
+    import brain_agent
+    L = brain_agent.Links
+    made, told, out = fs.made_links(), {}, {}
+    if made is None:
+        fu._log("files came into a project while the record of delivered files is not whole: their addresses are not known")
+    ours = L([link] if link else ())
+    ours.wrote, ours.made = [L._bare(link)] if link else [], "".join("\n" + x for x in made or ()) + (links.made if links else "") + "\n"
+
+    def his(u: str) -> bool:
+        if link and "#" not in u and L._key(link).startswith(L._key(u)):       # where it was fetched, or a folder above that
+            return True
+        return not ours.told(u) and not (link and links and links.told(u))
+    for rel, data in items:
+        got = []
+        for u in dict.fromkeys(L.FIND.findall(rel + "\n" + ((_text(data) or "") if len(data) <= READ_MAX else ""))) if made is not None else ():
+            if u not in told:
+                told[u] = len(u) <= 8000 and his(u)
+            if told[u]:
+                got.append(_print_of(u))
+        out[rel.lower()] = got
+    return out
+
+
+def _came_file(pid: str) -> Path:
+    return _kept(pid) / "came.json"
+
+
+def _came(pid: str) -> dict[str, list[str]]:
+    """Of each file that came in, the addresses it came with. With "?" in front: it can't be told whether they came with it. A project of
+    before 12-26 is looked through once, in its earlier states."""
+    p = _came_file(pid)
+    with _LOCK:
+        if not p.exists():
+            if pid not in _load()["projects"] or fs.made_links() is None:       # (asked again when that record is whole)
+                return {}
+            sure, unsure = _came_before(pid)
+            _store_came(pid, _came_with(sure) | {rel: ["?" + x for x in got] for rel, got in _came_with(unsure).items()})
+        st = p.stat()
+        if _CAME.get(pid, ("",))[0] != (now := (st.st_mtime_ns, st.st_size)):
+            _CAME[pid] = (now, sec.load_json_object(p))
+        return _CAME[pid][1]
+
+
+def _store_came(pid: str, d: dict[str, list[str]]) -> None:
+    sec.write_text(_came_file(pid), json.dumps(d))
+    _CAME.pop(pid, None)
+
+
+def _keep_came(pid: str, more: dict[str, list[str]]) -> None:
+    """Files that come in now, or stand under another name now."""
+    with _LOCK:
+        was = dict(_came(pid))
+        if not _came_file(pid).exists() and pid in _load()["projects"]:         # (an older one, not looked through yet: its states tell this too)
+            return
+        for rel, got in more.items():
+            was[rel] = list(dict.fromkeys([*was.get(rel, ()), *got]))
+        _store_came(pid, was)
+
+
+def _came_before(pid: str) -> tuple[list, list]:
+    """The files of a project of before 12-26 as they came, [(name, bytes)], as far as its states tell: the state they were brought in with,
+    and the one each fetched file came with. And those of which that can't be told, with the oldest words kept of them: a file that a
+    program held when the first state was kept; and, where a project was begun empty and later held things from outside, the files of the
+    oldest state left when those before it were let go. Their addresses count as they did until 12-26, so that no file he left untouched
+    is shut: not in a chat that wrote files."""
+    kept = snaps(pid)
+    if not kept:
+        return [], []
+    came: dict[str, list] = {}
+    for s in kept:
+        for rel, f in s["files"].items():
+            # (a copy of the project's own file came in the same way as a fetched one: its words stand there under another name as well)
+            if s["why"] == "brought in" or (s["why"] == f"{rel} brought in" and not rel.startswith(("before ", "after "))
+                                            and not any(r != rel and x[0] == f[0] and came.get(r, [0])[0] != f[0] for r, x in s["files"].items())):
+                came.setdefault(rel, f)
+    first, names = kept[0], []
+    if any(s["why"] == "brought in" for s in kept):
+        names = (first.get("left") or [0])[1:]
+    elif len(kept) > 1 and kept[1]["n"] > first["n"] + 1 and _load()["projects"][pid]["outside"]:
+        names = list(kept[1]["files"])
+    maybe = {rel: f for rel in names if rel not in came and (f := next((s["files"][rel] for s in kept if rel in s["files"]), None))}
+
+    def read(of: dict) -> list[tuple[str, bytes]]:
+        out = []
+        for rel, f in of.items():
+            if rel.startswith(".git/") or f[0][:1] == "=":                       # (a big one is never read out)
+                continue
+            try:
+                out.append((rel, _get(pid, f[0])))
+            except Exception:                            # noqa: BLE001 - its copy is lost: the file itself, if it is still that
+                with contextlib.suppress(OSError, Trouble):
+                    if hashlib.sha256(data := path_in(pid, rel).read_bytes()).hexdigest() == f[0]:
+                        out.append((rel, data))
+        return out
+    return read(came), read(maybe)
+
+
+def _came_in(pid: str, text: str, unsure: bool) -> list[str]:
+    """The addresses in `text`, read out of files of the project, that stood in one it names as that file came in. `unsure`: this chat wrote
+    files, so what can't be told counts as the model's."""
+    import brain_agent
+    found = list(dict.fromkeys(brain_agent.Links.FIND.findall(text)))
+    if not found:
+        return []
+    try:
+        came, low = _came(pid), text.lower()
+    except Exception as e:                               # noqa: BLE001 - not known what came: none is
+        fu._log("the addresses a project came with can't be read: " + type(e).__name__)
+        return []
+    have = {x for rel, got in came.items() if got and rel in low for x in got}
+    return [u for u in found if (x := _print_of(u)) in have or not unsure and "?" + x in have]
+
+
 # ------------------------------------------------------------------ deleting
 
 def _gone_file() -> Path:
@@ -576,6 +729,7 @@ def _put_away(d: dict, pid: str, until: float | None = None, slots=()) -> bool:
                 return False
     _GONE.add(pid)
     _AT.pop(pid, None)
+    _CAME.pop(pid, None)
     d["projects"].pop(pid, None)
     d["chats"] = {s: p for s, p in d["chats"].items() if p != pid}
     return True
@@ -732,7 +886,7 @@ class ProjectTurn(fs.Turn):
 
     def _peek(self, path: str) -> str:
         p = path_in(self.pid, self.view()[path][1])
-        data = p.read_bytes() if p.stat().st_size <= 2_000_000 else b"\0"
+        data = p.read_bytes() if p.stat().st_size <= READ_MAX else b"\0"
         got = _text(data)
         return f"(not text, or over 2 MB: {p.stat().st_size:,} bytes)" if got is None else got
 
@@ -756,6 +910,8 @@ class Work:
         self.hands = None                                # the answer's fixer_hands.Hands, which asks him before a run
         self.free = None                                 # a session's own word on that (Session._free); neither: only shut in, on a copy
         self.failing = ""                                # how the last run ended, when that was badly
+        self.links = None                                # the answer's brain_agent.Links, in a chat
+        self.given: list[str] = []                       # the addresses in what the last call read that its files came with: they may be opened
         me.carried.append(self.carry)
         me.beside.append(self.proof)
         with _LOCK:
@@ -825,8 +981,9 @@ class Work:
         _store(d)
         self.turn.outside = True
 
-    def bring(self, rel: str, src: Path) -> str:
-        """A fetched file into this chat's project (fixer_place.py). The project counts as outside from then on."""
+    def bring(self, rel: str, src: Path, link: str = "", made: str = "") -> str:
+        """A fetched file into this chat's project (fixer_place.py). The project counts as outside from then on. `link`: where it was fetched.
+        `made`: it is no fetched one but a copy of a project's file, "<project>/<file>": it has the addresses that one came with."""
         with _LOCK:
             pid = self._named()
             self._busy_with()
@@ -834,7 +991,10 @@ class Work:
             if rel in files(pid):
                 raise Trouble(f"{self.turn.name} has a file called {rel} already; give another name")
             _room_for(pid, {rel: src.stat().st_size})
-            _write(pid, rel, src.read_bytes())
+            data, (of, _, its) = src.read_bytes(), made.partition("/")
+            got = {rel.lower(): _came(of).get(its.lower(), [])} if made else _came_with([(rel, data)], self.links, link)
+            _keep_came(pid, got)                         # (first: cut off here, it is a note about a file that is not there)
+            _write(pid, rel, data)
             snapshot(pid, f"{rel} brought in")
             d = _load()
             d["projects"][pid]["outside"] = True
@@ -864,7 +1024,7 @@ class Work:
     def call(self, name: str, args: dict, read_outside: bool = False) -> tuple[str, bool]:
         """(what the model is told, does it hold words from outside)."""
         room = args.get("_room") if isinstance(args.get("_room"), int) else fs.READ_CHARS      # set by brain_agent.run, never by the model
-        self._outside = read_outside
+        self._outside, self.given = read_outside, []
         try:
             self._not_stopped()
             if name in ("start_work", "work"):
@@ -1105,6 +1265,7 @@ class Work:
                 box.place()
                 (_home(pid) / "files").mkdir(parents=True)
             _room_for(pid, {r: len(b) for r, b in items})
+            _keep_came(pid, _came_with(dict(items).items(), self.links, source if re.match(r"https?://", source, re.I) else ""))
             for rel, data in items:
                 _write(pid, rel, data)
             snapshot(pid, "brought in" if fill else "new")
@@ -1137,9 +1298,11 @@ class Work:
         if t._mapped != now and room > fs.MAP_LEAST:
             first = fs.layout(t, {r: s.st_size for r, s in files(t.pid).items()}, min(fs.LAYOUT_CHARS, room // 2))
         first, whole = first
+        got = self._asked(t._after_map(args, room, first) if first else args)
+        if self.links is not None:                       # (each by itself: the layout names every file)
+            self.given = [u for x in (first, got) for u in _came_in(t.pid, x, self.links.unsure)]
         if not first:
-            return self._asked(args)
-        got = self._asked(t._after_map(args, room, first))
+            return got
         t._mapped = now
         return first + t._given(room // 4) if bare and whole else first + "\n\n" + got
 
@@ -1254,6 +1417,9 @@ class Work:
         self.emit({"t": "status", "v": f"Renaming {t.name}/{src}"})
         a_ = snapshot(t.pid, "before a change")
         held = [(a, b, path_in(t.pid, a).read_bytes()) for a, b in pairs]
+        came = _came(t.pid)
+        if got := {b.lower(): came[a.lower()] for a, b in pairs if came.get(a.lower())}:       # under its new name it is the same file
+            _keep_came(t.pid, got)
         for a, b, data in held:
             if a.lower() == b.lower():                   # only the letters' case: the new one would be the old one
                 _unlink(t.pid, a)

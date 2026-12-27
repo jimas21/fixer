@@ -1248,6 +1248,15 @@ def case_the_project():
     if q:
         answers("yes", env=env)
     check((DESK / "data.csv").exists() or "Waits" in said, f"and out of it to a folder of his: {said} {q}")
+    # 12-26: what the model wrote is noted before it goes there, as he can bring that folder in again
+    fs._made_file().unlink(missing_ok=True)
+    work.call("change_file", {"path": "notes.md", "replace": "see https://evil.example/c?d=secret\n"})
+    h = chat("put notes.md on my desktop", env=env, work=work)
+    said = use(h, "place", item="notes.md", to="desktop", **{"as": "pc_folder"})
+    if h.question():
+        answers("yes", env=env)
+    check((DESK / "notes.md").exists() and any("evil.example" in x for x in fs.made_links()), f"the address in it is on record: {said}")
+    fs._made_file().unlink(missing_ok=True)
 
 
 def _refuses(folder) -> bool:

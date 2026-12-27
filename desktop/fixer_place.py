@@ -484,13 +484,17 @@ def _add_on(src: Path, part: dict, env) -> tuple[str, dict]:
 def _project(src: Path, part: dict, env) -> tuple[str, dict]:
     if not part.get("work"):
         raise Trouble("start or open a code project first (projects)")
-    return "`" + part["work"].bring((part["to"].strip("/\\") + "/" if part.get("to") else "") + part["name"], src) + "` is in the project.", {}
+    card = part["from"]
+    return "`" + part["work"].bring((part["to"].strip("/\\") + "/" if part.get("to") else "") + part["name"], src, card.get("url") or card.get("link") or "",
+                                    card.get("made") or "") + "` is in the project.", {}
 
 
 def _pc_folder(src, part: dict, env) -> tuple[str, dict]:
     """`src`: a fetched file, or [(name, file), ...] out of the project."""
     folder = _folder(part["to"], env)
     pairs = src if isinstance(src, list) else [(part["name"], src)]
+    if pid := part.get("pid") or ((part.get("from") or {}).get("made") or "").partition("/")[0]:
+        fixer_work.note_leaving(pid, pairs)
     got = _courier({"do": "put", "folder": str(folder), "mark": bool(part.get("web")),
                     "files": [[str(p), n, n.casefold() in [x.casefold() for x in part.get("over") or []]] for n, p in pairs]})
     return f"`{part['name']}` is in `{folder}`." + (" What was there before is kept for 30 days." if any(x[3] for x in got) else ""), {"files": got}
@@ -910,7 +914,7 @@ def _do(part: dict, card, taken, ctx) -> str:
         return said
     if len(taken) == 1 and "/" not in taken[0][0]:
         taken = [(part["name"], taken[0][1])]
-    said, back = _pc_folder(taken, part, ctx.env)
+    said, back = _pc_folder(taken, {**part, "pid": ctx.work.turn.pid}, ctx.env)
     _note(ctx.slot, "", part["name"], back, ctx.env)
     return said
 

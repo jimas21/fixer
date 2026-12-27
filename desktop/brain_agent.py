@@ -1008,6 +1008,14 @@ class Links:
         if "?" not in at:
             self._keep(at, "page")
 
+    def told(self, link: str) -> bool:
+        """May this address, in a file that comes into a project now, be the model's own? Not one that was known before."""
+        return (link not in self or "#" in link) and (self._stood(link, self.wrote + self._put, self.made) or self._typed(link))
+
+    def _typed(self, link: str) -> bool:
+        """Does it hold a piece the model typed into a page?"""
+        return bool(self._put) and bool(c := self._bare(link)) and any("/" in w.strip("/") and w in c for w in self._put)
+
     def add(self, text: str, source: str, wrote=(), all_of_it: bool = False) -> None:
         """`wrote`: the arguments of the call whose result this is. What stands in them, whole or cut short and in whatever spelling, is
         not known because it came back. `all_of_it`: nor what the model wrote in the calls before (`heard`)."""
@@ -1021,8 +1029,7 @@ class Links:
             u = m[0]
             if len(u) > 8000 or (key := self._key(u)) in self.by and "#" not in u:
                 continue
-            if (own or made) and ("#" in u or not any(x.startswith(key) for x in before)) and (
-                    self._stood(u, own, made) or self._put and (c := self._bare(u)) and any("/" in w.strip("/") and w in c for w in self._put)):
+            if (own or made) and ("#" in u or not any(x.startswith(key) for x in before)) and (self._stood(u, own, made) or self._typed(u)):
                 continue
             new, size = new + 1, size + len(u)
             if new > self.MOST or size > self.CHARS:
@@ -1313,6 +1320,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
 
     def heard_made(forms) -> None:                       # a file that leaves now: refused for the rest of this answer as well
         known.made = (known.made or "\n") + "".join(x + "\n" for x in forms)
+    if work_on:                                          # what comes into a project is compared with what the model wrote here
+        work_on.links = known
     if desk:                                             # the desk records before the bytes leave, so a Stop drops nothing
         desk.kept_made, desk.on_made = kept_made, heard_made
     went_back = bool(resume and resume.get("went_back"))  # my original is the open photo: the plan says so first
@@ -1553,8 +1562,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 if outside:
                     read_web = seen_outside = True
                     foreign.add(c["id"])
-                    if not known.unsure:                 # (what it wrote into the project would come back as an address of it)
-                        brought.add(c["id"])
+                for u in getattr(work_on, "given", ()):  # of what it read there only the addresses its files came with, whoever wrote in them since
+                    known.add(u, "page")
             elif hands and name in hands.names:          # fetching, putting in place: in the order asked, it asks him itself
                 running = name in ("terminal", "terminal_jobs")
                 at_work, rounds = at_work or running, CODE_ROUNDS if running else max(rounds, DESK_ROUNDS)

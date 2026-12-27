@@ -2402,7 +2402,8 @@ class LlamaBrain:
                 log.info("the chat model runs from memory: loaded in %.1f s, drafter %s", time.monotonic() - began,
                          "on" if drafted else "off")
             else:
-                log.info("the chat model is loaded in %.1f s, %.1f GB", time.monotonic() - began, _pack_size(pack) / 1024 ** 3)
+                log.info("the chat model is loaded in %.1f s, %.1f GB", time.monotonic() - began,
+                         _pack_size(pack) / 1024 ** 3 if pack.is_file() else 0.0)
             return port
         finally:
             self.starting = False

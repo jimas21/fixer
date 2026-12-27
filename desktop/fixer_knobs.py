@@ -297,8 +297,8 @@ LEFT_OUT = {
 IN_APP = ("Think", "Enhance Prompt", "Match Prompt", "Sharpen Faces", "Picture Model", "Auto-Fix Pictures", "Exact Wording", "Ask Before Making",
           "Choose Videos", "Use in Chats", "Save Automatically", "18+", "Keep Songs When Erasing", "Free Up Computer")
 IN_TRAY = ("Start with Windows",)
-GROUPS = ("Chat Model", "Modes", "Voice and Skills", *[g for g in _TABLE if g != "Protection and Starting"], "Protection and Starting", "Questions")
-BRIEF = {"Video Scans, Fine Tuning", "Long Chats", "Picture Prompts", "Loading and Memory of the Computer"}      # in the whole list: how many, not which
+GROUPS = ("Chat Model", "Added Picture Models", "Modes", "Voice and Skills", *[g for g in _TABLE if g != "Protection and Starting"], "Protection and Starting", "Questions")
+BRIEF = {"Added Picture Models", "Video Scans, Fine Tuning", "Long Chats", "Picture Prompts", "Loading and Memory of the Computer"}      # in the whole list: how many, not which
 
 
 # ---------------------------------------------------------------- the settings kept elsewhere
@@ -331,6 +331,27 @@ def _of_model(env, ident: str = "") -> list[Row]:
     return out
 
 
+def _of_pictures(env) -> list[Row]:
+    """Steps, guidance, sampler and schedule of each picture model he added. Unset is its family's."""
+    out = []
+    for m in env.picture_models():
+        for key, label, kind, lo, hi in (("steps", "Steps", I, *m["numbers"]["steps"]), ("cfg", "Guidance", N, *m["numbers"]["cfg"]),
+                                         ("sampler", "Sampler", "choice", {x: x for x in m["samplers"]}, None),
+                                         ("scheduler", "Schedule", "choice", {x: x for x in m["schedules"]}, None)):
+            out.append(Row(f"picture:{m['file']}:{key}", f"{m['name']}: {label}", m["family"][key], kind, lo, hi,
+                           group="Added Picture Models", where="picture"))
+    return out
+
+
+def _picture(r: Row, env) -> tuple[dict, str]:
+    """The added model a row is about, and which of its settings."""
+    file, key = r.key[8:].rsplit(":", 1)
+    m = next((m for m in env.picture_models() if m["file"] == file), None)
+    if m is None:
+        raise Trouble("that setting isn't there any more")
+    return m, key
+
+
 def _rows(env, mode: str) -> list[Row]:
     """Everything a chat of this mode may see, in the order of the groups. What can't be reached just now is left out."""
     out = []
@@ -341,6 +362,7 @@ def _rows(env, mode: str) -> list[Row]:
         except Exception as e:                           # noqa: BLE001 - one place that fails never hides the others
             fu._log("a part of the settings can't be read: " + type(e).__name__)
     add(lambda: _of_model(env))
+    add(lambda: _of_pictures(env))
     add(lambda: [Row("slot:" + s["name"], f"{s['name']} Model", None, "choice", env.chat_models(), what="the chat model that answers in this mode",
                      deep="it is a sealed mode" if s["sealed"] else "", group="Modes", where="slot") for s in env.modes(mode)])
     add(lambda: [Row("voice", "Voice", None, "choice", v, what="the voice that reads aloud", group="Voice and Skills", where="voice")] if (v := env.voices()) else [])
@@ -361,6 +383,9 @@ def _own(r: Row, env):
     if r.where == "model":
         ident, key = r.key[6:].rsplit(":", 1)
         return env.model(ident)["own"].get(key)
+    if r.where == "picture":
+        m, key = _picture(r, env)
+        return m["own"].get(key)
     return _now(r, env)
 
 
@@ -376,6 +401,9 @@ def _now(r: Row, env):
     if r.where == "model":
         ident, key = r.key[6:].rsplit(":", 1)
         return env.model(ident)["now"].get(key)
+    if r.where == "picture":
+        m, key = _picture(r, env)
+        return m["now"][key]
     if r.where == "slot":
         return env.slot_model(r.key[5:])
     if r.where == "voice":
@@ -396,6 +424,9 @@ def _write(r: Row, v, env) -> None:
     elif r.where == "model":
         ident, key = r.key[6:].rsplit(":", 1)
         env.set_model(ident, key, v)
+    elif r.where == "picture":
+        file, key = r.key[8:].rsplit(":", 1)
+        env.set_picture(file, key, v)
     elif r.where == "slot":
         env.point(r.key[5:], v)
     elif r.where == "voice":
@@ -456,7 +487,7 @@ def _value(r: Row, said):
     """What is stored for his words; None = the default again. Raises when it isn't one this setting takes."""
     text = ("on" if said else "off") if isinstance(said, bool) else str(said if said is not None else "").strip()
     if text.casefold() in ("default", "automatic", "recommended") and _flat(text) not in [_flat(x) for x in (r.lo.values() if r.kind == "choice" else ())]:
-        if r.where in ("local", "model"):
+        if r.where in ("local", "model", "picture"):
             return None
         if r.default is None:
             raise Trouble(f"{r.label} has no default")
@@ -607,7 +638,7 @@ def tools() -> list[dict]:
 
 
 def _line(r: Row, env) -> str:
-    own, now = _own(r, env) if r.where in ("local", "model") else None, _now(r, env)
+    own, now = _own(r, env) if r.where in ("local", "model", "picture") else None, _now(r, env)
     return f"- {r.label}: {_shown(r, now)}" + (" (changed)" if own is not None and (r.default is None or now != r.default) else "")
 
 

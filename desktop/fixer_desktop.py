@@ -4641,12 +4641,19 @@ def _models_facts(slot: str = "") -> str:
         L.append(f"- state: {LLAMA.state()} (not loaded right now)")
     # pictures and edits
     L.append("PICTURE AND EDIT MODELS (recipes on this computer; ready = files are downloaded)")
-    for rid, r in CREATE_RECIPES.items():
+    for rid, r in _recipes().items():
+        if r.get("held"):
+            continue
         try:
             ready = _recipe_ready(r)
         except Exception:                                # noqa: BLE001
             ready = False
         d = r.get("defaults", {})
+        if r.get("added"):
+            L.append(f"- {r['name']} (id {rid}, {'ready' if ready else 'needs ' + _added_missing(r['added'])}): the file "
+                     f"{r['unet']} that was added, drawn as {CREATE_RECIPES[r['added']]['name']} is; {d.get('steps', '?')} steps, "
+                     f"guidance {d.get('cfg', '?')}, sampler {d.get('sampler', '?')}")
+            continue
         size = sum(_tree_size(_snapshot(n)) for n in r.get("needs", []))
         L.append(f"- {r['name']} (id {rid}, {'ready' if ready else 'NOT downloaded'}): repos {', '.join(r.get('needs', []))}"
                  f"{'; file ' + r['file'][1] if r.get('file') else ''}; {d.get('steps', '?')} steps, guidance {d.get('cfg', '?')}, "
@@ -4923,7 +4930,7 @@ def _settings_facts(p: dict) -> str:
         elif choice == "auto":
             L.append("- Picture Model: Auto")
         else:
-            r = CREATE_RECIPES.get(choice)
+            r = _recipes().get(choice)
             L.append("- Picture Model: " + (r["name"] if r else "one this computer doesn't know"))
         for key, label in (("enhance", "Enhance Prompt"), ("check", "Match Prompt"), ("faces", "Sharpen Faces")):
             if isinstance(o.get(key), bool):
@@ -6889,6 +6896,29 @@ class _HandsEnv:
     def pictures_changed() -> None:
         if not QUEUE.busy():                             # never under a picture or video that is being drawn
             COMFY.stop()                                 # so the next one sees it
+
+    @staticmethod
+    def picture_said(to: Path, kind: str) -> str:
+        """What putting a picture model's file in place came to."""
+        said = f"`{to.name}` is with the picture models ({kind.replace('_', ' ')})"
+        r = _added_recipes().get(ADDED + to.stem) if kind == "diffusion_models" else None
+        if not r or r["unet"] != to.name:
+            return said + ". It is not in the list of models to choose until there is a recipe for it."
+        if r["held"]:
+            return said + " and can be chosen once the comparison is revealed."
+        missing = _added_missing(r["added"])
+        return f"{said} and can now be chosen as {r['name']}" + (f", once {missing} is here too." if missing else ".")
+
+    @staticmethod
+    def picture_models() -> list[dict]:
+        """The added models that have settings of their own to change (fixer_knobs.py)."""
+        keys = ("steps", "cfg", "sampler", "scheduler")
+        return [{"file": r["unet"], "name": r["name"], "now": {k: r["defaults"][k] for k in keys}, "own": r["mine"],
+                 "family": {k: CREATE_RECIPES[r["added"]]["defaults"][k] for k in keys},
+                 "samplers": PICTURE_SAMPLERS, "schedules": PICTURE_SCHEDULES, "numbers": PICTURE_NUMBERS}
+                for r in _added_recipes().values() if not r["held"]]
+
+    set_picture = staticmethod(lambda file, key, value: _set_picture(file, key, value))
 
     @staticmethod
     def _point(name: str, model: str | None, only_if: str | None = None) -> tuple[str, str | None]:
@@ -10459,8 +10489,8 @@ def _lora_catalog_for_ai(safe: bool, limit: int = 64) -> list[str]:
 
 def _macro_vocab(safe: bool) -> str:
     models = []
-    for rid, r in CREATE_RECIPES.items():
-        if not _recipe_ready(r) or (safe and rid in _adult_models()):
+    for rid, r in _recipes().items():
+        if r.get("held") or not _recipe_ready(r) or (safe and rid in _adult_models()):
             continue
         fam = str(r.get("lora_family") or "")
         models.append(f"{rid} (family: {fam})" if fam else rid)
@@ -10480,7 +10510,7 @@ def _macro_vocab(safe: bool) -> str:
 
 def _recipe_family(mid) -> str:
     """The add-on family a model id takes ("" when the model or its family is unknown: nothing then filters)."""
-    return str(CREATE_RECIPES.get(mid, {}).get("lora_family") or "") if mid else ""
+    return str(_recipes().get(mid, {}).get("lora_family") or "") if mid else ""
 
 
 def _lora_fits(it: dict, fam: str, lib: dict) -> bool:
@@ -10541,7 +10571,8 @@ def _clean_patch(ap: dict, safe: bool, ctx: dict | None = None) -> dict:
             out["settings"] = s
     if "model" in ap:
         mid = str(ap["model"] or "")
-        if mid in CREATE_RECIPES and _recipe_ready(CREATE_RECIPES[mid]) and not (safe and mid in _adult_models()):
+        r = _recipes().get(mid)
+        if r and not r.get("held") and _recipe_ready(r) and not (safe and mid in _adult_models()):
             out["model"] = mid
     if isinstance(ap.get("loras"), list):
         role_map = _macros().get("roles") or {}
@@ -10777,8 +10808,8 @@ def _clean_wishlist(raw, safe: bool) -> list[dict]:
         return []
     known = set(LORA_FAMILIES)
     adult = _adult_models()
-    have = {str(r.get("lora_family") or "") for rid, r in CREATE_RECIPES.items()
-            if r.get("lora_family") and _recipe_ready(r) and not (safe and rid in adult)}
+    have = {str(r.get("lora_family") or "") for rid, r in _recipes().items()
+            if r.get("lora_family") and not r.get("held") and _recipe_ready(r) and not (safe and rid in adult)}
     out: list[dict] = []
     for it in raw[:6]:
         if not isinstance(it, dict):
@@ -11038,7 +11069,7 @@ def _payload_builder(op: str, payload: dict) -> str:
         if payload.get("safe") is True and recipe in _adult_models():      # job_comfy_run swaps it: the same rule
             return (_first_ready([x for x in _auto_models().get("picture_safe") or [] if x not in _adult_models()])
                     or {}).get("builder", "")
-        return (CREATE_RECIPES.get(recipe) or {}).get("builder", "")
+        return (_recipes().get(recipe) or {}).get("builder", "")
     except Exception:                                    # noqa: BLE001
         return ""
 
@@ -11106,13 +11137,13 @@ def _prepare_pictures(target, p: dict | None, emit, cancel) -> None:
         if target is job_comfy_image:
             r = _picture_recipe(p)
         elif target is job_comfy_run and (p.get("values") or {}).get("image_mode") not in ("edit", "reference", "paint"):
-            r = CREATE_RECIPES.get(p.get("recipe") or "")
+            r = _recipes().get(p.get("recipe") or "")
         else:
             r = None                                   # edits run the editor's models: the engine start is the win
         rid = _recipe_id(r) if r else None
-        if (not rid or rid not in CREATE_RECIPES or rid == COMFY.last_recipe       # (a test entry is not read ahead)
+        if (not rid or rid not in _recipes() or rid == COMFY.last_recipe           # (a test entry is not read ahead)
                 or (getattr(_TL, "safe", False) and rid in _adult_models())
-                or not _recipe_ready(CREATE_RECIPES[rid]) or cancel.is_set()):
+                or not _recipe_ready(_recipes()[rid]) or cancel.is_set()):
             return
         asyncio.run(_comfy_run(_warmup_workflow(rid), lambda obj: None, cancel))
         if not cancel.is_set():
@@ -11585,6 +11616,8 @@ def _added(kind: str, name: str) -> bool:
 def _listed(r: dict) -> bool:
     """Is the recipe given to the phone's lists? A ready one is, but not a 2.1 that is whole only thanks to
     models\\added: that one works when it is named, and the lists stay as they were."""
+    if r.get("added"):                                  # (one that lacks a part is listed, and says which when chosen)
+        return not r["held"]
     if not _recipe_ready(r):
         return False
     if r.get("builder") != "qwen21" or not any(_added(kind, name) for kind, name in (
@@ -11638,13 +11671,14 @@ def _qwen21_explicit(mode, brain_flag=None, base_recipe=None) -> tuple[str, floa
     return lora
 
 
-def _qwen21_head(explicit_lora=None, loras=None, sigmas: str | None = None, te: str | None = None) -> tuple[dict, list]:
+def _qwen21_head(explicit_lora=None, loras=None, sigmas: str | None = None, te: str | None = None,
+                 unet: str | None = None) -> tuple[dict, list]:
     """Nodes shared by make and edit (same ids, same inputs): "1" model, "2" text reader, "3" VAE, "7" sigmas, "8"
     sampler. The explicit add-on is node "5" (only when on); phone style add-ons chain as "20<i>"; "4" is Turbo's
-    cache node, last before the guider. `te` names the text reader instead of the usual choice. Returns (graph,
-    model link)."""
+    cache node, last before the guider. `te` names the text reader and `unet` the model file instead of the usual
+    ones. Returns (graph, model link)."""
     wf = {
-        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": QWEN21_UNET, "weight_dtype": "default"}},
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet or QWEN21_UNET, "weight_dtype": "default"}},
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": te or _qwen21_te() or QWEN21_TE, "type": "qwen_image",
                                                      "device": "default"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": QWEN21_VAE}},
@@ -11667,12 +11701,20 @@ def _qwen21_head(explicit_lora=None, loras=None, sigmas: str | None = None, te: 
 
 
 def _qwen21_workflow(prompt: str, w: int, h: int, seed: int, cfg: float = 1.0, negative: str = "",
-                     explicit_lora=None, loras=None, start=None, sigmas: str | None = None, te: str | None = None) -> dict:
+                     explicit_lora=None, loras=None, start=None, sigmas: str | None = None, te: str | None = None,
+                     unet: str | None = None, own: dict | None = None) -> dict:
     """Qwen-Image 2.1 Turbo text to picture, as ComfyUI's own template builds it (no prompt enhancer): 8 fixed sigmas,
     euler, cfg 1. `start` = (photo file, strength 0.05..1, w, h): redraw that fraction of the photo (SplitSigmasDenoise
-    keeps the later part of the 8 sigmas)."""
+    keeps the later part of the 8 sigmas). `own`: an added model's own settings; steps or a schedule of its own
+    take the place of the fixed sigmas."""
     w, h = max(256, w // 32 * 32), max(256, h // 32 * 32)
-    wf, model = _qwen21_head(explicit_lora, loras, sigmas, te)
+    wf, model = _qwen21_head(explicit_lora, loras, sigmas, te, unet)
+    own = own or {}
+    if "steps" in own or "scheduler" in own:
+        wf["7"] = {"class_type": "BasicScheduler", "inputs": {"model": model, "scheduler": own.get("scheduler", "simple"),
+                                                              "steps": int(own.get("steps", 8)), "denoise": 1.0}}
+    if "sampler" in own:
+        wf["8"]["inputs"]["sampler_name"] = own["sampler"]
     wf.update({
         "20": {"class_type": "TextEncodeQwenImage21", "inputs": {"clip": ["2", 0], "prompt": prompt,
                                                                  "negative_prompt": negative or "", "resolution": 1024}},
@@ -11700,12 +11742,13 @@ def _qwen21_workflow(prompt: str, w: int, h: int, seed: int, cfg: float = 1.0, n
 
 
 def _qwen21_edit_workflow(prompt: str, images: list, seed: int, explicit_lora=None, resolution: int | None = None,
-                          loras=None, reference_size: tuple | None = None, sigmas: str | None = None) -> dict:
+                          loras=None, reference_size: tuple | None = None, sigmas: str | None = None,
+                          unet: str | None = None) -> dict:
     """Qwen-Image 2.1 Turbo photo edit with 1 to 3 photos (image 1 is the one being changed and sets the shape),
     using the same loaded model, reader and VAE as the pictures. `resolution` is the pixel budget per side
     (1024 = about 1 MP, 0 = each photo's own size). `reference_size` (w, h): a new picture that borrows from the
     photos, in its own shape, instead of the photo's."""
-    wf, model = _qwen21_head(explicit_lora, loras, sigmas)
+    wf, model = _qwen21_head(explicit_lora, loras, sigmas, unet=unet)
     n = len(images[:3])
     res = int(resolution if resolution is not None else _tune("qwen21_edit_resolution", 1024))
     enc = {"clip": ["2", 0], "vae": ["3", 0], "prompt": _qwen21_refs(prompt, n), "negative_prompt": "",
@@ -11902,7 +11945,8 @@ def _moss_edit_workflow(prompt: str, negative: str, images: list, w: int, h: int
 
 
 def _krea2_workflow(prompt: str, w: int, h: int, seed: int, steps: int = 8, sampler: str = "euler",
-                    scheduler: str = "simple", loras: list | None = None, unet: str | None = None) -> dict:
+                    scheduler: str = "simple", loras: list | None = None, unet: str | None = None,
+                    cfg: float = 1.0) -> dict:
     """Krea 2 Turbo, template image_krea2_turbo_t2i: 8 steps, CFG 1, the negative is the positive zeroed out."""
     wf = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet or _krea2_file(),
@@ -11912,7 +11956,7 @@ def _krea2_workflow(prompt: str, w: int, h: int, seed: int, steps: int = 8, samp
         "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
         "5": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
         "6": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
-        "8": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": seed, "steps": int(steps), "cfg": 1.0,
+        "8": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": seed, "steps": int(steps), "cfg": float(cfg),
                                                    "sampler_name": sampler, "scheduler": scheduler,
                                                    "positive": ["4", 0], "negative": ["5", 0],
                                                    "latent_image": ["6", 0], "denoise": 1.0}},
@@ -12142,6 +12186,143 @@ def _trial_recipe(choice: str, p: dict) -> dict:
     return r
 
 
+# ---- Picture makers the owner's own files make (12-26: "Shouldn't it auto populate"). A diffusion model in models\added
+# whose family has a maker above is a maker too: that family's graph, text reader, VAE and settings, with this file as the
+# model. Looked for at every asking, so putting a file there or taking it away needs no restart.
+ADDED = "added:"                                        # how such a maker's id begins
+PICTURE_SETTINGS = ROOT / "picture_models.json"         # sealed, what a file has of its own: {file: {"steps": .., ..}}
+PICTURE_SAMPLERS = ("euler", "euler_ancestral", "er_sde", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_sde", "res_multistep", "uni_pc")
+PICTURE_SCHEDULES = ("simple", "beta", "karras", "exponential", "sgm_uniform", "normal")
+PICTURE_NUMBERS = {"steps": (1, 50), "cfg": (1, 10)}
+_FAMILY_SEEN: dict = {}                                 # file -> ((size, mtime), family): a header is read once
+
+
+def _file_family(f: Path) -> str:
+    """The maker above a diffusion model file belongs to, "" = none. Told by what is inside; Kromoss is MOSS-Image inside
+    and needs its turbo add-on, so it goes by the name."""
+    try:
+        st = f.stat()
+        seen = (st.st_size, st.st_mtime_ns)
+        if _FAMILY_SEEN.get(str(f), ("",))[0] != seen:
+            try:
+                family = fixer_place.picture_family(fixer_place.tensors(f))
+            except fixer_place.Trouble:                  # not whole, or not such a file
+                family = ""
+            if family == "moss" and "kromoss" in f.name.lower():
+                family = "kromoss"
+            _FAMILY_SEEN[str(f)] = (seen, family)
+        return _FAMILY_SEEN[str(f)][1]
+    except OSError:
+        return ""
+
+
+def _own_settings(said) -> dict:
+    """What of a file's entry in PICTURE_SETTINGS counts."""
+    out = {}
+    for k, v in said.items() if isinstance(said, dict) else ():
+        if k in PICTURE_NUMBERS and type(v) in (int, float) and PICTURE_NUMBERS[k][0] <= v <= PICTURE_NUMBERS[k][1]:
+            out[k] = int(v) if k == "steps" else float(v)
+        elif (k, v) in [*(("sampler", x) for x in PICTURE_SAMPLERS), *(("scheduler", x) for x in PICTURE_SCHEDULES)]:
+            out[k] = v
+    return out
+
+
+def _set_picture(file: str, key: str, value) -> None:
+    """One setting of one added model; None: its family's again."""
+    def how(d):
+        mine = {k: v for k, v in (d.get(file) or {}).items() if k != key}
+        if value is not None:
+            mine[key] = value
+        d.pop(file, None)
+        if mine:
+            d[file] = mine
+    sec.update_json(PICTURE_SETTINGS, how)
+
+
+def _model_name(stem: str) -> str:
+    """A file's name as a model's: spaces for _ and -, without the words for how its numbers are stored."""
+    words = [w for w in re.split(r"[\s_\-]+", stem) if w
+             and not re.fullmatch(r"(?i)u?int8|fp8|fp16|fp32|bf16|nvfp4|mxfp8|convrot|scaled|e4m3fn", w)]
+    name = " ".join(words) or stem
+    return name[:1].upper() + name[1:]
+
+
+def _added_missing(family: str) -> str:
+    """What the maker above `family` needs beside a model file and isn't here, in words; "" = nothing."""
+    if family == "qwen21":
+        if _qwen21_te() is None:
+            return "the Qwen-Image 2.1 text reader"
+        ok = _added("vae", QWEN21_VAE) or _has(QWEN21_REPO, f"vae/{QWEN21_VAE}")
+        return "" if ok else "the Qwen-Image 2.1 VAE"
+    label, repo, reader, vae = (("Krea 2", KREA2_REPO, KREA2_TE, KREA2_VAE) if family == "krea2" else
+                                ("MOSS-Image", MOSS_REPO, MOSS_TE, MOSS_VAE))
+    for kind, name, what in (("text_encoders", reader, "text reader"), ("vae", vae, "VAE")):
+        if not (_added(kind, name) or _has(repo, f"{kind}/{name}")):
+            return f"the {label} {what}"
+    if family == "kromoss" and not _has(KROMOSS_REPO, f"experimental/{KROMOSS_TURBO}"):
+        return "Kromoss's turbo add-on"
+    return "" if _comfy_version() >= (0, 46, 0) else "a newer ComfyUI"
+
+
+def _held_files() -> set:
+    """The files that are makers in a blind test under way."""
+    return {TRIAL_RECIPES[m]["unet"] for m in BLIND.holds() if m in TRIAL_RECIPES}
+
+
+def _added_recipes() -> dict[str, dict]:
+    """{id: recipe} for the owner's own files. An entry is its family's with: "added" (the family's id), "unet" (the
+    file), its own settings in "defaults" (and alone in "mine"), and "held" (a blind test: not for any list)."""
+    folder = PICTURES_ADDED / "diffusion_models"
+    files = sorted(folder.glob("*.safetensors"), key=lambda f: f.name.lower()) if folder.is_dir() else []
+    # not the files a maker above loads itself: those of its download, and 2.1's, which it also takes from models\added
+    theirs = {QWEN21_UNET} | {name for repo, name in ((MOSS_REPO, MOSS_UNET), (KROMOSS_REPO, KROMOSS_UNET),
+                                                      *((KREA2_REPO, n) for n in KREA2_UNETS.values()))
+                              if files and _has(repo, f"diffusion_models/{name}")}
+    found = [(f, family) for f in files if f.name not in theirs and (family := _file_family(f))]
+    if not found:
+        return {}
+    try:
+        said = sec.load_settings(PICTURE_SETTINGS)
+    except Exception:                                    # noqa: BLE001 - none there, or one that can't be read
+        said = {}
+    held, out = _held_files(), {}
+    names = {r["name"].lower() for r in CREATE_RECIPES.values()}
+    for f, family in found:
+        base, mine = CREATE_RECIPES[family], _own_settings(said.get(f.name) if isinstance(said, dict) else None)
+        name = _model_name(f.stem)
+        if name.lower() in names:
+            name = f.stem.replace("_", " ") + ("" if f.stem.replace("_", " ").lower() not in names else " (added)")
+        names.add(name.lower())
+        out[ADDED + f.stem] = {**base, "id": ADDED + f.stem, "name": name, "added": family, "unet": f.name, "note": None,
+                               "needs": [], "ready": lambda family=family: not _added_missing(family),
+                               "defaults": {**base["defaults"], **mine}, "mine": mine, "held": f.name in held}
+    return out
+
+
+def _recipes() -> dict[str, dict]:
+    """Every picture maker: the ones above, then the ones the owner's files make."""
+    return {**CREATE_RECIPES, **_added_recipes()}
+
+
+def _added_choice(p) -> dict | None:
+    """The added maker a request names."""
+    c = p.get("model_choice") if isinstance(p, dict) else None
+    return _added_recipes().get(c) if isinstance(c, str) and c.startswith(ADDED) else None
+
+
+def _all_here(r: dict) -> dict:
+    """An added maker that was asked for draws, or says what it lacks: never another in its place."""
+    if missing := _added_missing(r["added"]):
+        raise UserFacing(f"{r['name']} needs {missing}, which isn't on your computer, so nothing was made.")
+    return r
+
+
+def _family_id(rid):
+    """The maker above that `rid` belongs to, when it is an added one; else `rid` as it is."""
+    r = _added_recipes().get(rid) if isinstance(rid, str) and rid.startswith(ADDED) else None
+    return r["added"] if r else rid
+
+
 _START_POINTS = {   # builder -> (blank-canvas node, vae output, node whose denoise sets the strength)
     "moss": ("6", ["3", 0], "8"),
     "kromoss": ("6", ["3", 0], "8"),
@@ -12199,7 +12380,8 @@ def _paint_workflow(r: dict, v: dict, w: int, h: int, seed: int, loras: list, cr
         # The crop is image 1 of the 2.1 editor at its own size (resolution 0, so the mask lines up); only the masked
         # part is redrawn, at full strength (the 8 sigmas are fixed).
         wf = _qwen21_edit_workflow(v.get("prompt") or "", [crop_name], seed,
-                                   _qwen21_explicit(v.get("explicit"), None, None), resolution=0, loras=loras)
+                                   _qwen21_explicit(v.get("explicit"), None, None), resolution=0, loras=loras,
+                                   unet=r.get("unet"))
         wf["42"] = {"class_type": "LoadImageMask", "inputs": {"image": mask_name, "channel": "red"}}
         wf["43"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["300", 0], "vae": ["3", 0]}}
         wf["6"] = {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["43", 0], "mask": ["42", 0]}}
@@ -12404,7 +12586,10 @@ def _adult_models() -> set:
         cfg = sec.load_settings(PHONE_CONFIG).get("adult_models")
     except Exception:
         cfg = None
-    return set(cfg) if isinstance(cfg, list) and cfg else set(ADULT_MODELS_DEFAULT)
+    out = set(cfg) if isinstance(cfg, list) and cfg else set(ADULT_MODELS_DEFAULT)
+    if out:                                             # an added model is 18+ when its family's maker is
+        out |= {rid for rid, r in _added_recipes().items() if r["added"] in out}
+    return out
 
 
 def _auto_models() -> dict:
@@ -12437,6 +12622,9 @@ def _picture_recipe(p: dict) -> dict | None:
     if _trial_choice(p):                               # 12-26: a test entry is drawn as named or not at all
         return _trial_recipe(choice, p)
     a = _auto_models()
+    added = _added_choice(p)
+    if added and not (p.get("safe") is True and choice in _adult_models()):
+        return _all_here(added)
     if p.get("safe") is True:                          # 11-19: 18+ off -> an everyday model, never an 18+ one
         if choice and choice != "auto" and choice not in _adult_models():
             r = CREATE_RECIPES.get(choice)
@@ -13763,12 +13951,14 @@ def _recipe_workflow(r: dict, v: dict, w: int, h: int, seed: int, loras: list | 
     if builder == "qwen21":
         addon = None if r.get("trial") else _qwen21_explicit(v.get("explicit"), v.get("brain_explicit"),
                                                              v.get("base_recipe"))
-        return _qwen21_workflow(prompt, w, h, seed, v.get("cfg", 1.0), negative or "", addon, loras, te=r.get("te"))
+        return _qwen21_workflow(prompt, w, h, seed, v.get("cfg", 1.0), negative or "", addon, loras, te=r.get("te"),
+                                unet=r.get("unet"), own=r.get("mine"))
     if builder in ("moss", "kromoss"):
         return _moss_workflow(prompt, negative or "", w, h, seed, v["steps"], v["cfg"], v["sampler"], v["scheduler"],
                               loras, kromoss=builder == "kromoss", unet=r.get("unet"))
     if builder == "krea2":
-        return _krea2_workflow(prompt, w, h, seed, v["steps"], v["sampler"], v["scheduler"], loras, unet=r.get("unet"))
+        return _krea2_workflow(prompt, w, h, seed, v["steps"], v["sampler"], v["scheduler"], loras, unet=r.get("unet"),
+                               cfg=r["defaults"]["cfg"])     # (no guidance control: only a file's own setting moves it)
     if builder == "ming":
         return _ming_workflow(prompt, w, h, seed, v["steps"], v["sampler"], v["scheduler"])
     raise UserFacing("That picture model isn't available.")
@@ -13842,6 +14032,8 @@ def _menu_value(choice) -> str:
 def _recipe_controls(r: dict) -> list[dict]:
     d = r["defaults"]
     samplers, schedules = RECIPE_CHOICES.get(r["builder"], (["euler"], ["simple"]))
+    samplers = samplers if d["sampler"] in samplers else [d["sampler"], *samplers]      # an added model's own
+    schedules = schedules if d["scheduler"] in schedules else [d["scheduler"], *schedules]
     c = [
         {"key": "prompt", "label": "Describe the picture", "kind": "text",
          "help": r.get("prompt_help", "Say what's in it, where, the light and the style. Your words go to the model "
@@ -14127,7 +14319,7 @@ def job_comfy_recipes(p: dict, emit, cancel):
                 "lora_family": r.get("lora_family"), "controls": _recipe_controls(r),
                 "toggles": _recipe_toggles(r), "adult": k in adult,          # 11-19: an 18+ model
                 "both": bool(r.get("both_modes")) and k not in adult}         # 12-19: everyday AND listed under 18+
-               for k, r in CREATE_RECIPES.items() if _listed(r)]
+               for k, r in _recipes().items() if _listed(r)]
     loras = sec.addons(COMFY_LORAS)
     threading.Thread(target=_lora_nsfw_backfill, daemon=True, name="lora-nsfw").start()   # 11-19: Make opened
     emit({"t": "info", "recipes": recipes, "loras": loras, "lora_library": _lora_entries()})
@@ -14236,7 +14428,7 @@ def _make_catalog() -> dict:
                 model_id = _recipe_id(alt)
                 d = {k: x for k, x in d.items()
                      if k not in ("steps", "cfg", "shift", "sampler", "scheduler", "negative", "explicit_addon")}
-            r = CREATE_RECIPES.get(model_id)
+            r = _recipes().get(model_id)
             if not r or not _listed(r):
                 continue
             dflt = r["defaults"]
@@ -14290,7 +14482,7 @@ def job_comfy_run(p: dict, emit, cancel):
         vals = {k: val for k, val in (p.get("values") or {}).items()
                 if k not in ("steps", "cfg", "sampler", "scheduler", "shift", "detail", "negative", "loras")}
         p = {**p, "recipe": recipe, "values": vals}
-    r = CREATE_RECIPES.get(recipe)
+    r = _recipes().get(recipe)
     if not r:
         raise UserFacing("That recipe isn't on your computer.")
     v = {**r["defaults"], **(p.get("values") or {})}
@@ -14314,6 +14506,8 @@ def job_comfy_run(p: dict, emit, cancel):
         painted = _joined_words(str(v.get("prompt") or ""), str(v["change"])) if v.get("prompt") else str(v["change"])
         v["prompt"] = str(v["change"]).strip()
         v["description"] = painted                       # 12-17: the next change must know about this one
+    if r.get("added") and not spot and v.get("image_mode") not in ("edit", "reference"):
+        _all_here(r)                                    # (an edit is drawn by the editor)
     # 12-17: the words this picture is drawn from, sent back with it, so "same seed" and the next change start from them.
     v["words"] = str(v.get("description") or ("" if "spot_editor" in v else v.get("prompt")) or "")
     editing = v.get("image_mode") in ("edit", "reference")
@@ -14374,6 +14568,8 @@ def job_comfy_run(p: dict, emit, cancel):
 
 
 def _recipe_id(r: dict) -> str | None:
+    if r and r.get("added"):
+        return r["id"]
     rid = next((k for k, x in CREATE_RECIPES.items() if x is r), None)
     if rid is None and r and r.get("trial") and _trials_on():
         rid = next((k for k, x in TRIAL_RECIPES.items() if x is r), None)
@@ -14574,6 +14770,9 @@ def _pick_editor(v: dict, recipe_id: str | None, words: str) -> tuple[str, bool]
     # 12-25: "edit_of" (the chat, on Auto) is what is being changed: "photo", or the maker that drew it. `recipe_id` is there
     # only the maker a NEW picture would get, and it sent an explicit edit of a photo to the MOSS editor.
     recipe_id = v.get("edit_of") or recipe_id
+    family = _family_id(recipe_id)
+    if family != "qwen21" or _qwen21_ready():            # (the built-in 2.1 edits an added 2.1's, when it is here)
+        recipe_id = family
     # 12-19: MOSS-Image's own editor, for MOSS-Image / Kromoss pictures (Auto) or when picked (Editor "moss").
     if _moss_edit_ready() and (editor == "moss" or (editor == "auto" and recipe_id in ("moss", "kromoss"))):
         return "moss", False
@@ -14671,7 +14870,8 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
                 qprompt, qneg = _model_prompt_grammar("qwen21", prompt, v.get("negative") or "")
                 wf = _qwen21_workflow(qprompt, pw, ph, s_i, v.get("cfg", 1.0), qneg or "",
                                       _qwen21_explicit(v.get("explicit"), v.get("brain_explicit"), recipe_id), loras,
-                                      start=(photo_name, float(v.get("strength") or 0.6), pw, ph))
+                                      start=(photo_name, float(v.get("strength") or 0.6), pw, ph), unet=r.get("unet"),
+                                      own=r.get("mine"))
             else:
                 wf = _recipe_workflow(r, v, pw, ph, s_i, loras)
                 _start_from(wf, builder, photo_name, pw, ph, float(v.get("strength") or 0.6))
@@ -14907,8 +15107,9 @@ def job_comfy_edit(p: dict, emit, cancel):
     ComfyUI's private input folder only for this job."""
     import uuid
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
-    want21 = p.get("model_choice") == "qwen21"
-    want_moss = p.get("model_choice") in ("moss", "kromoss", "Comfy-Org/MOSS-Image", "lodestones/Kromoss") \
+    choice = _family_id(p.get("model_choice"))
+    want21 = choice == "qwen21" and (p.get("model_choice") == "qwen21" or _qwen21_ready())
+    want_moss = choice in ("moss", "kromoss", "Comfy-Org/MOSS-Image", "lodestones/Kromoss") \
         and _moss_edit_ready()                                   # 12-19: a MOSS / Kromoss picture is edited by MOSS
     if want21 or want_moss:
         COMFY.ensure_current(status)
@@ -14971,10 +15172,10 @@ def _comfy_edits_ready() -> bool:
 
 def _warmup_workflow(recipe: str) -> dict:
     """A 1-step 64x64 picture: makes ComfyUI read the recipe's models from disk into memory."""
-    r = CREATE_RECIPES[recipe]
+    r = _recipes()[recipe]
     if r.get("builder") == "qwen21":
         # No add-on; one short step (only the loaders matter: node "7" differs from a real job, the models do not).
-        return _qwen21_workflow("warm-up", 64, 64, 0, sigmas="1.0, 0")
+        return _qwen21_workflow("warm-up", 64, 64, 0, sigmas="1.0, 0", unet=r.get("unet"))
     return _recipe_workflow(r, {**r["defaults"], "prompt": "warm-up", "steps": 1, "detail": "Off"}, 64, 64, 0)
 
 
@@ -14986,11 +15187,11 @@ def job_comfy_warm(p: dict, emit, cancel):
     as they do after a real picture; beside one that leaves the card they are unloaded from it."""
     model = RETIRED_PICTURE_IDS.get(p.get("model") or "", p.get("model") or "")
     recipe = COMFY_RECIPES.get(model)
-    if p.get("model_choice") in CREATE_RECIPES:        # the picture model picked in Options
+    if p.get("model_choice") in _recipes():            # the picture model picked in Options
         recipe = p["model_choice"]
     if p.get("safe") is True and recipe in _adult_models():
         recipe = None                                  # 11-19: 18+ off -> never preload an 18+ model
-    if recipe and _recipe_ready(CREATE_RECIPES[recipe]) and recipe not in COMFY.warmed and not cancel.is_set():
+    if recipe and _recipe_ready(_recipes()[recipe]) and recipe not in COMFY.warmed and not cancel.is_set():
         COMFY.ensure_current()
         try:
             asyncio.run(_comfy_run(_warmup_workflow(recipe), lambda obj: None, cancel))
@@ -17910,7 +18111,8 @@ def _chat_change(op: str, p):
     base = str(p.get("base_prompt") or "").strip()
     # 12-25: the editor goes by what is being changed: my own photo, also when I picked a maker myself, or (on Auto) the
     # maker the app says drew the picture. None: a drawn picture with a maker I picked, or an app that doesn't say.
-    being, by = None, p.get("made_with")
+    being, by = None, _family_id(p.get("made_with"))
+    choice = _family_id(p.get("model_choice"))
     if p.get("model_choice") in (None, "", "auto"):
         known = isinstance(by, str) and by in CREATE_RECIPES and p.get("from_photo") is not True
         being = by if known else "photo" if p.get("from_photo") is not False else None
@@ -17918,8 +18120,8 @@ def _chat_change(op: str, p):
             being = "photo"
     elif p.get("from_photo") is True:
         being = "photo"
-    editor = ("qwen21" if p.get("model_choice") == "qwen21" else
-              "moss" if (being or rid) in ("moss", "kromoss") and _moss_edit_ready() else "auto")
+    editor = ("qwen21" if choice == "qwen21" and (p.get("model_choice") == "qwen21" or _qwen21_ready()) else
+              "moss" if (being or _family_id(rid)) in ("moss", "kromoss") and _moss_edit_ready() else "auto")
     if editor == "auto" and p.get("explicit") is True and _qwen_edit_ready(True):
         editor = "qwen-explicit"                         # the chat model's own call (dropped again when 18+ is off)
     v = {"image": p["image"], "shape": shape, "count": 1, "editor": editor, **({"edit_of": being} if being else {})}
@@ -17955,8 +18157,9 @@ def _target(op: str, payload: dict):
         return _trial_refused
     target = _in_worker(op) if op in WORKER_OPS else JOBS[op]
     safe = isinstance(payload, dict) and payload.get("safe") is True
-    if op == "image" and not payload.get("image") and (_trial_choice(payload) or COMFY.available() and (     # (a test
-            safe or _chat_recipe(payload.get("model")) or _picture_recipe(payload))):     # entry: never the old helper)
+    if op == "image" and not payload.get("image") and (_trial_choice(payload) or _added_choice(payload)  # (a test or added
+            or COMFY.available() and (safe or _chat_recipe(payload.get("model")) or _picture_recipe(payload))):     # entry:
+        # never the old helper)
         target = job_comfy_image                       # ComfyUI recipes for new pictures (11-19: always when 18+ off)
     if op == "video" and COMFY_VIDEO and COMFY.available() and _wan14_ready():
         target = job_comfy_video                       # Wan 2.2 A14B in ComfyUI (the 5B helper is the fallback)

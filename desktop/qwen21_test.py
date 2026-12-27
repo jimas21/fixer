@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import threading
@@ -1804,6 +1805,212 @@ def case_21_from_added():
         check([x["id"] for x in fd._make_catalog()["recipes"]] == ["s"], "and so is its style")
     finally:
         fd.PICTURES_ADDED, fd.RECIPE_FILE = saved, recipes_file
+        shutil.rmtree(MODELS, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ makers from the owner's own files (12-26)
+
+KREA2_SIGNS = ("txtfusion.projector.weight", "first.weight", "blocks.0.attn.wq.weight")
+MOSS_SIGNS = ("shared_block_modulation.weight", "layers.0.proj.ffn_up_gate.weight")
+Q21_SIGNS = ("txt_in.text_norm.weight", "modulation.1.weight", "transformer_blocks.0.attn.norm_q.weight", "img_in.weight",
+             "proj_out.weight", "transformer_blocks.0.img_mlp.gate_up.weight")
+
+
+def add_model(name: str, keys, top: str = "", kind: str = "diffusion_models") -> Path:
+    """A small real .safetensors file with those tensor names."""
+    head = json.dumps({top + k: {"dtype": "F32", "shape": [1], "data_offsets": [4 * i, 4 * i + 4]}
+                       for i, k in enumerate(keys)}).encode()
+    f = fd.PICTURES_ADDED / kind / name
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_bytes(struct.pack("<Q", len(head)) + head + b"\0" * 4 * len(keys))
+    return f
+
+
+def case_added_makers():
+    saved = (fd._tune, fd._comfy_version, fd._comfy_run, fd._lora_entries, fd._adult_models, fd.COMFY.available,
+             fd.COMFY.ensure, fd.COMFY.ensure_current, fd._room_for_pictures, fd._worker_alive, fd.PICTURES_ADDED,
+             fd.COMFY.running)
+    fd._comfy_version = lambda: (0, 49, 0)
+    fd.PICTURES_ADDED = MODELS / "added"
+    run = FakeRun()
+    fd._comfy_run = run
+    fd.COMFY.available = fd.COMFY.running = lambda: True
+    fd.COMFY.ensure = fd.COMFY.ensure_current = lambda status=None: None
+    fd._room_for_pictures = lambda: None
+    fd._worker_alive = lambda: False
+    fd._lora_entries = lambda: [{"file": f"always-{f}.safetensors", "family": f, "always_on": True, "triggers": ["zz"]}
+                                for f in ("krea2", "moss", "qwen21")]
+
+    def listed() -> dict:
+        out: list = []
+        fd.job_comfy_recipes({}, out.append, threading.Event())
+        return {r["id"]: r for r in out[-1]["recipes"]}
+
+    def draw(**p):
+        fd._TL.safe = p.get("safe") is True
+        try:
+            out: list = []
+            fd.job_comfy_image({"prompt": "a red fox", "width": 1024, "height": 1024, "seed": 7, **p}, out.append,
+                               threading.Event())
+            return [f for f in out if f.get("t") == "image"][-1], run.graphs[-1]
+        finally:
+            fd._TL.safe = False
+    try:
+        shutil.rmtree(MODELS, ignore_errors=True)
+        fd.PICTURE_SETTINGS.unlink(missing_ok=True)
+        fd.BLIND.erase()
+        snap(fd.KREA2_REPO, {f"diffusion_models/{fd.KREA2_UNETS['int8']}": 1, f"text_encoders/{fd.KREA2_TE}": 1,
+                             f"vae/{fd.KREA2_VAE}": 1})
+        snap(fd.MOSS_REPO, {f"diffusion_models/{fd.MOSS_UNET}": 1, f"text_encoders/{fd.MOSS_TE}": 1,
+                            f"vae/{fd.MOSS_VAE}": 1})
+        before = listed()
+        check(set(fd._recipes()) == set(fd.CREATE_RECIPES) and set(before) == {"moss", "krea2"},
+              f"nothing added: the built-in makers, as before ({sorted(before)})")
+
+        k = add_model("Fine_Fox_int8.safetensors", KREA2_SIGNS, top="model.diffusion_model.")
+        add_model("Plain-Moss.safetensors", MOSS_SIGNS)
+        add_model("new_arch.safetensors", ("joint_blocks.0.w",))
+        add_model("an_add_on.safetensors", ("blocks.0.lora_A.weight", "first.weight"))
+        add_model(fd.KREA2_UNETS["int8"], KREA2_SIGNS)                      # a built-in maker's own file
+        (fd.PICTURES_ADDED / "diffusion_models" / "half.safetensors").write_bytes(b"\x99\0\0\0\0\0\0\0{")
+        rows = listed()
+        fox, moss = "added:Fine_Fox_int8", "added:Plain-Moss"
+        check(set(rows) == set(before) | {fox, moss}, f"the files of a known family are listed, no other ({sorted(rows)})")
+        spare = add_model(fd.KREA2_UNETS["fp8"], KREA2_SIGNS)
+        check("added:" + spare.stem in listed(), "a file under a built-in's name that its maker doesn't load is listed too")
+        spare.unlink()
+        check(all(rows[i] == before[i] for i in before), "the built-in entries are unchanged")
+        for rid, base, name in ((fox, "krea2", "Fine Fox"), (moss, "moss", "Plain Moss")):
+            r, b = rows[rid], rows[base]
+            check(r["name"] == name and r["note"] is None and fd._recipe_id(fd._recipes()[rid]) == rid,
+                  f"{rid}: named from its file ({r['name']})")
+            check(all(r[x] == b[x] for x in ("kind", "lora_family", "controls", "toggles", "adult", "both")),
+                  f"{rid}: its family's controls, add-ons, styles and 18+ marks")
+            for safe in (False, True):
+                img, g = draw(model_choice=rid, safe=safe)
+                _, want = draw(model_choice=base, safe=safe)
+                want = json.loads(json.dumps(want))
+                want["1"]["inputs"]["unet_name"] = (k.name if rid == fox else "Plain-Moss.safetensors")
+                check(g == want and img["recipe"] == rid and img["tool"] == name,
+                      f"{rid}, safe {safe}: the family's graph with this file, always-on add-on and all")
+        out: list = []
+        fd.job_comfy_run({"recipe": fox, "values": {"prompt": "x", "seed": 1}}, out.append, threading.Event())
+        check(run.graphs[-1]["1"]["inputs"]["unet_name"] == k.name
+              and [f["recipe"] for f in out if f.get("t") == "image"] == [fox], "Make draws with it too")
+
+        # settings of its own
+        fd._set_picture(k.name, "steps", 12)
+        fd._set_picture(k.name, "cfg", 1.5)
+        fd._set_picture(k.name, "sampler", "dpmpp_2m")
+        fd._set_picture(k.name, "scheduler", "karras")
+        check(fd.sec.is_sealed(fd.PICTURE_SETTINGS), "the settings file is sealed")
+        got = draw(model_choice=fox)[1]["8"]["inputs"]
+        check((got["steps"], got["cfg"], got["sampler_name"], got["scheduler"]) == (12, 1.5, "dpmpp_2m", "karras"),
+              f"a file's own settings are used ({got['steps']}, {got['cfg']}, {got['sampler_name']}, {got['scheduler']})")
+        got = draw(model_choice="krea2")[1]["8"]["inputs"]
+        check((got["steps"], got["cfg"], got["sampler_name"], got["scheduler"]) == (8, 1.0, "euler", "simple"),
+              "the family's own maker is as it was")
+        c = {x["key"]: x for x in listed()[fox]["controls"]}
+        check(c["steps"]["default"] == 12 and c["sampler"]["default"].startswith("dpmpp_2m")
+              and c["sampler"]["default"] in c["sampler"]["options"] and "cfg" not in c, "the phone's form starts from them")
+        fd._set_picture(k.name, "sampler", "not-one")
+        check(draw(model_choice=fox)[1]["8"]["inputs"]["sampler_name"] == "euler", "a value that is none is not used")
+
+        # the chat's settings tool
+        import fixer_knobs as kn
+        env = fd._HandsEnv()
+        row = kn._find("Plain Moss: Steps", env, "default")
+        said = kn._apply(row, kn._value(row, "30"), "default", env, "a chat")
+        check(row.group == "Added Picture Models" and "25 → 30" in said
+              and draw(model_choice=moss)[1]["8"]["inputs"]["steps"] == 30, f"settings sets it: {said}")
+        kn._apply(row, kn._value(row, "default"), "default", env, "a chat")
+        check(draw(model_choice=moss)[1]["8"]["inputs"]["steps"] == 25, "and default is the family's again")
+        check("Plain Moss" in kn._list("Added Picture Models", env, "default"), "and lists them")
+        check(moss in fd._macro_vocab(False) and fox in fd._macro_vocab(False), "the chat model's model lists have them")
+
+        # an edit goes by the family
+        real_edit = fd._moss_edit_ready
+        fd._moss_edit_ready = lambda: True
+        try:
+            check(fd._family_id(moss) == "moss" and fd._pick_editor({}, moss, "x") == ("moss", False),
+                  "its pictures are edited as its family's")
+        finally:
+            fd._moss_edit_ready = real_edit
+
+        # a part missing: listed, a plain error, never another maker
+        vae = next(MODELS.rglob(fd.KREA2_VAE))
+        vae.unlink()
+        drawn = len(run.graphs)
+        msg = raises_user_facing(draw, model_choice=fox)
+        check(msg and "Krea 2 VAE" in msg and len(run.graphs) == drawn and fox in listed(), f"a missing VAE is said: {msg}")
+        msg = raises_user_facing(fd.job_comfy_run, {"recipe": fox, "values": {"prompt": "x"}}, lambda f: None,
+                                 threading.Event())
+        check(msg and "Krea 2 VAE" in msg and len(run.graphs) == drawn, "in Make too")
+        check(fd._target("image", {"prompt": "x", "model_choice": fox}) is fd.job_comfy_image,
+              "still routed to the job that says so")
+        check(fd._HandsEnv.picture_said(k, "diffusion_models").endswith("once the Krea 2 VAE is here too."),
+              "and putting it in place says what is still wanted")
+        vae.write_bytes(b"x")
+        check(fd._HandsEnv.picture_said(k, "diffusion_models")
+              == "`Fine_Fox_int8.safetensors` is with the picture models (diffusion models) and can now be chosen as Fine Fox.",
+              "a listed one can now be chosen")
+        check("until there is a recipe" in fd._HandsEnv.picture_said(fd.PICTURES_ADDED / "diffusion_models"
+                                                                     / "new_arch.safetensors", "diffusion_models"),
+              "another family is not listed, and it says so")
+
+        # 18+ marked families
+        cfg = Path(TMP) / "marked.json"
+        real_cfg, fd.PHONE_CONFIG = fd.PHONE_CONFIG, cfg
+        cfg.write_text(json.dumps({"adult_models": ["krea2"]}), "utf-8")
+        try:
+            check(fd._adult_models() == {"krea2", fox} and listed()[fox]["adult"] is True, "18+ like its family's maker")
+            drawn = len(run.graphs)
+            said = [raises_user_facing(draw, model_choice=c, safe=True) for c in (fox, "krea2")]
+            check(said[0] and said[0] == said[1] and len(run.graphs) == drawn, "and with 18+ off it goes as its family's does")
+        finally:
+            fd.PHONE_CONFIG = real_cfg
+
+        # 2.1: its own steps take the place of the fixed sigmas
+        install_21(lora=False)
+        add_model("Sharp21.safetensors", Q21_SIGNS)
+        g = draw(model_choice="added:Sharp21")[1]
+        check(g["1"]["inputs"]["unet_name"] == "Sharp21.safetensors" and g["7"]["class_type"] == "ManualSigmas"
+              and g["3"]["inputs"]["vae_name"] == fd.QWEN21_VAE and not links(g), "a 2.1 file, drawn as 2.1 is")
+        fd._set_picture("Sharp21.safetensors", "steps", 20)
+        g = draw(model_choice="added:Sharp21")[1]
+        check(g["7"]["class_type"] == "BasicScheduler" and g["7"]["inputs"]["steps"] == 20 and not links(g),
+              "with steps of its own")
+
+        # a blind test: its makers' files are held back until reveal
+        yogi = fd.TRIAL_RECIPES["trial-yogi"]["unet"]
+        add_model(yogi, MOSS_SIGNS)
+        add_model("Other.safetensors", MOSS_SIGNS)
+        yid = "added:" + Path(yogi).stem
+        check(yid in listed(), "no test: listed")
+        fd.BLIND.folder.mkdir(parents=True, exist_ok=True)
+        fd.sec.write_text(fd.BLIND.folder / "subjects.json", "[]")
+        check(yid not in listed() and "added:Other" in listed() and yid not in fd._macro_vocab(False)
+              and not any(m["file"] == yogi for m in env.picture_models()), "a sealed test holds its makers' files back")
+        check(fd._HandsEnv.picture_said(fd.PICTURES_ADDED / "diffusion_models" / yogi, "diffusion_models")
+              .endswith("can be chosen once the comparison is revealed."), "and says so")
+        fd.sec.write_text(fd.BLIND.folder / "index.json", json.dumps({"revealed": False, "makers": ["trial-krea2"]}))
+        check(yid in listed(), "one that isn't in the test is listed")
+        fd.sec.write_text(fd.BLIND.folder / "index.json", json.dumps({"revealed": False, "makers": ["trial-yogi"]}))
+        check(yid not in listed(), "one that is, is not")
+        fd.sec.write_text(fd.BLIND.folder / "index.json", json.dumps({"revealed": True}))
+        check(yid in listed(), "and after reveal it is")
+
+        # removing the file removes the entry
+        add_model(k.name, KREA2_SIGNS)
+        check(fox in listed(), "put there, it is listed with no restart")
+        k.unlink()
+        check(fox not in listed() and fd._recipes().get(fox) is None, "a file taken away takes its entry")
+    finally:
+        (fd._tune, fd._comfy_version, fd._comfy_run, fd._lora_entries, fd._adult_models, fd.COMFY.available,
+         fd.COMFY.ensure, fd.COMFY.ensure_current, fd._room_for_pictures, fd._worker_alive, fd.PICTURES_ADDED,
+         fd.COMFY.running) = saved
+        fd.BLIND.erase()
+        fd.PICTURE_SETTINGS.unlink(missing_ok=True)
         shutil.rmtree(MODELS, ignore_errors=True)
 
 

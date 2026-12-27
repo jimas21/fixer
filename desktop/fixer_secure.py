@@ -218,7 +218,7 @@ STYLE = 5                                  # 2: this version reads sealed settin
                                            # 4: an add-on's file has a random name (cover_addons)
                                            # 5: what was fetched is in a hidden folder, and RECORDS are sealed
 SETTINGS = ("recipes.json", "recipes.example.json", "prompt_toggles.json", "phone_config.json", "local.json",
-            "model_settings.json", "scan_memory.json", "community_skills.json", "wording.json")
+            "model_settings.json", "scan_memory.json", "community_skills.json", "wording.json", "picture_models.json")
 RECORDS = ("self/outcome.json", "self/ask.json", "self/settings.json")     # small ones that the server and the recovery code share
 HIDDEN = ("models", ".fixer-private", "skills", "fetched")   # folders that last (the picture models, the add-ons, my skills, downloads that
                                            # wait to be placed); see tuck()

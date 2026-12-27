@@ -93,6 +93,7 @@ class Blind:
         self.gen = 0                                       # raised by every erase: what began before it stores nothing
         self.job = None                                    # the one being drawn
         self.every = 2.0                                   # seconds between looks
+        self._held = (None, [])                            # (the index file as it was, who holds() said)
 
     # ---- files
 
@@ -139,6 +140,28 @@ class Blind:
     def there(self) -> bool:
         """For the phone's config: a test exists and Compare is on."""
         return bool(self.host.on() and ((self.folder / INDEX).is_file() or (self.folder / SUBJECTS).is_file()))
+
+    def holds(self) -> list[str]:
+        """The makers of a test that is under way (sealed or begun, not revealed), on or off: whoever lists makers leaves
+        their files out, or the names would spoil it. Who is in isn't decided before the first picture: all of them."""
+        if not self.lock.acquire(timeout=1):               # (a save can't replace a file that is being read)
+            return list(self._held[1]) or self.host.makers()
+        try:
+            try:
+                st = os.stat(self.folder / INDEX)
+            except OSError:
+                return self.host.makers() if (self.folder / SUBJECTS).is_file() else []
+            stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+            if self._held[0] != stamp:
+                try:
+                    d = self._load(INDEX)
+                    who = [] if d["revealed"] else d["makers"] if d["makers"] is not None else self.host.makers()
+                except Exception:                          # noqa: BLE001 - one that can't be read holds them all
+                    return self.host.makers()
+                self._held = (stamp, who)
+            return list(self._held[1])
+        finally:
+            self.lock.release()
 
     def erase(self) -> bool:
         """All of it, the index with the pictures' key first. True: nothing is left."""

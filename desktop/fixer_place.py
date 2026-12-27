@@ -115,6 +115,25 @@ def picture_folder(rows: dict) -> str:
     return ""
 
 
+# A diffusion model's family by the tensors ComfyUI itself tells it by (comfy/model_detection.py).
+_FAMILY_SIGNS = (
+    ("krea2", ("txtfusion.projector.weight", "first.weight", "blocks.0.attn.wq.weight")),
+    ("moss", ("shared_block_modulation.weight", "layers.0.proj.ffn_up_gate.weight")),
+    ("qwen21", ("txt_in.text_norm.weight", "modulation.1.weight", "transformer_blocks.0.attn.norm_q.weight", "img_in.weight",
+                "proj_out.weight")),
+)
+
+
+def picture_family(rows: dict) -> str:
+    """Which family of picture model a diffusion model file is: "krea2", "moss", "qwen21", "" = another or can't tell."""
+    for top in ("", "model.diffusion_model.", "model."):
+        for family, signs in _FAMILY_SIGNS:
+            if all(top + k in rows for k in signs) and (family != "qwen21" or any(
+                    f"{top}transformer_blocks.0.img_mlp.{x}.weight" in rows for x in ("gate_up", "proj"))):
+                return family
+    return ""
+
+
 # ---------------------------------------------------------------- the kinds
 
 def _in(src: Path, to: Path) -> None:
@@ -468,7 +487,7 @@ def _picture_model(src: Path, part: dict, env) -> tuple[str, dict]:
     to = _beside(env.picture_folder(kind) / name, src, part["from"])
     _in(src, to)
     env.pictures_changed()
-    return (f"`{to.name}` is with the picture models ({kind.replace('_', ' ')}). It is not in the list of models to choose until there is a recipe for it."), {"moved": str(to), "pictures": True}
+    return env.picture_said(to, kind), {"moved": str(to), "pictures": True}
 
 
 def _add_on(src: Path, part: dict, env) -> tuple[str, dict]:

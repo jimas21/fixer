@@ -1194,6 +1194,11 @@ def case_pictures_and_add_ons():
     said = use(h, "place", item=i, **{"as": "picture_model"})
     check((fd.PICTURES_ADDED / "diffusion_models" / "a.safetensors").is_file() and "recipe" in said, f"a picture model goes to its folder, and says what is missing: {said}")
     check("/added/diffusion_models" in fd._comfy_paths_yaml(), "and ComfyUI is told the folder")
+    ff.forget(None)
+    h = chat("get https://p.example/k.safetensors", env=env)
+    k = got_in(h, site, "https://p.example/k.safetensors", weights("txtfusion.projector.weight", "first.weight", "blocks.0.attn.wq.weight"))
+    said = use(h, "place", item=k, **{"as": "picture_model"})
+    check("can now be chosen as K" in said and "added:k" in fd._recipes(), f"one of a known family can be chosen at once: {said}")
     for keys, want in ((("decoder.conv_in.w",), "vae"), (("model.layers.0.w",), "text_encoders"), (("first_stage_model.w",), "checkpoints"),
                        (("blocks.0.lora_A.weight",), "loras"), (("odd",), "")):
         check(fp.picture_folder(dict.fromkeys(keys)) == want, f"{keys} is {want!r}")

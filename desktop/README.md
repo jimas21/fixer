@@ -237,7 +237,7 @@ are not saved. It keeps recently used models in RAM (`--cache-ram`).
 | Job | Model |
 |---|---|
 | Make a picture | Krea 2 Turbo, Kromoss, MOSS-Image, Qwen-Image 2.1 Turbo |
-| Edit a picture | MOSS editor (for MOSS and Kromoss pictures); Qwen-Image 2.1; Qwen-Image-Edit 2511 and Rapid-AIO when `qwen_edit` is on |
+| Edit a picture | Qwen Rapid-AIO on Auto, in every mode (needs `qwen_edit` on). Without it: Qwen-Image-Edit 2511, then Qwen-Image 2.1, then the MOSS editor. Each can be picked in Make's Editor menu |
 | Video | Wan 2.2 14B image-to-video, 4 steps |
 | Upscale | Real-ESRGAN |
 | Songs | ACE-Step 1.5 |
@@ -248,7 +248,7 @@ Juggernaut, Chroma and Z-Image are gone; a phone that asks for one gets Kromoss.
   kept with details added after it, and a long comma list is turned into sentences. Each picture frame reports the
   `words` used and `how`.
 - **Changing a picture** (`refine`): edit in place, or redraw with the same seed. A camera move uses the camera add-on
-  on the 2511 editor when installed. A picture that began as the owner's photo is not redrawn from scratch.
+  on Rapid-AIO, or 2511. A picture that began as the owner's photo is not redrawn from scratch.
 - **Video length:** up to `video_max_seconds` (default 30). Longer than 5 s is made in 5-second parts, each starting
   from the last frame of the one before, so quality can drift.
 

@@ -7,13 +7,13 @@
   "video_explicit_strength": 1.0,
   "auto_models": {
     "picture_explicit": [
-      "kromoss",
-      "moss"
+      "moss",
+      "kromoss"
     ],
     "picture": [
+      "moss",
       "krea2",
-      "kromoss",
-      "moss"
+      "kromoss"
     ]
   },
   "queue_tools": "You can also manage the work on my computer: the pictures, photo edits and videos lined up or being made there.\nWhen my message ends with a \"(Live status from my computer ...)\" note, it lists every job with its id; without a\nnote, nothing is running, waiting or finished there. If I ask to stop, cancel, drop, reorder, hurry or clear that\nwork, or to free the computer's memory, reply with ONE JSON object and nothing else:\n{\"say\": \"one short sentence in your own voice on what you did\", \"actions\": [ ... ]}\nActions (as many as needed, in order):\n{\"tool\": \"queue_cancel\", \"ids\": [\"a1b2c3\", ...]}   stop these jobs (running or waiting) or drop finished ones\n{\"tool\": \"queue_move\", \"id\": \"a1b2c3\", \"to\": 1}    move a waiting job to that place in line (1 = next)\n{\"tool\": \"stop_all\"}                                stop everything running or waiting on the computer\n{\"tool\": \"free_memory\"}                             stop everything and unload every model from the computer's memory\nUse only ids from the latest note. These can go in the same actions list as picture or video actions. Don't\nmention the note, ids or memory figures unless I ask what's running or how busy the computer is.",

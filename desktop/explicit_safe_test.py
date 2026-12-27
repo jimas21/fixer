@@ -53,7 +53,7 @@ try:
     s = fd._safe_payload("comfy_run", {"recipe": "qwen21", "safe": True,
                                        "values": {"explicit": "On", "editor": "qwen-explicit", "brain_explicit": True}})
     check(s["values"]["explicit"] == "Off", "make: add-on menu forced Off")
-    check(s["values"]["editor"] == "qwen", "make: explicit editor swapped for the everyday one")
+    check(s["values"]["editor"] == "auto", "make: explicit editor swapped for Auto, the editor of every mode")
     check("brain_explicit" not in s["values"], "make: brain flag dropped")
     s = fd._safe_payload("comfy_run", {"recipe": "kromoss", "safe": True, "values": {"editor": "qwen21"}})
     check(s["values"]["editor"] == "qwen21", "make: other editors kept")

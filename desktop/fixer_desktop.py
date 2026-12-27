@@ -4938,10 +4938,10 @@ def _models_facts(slot: str = "") -> str:
                  f"{'; file ' + r['file'][1] if r.get('file') else ''}; {d.get('steps', '?')} steps, guidance {d.get('cfg', '?')}, "
                  f"sampler {d.get('sampler', '?')}; all its parts {_gb(size)} on disk (some parts are shared with other recipes); {r.get('note', '')}")
     lora = _qwen21_lora()
-    L.append(f"- photo edits: Qwen-Image-Edit 2511 Lightning ({QWEN_EDIT_REPO}, 4 steps) for ordinary edits; "
-             f"Qwen-Rapid-AIO NSFW ({QWEN_AIO_REPO}/{_aio()[0]}) for explicit ones; text reader and VAE from {QWEN_BASE_REPO}. "
-             f"On this computer: {'switched on' if QWEN_EDIT_ON else 'switched off'}. {QWEN21_NAME} also edits when chosen "
-             f"(the same model as its pictures, so nothing reloads between a picture and its edit): "
+    L.append(f"- photo edits: Qwen-Rapid-AIO NSFW ({QWEN_AIO_REPO}/{_aio()[0]}, 4 steps) draws every edit on Auto, in "
+             f"every mode; Qwen-Image-Edit 2511 Lightning ({QWEN_EDIT_REPO}, text reader and VAE from {QWEN_BASE_REPO}) "
+             f"when picked, or without Rapid-AIO. On this computer: {'switched on' if QWEN_EDIT_ON else 'switched off'}. "
+             f"{QWEN21_NAME} edits when picked in Make, or when neither is here: "
              f"{'ready' if _safe(_qwen21_ready) else 'not all downloaded'}")
     L.append(f"- explicit add-on for {QWEN21_NAME}: {_tune_text('qwen21_explicit_lora', QWEN21_LORA_FILE)} "
              f"({'on this computer' if lora else 'not downloaded'}"
@@ -10749,7 +10749,7 @@ def _apply_plan(payload: dict, plan: dict) -> dict:
     v.pop("base_prompt", None)
     v.pop("enhance", None)
     from_photo = v.pop("from_photo", None) is True
-    can_edit = _qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready()
+    can_edit = _qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready() or _moss_edit_ready()
     v["description"], v["count"] = plan["description"], 1
     for k in ("check", "faces"):                         # those are for a new picture, not for a change to one
         v.pop(k, None)
@@ -11965,8 +11965,10 @@ COMFY = Comfy()
 
 
 # Photo edits (11-17): Qwen-Image-Edit-2511 replaces FLUX.2 klein, which ignored pose changes ("make them sit") and
-# toned explicit edits down. Up to three photos ("the shirt from image 2"). Stock 2511 with the 4-step Lightning
-# merge for ordinary edits; Phr00t's Rapid-AIO NSFW merge (one checkpoint: model, text encoder and VAE) for explicit.
+# toned explicit edits down. Up to three photos ("the shirt from image 2"). Phr00t's Rapid-AIO NSFW merge (one
+# checkpoint: model, text encoder and VAE) draws every edit on Auto, in every mode (12-27, the owner's blind rounds);
+# stock 2511 with the 4-step Lightning merge when picked by name or when the merge isn't here. Which file draws is
+# separate from whether an edit is explicit: that alone decides add-ons and words.
 QWEN_EDIT_REPO = "lightx2v/Qwen-Image-Edit-2511-Lightning"
 QWEN_EDIT_UNET = "qwen_image_edit_2511_fp8_e4m3fn_scaled_lightning_comfyui_4steps_v1.0.safetensors"
 QWEN_BASE_REPO = "Comfy-Org/Qwen-Image"          # its text encoder (Qwen2.5-VL 7B fp8) and VAE
@@ -12013,14 +12015,21 @@ def _qwen_explicit(prompt: str, recipe_id: str | None = None) -> bool:
     return (_is_explicit(prompt) or (recipe_id or "") in QWEN_EXPLICIT_RECIPES) and _qwen_edit_ready(True)
 
 
-def _qwen_edit_workflow(prompt: str, images: list, seed: int, w: int, h: int, explicit: bool,
+def _draws_aio(editor: str, explicit: bool) -> bool:
+    """Whether Rapid-AIO's file draws a Qwen edit: always, unless Qwen Edit 2511 was picked by name for an ordinary edit
+    or Rapid-AIO isn't on this computer. `editor` is the Editor menu's choice."""
+    return explicit or (editor != "qwen" and _qwen_edit_ready(True))
+
+
+def _qwen_edit_workflow(prompt: str, images: list, seed: int, w: int, h: int, aio: bool,
                         steps: int = 4, loras: list | None = None) -> dict:
     """Qwen-Image-Edit-2511 as ComfyUI's own template builds it: each photo (image 1 is the base and sets the shape)
-    goes to the vision model and as a reference latent; 4 steps, CFG 1. `loras` chain after the model output."""
+    goes to the vision model and as a reference latent; 4 steps, CFG 1. `loras` chain after the model output.
+    `aio`: the Rapid-AIO merge's file draws, with its own sampler and schedule."""
     import re
     # The node labels the photos "Picture 1/2/3"; the phone says "photo 2", people say "image 3" or "pic 1".
     prompt = re.sub(r"\b(?:photo|image|pic|picture)\s*#?\s*([123])\b", r"Picture \1", prompt, flags=re.IGNORECASE)
-    if explicit:
+    if aio:
         wf = {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": _aio()[1]}}}
         model, clip, vae = ["1", 0], ["1", 1], ["1", 2]
         sampler, scheduler = "euler_ancestral", "beta"      # the merge's own recommendation
@@ -12571,8 +12580,8 @@ CREATE_RECIPES = {
     "moss": {
         # 12-19: an everyday model listed under 18+ too ("both modes").
         "name": "MOSS-Image", "kind": "image", "builder": "moss", "lora_family": "moss",
-        "note": "New. Photo-real and fine with explicit pictures, follows long descriptions and lettering, and edits "
-                "its own pictures (Editor: MOSS). Uses 'Leave out'. 25 steps.",
+        "note": "New. Photo-real and fine with explicit pictures, follows long descriptions and lettering. "
+                "Uses 'Leave out'. 25 steps.",
         "needs": [MOSS_REPO], "ready": lambda: _moss_ready(),
         "defaults": {"steps": 25, "cfg": 2.5, "sampler": "er_sde", "scheduler": "simple", "shift": 5.0},
         "negative": True, "default_negative": MOSS_NEGATIVE, "detail_pass": False, "uses_shift": False,
@@ -12583,7 +12592,7 @@ CREATE_RECIPES = {
         # 12-19: Chroma's successor by the same author, 8 steps with its turbo LoRA (always on).
         "name": "Kromoss", "kind": "image", "builder": "kromoss", "lora_family": "moss",
         "note": "New, by Chroma's author: Chroma's natural detail in 8 steps instead of 40. Fine with explicit "
-                "pictures, edits its own pictures (Editor: MOSS). No 'Leave out'.",
+                "pictures. No 'Leave out'.",
         "needs": [MOSS_REPO, KROMOSS_REPO], "ready": lambda: _kromoss_ready(),
         "defaults": {"steps": 8, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "shift": 5.0},
         "negative": False, "detail_pass": False, "uses_shift": False, "uses_cfg": False, "both_modes": True,
@@ -12599,10 +12608,9 @@ CREATE_RECIPES = {
     },
     "qwen21": {
         # 11-17: Qwen-Image 2.1 Turbo. Opt-in until the owner's real use (the Queue screen's timings) shows it is at
-        # least as good: it is NOT in AUTO_MODELS_DEFAULT. Makes and edits with the same loaded model.
+        # least as good: Auto reaches it only last with 18+ off. Picked as the editor, it edits with the same loaded model.
         "name": QWEN21_NAME, "kind": "image", "builder": "qwen21", "lora_family": "qwen21",
-        "note": "New. Follows long, exact descriptions and lettering well, and makes and edits photos with the same "
-                "model, so nothing reloads between them. Explicit add-on below. 8 steps.",
+        "note": "New. Follows long, exact descriptions and lettering well. Explicit add-on below. 8 steps.",
         "needs": [QWEN21_REPO],
         "ready": lambda: _qwen21_ready(),
         "defaults": {"steps": 8, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "shift": 1.0,
@@ -13002,7 +13010,7 @@ def _paint_workflow(r: dict, v: dict, w: int, h: int, seed: int, loras: list, cr
     return wf
 
 
-def _paint_edit_workflow(kind: str, explicit: bool, prompt: str, images: list, mask_name: str, seed: int, w: int,
+def _paint_edit_workflow(kind: str, aio: bool, prompt: str, images: list, mask_name: str, seed: int, w: int,
                          h: int, loras: list, lora21, strength: float) -> dict:
     """A photo editor's own graph redrawing only the masked part of image 1 (the close-up, w x h): its starting latent
     is that picture instead of an empty one, noised only under the mask, so nothing outside can shift."""
@@ -13014,7 +13022,7 @@ def _paint_edit_workflow(kind: str, explicit: bool, prompt: str, images: list, m
         wf = _moss_edit_workflow(prompt, "", images, w, h, seed, loras=loras)
         sampler, latent, pixels, vae = "8", "6", ["300", 0], ["3", 0]
     else:
-        wf = _qwen_edit_workflow(prompt, images, seed, w, h, explicit, loras=loras)
+        wf = _qwen_edit_workflow(prompt, images, seed, w, h, aio, loras=loras)
         sampler, latent, pixels, vae = "50", "40", ["100", 0], wf["60"]["inputs"]["vae"]
     wf["42"] = {"class_type": "LoadImageMask", "inputs": {"image": mask_name, "channel": "red"}}
     wf["43"] = {"class_type": "VAEEncode", "inputs": {"pixels": pixels, "vae": vae}}
@@ -13031,7 +13039,7 @@ def _paint_editor(v: dict, recipe_id: str | None) -> tuple[str, bool] | None:
     """The photo editor for a painted spot, chosen as for any edit and judged from the owner's words, or None when
     this computer has none that fits."""
     kind, explicit = _pick_editor(v, recipe_id, str(v.get("change") or ""))
-    if kind == "qwen" and not (explicit or _qwen_edit_ready()):
+    if kind == "qwen" and not (_draws_aio(_editor_menu(v), explicit) or _qwen_edit_ready()):
         return ("moss", False) if _moss_edit_ready() else None
     if kind == "qwen21" and not _qwen21_ready():
         return None
@@ -13096,7 +13104,7 @@ def _paint_spot(r, v, seed, loras, photo, mask_img, emit, cancel, editor=None):
                 words, images = _joined_words(words, PAINT_WHOLE_WORDS), [crop_name, whole_name]
             eprompt, _ = _model_prompt_grammar("qwen21" if kind == "qwen21" else "qwen-edit" if kind == "qwen" else kind,
                                                _with_triggers(words, etrig), None)
-            wf = _paint_edit_workflow(kind, explicit, eprompt, images, mask_name, seed, crop.width, crop.height,
+            wf = _paint_edit_workflow(kind, _draws_aio(_editor_menu(v), explicit), eprompt, images, mask_name, seed, crop.width, crop.height,
                                       eloras, lora21, 1.0 if strength is None else strength)
         else:
             wf = _paint_workflow(r, v, crop.width, crop.height, seed, loras, crop_name, mask_name,
@@ -13170,9 +13178,9 @@ def _name_is_explicit(text: str) -> bool:
 # The chat picks models by itself (11-17: the chat is only an alternative route; the Make tab is where the choosing happens). Editable
 # in phone_config "auto_models"; a missing or not-installed choice falls back down each list.
 AUTO_MODELS_DEFAULT = {                                # 12-19: the new models (Chroma and Juggernaut are gone)
-    "picture_explicit": ["kromoss", "moss"],
-    "picture": ["krea2", "kromoss", "moss"],            # the most photo-real first; Kromoss for explicit words
-    "picture_safe": ["krea2", "kromoss", "qwen21"],     # 11-19: with 18+ off, only the everyday models
+    "picture_explicit": ["moss", "kromoss"],            # 12-27: MOSS-Image first everywhere (the owner's blind rounds)
+    "picture": ["moss", "krea2", "kromoss"],
+    "picture_safe": ["moss", "krea2", "kromoss", "qwen21"],   # 11-19: with 18+ off, only the everyday models
 }
 
 # 11-19: the 18+ picture models. Every other model is an everyday one: it never loads an explicit add-on or an 18+
@@ -15213,7 +15221,8 @@ def job_comfy_run(p: dict, emit, cancel):
             photo.save(COMFY_PRIVATE / "input" / photo_name, format="PNG")
             if mode == "paint" and not v.get("mask"):
                 raise UserFacing("Paint over the spot to change first.")
-            if mode in ("edit", "reference") and not (_qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready()):
+            if mode in ("edit", "reference") and not (_qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready()
+                                                      or _moss_edit_ready()):
                 raise UserFacing("Editing a photo needs a photo editor model on your computer.")
         if v.get("image_mode") == "paint" and photo is None:
             raise UserFacing("Paint to change needs the picture; try again from the viewer.")
@@ -15245,21 +15254,22 @@ def _camera_picture(v, seed, photo, photo_name, editor, recipe_id, emit, cancel)
     lora = _angle_lora()
     if lora is None:
         raise UserFacing("The camera add-on isn't on your computer, so the camera wasn't moved.")
-    explicit = (not _qwen_edit_ready()) or (editor == "qwen-explicit" and _qwen_edit_ready(True)) or (
+    explicit = bool((editor == "qwen-explicit" and _qwen_edit_ready(True)) or (
         editor != "qwen" and (_qwen_edit_ready(True) and v["brain_explicit"] if isinstance(v.get("brain_explicit"), bool)
-                              else _qwen_explicit(str(v.get("description") or ""), recipe_id)))
+                              else _qwen_explicit(str(v.get("description") or ""), recipe_id))))
+    aio = _draws_aio(editor, explicit) or not _qwen_edit_ready()     # (the camera add-on is a Qwen one: 2511 or the merge)
     qw, qh = _photo_size(photo)
     eloras, etrig = _job_loras(v.get("loras"), "qwen-edit", allow_explicit=explicit)
     also = str(v.get("prompt") or "").strip()
     name, made = photo_name, None
-    _timing(model="Qwen Rapid-AIO" if explicit else "Qwen Edit 2511", recipe=recipe_id,
-            editor="qwen-explicit" if explicit else "qwen", explicit=explicit, mp=qw * qh / 1e6, steps=4, count=1)
+    _timing(model="Qwen Rapid-AIO" if aio else "Qwen Edit 2511", recipe=recipe_id,
+            editor="qwen-explicit" if aio else "qwen", explicit=explicit, mp=qw * qh / 1e6, steps=4, count=1)
     half = lambda obj, k: emit({**obj, "v": round((k + obj["v"]) / (2 if also else 1), 3)}  # noqa: E731
                                if obj.get("t") == "progress" else obj)
     try:
         if also:
             eprompt, _ = _model_prompt_grammar("qwen-edit", _with_triggers(also, etrig), None)
-            first = asyncio.run(_comfy_run(_qwen_edit_workflow(eprompt, [photo_name], seed, qw, qh, explicit, loras=eloras),
+            first = asyncio.run(_comfy_run(_qwen_edit_workflow(eprompt, [photo_name], seed, qw, qh, aio, loras=eloras),
                                            lambda o: half(o, 0), cancel, previews=True))
             if cancel.is_set() or not first:
                 return
@@ -15267,7 +15277,7 @@ def _camera_picture(v, seed, photo, photo_name, editor, recipe_id, emit, cancel)
             (COMFY_PRIVATE / "input" / made).write_bytes(first)
             name = made
         # Only the camera add-on here: the picture's style add-ons were trained for other words and fight its trigger.
-        png = asyncio.run(_comfy_run(_qwen_edit_workflow(v["camera"], [name], seed + 1, qw, qh, explicit, loras=[lora]),
+        png = asyncio.run(_comfy_run(_qwen_edit_workflow(v["camera"], [name], seed + 1, qw, qh, aio, loras=[lora]),
                                      lambda o: half(o, 1 if also else 0), cancel, previews=True))
     finally:
         if made:
@@ -15372,7 +15382,7 @@ def _after_draw(r, v, png: bytes, seed: int, loras, recipe_id, emit, cancel, sta
         if seen is None or cancel.is_set():
             return plain
         shots, final, how, note = [], png, v.get("how") or "", ""
-        can_edit = _qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready()
+        can_edit = _qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready() or _moss_edit_ready()
         if v.get("check") is True and seen["fix"] and can_edit:
             status("Fixing: " + seen["missing"])
             name = f"cr_{uuid.uuid4().hex}.png"
@@ -15426,33 +15436,24 @@ def _editor_menu(v: dict) -> str:
 
 
 def _pick_editor(v: dict, recipe_id: str | None, words: str) -> tuple[str, bool]:
-    """(which editor changes a photo: "moss", "qwen21" or "qwen"; for "qwen", whether it is the explicit merge).
-    `words` decide explicit only when neither the menu nor the chat model has said."""
+    """(which editor changes a photo: "moss", "qwen21" or "qwen"; for "qwen", whether the edit is explicit; which of the
+    two Qwen files then draws is _draws_aio's). 12-27: Auto is Rapid-AIO whatever drew the picture; without it Qwen Edit
+    2511, then 2.1, then MOSS. `words` decide explicit only when neither the menu nor the chat model has said."""
     editor = _editor_menu(v)
-    # 12-25: "edit_of" (the chat, on Auto) is what is being changed: "photo", or the maker that drew it. `recipe_id` is there
-    # only the maker a NEW picture would get, and it sent an explicit edit of a photo to the MOSS editor.
-    recipe_id = v.get("edit_of") or recipe_id
-    family = _family_id(recipe_id)
-    if family != "qwen21" or _qwen21_ready():            # (the built-in 2.1 edits an added 2.1's, when it is here)
-        recipe_id = family
-    # 12-19: MOSS-Image's own editor, for MOSS-Image / Kromoss pictures (Auto) or when picked (Editor "moss").
-    if _moss_edit_ready() and (editor == "moss" or (editor == "auto" and recipe_id in ("moss", "kromoss"))):
-        return "moss", False
-    # Same model for making and editing: the 2.1 editor is picked by choice, or by "Auto" for a picture that was
-    # made with 2.1 (so make -> edit never reloads). Every other Auto edit prefers 2511 / Rapid-AIO.
-    # 11-28: but if the Qwen-Edit model isn't installed and 2.1 IS, an Auto (or plain/explicit Qwen) edit falls back
-    # to 2.1 instead of failing with "needs a photo editor model" — so editing an uploaded photo actually works and
-    # follows the instruction with whatever editor is here (and its compatible add-ons).
-    if (editor == "qwen21" or (editor == "auto" and recipe_id == "qwen21")
-            or (editor in ("auto", "qwen", "qwen-explicit")
-                and not (_qwen_edit_ready() or _qwen_edit_ready(True)) and _qwen21_ready())):
-        return "qwen21", False
+    if editor in ("moss", "qwen21"):                     # picked by name
+        return editor, False
+    if not (_qwen_edit_ready() or _qwen_edit_ready(True)):
+        if _qwen21_ready():
+            return "qwen21", False
+        if editor != "qwen" and _moss_edit_ready():
+            return "moss", False
     if editor == "qwen-explicit" and _qwen_edit_ready(True):
         return "qwen", True
     if editor == "qwen":
         return "qwen", False
     said = v.get("brain_explicit")
-    return "qwen", bool(_qwen_edit_ready(True) and said if isinstance(said, bool) else _qwen_explicit(words, recipe_id))
+    return "qwen", bool(_qwen_edit_ready(True) and said if isinstance(said, bool)
+                        else _qwen_explicit(words, _family_id(recipe_id)))
 
 
 def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, emit, cancel, status,
@@ -15468,9 +15469,10 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
             kind, explicit = spot
             if kind == "qwen21":
                 explicit = bool(_editor_loras(v, kind, explicit, recipe_id)[2])
+            aio = kind == "qwen" and _draws_aio(_editor_menu(v), explicit)
             _timing(model=QWEN21_NAME if kind == "qwen21" else "MOSS-Image edit" if kind == "moss" else
-                    "Qwen Rapid-AIO" if explicit else "Qwen Edit 2511", recipe=recipe_id,
-                    editor="qwen-explicit" if kind == "qwen" and explicit else kind, explicit=explicit, mp=None,
+                    "Qwen Rapid-AIO" if aio else "Qwen Edit 2511", recipe=recipe_id,
+                    editor="qwen-explicit" if aio else kind, explicit=explicit, mp=None,
                     steps={"qwen21": 8, "moss": 30}.get(kind, 4))
         else:
             _timing(model=r["name"], recipe=recipe_id, explicit=own_explicit, mp=None, steps=r["defaults"].get("steps"))
@@ -15516,15 +15518,15 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
                     mp=(w * h / 1e6) if mode == "reference" else (None if budget else
                                                                   photo.size[0] * photo.size[1] / 1e6))
         elif editing:
-            if not (explicit or _qwen_edit_ready()):
+            aio = _draws_aio(editor, explicit)
+            if not (aio or _qwen_edit_ready()):
                 raise UserFacing("Editing a photo needs a photo editor model on your computer.")
             qw, qh = _photo_size(photo) if mode == "edit" else (w, h)
             eloras, etrig = _job_loras(v.get("loras"), "qwen-edit", allow_explicit=explicit)   # plain editor: never 18+
             eprompt, _ = _model_prompt_grammar("qwen-edit", _with_triggers(prompt, etrig), None)
-            wf = _qwen_edit_workflow(eprompt, [photo_name, *extra_names], s_i, qw, qh,
-                                     explicit, loras=eloras)
-            _timing(model="Qwen Rapid-AIO" if explicit else "Qwen Edit 2511", recipe=recipe_id,
-                    editor="qwen-explicit" if explicit else "qwen", explicit=explicit, mp=qw * qh / 1e6, steps=4,
+            wf = _qwen_edit_workflow(eprompt, [photo_name, *extra_names], s_i, qw, qh, aio, loras=eloras)
+            _timing(model="Qwen Rapid-AIO" if aio else "Qwen Edit 2511", recipe=recipe_id,
+                    editor="qwen-explicit" if aio else "qwen", explicit=explicit, mp=qw * qh / 1e6, steps=4,
                     count=count)
         elif photo_name:
             pw, ph = _photo_size(photo)
@@ -15767,20 +15769,19 @@ def job_comfy_image(p: dict, emit, cancel):
 
 
 def job_comfy_edit(p: dict, emit, cancel):
-    """An instruction edit of a photo in ComfyUI: Qwen-Image 2.1 when the chat chose it, otherwise Qwen-Image-Edit
-    2511 (or the Rapid-AIO merge for explicit edits). The phone's "remove" and painted edits crop a window around the
+    """An instruction edit of a photo in ComfyUI, by Auto's editor (_pick_editor): the maker chosen in the chat no
+    longer picks it (12-27). The phone's "remove" and painted edits crop a window around the
     marked area, send only that, and paste the result back softly, so this is a plain edit. The photo sits in
     ComfyUI's private input folder only for this job."""
     import uuid
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
-    choice = _family_id(p.get("model_choice"))
-    want21 = choice == "qwen21" and (p.get("model_choice") == "qwen21" or _qwen21_ready())
-    want_moss = choice in ("moss", "kromoss", "Comfy-Org/MOSS-Image", "lodestones/Kromoss") \
-        and _moss_edit_ready()                                   # 12-19: a MOSS / Kromoss picture is edited by MOSS
-    if want21 or want_moss:
-        COMFY.ensure_current(status)
-    else:
+    words = p.get("prompt") or "improve the photo"
+    flag = p.get("explicit") if isinstance(p.get("explicit"), bool) else None     # the brain's call; old phones: words
+    kind, explicit = _pick_editor({"brain_explicit": flag}, None, words)
+    if kind == "qwen":
         COMFY.ensure(status)
+    else:                                                # 2.1's and MOSS's nodes: a freshly downloaded one shows up
+        COMFY.ensure_current(status)
     _room_for_pictures()
     if _worker_alive():
         WORKER.stop()
@@ -15791,21 +15792,17 @@ def job_comfy_edit(p: dict, emit, cancel):
     path.parent.mkdir(parents=True, exist_ok=True)
     start.save(path, format="PNG")
     seed = int(p.get("seed") or int.from_bytes(os.urandom(4), "big")) % (2 ** 32)
-    words = p.get("prompt") or "improve the photo"
-    flag = p.get("explicit") if isinstance(p.get("explicit"), bool) else None     # the brain's call; old phones: words
     COMFY.last_recipe = None                           # 11-19: the editor's models replace the last recipe's
     try:
         status("Loading image model…")
-        if want_moss:
+        if kind == "moss":
             aloras, atrig = _job_loras(None, "moss")
             pw, ph = _photo_size(start, min(2.0, max(0.25, longest * longest / 1_000_000)))
             wf = _moss_edit_workflow(_with_triggers(words, atrig), "", [name], pw, ph, seed, loras=aloras)
             _timing(model="MOSS-Image edit", recipe="moss", editor="moss", explicit=False, steps=30, count=1,
                     mp=pw * ph / 1e6)
             explicit = flag is True
-        elif want21:
-            if not _qwen21_ready():
-                raise UserFacing("Qwen-Image 2.1 isn't all on your computer yet, so nothing was changed.")
+        elif kind == "qwen21":
             aloras, atrig = _job_loras(None, "qwen21")
             lora = _qwen21_explicit(None, flag)
             wf = _qwen21_edit_workflow(_with_triggers(words, atrig), [name], seed, lora, loras=aloras)
@@ -15814,14 +15811,14 @@ def job_comfy_edit(p: dict, emit, cancel):
                     mp=None if budget else start.size[0] * start.size[1] / 1e6)
             explicit = bool(lora)
         else:
-            explicit = _qwen_edit_ready(True) and flag if isinstance(flag, bool) else _qwen_explicit(words)
-            if not (explicit or _qwen_edit_ready()):
+            aio = _draws_aio("auto", explicit)
+            if not (aio or _qwen_edit_ready()):
                 raise UserFacing("Editing a photo needs a photo editor model on your computer.")
             pw, ph = _photo_size(start, min(2.0, max(0.25, longest * longest / 1_000_000)))
             aloras, atrig = _job_loras(None, "qwen-edit", allow_explicit=explicit)            # plain editor: never 18+
-            wf = _qwen_edit_workflow(_with_triggers(words, atrig), [name], seed, pw, ph, explicit, loras=aloras)
-            _timing(model="Qwen Rapid-AIO" if explicit else "Qwen Edit 2511",
-                    editor="qwen-explicit" if explicit else "qwen", explicit=explicit, mp=pw * ph / 1e6, steps=4,
+            wf = _qwen_edit_workflow(_with_triggers(words, atrig), [name], seed, pw, ph, aio, loras=aloras)
+            _timing(model="Qwen Rapid-AIO" if aio else "Qwen Edit 2511",
+                    editor="qwen-explicit" if aio else "qwen", explicit=explicit, mp=pw * ph / 1e6, steps=4,
                     count=1)
         png = asyncio.run(_comfy_run(wf, emit, cancel))
     finally:
@@ -19273,22 +19270,8 @@ def _chat_change(op: str, p):
     except Exception:                                    # noqa: BLE001
         return op, p
     base = str(p.get("base_prompt") or "").strip()
-    # 12-25: the editor goes by what is being changed: my own photo, also when I picked a maker myself, or (on Auto) the
-    # maker the app says drew the picture. None: a drawn picture with a maker I picked, or an app that doesn't say.
-    being, by = None, _family_id(p.get("made_with"))
-    choice = _family_id(p.get("model_choice"))
-    if p.get("model_choice") in (None, "", "auto"):
-        known = isinstance(by, str) and by in CREATE_RECIPES and p.get("from_photo") is not True
-        being = by if known else "photo" if p.get("from_photo") is not False else None
-        if being == "qwen21" and not _qwen21_ready():
-            being = "photo"
-    elif p.get("from_photo") is True:
-        being = "photo"
-    editor = ("qwen21" if choice == "qwen21" and (p.get("model_choice") == "qwen21" or _qwen21_ready()) else
-              "moss" if (being or _family_id(rid)) in ("moss", "kromoss") and _moss_edit_ready() else "auto")
-    if editor == "auto" and p.get("explicit") is True and _qwen_edit_ready(True):
-        editor = "qwen-explicit"                         # the chat model's own call (dropped again when 18+ is off)
-    v = {"image": p["image"], "shape": shape, "count": 1, "editor": editor, **({"edit_of": being} if being else {})}
+    # 12-27: a chat change is Auto's, whatever drew the picture and whichever maker is chosen in the chat
+    v = {"image": p["image"], "shape": shape, "count": 1, "editor": "auto"}
     if isinstance(p.get("explicit"), bool):
         v["brain_explicit"] = p["explicit"]              # 12-23: chat's own call, also when it is "no"
     more = [x for x in (p.get("images") or [])[:2] if isinstance(x, str) and x]
@@ -19366,7 +19349,7 @@ def _safe_payload(op: str, p):
         vals["explicit"] = "Off"
         vals.pop("brain_explicit", None)
         if vals.get("editor") == "qwen-explicit":
-            vals["editor"] = "qwen"
+            vals["editor"] = "auto"                      # the same file, with nothing explicit
         p["values"] = vals
     return p
 

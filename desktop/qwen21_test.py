@@ -300,6 +300,7 @@ def case_recipe_and_lineup():
         cfg = json.loads(wording.read_text(encoding="utf-8"))
         am = cfg["auto_models"]
         check(all(x in fd.CREATE_RECIPES for v in am.values() if isinstance(v, list) for x in v), "phone_config auto_models are real recipes")
+        check(all(v[0] == "moss" for v in am.values() if isinstance(v, list)), "the shipped lists start with MOSS-Image too")
         check('"explicit"' in cfg["photo_tools"] and cfg["photo_tools"].count('"explicit": false') == 3
               and 'never changes the words' in cfg["photo_tools"], "photo_tools describes the explicit flag on make, redraw, video")
     src = Path(fd.__file__).read_text(encoding="utf-8")
@@ -310,15 +311,22 @@ def case_recipe_and_lineup():
     check(not re.search(r'"(black-forest-labs/FLUX\.2|GraydientPlatformAPI)', src), "nothing names a removed model repo")
     # the chat's saved choices that are gone fall through to Auto
     fd._recipe_ready_saved = fd._recipe_ready
-    fd._recipe_ready = lambda r_: True
+    fd._recipe_ready = lambda r_: r_["name"] != "MOSS-Image"   # behind MOSS-Image the lists differ
     try:
         check(fd._picture_recipe({"model_choice": "bigasp", "prompt": "a cat"}) is fd.CREATE_RECIPES["krea2"],
               "a saved choice that is gone (bigASP) falls through to Auto")
     finally:
         fd._recipe_ready = fd._recipe_ready_saved
+    fd._recipe_ready = lambda r_: True
+    try:
+        for flag in (True, False, None):
+            check(fd._picture_recipe({"prompt": "a cat", "explicit": flag}) is fd.CREATE_RECIPES["moss"],
+                  f"Auto draws with MOSS-Image first ({flag})")
+    finally:
+        fd._recipe_ready = fd._recipe_ready_saved
     # chat: the brain's flag, else the words (old phones)
     fd._recipe_ready_saved = fd._recipe_ready
-    fd._recipe_ready = lambda r_: True
+    fd._recipe_ready = lambda r_: r_["name"] != "MOSS-Image"   # behind MOSS-Image the lists differ
     try:
         check(fd._picture_recipe({"prompt": "a cat", "explicit": True}) is fd.CREATE_RECIPES["kromoss"],
               "the brain's explicit true picks the explicit list")
@@ -388,23 +396,25 @@ def _pictures():
               "Make, add-on On: the add-on is in the graph and the timing says so")
         check(fd._TL.rec["model"] == fd.QWEN21_NAME and fd._TL.rec["steps"] == 8 and abs(fd._TL.rec["mp"] - 1.048576) < 1e-6,
               "the timing note carries model, steps and megapixels")
-        # an edit of a 2.1 picture goes to the 2.1 editor (same model: no reload); the switch carries over
+        # the 2.1 editor, picked by name, shares the make's loaded model; the switch carries over
         from PIL import Image
         photo = Image.new("RGB", (800, 600))
-        fd._create_pictures(r21, {**v, "explicit": "On", "image_mode": "edit", "prompt": "make it night"}, 1024, 1024, 1,
+        fd._create_pictures(r21, {**v, "explicit": "On", "image_mode": "edit", "editor": "qwen21", "prompt": "make it night"}, 1024, 1024, 1,
                             1, [], photo, "p.png", "edit", emit, cancel, lambda s: None, ("x.png",), "qwen21")
         g = run.graphs[-1]
         check(g["20"]["class_type"] == "TextEncodeQwenImage21" and g["20"]["inputs"]["images.image_2"] == ["310", 0]
-              and "5" in g, "Auto editor on a 2.1 picture: the 2.1 editor, two photos, the add-on that was chosen")
+              and "5" in g, "the 2.1 editor on a 2.1 picture: two photos, the add-on that was chosen")
         check(all(json.dumps(g[k], sort_keys=True) == json.dumps(run.graphs[1][k], sort_keys=True) for k in ("1", "2", "3")),
               "the edit's loader nodes equal the make's (the cache keeps them loaded)")
-        # an edit of any other picture stays on the 2511 / Rapid-AIO editors
+        # Auto is Rapid-AIO, also for a 2.1 picture
         fd._qwen_edit_ready = lambda explicit=False: True
         fd._qwen_explicit = lambda prompt, recipe_id=None: False
         fd._create_pictures(rz, {**rz["defaults"], "image_mode": "edit", "prompt": "make it night"}, 1024, 1024, 1, 1,
                             [], photo, "p.png", "edit", emit, cancel, lambda s: None, (), "krea2")
-        check(any(n["class_type"] == "TextEncodeQwenImageEditPlus" for n in run.graphs[-1].values()),
-              "defaults do not change: a Juggernaut picture is still edited by Qwen-Image-Edit 2511")
+        check(run.graphs[-1]["1"]["class_type"] == "CheckpointLoaderSimple", "Auto edits a Krea 2 picture with Rapid-AIO")
+        fd._create_pictures(r21, {**v, "image_mode": "edit", "prompt": "make it night"}, 1024, 1024, 1, 1,
+                            [], photo, "p.png", "edit", emit, cancel, lambda s: None, (), "qwen21")
+        check(run.graphs[-1]["1"]["class_type"] == "CheckpointLoaderSimple", "and a 2.1 picture too")
         fd._create_pictures(rz, {**rz["defaults"], "image_mode": "edit", "editor": "qwen21", "prompt": "x"}, 1024, 1024,
                             1, 1, [], photo, "p.png", "edit", emit, cancel, lambda s: None, (), "krea2")
         check("TextEncodeQwenImage21" in {n["class_type"] for n in run.graphs[-1].values()}, "the editor menu can choose 2.1")
@@ -461,13 +471,14 @@ def _chat():
               "chat: the brain's explicit flag loads the add-on and the result frame says which recipe and add-on")
         fd.job_comfy_image({"prompt": "a cat", "width": 1024, "height": 1024}, out.append, threading.Event())
         check("5" not in run.graphs[-1], "an old phone (no flag) never loads the add-on")
-        # chat edit with the 2.1 editor
+        # a chat edit with no Rapid-AIO or 2511 here: the 2.1 editor
         from PIL import Image
         import base64
         import io
         buf = io.BytesIO()
         Image.new("RGB", (64, 48)).save(buf, format="PNG")
         b64 = base64.b64encode(buf.getvalue()).decode()
+        fd._qwen_edit_ready = lambda explicit=False: False
         fd.job_comfy_edit({"image": b64, "prompt": "make it night", "model_choice": "qwen21", "explicit": False},
                           out.append, threading.Event())
         g = run.graphs[-1]
@@ -486,7 +497,9 @@ def _chat():
             check((img.get("origin"), img.get("tool")) == line and "caption" not in img,
                   f"the finished picture says how it came about ({how}, {mode}): {img.get('origin')}, {img.get('tool')}")
         fd._qwen_edit_ready = lambda explicit=False: False
+        ready21, fd._qwen21_ready = fd._qwen21_ready, lambda: False
         msg = raises_user_facing(fd.job_comfy_edit, {"image": b64, "prompt": "x"}, out.append, threading.Event())
+        fd._qwen21_ready = ready21
         check(msg and "photo editor model" in msg, "no editor: plain words (the FLUX fallback is gone)")
         check(fd._comfy_edits_ready.__code__.co_names.count("_qwen21_ready") == 1, "2.1 counts as a photo editor")
     finally:
@@ -992,6 +1005,163 @@ def case_krea2_int8():
         shutil.rmtree(MODELS, ignore_errors=True)
 
 
+def _but_the_file(g: dict) -> dict:
+    """An edit graph without what only its model file needs: the loaders, 2511's two model nodes, sampler and schedule."""
+    g = json.loads(json.dumps(g))
+    if g["1"]["class_type"] == "CheckpointLoaderSimple":
+        ends = {("1", 0): "model", ("1", 1): "clip", ("1", 2): "vae"}
+    else:
+        ends = {("31", 0): "model", ("2", 0): "clip", ("3", 0): "vae"}
+    for k in ("1", "2", "3", "30", "31"):
+        g.pop(k, None)
+    for n in g.values():
+        for key, x in n["inputs"].items():
+            if isinstance(x, list) and len(x) == 2 and (x[0], x[1]) in ends:
+                n["inputs"][key] = ends[(x[0], x[1])]
+        if n["class_type"] == "KSampler":
+            n["inputs"].pop("sampler_name")
+            n["inputs"].pop("scheduler")
+    return g
+
+
+def _file_of(g: dict) -> str:
+    """Which editor's model file a graph loads."""
+    first = g["1"]["inputs"]
+    return {first.get("unet_name"): "", fd.QWEN_EDIT_UNET: "2511", fd.QWEN21_UNET: "2.1", fd.MOSS_UNET: "moss",
+            None: "aio" if first.get("ckpt_name") == fd._aio()[1] else ""}[first.get("unet_name")]
+
+
+def case_rapid_aio_on_auto():
+    """12-27, the owner's blind rounds: every edit on Auto is Rapid-AIO's, in every mode, whatever drew the picture.
+    Which file draws is not what is explicit."""
+    from PIL import Image
+    names = ("_comfy_run", "_qwen_edit_ready", "_moss_edit_ready", "_qwen21_ready", "_lora_entries", "_angle_lora",
+             "_room_for_pictures", "_worker_alive")
+    saved = [getattr(fd, n) for n in names], fd.COMFY.ensure, fd.COMFY.ensure_current
+    b64 = _b64_png(Image.new("RGB", (832, 1216), "white"))
+    png = base64.b64decode(b64)
+    have = {"2511": True, "aio": True, "2.1": True, "moss": True}
+    graphs: list = []
+
+    async def run(wf, emit, cancel, previews=False, frames=False, **kw):
+        graphs.append(wf)
+        return png
+
+    def addon(file, family, explicit, always, word):
+        return {"file": file, "family": family, "explicit": explicit, "always_on": always, "strength": 0.8, "triggers": [word]}
+    entries = [addon("everyday.safetensors", "qwen-edit", False, True, "EVERYDAYWORD"),
+               addon("adult.safetensors", "qwen-edit", True, True, "ADULTWORD"),
+               addon("chosen.safetensors", "qwen-edit", True, False, "CHOSENWORD"),
+               addon("maker.safetensors", "moss", False, True, "MAKERWORD")]
+    fd._comfy_run = run
+    fd._qwen_edit_ready = lambda explicit=False: have["aio" if explicit else "2511"]
+    fd._moss_edit_ready, fd._qwen21_ready = lambda: have["moss"], lambda: have["2.1"]
+    fd._lora_entries = lambda: entries
+    fd._angle_lora = lambda *a: ("angle.safetensors", 0.9)
+    fd._room_for_pictures, fd._worker_alive = lambda: None, lambda: False
+    fd.COMFY.ensure = fd.COMFY.ensure_current = lambda status=None: None
+
+    def still(g):
+        g = json.loads(json.dumps(g))
+        for n in g.values():
+            for k in ("image",):
+                if str(n["class_type"]).startswith("LoadImage"):
+                    n["inputs"][k] = n["inputs"][k][:3]
+        return g
+
+    def job(fn, op, p):
+        p = fd._safe_payload(op, p)
+        del graphs[:]
+        fd._TL.safe, fd._TL.rec = p.get("safe") is True, fd._new_timing_record("picture")
+        try:
+            fn(p, lambda f: None, threading.Event())
+        finally:
+            fd._TL.safe = False
+        return [still(g) for g in graphs]
+
+    def make(recipe="krea2", safe=True, editor="auto", words="make it night", **more):
+        v = {"image": b64, "image_mode": "edit", "prompt": words, "editor": editor, "seed": 5, "count": 1,
+             "loras": [{"name": "chosen.safetensors"}], **more}
+        return job(fd.job_comfy_run, "comfy_run", {"recipe": recipe, "values": v, "safe": safe})
+
+    def chat(safe=True, words="make it night", **more):
+        return job(fd.job_comfy_edit, "image", {"image": b64, "prompt": words, "seed": 5, "safe": safe, **more})
+
+    def same_but_the_file(new, old, where):
+        check(len(new) == len(old) >= 1 and all(_file_of(n) == "aio" and _file_of(o) == "2511"
+                                                and _but_the_file(n) == _but_the_file(o) for n, o in zip(new, old)),
+              f"18+ off, {where}: Rapid-AIO with exactly 2511's add-ons, words, size and steps")
+        said = json.dumps(new)
+        check("ADULTWORD" not in said and "CHOSENWORD" not in said and "adult.safetensors" not in said
+              and "chosen.safetensors" not in said, f"18+ off, {where}: no 18+ add-on and no word of one")
+    try:
+        for k in ("picture", "picture_explicit", "picture_safe"):
+            check(fd.AUTO_MODELS_DEFAULT[k][0] == "moss", f"Auto's {k} list starts with MOSS-Image")
+        check(fd.AUTO_MODELS_DEFAULT == {"picture": ["moss", "krea2", "kromoss"], "picture_explicit": ["moss", "kromoss"],
+                                         "picture_safe": ["moss", "krea2", "kromoss", "qwen21"]}, "and the others keep their order")
+
+        # 18+ off: Make's edit of every maker's picture, the chat's own edits, a painted spot and a camera move
+        for maker in ("krea2", "moss", "kromoss", "qwen21"):
+            same_but_the_file(make(maker), make(maker, editor="qwen"), f"a {maker} picture in Make")
+        check(fd._TL.rec["model"] == "Qwen Edit 2511" and fd._TL.rec["editor"] == "qwen", "2511 picked by name draws")
+        make()
+        check(fd._TL.rec["model"] == "Qwen Rapid-AIO" and fd._TL.rec["editor"] == "qwen-explicit"
+              and fd._TL.rec["explicit"] is False, "the timing names the file and does not call it explicit")
+        have["aio"] = False
+        plain = chat()
+        have["aio"] = True
+        for choice in (None, "auto", "moss", "kromoss", "krea2", "qwen21"):
+            same_but_the_file(chat(model_choice=choice), plain, f"a chat edit with {choice} chosen")
+        spot = {"mask": _spot((832, 1216), (100, 100, 300, 300)), "image_mode": "paint", "change": "make it red"}
+        same_but_the_file(make("moss", **spot), make("moss", editor="qwen", **spot), "a painted spot")
+        same_but_the_file(make(camera="CAMERAWORD", prompt="and no car"),
+                          make(editor="qwen", camera="CAMERAWORD", prompt="and no car"), "a camera move")
+        same_but_the_file(make(editor="qwen-explicit", words="make it nude", brain_explicit=True),
+                          make(editor="qwen", words="make it nude"), "a job run again from 18+")
+        same_but_the_file(chat(words="make it nude", explicit=True), make_2511_chat(chat, have), "a chat edit it called explicit")
+
+        # 18+: explicit words draw what the explicit editor drew
+        hot = make(safe=False, words="make it nude")
+        check(hot == make(safe=False, editor="qwen-explicit", words="make it nude") and _file_of(hot[0]) == "aio"
+              and "ADULTWORD" in json.dumps(hot) and "CHOSENWORD" in json.dumps(hot) and fd._TL.rec["explicit"] is True,
+              "18+, explicit words: the explicit Rapid-AIO graph, to the last input")
+        check(hot[0]["50"]["inputs"]["sampler_name"] == "euler_ancestral" and hot[0]["50"]["inputs"]["steps"] == 4,
+              "with its own recipe")
+        calm = make(safe=False)
+        have["aio"] = False
+        was = make(safe=False)
+        have["aio"] = True
+        check("ADULTWORD" not in json.dumps(calm) and _but_the_file(calm[0]) == _but_the_file(was[0]),
+              "18+, ordinary words: nothing explicit is added")
+
+        # picked by name, as before
+        for picked, file in (("qwen", "2511"), ("qwen21", "2.1"), ("moss", "moss")):
+            check(_file_of(make(editor=picked)[0]) == file, f"{picked} picked by name draws")
+
+        # Rapid-AIO missing: 2511, then 2.1, then MOSS, then plain words
+        for gone, file in (("aio", "2511"), ("2511", "2.1"), ("2.1", "moss")):
+            have[gone] = False
+            got = [_file_of(g[0]) for g in (make(), chat(), make("qwen21", safe=False))]
+            check(got == [file] * 3, f"with {gone} missing too, Auto edits with {file}: {got}")
+        have["moss"] = False
+        for said in (raises_user_facing(make), raises_user_facing(chat)):
+            check(bool(said) and "photo editor model" in said, f"no editor at all: plain words ({said})")
+    finally:
+        for n, x in zip(names, saved[0]):
+            setattr(fd, n, x)
+        fd.COMFY.ensure, fd.COMFY.ensure_current = saved[1], saved[2]
+        fd._TL.rec, fd._TL.safe = None, False
+
+
+def make_2511_chat(chat, have) -> list:
+    """The chat's ordinary 18+-off edit of the same words, drawn by 2511."""
+    have["aio"] = False
+    try:
+        return chat(words="make it nude", explicit=True)
+    finally:
+        have["aio"] = True
+
+
 def case_chat_change():
     """12-17: the chat changing its picture runs as a Make change, so it gets the same merge, camera and keep rules."""
     from PIL import Image
@@ -1009,7 +1179,8 @@ def case_chat_change():
         v = out["values"]
         check(op == "comfy_run" and out["recipe"] == "krea2" and out["slot"] == "chat:1" and out["safe"] is False
               and v["refine"] == "auto" and v["prompt"] == "lower angle" and v["base_prompt"] == "a woman by a door"
-              and v["from_photo"] is False and v["shape"] == "portrait" and v["editor"] == "qwen-explicit" and v["count"] == 1
+              and v["from_photo"] is False and v["shape"] == "portrait" and v["editor"] == "auto" and v["brain_explicit"] is True
+              and v["count"] == 1
               and fd._refine_values(op, out) is v, "a chat change becomes a Make change, with the picture's description")
         check(fd._chat_change("image", {**p, "from_photo": None})[1]["values"]["from_photo"] is True,
               "not said = the owner's own photo: never drawn from nothing")
@@ -1122,7 +1293,7 @@ def case_paint_spot():
     try:
         r = fd.CREATE_RECIPES["krea2"]
         kinds = {"2511": ({"editor": "qwen"}, "krea2", "50"), "merge": ({"editor": "qwen-explicit"}, "krea2", "50"),
-                 "moss": ({}, "moss", "8"), "2.1": ({}, "qwen21", "12")}
+                 "moss": ({"editor": "moss"}, "moss", "8"), "2.1": ({"editor": "qwen21"}, "qwen21", "12")}
         for name, (more, recipe, sampler) in kinds.items():
             out = run({**base, **more, "paint_plan": plan}, recipe)
             wf, files = seen[0]
@@ -1145,7 +1316,7 @@ def case_paint_spot():
             check(out["words"] == "a man beside a car. a leg in black jeans" and out["how"] == "paint",
                   f"{name}: the description gains what is in the spot now ({out['words']!r})")
             check(not list(folder.glob("p[cmw]_*")) and not list(folder.glob("cr_*")), f"{name}: no temporary photo left")
-        check(seen[0][0]["1"]["inputs"]["unet_name"] == fd.QWEN21_UNET, "a 2.1 picture is changed by 2.1")
+        check(seen[0][0]["1"]["inputs"]["unet_name"] == fd.QWEN21_UNET, "2.1 picked changes the spot with 2.1")
 
         # outside the soft mask every pixel is untouched; inside it is the editor's
         out = run({**base, "paint_plan": plan})
@@ -1173,14 +1344,16 @@ def case_paint_spot():
 
         # 18+: judged from the owner's words, never from the rewrite; off means off
         hot = {**plan, "instruction": "Make the nude torso bare."}
+        fd._TL.rec = fd._new_timing_record("picture")
         run({**base, "paint_plan": hot})
-        check(seen[0][0]["1"]["class_type"] == "UNETLoader", "the rewrite's words never choose the explicit editor")
+        check(seen[0][0]["1"]["class_type"] == "CheckpointLoaderSimple" and fd._TL.rec["explicit"] is False,
+              "the rewrite's words never make it explicit")
         run({**base, "change": "make her nude", "paint_plan": plan})
-        check(seen[0][0]["1"]["class_type"] == "CheckpointLoaderSimple", "the owner's own explicit words do")
+        check(fd._TL.rec["explicit"] is True, "the owner's own explicit words do")
         fd._TL.safe = True
         run({**base, "change": "make her nude", "paint_plan": plan}, safe=True)
-        check(seen[0][0]["1"]["class_type"] == "UNETLoader", "with 18+ off they don't")
-        fd._TL.safe = False
+        check(fd._TL.rec["explicit"] is False, "with 18+ off they don't")
+        fd._TL.safe, fd._TL.rec = False, None
 
         # no editor installed: today's graph, the spot's description as its caption
         have.update(edit=False, merge=False, moss=False, q21=False)
@@ -1233,12 +1406,12 @@ def case_paint_spot():
         op, out = fd._chat_change("image", p)
         v = out["values"]
         check(op == "comfy_run" and v["image_mode"] == "paint" and v["mask"] == mask and v["change"] == "make it black"
-              and v["prompt"] == "a man beside a car" and v["editor"] == "qwen-explicit" and v["brain_explicit"] is True
+              and v["prompt"] == "a man beside a car" and v["editor"] == "auto" and v["brain_explicit"] is True
               and "enhance" not in v and "refine" not in v and out["slot"] == "chat:1" and out["ack"] is True
               and fd._paint_values(op, out) is v and fd._job_prompt(out) == "make it black",
               "chat with a mask: the painted change Make runs")
         off = fd._safe_payload(op, out)["values"]
-        check(off["editor"] == "qwen" and "brain_explicit" not in off and off["explicit"] == "Off", "18+ off still strips it all")
+        check(off["editor"] == "auto" and "brain_explicit" not in off and off["explicit"] == "Off", "18+ off still strips it all")
         said = []
         fd.job_config({}, said.append, None)
         check(said[0]["paint_mask"] is True and "config" in said[0], "the phone is told a mask may be sent")
@@ -1476,45 +1649,21 @@ def case_photo_goes_to_a_photo_editor():
         _, out = fd._chat_change("image", p)
         return out["recipe"], out["values"]
     try:
-        for own in ({"from_photo": True}, {}, {"from_photo": True, "made_with": "kromoss"}):
-            rid, v = go(**own)
-            check(rid == "kromoss" and v["editor"] == "qwen-explicit" and fd._pick_editor(v, rid, "x") == ("qwen", True),
-                  f"an explicit edit of my photo goes to the photo editor: {own}, {v['editor']}")
-        rid, v = go(from_photo=True, explicit=False)
-        check(fd._pick_editor(v, rid, "x")[0] == "qwen", "so does an ordinary one")
-        rid, v = go(from_photo=False, made_with="kromoss")
-        check(fd._pick_editor(v, rid, "x")[0] == "moss", "a Kromoss picture keeps the MOSS editor")
-        rid, v = go(made_with="kromoss", mask=_spot((832, 1216), (100, 100, 300, 300)))
-        check(v["edit_of"] == "kromoss" and fd._paint_editor(v, rid)[0] == "moss", "its painted spots too")
-        rid, v = go(mask=_spot((832, 1216), (100, 100, 300, 300)))
-        check(fd._paint_editor(v, rid) == ("qwen", True), "a spot I paint in my own photo goes to the photo editor")
-        rid, v = go(from_photo=False)
-        check(fd._pick_editor(v, rid, "x")[0] == "moss", "an app that doesn't say who drew it: as before")
-        rid, v = go(from_photo=False, made_with="qwen21", explicit=False)
-        check(fd._pick_editor(v, rid, "x")[0] == "qwen21", "a Qwen 2.1 picture goes to its own editor")
-        fd._qwen21_ready = lambda: False
-        rid, v = go(from_photo=False, made_with="qwen21", explicit=False)
-        check(fd._pick_editor(v, rid, "x")[0] == "qwen", "which isn't here: the photo editor")
-        rid, v = go(from_photo=False, made_with=["x"])
-        check("edit_of" not in v, "nonsense is not a maker")
+        for who in ({"from_photo": True}, {}, {"from_photo": False, "made_with": "kromoss"}, {"from_photo": False},
+                    {"from_photo": False, "made_with": "qwen21"}, {"model_choice": "kromoss", "from_photo": False},
+                    {"model_choice": "moss"}, {"model_choice": "qwen21", "from_photo": True}):
+            for explicit in (True, False):
+                rid, v = go(explicit=explicit, **who)
+                check(rid == "kromoss" and v["editor"] == "auto" and "edit_of" not in v
+                      and fd._pick_editor(v, rid, "x") == ("qwen", explicit),
+                      f"a chat change is Rapid-AIO's whatever drew the picture ({who}, {explicit}): {v['editor']}")
+            rid, v = go(mask=_spot((832, 1216), (100, 100, 300, 300)), **who)
+            check(fd._paint_editor(v, rid) == ("qwen", True), f"its painted spots too ({who})")
         rid, v = go(vary=0.6, base_prompt="a woman")
         check(v.get("how") == "more", "More like it is marked as drawn anew")
-        fd._qwen21_ready = lambda: True
-        for picked in ("kromoss", "moss"):               # a maker I picked by hand is for new pictures
-            for explicit in (True, False):
-                rid, v = go(model_choice=picked, from_photo=True, explicit=explicit)
-                check(fd._pick_editor(v, rid, "x") == ("qwen", explicit), f"{picked} picked, my own photo: a photo editor ({explicit})")
-            rid, v = go(model_choice=picked, from_photo=True, mask=_spot((832, 1216), (100, 100, 300, 300)))
-            check(fd._paint_editor(v, rid) == ("qwen", True), f"{picked} picked: a spot painted in my photo too")
-            rid, v = go(model_choice=picked, from_photo=False, made_with="kromoss")
-            check(fd._pick_editor(v, rid, "x")[0] == "moss", f"{picked} picked: a drawn picture still goes by its maker")
-            rid, v = go(model_choice=picked)
-            check("edit_of" not in v and fd._pick_editor(v, rid, "x")[0] == "moss", f"{picked} picked, an app that doesn't say: as before")
-        rid, v = go(model_choice="qwen21", from_photo=True, explicit=False)
-        check(fd._pick_editor(v, rid, "x")[0] == "qwen21", "2.1 picked is a photo editor itself: it stays")
         make = {"recipe": "kromoss", "values": {"image": b64, "image_mode": "edit", "editor": "moss", "from_photo": True}}
         check(fd._chat_change("comfy_run", make) == ("comfy_run", make)
-              and fd._pick_editor({**make["values"], "edit_of": "photo"}, "kromoss", "x")[0] == "moss", "the Editor menu still wins")
+              and fd._pick_editor(make["values"], "kromoss", "x")[0] == "moss", "the Editor menu still wins")
     finally:
         fd.COMFY.available = saved[0]
         for n, x in zip(names, saved[1]):
@@ -1992,8 +2141,10 @@ def case_added_makers():
         real_edit = fd._moss_edit_ready
         fd._moss_edit_ready = lambda: True
         try:
-            check(fd._family_id(moss) == "moss" and fd._pick_editor({}, moss, "x") == ("moss", False),
-                  "its pictures are edited as its family's")
+            ready, fd._qwen_edit_ready = fd._qwen_edit_ready, lambda explicit=False: True
+            check(fd._family_id(moss) == "moss" and fd._pick_editor({}, moss, "x") == ("qwen", False),
+                  "its pictures are edited by Rapid-AIO, like any other")
+            fd._qwen_edit_ready = ready
         finally:
             fd._moss_edit_ready = real_edit
 
@@ -2024,9 +2175,8 @@ def case_added_makers():
         cfg.write_text(json.dumps({"adult_models": ["krea2"]}), "utf-8")
         try:
             check(fd._adult_models() == {"krea2", fox} and listed()[fox]["adult"] is True, "18+ like its family's maker")
-            drawn = len(run.graphs)
-            said = [raises_user_facing(draw, model_choice=c, safe=True) for c in (fox, "krea2")]
-            check(said[0] and said[0] == said[1] and len(run.graphs) == drawn, "and with 18+ off it goes as its family's does")
+            got = [draw(model_choice=c, safe=True)[1]["1"]["inputs"]["unet_name"] for c in (fox, "krea2")]
+            check(got == [fd.MOSS_UNET] * 2, f"and with 18+ off it goes as its family's does: Auto's first everyday one {got}")
         finally:
             fd.PHONE_CONFIG = real_cfg
 

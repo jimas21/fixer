@@ -15899,7 +15899,9 @@ def _lora_headers(url: str) -> dict:
     import urllib.parse
     h = {"User-Agent": LORA_UA}
     tok = _civitai_token()
-    if tok and _is_civitai_host(urllib.parse.urlsplit(url).hostname or ""):   # key only to Civitai, never a redirect host
+    # The key goes to Civitai itself, which lists and hands out files; never to a redirect host, nor (12-27) to its picture
+    # and storage hosts: they answer 401 to a request that carries a key, and need none.
+    if tok and (urllib.parse.urlsplit(url).hostname or "").lower() in ("civitai.com", "www.civitai.com", "civitai.red", "www.civitai.red"):
         h["Authorization"] = f"Bearer {tok}"
     if (urllib.parse.urlsplit(url).hostname or "").lower() == "huggingface.co" and (tok := _hf_token()):     # the same: only there
         h["Authorization"] = f"Bearer {tok}"

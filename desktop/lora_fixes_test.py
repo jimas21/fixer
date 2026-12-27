@@ -644,6 +644,10 @@ try:
     check(SECRET not in json.dumps(out2, default=str) and out2[-1].get("civitai_key") is True, "lora_list only says a key exists")
     check(fd._lora_headers("https://civitai.com/api/x").get("Authorization") == f"Bearer {SECRET}", "sent to Civitai")
     check("Authorization" not in fd._lora_headers("https://example.com/x"), "not sent to another host")
+    check(not any("Authorization" in fd._lora_headers(f"https://{h}/x") for h in
+                  ("image.civitai.com", "blobs-b2.civitai.com", "civitai.com.evil.example", "evilcivitai.com")),
+          "not sent to Civitai's picture or storage hosts, which refuse a request that carries it, nor to a look-alike")
+    check("Authorization" in fd._lora_headers("https://www.civitai.com/api/x"), "sent to the site under www too")
     check(not any(SECRET in m for m in LOGS), "the key is not logged")
     fd.CIVITAI_TOKEN.write_text(SECRET + "\n", encoding="utf-8")        # an old plaintext install
     check(fd._civitai_token() == SECRET, "a legacy plaintext key is still read")

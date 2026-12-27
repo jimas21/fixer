@@ -182,7 +182,7 @@ _TABLE = {
         Row("vpn", "Use VPN", 0, S, what="Fixer's own internet use goes through the VPN"),        # 12-27: the chat can only turn it on
         Row("vpn_region", "VPN Region", "auto", T, r"[a-z0-9_-]{2,40}", what="auto or a region's name"),
         Row("vpn_idle_minutes", "VPN Rests After", 5, N, 1, 240, "minutes without use"),
-        Row("search_url_vpn", "VPN Search Server", "", T, r"(?:https?://[A-Za-z0-9.\-\[\]:]{1,200}(?:/[A-Za-z0-9._~/-]{0,200})?)?", what="where searches go while the VPN is on", deep="every search is sent there"),
+        Row("search_url_vpn", "VPN Search Server", "", T, r"(?:https?://[A-Za-z0-9.\-\[\]:]{1,200}(?:/[A-Za-z0-9._~/-]{0,200})?)?", what="where searches go while the VPN is on: a home IP address", deep="every search is sent there"),
         Row("search_door_port", "VPN Search Port", 8767, I, 1024, 65535),
         Row("search_engines", "Search Engines", "google cse,yahoo,yandex", T, _LIST, what="names with commas between"),
         Row("image_engines", "Picture Search Engines", "bing images,yandex images,pinterest,flickr,openverse,wikicommons.images,naver images,brave.images", T, _LIST, what="names with commas between"),

@@ -173,7 +173,7 @@ def _connect(self, address):
             return real(self, address)
         if not on():
             return real(self, address) if sec.stays_direct(host) else _direct(self, address, real)
-        # on: the name is looked up here, once (a home name by Windows, any other through the tunnel), and what was looked up is used
+        # on: the name is looked up here, once (this PC's by Windows, any other through the tunnel), and what was looked up is used
         family = socket.AF_INET if self.family == socket.AF_INET else 0
         found = socket.getaddrinfo(host, address[1], family, socket.SOCK_STREAM)
         if sec.stays_direct(host) and any(not sec.stays_direct(a[4][0]) for a in found):
@@ -219,7 +219,7 @@ def _sendto(self, *args):
     if got is not None and on():
         ip, host = got
         if _public(ip) or ip is None and not sec.stays_direct(host):
-            raise down()                                 # (a name of this network: the wall below judges what it is answered with)
+            raise down()                                 # (localhost, this PC: the wall below judges what it is answered with)
     return _REAL["sendto"](self, *args)
 
 
@@ -271,17 +271,18 @@ def _getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
     if not name or not on():
         return real(host, port, family, type, proto, flags)
     if (ip := sec.literal_address(name)) is not None:    # no lookup happens for a literal
-        return real(name if "%" in name else str(ip), port, family, type, proto, flags)
+        return real(str(ip), port, family, type, proto, flags | socket.AI_NUMERICHOST)
     if sec.stays_direct(host):
         return real(host, port, family, type, proto, flags)
     clean = sec.resolver_name(host)
-    if not clean or sec.literal_address(clean) is not None:    # no clean form, or a number written oddly: asked of nobody
+    # asked of nobody: no clean form, a number written oddly, or another writing of localhost or of this PC's name
+    if not clean or sec.literal_address(clean) is not None or sec.stays_direct(clean):
         raise socket.gaierror(socket.EAI_NONAME, "getaddrinfo failed")
     if family == socket.AF_INET6:
         raise socket.gaierror(socket.EAI_NONAME, "getaddrinfo failed")
     if _CARRIER[0] is None:
         raise down()
-    return [x for found in _CARRIER[0].look_up(clean) for x in real(found, port, socket.AF_INET, type, proto, flags)]
+    return [x for found in _CARRIER[0].look_up(clean) for x in real(found, port, socket.AF_INET, type, proto, flags | socket.AI_NUMERICHOST)]
 
 
 def _gethostbyname(name):
@@ -1450,7 +1451,7 @@ class Gate:
         return f"http://fixer:{self.key}@127.0.0.1:{self.port}"
 
     def connect(self, host: str, port: int) -> socket.socket:
-        h = host.strip().strip("[]").rstrip(".").lower()
+        h = sec.link_host(host.strip().strip("[]")).rstrip(".").lower()
         if not h or sec.literal_address(h) is None and sec.stays_direct(h):
             raise Refused("inside")
         found = socket.getaddrinfo(h, port, 0, socket.SOCK_STREAM)

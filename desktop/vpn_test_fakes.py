@@ -60,7 +60,7 @@ def number(host):
             ip = ipaddress.ip_address(socket.inet_aton(head))
         except (OSError, ValueError):
             return None
-    if percent and (ip.version != 6 or not zone.isalnum()):
+    if percent and not (ip.version == 6 and ip.is_link_local and re.fullmatch(r"[0-9]{1,10}", zone) and 0 < int(zone) < 2 ** 32):
         return None
     return getattr(ip, "ipv4_mapped", None) or ip
 
@@ -75,7 +75,7 @@ def home_number(ip) -> bool:
 
 
 def one_label(host) -> bool:
-    """A name that stays in the home network: one label of plain letters, digits and hyphens that begins with a letter, or this
+    """A name Windows would only ask the home network for (with the VPN on Fixer asks it for none of these): one label of plain letters, digits and hyphens that begins with a letter, or this
     PC's own name."""
     name = sent(host)
     return name.lower() == socket.gethostname().lower() or re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,62}", name) is not None

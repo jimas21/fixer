@@ -2150,11 +2150,15 @@ class Services:
         p = _Walled(s, port) if tool else subprocess.Popen([sys.executable, "-u", "-c", SERVICE_START, str(fu.ROOT / script), str(fu.ROOT)], cwd=str(fu.ROOT), stdin=subprocess.PIPE,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env={**os.environ, "FIXER_SERVICE_PORT": str(port), "FIXER_SERVICE_HOST": "127.0.0.1", **dead},
-                             creationflags=NO_WINDOW if sys.platform == "win32" else 0)
+                             creationflags=NO_WINDOW | 0x4 if sys.platform == "win32" else 0)      # 0x4: suspended
         job = None
         if not tool and sys.platform == "win32":         # (a tool's tree is the wall's own job)
             job = fu._fx().Job()
-            job.add(p)                                   # before its script runs: it waits for the line below
+            job.add(p)                                   # before it has run at all, so all it starts is in the job
+            if not fu._fx().resume_process(p):
+                _end_tree(p, job)
+                self.said[name] = "failed: it could not be started"
+                return
         with self.lock:                                  # listed at once: a stop that comes now ends it too
             old, self.procs[name] = (self.procs.get(name), self.jobs.pop(name, None)), p
             if job:

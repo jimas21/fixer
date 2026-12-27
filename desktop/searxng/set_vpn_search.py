@@ -2,7 +2,8 @@
 
 Run it by hand on the computer Fixer runs on. It changes the NAS. It copies the NAS's own search settings, adds the way out
 through this computer, and starts the two containers beside the search server that is there; that one is not touched. The
-computer's home address is written into it, so the router should keep giving the computer the same one. Nothing secret is
+computer's home address is written into it, so the router should keep giving the computer the same one. Fixer reaches the new
+server by its home IP address only, which is what is printed at the end. Nothing secret is
 printed. Where the NAS is comes from "nas_ssh" and "searxng_dir" in local.json, as for set_brave_key.py."""
 import os
 import re
@@ -48,7 +49,7 @@ def main() -> None:
     nas_host = str(words[-1]).split("@")[-1]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.connect((nas_host, 22))
-        home = s.getsockname()[0]
+        home, nas_address = s.getsockname()[0], s.getpeername()[0]
     if not sec.address_inside(home):
         sys.exit("This computer's address toward the NAS is not a home address; nothing changed.")
     port = int(setting("FIXER_SEARCH_DOOR_PORT", "search_door_port") or 8767)
@@ -67,7 +68,7 @@ def main() -> None:
         nas(f"cat > {there}/{name}", (HERE / "vpn" / name).read_text(encoding="utf-8"))
     nas(f"cat > {there}/.env", f"DOOR={home}:{port}\n")
     nas(f"cd {there} && sudo -n /usr/local/bin/docker compose -p searxng-vpn up -d")
-    print(f"The VPN search server is up. In Fixer's settings, set VPN Search Server to http://{nas_host}:8889")
+    print(f"The VPN search server is up. In Fixer's settings, set VPN Search Server to http://{nas_address}:8889")
 
 
 if __name__ == "__main__":

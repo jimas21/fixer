@@ -9803,9 +9803,11 @@ def _search_door_shut() -> None:
 
 
 def _search_door(host: str) -> None:
-    """Opens the door for the search server at `host`: its address only, its own key, to public web ports only. `host` is an
-    address of this network or a plain name of one label; any other name is not asked of Windows."""
+    """Opens the door for the search server at `host`: its address only, its own key, to public web ports only. `host` is a
+    home address; no name of a home machine is asked of anyone."""
     import socket
+    if not sec.stays_direct(host):
+        raise fixer_tunnel.down(said=fixer_tunnel.NO_SEARCH)
     found = {a[4][0] for a in socket.getaddrinfo(host, None, socket.AF_INET)}
     home, port = fixer_self._lan(), int(_tune("search_door_port", 8767))
     if not home or not found or not all(sec.stays_direct(ip) for ip in found):
@@ -13977,6 +13979,8 @@ def _song_host_public(host: str | None) -> None:
     import ipaddress
     import socket
     h = (host or "").strip().strip("[]").rstrip(".").lower()
+    if not h.isascii() and _vpn_on():                      # 12-27: judged as the name it is sent as
+        h = sec.link_host(h)
     if not h:
         raise UserFacing("That link isn't a web address.")
     inside = UserFacing("That link points inside your own network.")

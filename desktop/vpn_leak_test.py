@@ -719,8 +719,10 @@ def case_names() -> None:
     check(REC.asked == ["secret.attacker.com"], f"(the recorder sees what would be sent: {REC.asked})")
     for name in (*ODD, *UNCLEAN):
         check(not sec.stays_direct(name), f"not a name of this network: {name!a}")
-    for name in ("", "localhost", "LOCALHOST", "nas", "NAS", "my-nas-2", socket.gethostname()):
-        check(sec.stays_direct(name), f"a name of this network: {name!a}")
+    for name in ("", "localhost", "LOCALHOST", socket.gethostname()):
+        check(sec.stays_direct(name), f"a name of this PC: {name!a}")
+    for name in ("nas", "NAS", "my-nas-2", "wpad"):
+        check(not sec.stays_direct(name), f"a name of one word is public: {name!a}")
     turn(True)
 
     def udp(name):
@@ -738,7 +740,7 @@ def case_names() -> None:
             _must(s.connect_ex((name, 81)))
 
     ways = (lambda n: socket.getaddrinfo(n, 80), lambda n: socket.gethostbyname(n), udp, tcp, tcp_ex)
-    for name in (*ODD, *UNCLEAN):
+    for name in (*ODD, *UNCLEAN, "nas", "a" * 63):
         REC.clear()
         for way in ways:
             outcome(lambda: way(name))
@@ -753,8 +755,225 @@ def case_names() -> None:
         check(REC.clean, f"{what}: went out direct or asked Windows: {REC.public[:2]} {REC.asked[:2]}")
     REC.clear()
     outcome(lambda: socket.getaddrinfo("nas", 80))
-    check(REC.home == ["nas"] and REC.clean, f"a name of one label is still Windows': {REC.home} {REC.asked}")
+    check(not REC.home and REC.clean, f"a name of one word is not asked of Windows: {REC.home} {REC.asked}")
     turn(False)
+
+
+def case_link_hosts() -> None:
+    """A link's host that is not plain is judged in its punycode form, as a name; a look-alike of this PC's names is asked of nobody."""
+    import browser_service
+    import fixer_links
+    fake_tunnel()
+    turn(True)
+    asked: list = []
+    real, fd.TUNNEL.look_up = fd.TUNNEL.look_up, lambda name: asked.append(name) or []
+    try:
+        dot = "\u3002"
+        check("own network" in outcome(lambda: fd._song_host_public(f"nas{dot}local")), "a song link's look-alike of a home name")
+        check("web address" in outcome(lambda: fd._song_host_public(fw("134744072"))), "nor one that turns into a number")
+        check(not browser_service._request_allowed(f"http://nas{dot}local/"), "the browser's request guard")
+        check(not browser_service._request_allowed(f"http://{fw('134744072')}/"), "and a number written so")
+        check(outcome(lambda: browser_service.host_public(f"http://nas{dot}local/")), "the browser's link check")
+        check("private network" in outcome(lambda: fixer_links._spec(f"https://nas{dot}local/x")), "an added connection's address")
+        wide = "".join(chr(ord(c) + 0xFEE0) for c in "localhost")
+        for name in (wide, "localhost.", socket.gethostname() + ".", "localhost" + dot):
+            asked.clear()
+            REC.clear()
+            said = outcome(lambda: socket.getaddrinfo(name, 80))
+            check(said and not asked and REC.clean, f"a look-alike of this PC is asked of nobody: {name!a} {asked} {said}")
+        for call in (lambda: socket.gethostbyaddr("localhost"), lambda: socket.gethostbyaddr(socket.gethostname()),
+                     lambda: socket.getnameinfo(("localhost", 80), 0)):
+            check("VPN is on" in outcome(call), "a question about an address takes a number only")
+        for args in (("socket.gethostbyaddr", ("localhost",)), ("socket.getnameinfo", (("localhost", 80),))):
+            check("VPN is on" in outcome(lambda: sec._net_guard(*args)), f"the wall alone too: {args[0]}")
+        check(socket.getnameinfo(("127.0.0.1", 80), 0)[0] == "127.0.0.1", "an address of this PC is answered in numbers")
+    finally:
+        fd.TUNNEL.look_up = real
+        turn(False)
+
+
+# A process of its own: what reaches the very bottom for a literal, in the text and with the flags it is given there.
+LITERALS = r'''
+import _socket, asyncio, json, os, socket, sys, urllib.request
+shape, root, code = sys.argv[1:4]
+SEEN, HOOK = [], []
+ME = socket.gethostname().lower()
+real_gai = _socket.getaddrinfo
+
+def note(way, host, flags=0, rest=()):
+    if isinstance(host, (bytes, bytearray)):
+        host = bytes(host).decode("latin-1")
+    SEEN.append([way, None if host is None else str(host), int(flags), list(rest)])
+
+def bottom_gai(host, port, family=0, type=0, proto=0, flags=0):
+    note("getaddrinfo", host, flags)
+    if flags & _socket.AI_NUMERICHOST or host is None:     # nothing can be looked up
+        return real_gai(host, port, family, type, proto, flags)
+    raise socket.gaierror(socket.EAI_NONAME, "recorded")
+_socket.getaddrinfo = bottom_gai
+
+def lookup(way):
+    def rec(a, *rest, **more):
+        if way == "getnameinfo":
+            note(way, a[0], rest[0] if rest else 0, a[1:])
+        else:
+            note(way, a)
+        raise socket.gaierror(socket.EAI_NONAME, "recorded")
+    return rec
+socket.gethostbyname, socket.gethostbyname_ex = lookup("gethostbyname"), lookup("gethostbyname_ex")
+socket.gethostbyaddr, socket.getnameinfo = lookup("gethostbyaddr"), lookup("getnameinfo")
+
+def connect(s, address):
+    note("connect", address[0], 0, address[1:]); raise ConnectionRefusedError("recorded")
+def connect_ex(s, address):
+    note("connect_ex", address[0], 0, address[1:]); return 10061
+def sendto(s, *a):
+    note("sendto", a[-1][0], 0, a[-1][1:]); raise OSError("recorded")
+def bind(s, address):
+    note("bind", address[0], 0, address[1:]); raise OSError("recorded")
+def overlapped(way, at):
+    def rec(self, conn, *a, **k):
+        address = a[at] if len(a) > at else k.get("addr")
+        note(way, address[0], 0, address[1:]); raise ConnectionRefusedError("recorded")
+    return rec
+
+LOOP = asyncio.new_event_loop()
+asyncio.windows_events.IocpProactor.connect = overlapped("proactor-connect", 0)
+asyncio.windows_events.IocpProactor.sendto = overlapped("proactor-sendto", 2)
+tcp, tcp6 = socket.socket(), socket.socket(socket.AF_INET6)
+udp, udp6 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+socket.socket.connect, socket.socket.connect_ex, socket.socket.sendto, socket.socket.bind = connect, connect_ex, sendto, bind
+
+sys.path.insert(0, code)
+import fixer_secure as sec
+if shape == "server":
+    import fixer_tunnel as ft
+    ft.install(root)
+    class Carrier:
+        def need(self):
+            raise ft.down()
+        def look_up(self, name):
+            note("tunnel", name)
+            raise socket.gaierror(socket.EAI_NONAME, "not through here")
+    ft.carry_with(Carrier())
+sec.net_wall(root)
+
+def quiet(call):
+    try:
+        return call()
+    except BaseException:
+        return None
+
+def ways(name):
+    for t, u in ((tcp, udp), (tcp6, udp6)):
+        for call in (lambda: t.connect((name, 80)), lambda: t.connect_ex((name, 80)), lambda: u.sendto(b"x", (name, 53)),
+                     lambda: u.connect((name, 53)), lambda: t.bind((name, 0))):
+            quiet(call)
+    for call in (lambda: socket.getaddrinfo(name, 80), lambda: socket.getaddrinfo(name, 80, socket.AF_INET),
+                 lambda: socket.gethostbyname(name), lambda: socket.gethostbyname_ex(name), lambda: socket.gethostbyaddr(name),
+                 lambda: socket.getnameinfo((name, 80), 0), lambda: socket.create_connection((name, 80), 1),
+                 lambda: LOOP._proactor.connect(tcp, (name, 80)), lambda: LOOP._proactor.sendto(udp, b"x", 0, (name, 53)),
+                 lambda: LOOP.run_until_complete(asyncio.wait_for(LOOP.getaddrinfo(name, 80), 5))):
+        quiet(call)
+
+os.makedirs(os.path.join(root, "vpn"), exist_ok=True)
+open(os.path.join(root, "vpn", "on"), "w").write("on" + chr(10))
+asked = json.loads(sys.stdin.read())
+for name in asked["names"]:
+    ways(name)
+for url in asked["links"]:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    quiet(lambda: opener.open(url, timeout=2))
+judged = {}
+for name in asked["names"]:
+    judged[name] = [sec.stays_direct(name), sec.literal_address(name) is not None]
+for name in asked["names"]:
+    for event, args in (("socket.getaddrinfo", (name, 80, 0, 0, 0)), ("socket.gethostbyname", (name,)),
+                        ("socket.connect", (tcp6, (name, 80))), ("socket.sendto", (udp6, (name, 53)))):
+        try:
+            sys.audit(event, *args)
+            HOOK.append([event, name, True])
+        except OSError:
+            HOOK.append([event, name, False])
+first = len(SEEN)
+for s in (tcp6, udp6):
+    quiet(lambda: s.connect(("fe80::1%5", 80)))
+    quiet(lambda: s.connect(("fe80::1%5", 80, 0, 7)))
+quiet(lambda: udp6.sendto(b"x", ("fe80::1%5", 53)))
+quiet(lambda: LOOP._proactor.connect(tcp6, ("fe80::1%5", 80, 0, 0)))
+scoped = [x for x in SEEN[first:] if x[0] in ("connect", "sendto", "proactor-connect")]
+print(json.dumps({"seen": SEEN[:first], "judged": judged, "hook": HOOK, "scoped": scoped}))
+'''
+
+ZONES = ("", "0", "1", "5", "25", "0000000001", "4294967295", "4294967296", "9999999999", "00000000001", "1" * 20, "eth0",
+         "a.example", "x", "-1", "+1", " 1", "1 ", "0x1", "1%1", "%1", "\uff11", "\u0661", "1\uff10")
+BASES = ("fe80::1", "::1", "fd00::1", "2606:4700::1111", "::ffff:192.168.1.1", "::ffff:8.8.8.8", "192.168.1.1", "8.8.8.8", "127.0.0.1")
+ZONED = tuple(f"{b}%{z}" for b in BASES for z in ZONES)
+ZONE_OK = tuple(f"fe80::1%{z}" for z in ("1", "5", "25", "0000000001", "4294967295"))
+LINKS = tuple(f"http://[{h}]/x" for h in ("2606:4700::1111%259999999999", "2606:4700::1111%9999999999", "2606:4700::1111%2599",
+                                          "2606:4700::1111%25", "::1%259999999999", "fe80::1%259999999999", "fe80::1%25a.example",
+                                          "::ffff:8.8.8.8%251"))
+
+
+def case_literals() -> None:
+    """What is judged an address reaches Windows only as Fixer writes it, or with the flag that looks nothing up."""
+    script = Path(tempfile.mkdtemp(dir=ROOT)) / "literals.py"
+    script.write_text(LITERALS, encoding="utf-8")
+    plain = ("127.1", "0x7f000001", "012.0.0.1", "3232235777", "::ffff:192.168.1.1", "FE80::1", "fd00:0::1", "8.8.8.8", "134744072")
+    me = socket.gethostname().lower()
+
+    def number(text) -> str:
+        try:
+            return str(ipaddress.ip_address(text))
+        except ValueError:
+            return ""
+
+    def home(text) -> bool:
+        ip = ipaddress.ip_address(text)
+        return any((getattr(ip, "ipv4_mapped", None) or ip) in n for n in OWN_NETS)
+
+    for shape in ("server", "wall"):
+        root = Path(tempfile.mkdtemp(dir=ROOT))
+        r = subprocess.run([sys.executable, str(script), shape, str(root), str(CODE)], input=json.dumps({"names": [*ZONED, *plain], "links": LINKS}),
+                           capture_output=True, text=True, timeout=150, cwd=str(root),
+                           env={**os.environ, "FIXER_HOME": str(root), "FIXER_NO_PUBLIC": "0"})
+        try:
+            said = json.loads(r.stdout.splitlines()[-1])
+        except (ValueError, IndexError):
+            check(False, f"{shape}: the literals did not end: {r.returncode} {r.stderr[-900:]}")
+            continue
+        bad = []
+        for way, host, flags, rest in said["seen"]:
+            own = host is not None and host.lower() in ("localhost", me)
+            written = host is not None and "%" not in host and number(host) == host
+            if way == "getaddrinfo":
+                ok = bool(flags & socket.AI_NUMERICHOST) or host is None or host == "" or own
+            elif way in ("gethostbyname", "gethostbyname_ex"):
+                ok = own or written and "." in host and ":" not in host
+            elif way == "gethostbyaddr":
+                ok = written and home(host)
+            elif way == "getnameinfo":
+                ok = written and home(host) and bool(flags & socket.NI_NUMERICHOST)
+            elif way == "tunnel":
+                ok = number(host.partition("%")[0]) == "" and host != "localhost" and host != me
+            elif way == "bind":
+                ok = own or host in ("", "<broadcast>") or written
+            else:
+                ok = host in ("", "<broadcast>") or written and home(host)
+            if not ok:
+                bad.append((way, ascii(host), flags))
+        check(not bad, f"{shape}: {len(bad)} reached the bottom as the caller wrote them: {sorted(set(bad))[:10]}")
+        for name, (direct, literal) in said["judged"].items():
+            if "%" in name and (direct, literal) != (name in ZONE_OK, name in ZONE_OK):
+                check(False, f"{shape}: a zone judged wrong: {name!a} direct={direct} literal={literal}")
+                break
+        else:
+            check(True, "zones")
+        wrong = sorted({(e, ascii(n)) for e, n, passed in said["hook"] if "%" in n and passed != (n in ZONE_OK)})
+        check(not wrong, f"{shape}: the wall alone, {len(wrong)} wrong: {wrong[:6]}")
+        to = [(x[0], x[1], x[3]) for x in said["scoped"]]
+        check(to and all(h == "fe80::1" and rest[2] in (5, 7) for _, h, rest in to)
+              and {w for w, _, _ in to} == {"connect", "sendto", "proactor-connect"}, f"{shape}: a zone goes as the number beside the address: {to[:6]}")
 
 
 def case_service_programs() -> None:
@@ -1043,10 +1262,10 @@ def fw(text: str) -> str:
     return text.translate({48 + i: 0xFF10 + i for i in range(10)})
 
 
-ALLOWED = ("", "<broadcast>", "localhost", "LOCALHOST", "nas", "NAS", "my-nas-2", socket.gethostname(), "127.0.0.1", "127.1", "0x7f000001",
+ALLOWED = ("", "<broadcast>", "localhost", "LOCALHOST", socket.gethostname(), "127.0.0.1", "127.1", "0x7f000001",
            "172.16.0.1", "172.31.255.255", "192.168.1.1", "3232235777", "169.254.1.1", "::1", "fe80::1", "fe80::1%12", "fd00::1",
-           "::ffff:192.168.1.1", "::ffff:127.0.0.1", b"nas", b"192.168.1.1", bytearray(b"localhost"))
-NOT_ALLOWED = ("localhost.", "NAS.", "nas.", "my_nas", "1nas", "123abc", "-nas", "n" * 64, "nas ", " nas", "nas:80", "user@nas", "nas/x",
+           "::ffff:192.168.1.1", "::ffff:127.0.0.1", b"192.168.1.1", bytearray(b"localhost"))
+NOT_ALLOWED = ("nas", "NAS", "my-nas-2", b"nas", "wpad", "fe80::1%0", "fe80::1%4294967296", "::1%1", "fd00::1%1", "localhost.", "NAS.", "nas.", "my_nas", "1nas", "123abc", "-nas", "n" * 64, "nas ", " nas", "nas:80", "user@nas", "nas/x",
                "na%73", "m\u00fcnchen", "n\u00adas", "secret.lan", "a.example", "8.8.8.8", "134744072", "0x08080808", "010.010.010.010",
                "8.8.2056", "100.64.1.1", "172.32.0.1", "192.0.2.1", "198.18.0.1", "240.0.0.1", "224.0.0.1", "0.0.0.0", "::",
                "2606:4700::1111", "::ffff:8.8.8.8", "::ffff:808:808", "::8.8.8.8", "::192.168.1.1", "64:ff9b::808:808",
@@ -1069,11 +1288,11 @@ def own_rule(host) -> bool:
     ip = fk.number(host)
     if ip is not None:
         return any(ip in n for n in OWN_NETS)
-    return host.lower() == socket.gethostname().lower() or bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,62}", host))
+    return host.lower() in ("localhost", socket.gethostname().lower())
 
 
 def case_allow_list() -> None:
-    """One function says what stays direct: an address of this network or a plain name of one label, and nothing else."""
+    """One function says what stays direct: an address of this network, localhost or this PC's name, and nothing else."""
     say = getattr(sec, "stays_direct", None)
     check(say is not None, "there is one function for what stays direct")
     if say is None:
@@ -1113,7 +1332,7 @@ def number(text):
             ip = ipaddress.ip_address(socket.inet_aton(head))
         except (OSError, ValueError):
             return None
-    if percent and (ip.version != 6 or not zone.isdigit()):
+    if percent:                                       # Fixer writes an address for the bottom: no zone stands in it
         return None
     return getattr(ip, "ipv4_mapped", None) or ip
 
@@ -1130,7 +1349,7 @@ def allowed(way, host):
     if ip is not None:
         # a lookup of an address asks nobody, and a bind sends nothing
         return way in ("getaddrinfo", "gethostbyname", "bind") or any(ip in n for n in OWN)
-    return host.lower() == ME or bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,62}", host))
+    return host.lower() in ("localhost", ME)
 
 def lookup(way, pick=lambda a: a):
     def rec(a, *rest, **more):
@@ -1316,7 +1535,7 @@ def case_bottom_sweep() -> None:
         check({"connect", "sendto", "bind", "getaddrinfo", "gethostbyaddr", "getnameinfo"} <= set(said["off"]), f"{shape}: (off, it does see a public one: {said['off']})")
 
 
-# A name of one word may be answered with a public address (the home network's own name server, or an ending Windows adds).
+# localhost or this PC's name may be answered with a public address (a hosts file, this PC's own public address).
 # A process of its own with a resolver that does so, and a recorder under it: nothing is connected to or sent there.
 ANSWERS = r'''
 import json, os, socket, sys
@@ -1324,12 +1543,14 @@ shape, root, code = sys.argv[1:4]
 OUT = []
 real = socket.getaddrinfo
 
+ME = socket.gethostname()
+
 def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-    where = {"outside": "93.184.216.34", "inside": "192.168.1.77"}.get(host)
+    where = {"localhost": "93.184.216.34", ME: "192.168.1.77", "nas": "192.168.1.77"}.get(host)
     return real(where or host, port, family, type, proto, flags)
 
 def note(how, host):
-    if host not in ("192.168.1.77", "inside"):
+    if host not in ("192.168.1.77", ME):
         OUT.append((how, str(host)))
 
 socket.getaddrinfo = getaddrinfo
@@ -1347,7 +1568,7 @@ os.makedirs(os.path.join(root, "vpn"), exist_ok=True)
 open(os.path.join(root, "vpn", "on"), "w").write("on" + chr(10))
 tcp, udp = socket.socket(), socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 refused = []
-for name in ("outside", "inside"):
+for name in ("localhost", ME, "nas"):
     for call in (lambda: tcp.connect((name, 80)), lambda: tcp.connect_ex((name, 80)), lambda: udp.sendto(b"x", (name, 53))):
         try:
             if call():                                    # (connect_ex says it with a number)
@@ -1370,8 +1591,8 @@ def case_name_answers() -> None:
         except (ValueError, IndexError):
             check(False, f"{shape}: a name's answer: {r.returncode} {r.stderr[-900:]}")
             continue
-        check(not said["out"], f"{shape}: a one-word name answered with a public address is not followed: {said['out']}")
-        check(said["refused"] == ["outside"] * 3, f"{shape}: and only that one is refused: {said['refused']}")
+        check(not said["out"], f"{shape}: a name answered with a public address is not followed: {said['out']}")
+        check(said["refused"] == ["localhost"] * 3 + ["nas"] * 3, f"{shape}: that one is refused, and any other word: {said['refused']}")
 
 
 # ---------------------------------------------------------------- a service of its own: no native code, and its whole tree ends
@@ -1388,6 +1609,9 @@ def case_service_native() -> None:
         "_ctypes": mark + "import _ctypes\nsaid.write_text('ran')\n",
         "cffi": mark + "import cffi\nsaid.write_text('ran')\n",
         "_cffi_backend": mark + "import _cffi_backend\nsaid.write_text('ran')\n",
+        **{f"importlib {m}": mark + f"import importlib\nimportlib.import_module({m!r})\nsaid.write_text('ran')\n"
+           for m in ("ctypes", "_ctypes", "_xxsubinterpreters")},
+        **{m: mark + f"import {m}\nsaid.write_text('ran')\n" for m in ("_xxsubinterpreters", "_xxinterpchannels")},
         **{f"a loaded ctypes, {what}": mark + "c = sys.modules['fixer_secure'].ctypes\ntry:\n    " + call + "\n    said.write_text('ran')\n"
            "except OSError as e:\n    said.write_text('refused' if 'VPN' in str(e) else type(e).__name__)\n"
            for what, call in (("msvcrt.system", "c.CDLL('msvcrt').system(b'exit 0')"), ("_wsystem", "c.CDLL('ucrtbase')._wsystem('exit 0')"),
@@ -1409,6 +1633,17 @@ def case_service_native() -> None:
                 check(got == "refused", f"on, {what} is refused: {got} {r.returncode} {r.stderr[-300:]}")
             else:
                 check(not got and r.returncode == refused, f"on, a service with {what} does not run, and it is told apart: {got} {r.returncode} {r.stderr[-200:]}")
+    reach = mark + "said.write_text(' '.join(n for n in ('ctypes', '_ctypes') if n in sys.modules) or 'none')\n"
+    later = ("_interpreters", "_interpchannels", "_interpqueues", "interpreters", "concurrent.interpreters", "_testcapi")  # (newer Pythons')
+    for what, text in (("sys.modules", reach), *((m, mark + f"import importlib\ntry:\n    importlib.import_module({m!r})\n"
+                                                        "except ImportError as e:\n    said.write_text(type(e).__name__)\n") for m in later)):
+        turn(True)
+        (folder / "s.py").write_text(text, encoding="utf-8")
+        said.unlink(missing_ok=True)
+        r = subprocess.run([sys.executable, "-c", fs.SERVICE_START, str(folder / "s.py"), str(ROOT)], input="0 none\n", capture_output=True,
+                           text=True, timeout=90, env={**os.environ, "FIXER_HOME": str(ROOT), "PYTHONPATH": str(CODE)}, cwd=str(folder))
+        got = said.read_text() if said.exists() else ""
+        check(got == ("none" if what == "sys.modules" else "NativeRefused"), f"on, {what} is not reached: {got} {r.returncode} {r.stderr[-200:]}")
     turn(False)
     words = sec.no_programs.__doc__ or ""
     check("ctypes" in words and "cffi" in words and "Not covered" in words, "the words say what is and is not covered")
@@ -1451,6 +1686,18 @@ while True:
 """
 
 
+def _in_job(pid: int, job) -> bool:
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32")
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    h, inside = k.OpenProcess(0x1000, False, pid), wintypes.BOOL()
+    k.IsProcessInJob(h, job.h, ctypes.byref(inside))
+    k.CloseHandle(wintypes.HANDLE(h))
+    return bool(inside.value)
+
+
 def case_service_tree() -> None:
     """At switch-on each service is ended with all it started, also what outlived the service itself."""
     import psutil
@@ -1460,6 +1707,9 @@ def case_service_tree() -> None:
     managed, was = fu.managed, os.environ.get("PYTHONPATH")
     fu.managed = lambda *a: ["x_tree_service.py"]
     os.environ["PYTHONPATH"] = str(CODE)
+    Job = fu._fx().Job
+    add = Job.add
+    Job.add = lambda self, p: time.sleep(1.0) or add(self, p)
     try:
         for died in (False, True):
             turn(False)
@@ -1467,6 +1717,8 @@ def case_service_tree() -> None:
             fs.SERVICES._start({"name": "tree", "script": "x_tree_service.py", "port": _free_service_port()})
             check(fs.SERVICES.state().get("tree") == "running" and (ROOT / "tree_pid").exists(), f"the service runs: {fs.SERVICES.state()}")
             child, own = (int(x) for x in (ROOT / "tree_pid").read_text().split())
+            job = fs.SERVICES.jobs.get("tree")
+            check(job is not None and _in_job(own, job) and _in_job(child, job), "the service and what it started are in its job")
             if died:                                     # the service itself ends: what it started is nobody's
                 psutil.Process(own).kill()
                 psutil.Process(own).wait(10)
@@ -1481,6 +1733,7 @@ def case_service_tree() -> None:
         said = fs.SERVICES.state().get("tree", "")
         check("ctypes" in said and "VPN" in said, f"it is said plainly why it did not start: {said}")
     finally:
+        Job.add = add
         fs.SERVICES.stop()
         fu.managed = managed
         if was is None:
@@ -1563,7 +1816,8 @@ def case_chat_frames() -> None:
 def main() -> int:
     for case in (case_off, case_states, case_no_carrier, case_refused_things, case_uv, case_children, case_service, case_browser_program,
                  case_search, case_lookups, case_media_files, case_voices_and_pictures, case_every_program_is_classed,
-                 case_switched_on_while_connecting, case_the_switch, case_job, case_phone_config, case_names, case_service_programs,
+                 case_switched_on_while_connecting, case_the_switch, case_job, case_phone_config, case_names, case_link_hosts, case_literals,
+                 case_service_programs,
                  case_any_writer, case_read_error, case_uv_running, case_chat_engine, case_model_lists, case_search_key_file,
                  case_old_versions, case_uv_limit, case_chat_frames, case_service_native, case_service_tree,
                  case_allow_list, case_bottom_sweep, case_name_answers, case_the_wall_alone):

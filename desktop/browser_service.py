@@ -77,7 +77,11 @@ def _host_of(url: str) -> tuple[str, str]:
     """(scheme, host) of a URL, host lowered and stripped of brackets/trailing dot."""
     import urllib.parse
     parts = urllib.parse.urlsplit(url)
-    return (parts.scheme or "").lower(), (parts.hostname or "").strip().strip("[]").rstrip(".").lower()
+    host = (parts.hostname or "").strip().strip("[]").rstrip(".").lower()
+    tunnel = sys.modules.get("fixer_tunnel")
+    if not host.isascii() and tunnel and tunnel.on():      # 12-27: with the VPN on, judged as the name it is sent as
+        host = sys.modules["fixer_secure"].link_host(host)
+    return (parts.scheme or "").lower(), host
 
 
 def host_public(url: str) -> None:

@@ -373,6 +373,8 @@ def _spec(said: str) -> dict:
         raise Trouble("an address stands alone; only the name of its key may go in front")
     u = urllib.parse.urlsplit(parts[0])
     host = (u.hostname or "").rstrip(".").lower()
+    if not host.isascii() and fu._vpn_on():                # 12-27: judged as the name it is sent as
+        host = sec.link_host(host)
     if u.scheme.lower() != "https" or not host:
         raise Trouble("a remote connection needs an https address")
     if u.username or u.password or any(brain_agent._SECRET_NAME.search(k) for k, _ in urllib.parse.parse_qsl(u.query, keep_blank_values=True)):

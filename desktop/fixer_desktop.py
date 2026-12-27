@@ -1937,9 +1937,11 @@ def _card_taken() -> bool:
 def _loading_line(pack: Path, linux: bool = False) -> str:
     """12-25: what the chat shows while a model loads, with an honest time. It said "about a minute" for every model;
     Mistral's 59 GB take 133 s from this disk and the chat looked dead for the second minute. A load is the file read
-    from the disk, measured here at about 0.45 GB a second (Qwen4's 36 GB: 64 s)."""
+    from the disk. 12-27: the packs are on the NVMe (D:), measured here at 1.59 GB/s for a 13 GB read, not the 0.45 GB/s
+    of the SATA disk the first figure was taken on; the default is a touch under that to allow for parsing and a fuller
+    drive, so Qwen4's 26.6 GB now reads in ~20 s and shows a plain "Loading", not "about 1 min"."""
     try:
-        secs = _pack_size(pack) / 1e9 / max(0.05, float(_tune("model_load_gb_s", 0.45)))
+        secs = _pack_size(pack) / 1e9 / max(0.05, float(_tune("model_load_gb_s", 1.3)))
     except OSError:
         return "Loading model…"
     name = _pack_name(pack).replace("-", " ")
@@ -5556,7 +5558,11 @@ def _role_photo(job, p):
             return p
         job.of_them = rec, card
         p = {**p, "seed": fixer_role.seed_of(card)}
-        if (face := fixer_role.face_from(card)) and COMFY.available() and _comfy_edits_ready():
+        # 12-27: every photo of a character stays on the create recipe Auto pinned to them (plus their own seed), instead
+        # of dropping to the 4-step img2img editor off the first face once one is kept. The editor held the face steadier
+        # but drew worse than the create models, which is why the quality came and went; the pinned recipe is the better
+        # picture every time, at the cost of a face that moves a little between shots. The old way is `role_edit_face` 1.
+        if _tune("role_edit_face", 0) >= 1 and (face := fixer_role.face_from(card)) and COMFY.available() and _comfy_edits_ready():
             n = int(p["photo"][1:]) if p["photo"][1:].isdigit() else 0
             return {**p, "image": face, "prompt": fixer_role.SAME + str(p.get("prompt") or ""), "seed": (p["seed"] + n) % 2 ** 32 or 1}
         if p.get("model_choice") in (None, "", "auto") and card.get("maker") in CREATE_RECIPES and _recipe_ready(CREATE_RECIPES[card["maker"]]):
@@ -6397,6 +6403,22 @@ def _ran() -> str:
     return _clean_model_name(name) if "/" in name else name
 
 
+def _role_about(job, f: dict) -> dict:
+    """12-27: what a character's photo was drawn with, for the owner to read on a long press — never shown inline, so the
+    character still reads as a real person. The chat model, the picture recipe by its own name, its step count and whether
+    it drew explicit. The recipe comes from what actually ran (f["recipe"]), or the one pinned to the character."""
+    p = getattr(job, "payload", None) or {}
+    rid = f.get("recipe") or p.get("model_choice") or ""
+    explicit = bool(p.get("explicit"))
+    r = CREATE_RECIPES.get(rid) if isinstance(rid, str) else None
+    steps = None
+    if r:
+        d = (r.get("explicit_defaults") if explicit and r.get("explicit_defaults") else r.get("defaults")) or {}
+        steps = d.get("steps")
+    picture = r["name"] if r else (_clean_model_name(rid) if isinstance(rid, str) and "/" in rid else (rid or "Auto"))
+    return {"model": _brain_name(), "picture": picture, "steps": steps, "explicit": explicit}
+
+
 def _say_how(job, emit):
     """12-25: every picture that leaves a job says how it came about ("origin": made, redrawn or edited) and with what
     ("tool"), for the line under it. One that was drawn anew instead of edited is also noted on the record of the call,
@@ -6407,10 +6429,13 @@ def _say_how(job, emit):
             photo = p.get("image") or (p.get("values") or {}).get("image")
             f = {**f, "origin": f.get("origin") or ORIGINS.get(how) or ("edited" if photo else "made"),
                  "tool": f.get("tool") or _ran()}
-            if p.get("photo"):                           # a character's: no maker's name
+            if p.get("photo"):                           # a character's: no maker's name inline, but the owner can read it on a long press
+                about = _role_about(job, f) if f["t"] == "image" else None
                 if f["t"] == "image":
                     _role_drawn(job, f)
                 f = {k: v for k, v in f.items() if k != "tool"} | {"photo": p["photo"], "origin": "made", "words": job.words}
+                if about:
+                    f["about"] = about
             if how in ORIGINS and (e := _call_behind(job.slot, job.words, "another_take" if how == "more" else "")):
                 e["became"] = DRAWN_ANEW[ORIGINS[how]]
         emit(f)

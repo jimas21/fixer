@@ -234,7 +234,21 @@ f, a3 = ask("one more", "At the beach", "someone_else")
 mark = roles(f)[0]["face"]
 check(len(mark) == 12 and face()["mark"] == mark and face()["v"] and "v" not in face(have=mark), "arrived: it is her face, in the frame and for the phone")
 u3 = draw(a3["photo"], a3["prompt"], "green")
-check(u3.get("image") and fr.SAME in u3["prompt"] and "Red hair, freckles" in u3["prompt"] and "At the beach" in u3["prompt"] and fd._target("image", u3) is fd.job_comfy_edit, "the next is drawn from it by the photo editor, with the look word for word")
+check("image" not in u3 and u3.get("model_choice") == maker and fr.SAME not in (u3.get("prompt") or "") and "At the beach" in u3["prompt"],
+      "with a face kept it stays on her pinned recipe, the better picture, not the 4-step editor")
+real_tune, fd._tune = fd._tune, lambda k, d, _r=fd._tune: 1 if k == "role_edit_face" else _r(k, d)
+try:
+    ued = draw(a3["photo"], a3["prompt"], "green")
+finally:
+    fd._tune = real_tune
+check(ued.get("image") and fr.SAME in ued["prompt"] and "Red hair, freckles" in ued["prompt"] and "At the beach" in ued["prompt"] and fd._target("image", ued) is fd.job_comfy_edit, "the photo editor is still there behind role_edit_face, for when the face must hold word for word")
+seen = []
+jb = fd.Job("image", {"slot": f"chat:{e.id}", "prompt": a3["prompt"], "photo": a3["photo"], "mode": "open", "model_choice": "auto", "explicit": False}, "")
+fd._role_photo(jb, dict(jb.payload))
+fd._say_how(jb, seen.append)({"t": "image", "v": png("green"), "recipe": maker, "tool": "x"})
+ab = seen[-1].get("about") or {}
+check("tool" not in seen[-1] and ab.get("picture") == fd.CREATE_RECIPES[maker]["name"] and ab.get("steps") == fd.CREATE_RECIPES[maker]["defaults"]["steps"] and ab.get("explicit") is False and ab.get("model"),
+      "no maker inline, but the recipe, its steps and the chat model are there to read on a long press")
 arrive(a3)
 e.say("nice", "ty", role=i)
 check(face()["mark"] == mark, "and the face stays")

@@ -624,26 +624,35 @@ final class SongStore: ObservableObject {
         }
     }
 
-    func delete(_ s: SongItem) {
-        guard indexLoaded else { note = "Unlock to see your songs first."; return }     // the list is rewritten from `every`
-        if SongPlayer.shared.playing == s.id { SongPlayer.shared.stop() }
-        try? FileManager.default.removeItem(at: url(of: s))
-        SealedFiles.forget(url(of: s))
-        every.removeAll { $0.id == s.id }
-        if s.album == nil || !every.contains(where: { $0.album == s.album }) {
-            try? FileManager.default.removeItem(at: coverURL(s.artKey))
-            SealedFiles.forget(coverURL(s.artKey))
-            covers.removeAllObjects()
-        }
-        save()
-    }
+    func delete(_ s: SongItem) { delete(Set([s.id])) }
 
-    func deleteAlbum(_ id: String) {
-        guard indexLoaded else { note = "Unlock to see your songs first."; return }
-        for s in songs where s.album == id { delete(s) }
-        try? FileManager.default.removeItem(at: coverURL(id))
-        SealedFiles.forget(coverURL(id))
+    func deleteAlbum(_ id: String) { delete(Set(songs.filter { $0.album == id }.map(\.id))) }
+
+    /// Many at once: the list is written once, and artwork goes with the last song that uses it. Returns how many went.
+    @discardableResult
+    func delete(_ ids: Set<UUID>) -> Int {
+        guard indexLoaded else { note = "Unlock to see your songs first."; return 0 }     // the list is rewritten from `every`
+        let out = every.filter { ids.contains($0.id) }
+        guard !out.isEmpty else { return 0 }
+        if let playing = SongPlayer.shared.playing, ids.contains(playing) { SongPlayer.shared.stop() }
+        for s in out {
+            try? FileManager.default.removeItem(at: url(of: s))
+            SealedFiles.forget(url(of: s))
+        }
+        every.removeAll { ids.contains($0.id) }
+        let kept = Set(every.map(\.artKey))
+        for key in Set(out.map(\.artKey)) where !kept.contains(key) {
+            if painting.remove(key) != nil {                       // artwork still being painted would recreate its cover
+                artJobs[key]?.cancel()
+                artJobs[key] = nil
+                Desktop.shared.cancel(slot: "make:art:" + key)
+            }
+            try? FileManager.default.removeItem(at: coverURL(key))
+            SealedFiles.forget(coverURL(key))
+        }
         covers.removeAllObjects()
+        save()
+        return out.count
     }
 
     /// Erase everything with "songs too": every song, cover and the list.

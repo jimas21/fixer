@@ -24,6 +24,10 @@ struct LibraryScreen: View {
     @State private var tidy: TidyAsk?
     @State private var toast: FxToast?
     @State private var query = ""
+    @State private var selecting = false
+    @State private var picked: Set<UUID> = []
+    @State private var asking = false
+    @State private var deleting = false
 
     private let columns = [GridItem(.adaptive(minimum: 110), spacing: 4)]
 
@@ -36,8 +40,16 @@ struct LibraryScreen: View {
                           onDone: { toast = FxToast($0) })
                 // Automatic: a prompt he turned down at opening does not come back by itself.
                 .task(id: router.tab) { if router.tab == .library { await store.unlock(automatic: true) } }
-                .onChange(of: store.state) { _, now in if now != .unlocked { viewing = nil } }
-                .onChange(of: modes.room) { _, _ in query = ""; viewing = nil }
+                .onChange(of: store.state) { _, now in if now != .unlocked { viewing = nil; endSelect() } }
+                .onChange(of: modes.room) { _, _ in query = ""; viewing = nil; endSelect() }
+                .onChange(of: filter) { _, _ in picked = chosen }          // what isn't shown isn't picked
+                .onChange(of: query) { _, _ in picked = chosen }
+                .confirmationDialog(question, isPresented: $asking, titleVisibility: .visible) {
+                    Button("Delete", role: .destructive) { deletePicked() }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text(warning)
+                }
                 .fullScreenCover(item: $viewing) { entry in
                     LibraryMediaViewer(start: entry.id, filter: filter, chat: chat, router: router)
                 }
@@ -45,12 +57,99 @@ struct LibraryScreen: View {
     }
 
     private var page: some View {
-        FxPage("Library", leading: .none, trailing: {
-            FxCircleButton("ellipsis", label: "Options") { menuOpen = true }
+        FxPage(title, leading: .none, trailing: {
+            if selecting {
+                FxCircleButton("xmark", label: "Cancel") { endSelect() }
+            } else {
+                if canSelect { FxButton("Select", kind: .small) { selecting = true } }
+                FxCircleButton("ellipsis", label: "Options") { menuOpen = true }
+            }
         }) {
             Color.clear.frame(height: 0).fxToast($toast).padding(.horizontal, -Space.page)
             chips
             if filter == .songs { songPage } else { picturePage }
+            if selecting {
+                Color.clear.frame(height: Size.primary + 16)      // the last row can scroll clear of the bar
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if selecting {
+                SelectBar(all: allPicked, count: chosen.count, working: deleting,
+                          selectAll: { picked = allPicked ? [] : picked.union(offered) },
+                          delete: { asking = true })
+            }
+        }
+    }
+
+    // MARK: select and delete
+
+    private var title: String {
+        guard selecting else { return "Library" }
+        return chosen.isEmpty ? "Select Items" : "\(chosen.count) Selected"
+    }
+
+    private var canSelect: Bool {
+        if filter == .songs { return !songs.locked && !songs.songs.isEmpty }
+        return store.state == .unlocked && !shown.isEmpty
+    }
+
+    /// What can be picked: what is on screen.
+    private var selectable: [UUID] {
+        if filter == .songs { return songs.locked ? [] : SongList(query: query).ids }
+        return store.state == .unlocked ? shown.map(\.id) : []
+    }
+
+    /// What Select All takes: protected items only in their own filter, or by hand.
+    private var offered: Set<UUID> {
+        if filter == .songs || filter == .protected { return Set(selectable) }
+        return Set(selectable).subtracting(shown.filter { $0.isProtected }.map(\.id))
+    }
+
+    private var chosen: Set<UUID> { picked.intersection(selectable) }
+
+    private var allPicked: Bool { !offered.isEmpty && offered.isSubset(of: picked) }
+
+    private var kindWord: String {
+        if filter == .songs { return "Song" }
+        let ids = chosen
+        let kinds = shown.filter { ids.contains($0.id) }.map(\.meta.kind)
+        if kinds.allSatisfy({ $0 == .picture }) { return "Picture" }
+        if kinds.allSatisfy({ $0 == .video }) { return "Video" }
+        return "Item"
+    }
+
+    private var question: String {
+        chosen.count == 1 ? "Delete \(kindWord)?" : "Delete \(chosen.count) \(kindWord)s?"
+    }
+
+    private var warning: String {
+        let ids = chosen
+        let kept = filter == .songs ? 0 : shown.filter { ids.contains($0.id) && $0.isProtected }.count
+        return kept == 0 ? "This can’t be undone." : "\(kept) Protected. This can’t be undone."
+    }
+
+    private func endSelect() {
+        selecting = false
+        picked = []
+        asking = false
+    }
+
+    private func deletePicked() {
+        let ids = chosen
+        guard !ids.isEmpty, !deleting else { return }
+        let done = "\(ids.count) \(kindWord)\(ids.count == 1 ? "" : "s") Deleted"
+        if filter == .songs {
+            let gone = songs.delete(ids)
+            endSelect()
+            if gone > 0 { toast = FxToast(done) }
+            return
+        }
+        deleting = true
+        Task {
+            await store.delete(Array(ids))
+            deleting = false
+            endSelect()
+            toast = FxToast(done)
         }
     }
 
@@ -77,7 +176,7 @@ struct LibraryScreen: View {
             .padding(.top, Space.gap)
         if let status = songs.status { songProgress(status) }
         if let note = songs.note { FxErrorRow(note) }
-        SongList(query: query)
+        SongList(query: query, picked: selecting ? $picked : nil)
     }
 
     private func songProgress(_ status: String) -> some View {
@@ -136,7 +235,10 @@ struct LibraryScreen: View {
     }
 
     private func tile(_ e: LibraryEntry) -> some View {
-        Button { viewing = e } label: {
+        let on = selecting && picked.contains(e.id)
+        return Button {
+            if selecting { picked.formSymmetricDifference([e.id]) } else { viewing = e }
+        } label: {
             Fx.tile
                 .aspectRatio(1, contentMode: .fit)
                 .overlay { picture(e) }
@@ -145,9 +247,13 @@ struct LibraryScreen: View {
                 .overlay(alignment: .topTrailing) {
                     if e.meta.kind == .video { playMark }
                 }
+                .overlay(alignment: .bottomTrailing) {
+                    if selecting { PickMark(on: on).background(Circle().fill(Fx.canvas)).padding(4) }
+                }
         }
         .buttonStyle(FxPressStyle())
         .accessibilityLabel("\(e.meta.kind == .video ? "Video" : "Picture"), \(e.isProtected ? "Protected" : "Erases")")
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 
     @ViewBuilder private func picture(_ e: LibraryEntry) -> some View {

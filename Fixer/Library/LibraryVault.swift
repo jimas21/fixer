@@ -60,6 +60,12 @@ enum LibraryVault {
         return l
     }
 
+    /// The size of these items' pictures and videos, from file names alone.
+    static func bytes(_ ids: [UUID]) -> Int64 {
+        let l = listing()
+        return ids.reduce(Int64(0)) { $0 + (l.pics[$1.uuidString] ?? l.vids[$1.uuidString] ?? 0) }
+    }
+
     static func inventory() -> LibraryInventory {
         let l = listing()
         var inv = LibraryInventory()

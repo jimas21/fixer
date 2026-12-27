@@ -6,6 +6,7 @@ import UIKit
 /// Songs filter show the same list.
 struct SongList: View {
     private let query: String
+    private let picked: Binding<Set<UUID>>?          // Select mode: rows are ticked, with no swipe and no menu
     @ObservedObject private var store = SongStore.shared
     @ObservedObject private var player = SongPlayer.shared
     @ObservedObject private var library = LibraryStore.shared
@@ -23,7 +24,20 @@ struct SongList: View {
         let title, tags, lyrics, idea: String
     }
 
-    init(query: String = "") { self.query = query }
+    init(query: String = "", picked: Binding<Set<UUID>>? = nil) {
+        self.query = query
+        self.picked = picked
+    }
+
+    /// The songs listed for these words, album tracks included.
+    var ids: [UUID] {
+        shown.flatMap { entry -> [UUID] in
+            switch entry {
+            case .song(let s): return [s.id]
+            case .album(_, _, let tracks): return tracks.map(\.id)
+            }
+        }
+    }
 
     private var words: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -66,7 +80,13 @@ struct SongList: View {
             } else if !store.songs.isEmpty, shown.isEmpty {
                 FxEmpty("No Results", icon: "magnifyingglass")
             }
-            ForEach(shown) { entry in row(entry) }
+            ForEach(shown) { entry in
+                if let picked {
+                    pickRow(entry, picked)
+                } else {
+                    row(entry)
+                }
+            }
         }
     }
 
@@ -78,6 +98,39 @@ struct SongList: View {
             albumCard(id, title, tracks)
                 .swipeToDelete(title, enabled: !openAlbums.contains(id)) { store.deleteAlbum(id) }
         }
+    }
+
+    /// A song, or an album standing for all its tracks.
+    private func pickRow(_ entry: SongStore.Entry, _ picked: Binding<Set<UUID>>) -> some View {
+        let title: String, art: String, icon: String, ids: [UUID]
+        switch entry {
+        case .song(let s):
+            title = s.displayTitle
+            art = s.artKey
+            icon = "music.note"
+            ids = [s.id]
+        case .album(let id, let name, let tracks):
+            title = name
+            art = id
+            icon = "square.stack"
+            ids = tracks.map(\.id)
+        }
+        let on = ids.allSatisfy { picked.wrappedValue.contains($0) }
+        return Button {
+            if on { picked.wrappedValue.subtract(ids) } else { picked.wrappedValue.formUnion(ids) }
+        } label: {
+            HStack(spacing: Space.compact) {
+                PickMark(on: on)
+                artThumb(art, side: Size.art, placeholder: icon)
+                Text(title).font(FxFont.body).foregroundStyle(Fx.text).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, minHeight: Size.plainRow, alignment: .leading)
+            .contentShape(Rectangle())
+            .overlay(alignment: .bottom) { divider }
+        }
+        .buttonStyle(FxPressStyle())
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 
     // MARK: artwork

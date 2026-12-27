@@ -738,6 +738,7 @@ final class Chat: ObservableObject {
     init() {
         room = Modes.shared.room
         conversation.mode = room
+        Desktop.shared.finishDeletes()
         roomWatch = Modes.shared.moved.sink { [weak self] next in self?.enter(next) }
         JobInbox.shared.toChat = { [weak self] conv, job, kind, words, said, frames in
             Task { await self?.adopt(conv, job: job, kind: kind, words: words, said: said, frames: frames) }
@@ -992,16 +993,25 @@ final class Chat: ObservableObject {
         if away { Task { await JobInbox.shared.sweep() } }
     }
 
+    /// Something is still being done for this chat.
+    func isWorking(_ id: UUID) -> Bool {
+        (conversation.id == id && busy != nil) || jobs.contains { $0.conversation == id } || scanLive?.conversation == id
+    }
+
     /// Deletes a saved conversation, here and on the computer. If it is the open one, the in-memory copy goes too (without
     /// saving), so the next New chat or send can't write the deleted chat back.
-    func deleteConversation(_ id: UUID) {
-        let rooms = roomsBefore(id) + [roomOf(id)]             // read before it goes
-        if scanLive?.conversation == id { stopScan() }         // 12-20: its scan has nowhere to put what it finds
-        waiting.removeAll { $0.conversation == id }
-        held.remove(id)
-        if pendingPlanChat == id { pendingPlan = nil }
-        for j in jobs where j.conversation == id { cancelJob(j.id) }
-        if id == conversation.id {
+    func deleteConversation(_ id: UUID) { deleteConversations([id]) }
+
+    func deleteConversations(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        let owed = ids.map { (id: $0, rooms: roomsBefore($0) + [roomOf($0)]) }      // read before they go
+        let gone = Set(ids)
+        if let id = scanLive?.conversation, gone.contains(id) { stopScan() }   // 12-20: its scan has nowhere to put what it finds
+        waiting.removeAll { gone.contains($0.conversation) }
+        for id in ids { held.remove(id) }
+        if let id = pendingPlanChat, gone.contains(id) { pendingPlan = nil }
+        for j in jobs where gone.contains(j.conversation) { cancelJob(j.id) }
+        if gone.contains(conversation.id) {
             if phoneWork { stop() }
             stop()
             conversation = fresh()
@@ -1013,8 +1023,8 @@ final class Chat: ObservableObject {
             pendingPlan = nil
             rememberOpen()
         }
-        History.delete(id)
-        Desktop.shared.forgetChat(id, rooms: rooms)
+        Desktop.shared.forgetChats(owed)          // owed first: a delete cut short finishes when Fixer opens
+        for id in ids { History.delete(id) }
     }
 
     func open(_ c: Conversation) {

@@ -1,14 +1,16 @@
 import os
 import SwiftUI
 
-/// Settings → Storage: the models that run on this iPhone, and the ones it has downloaded.
+/// Settings → Storage: what is kept, one kind at a time; and the models that run on this iPhone.
 struct StoragePage: View {
+    let chat: Chat
     @ObservedObject private var rules = Rules.shared
     @ObservedObject private var store = ModelStore.shared
     @State private var error: String?
 
     var body: some View {
         FxPage("Storage") {
+            StorageContent(chat: chat)
             onPhone
             downloads
         }
@@ -35,7 +37,7 @@ struct StoragePage: View {
     }
 
     private var downloads: some View {
-        FxGroup("Downloads") {
+        FxGroup("Models") {
             ForEach(CoreModel.allCases) { m in row(m) }
             FxRow("Available Memory", value: Self.availableMemory)
         }

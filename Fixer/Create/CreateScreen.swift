@@ -149,6 +149,16 @@ final class CreateStore: ObservableObject {
     /// This session's pictures and videos of the current mode.
     @Published private(set) var results: [CreateResult] = []
     private var every: [CreateResult] = [] { didSet { show() } }        // every mode's
+
+    /// Deleted from the Library: this run's copies of them go too.
+    func forget(libraryIDs gone: Set<UUID>) {
+        let out = every.filter { r in r.libraryID.map { gone.contains($0) } ?? false }
+        guard !out.isEmpty else { return }
+        for r in out { MakeMedia.shared.drop(r.id) }
+        let ids = Set(out.map(\.id))
+        every.removeAll { ids.contains($0.id) }
+    }
+
     /// Bumped by each new one of the current mode.
     @Published private(set) var madeCount = 0
     private var moves: AnyCancellable?

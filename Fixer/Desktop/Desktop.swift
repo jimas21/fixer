@@ -236,6 +236,11 @@ final class Desktop: ObservableObject {
         get { UserDefaults.standard.bool(forKey: "pc.compare") }
         set { UserDefaults.standard.set(newValue, forKey: "pc.compare") }
     }
+    /// The computer counts and deletes one kind of content at a time (info.config.storage).
+    nonisolated static var keepsStorage: Bool {
+        get { UserDefaults.standard.bool(forKey: "pc.storage") }
+        set { UserDefaults.standard.set(newValue, forKey: "pc.storage") }
+    }
     /// The computer can run my saved workflows (info.config.workflows, there whether its switch is on or off).
     nonisolated static var keepsWorkflows: Bool {
         get { UserDefaults.standard.bool(forKey: "pc.workflows") }
@@ -252,6 +257,7 @@ final class Desktop: ObservableObject {
         keepsRecords = (config["record"] as? NSNumber)?.intValue == 1
         keepsCasebook = (config["casebook"] as? NSNumber)?.intValue == 1
         keepsCompare = (config["compare"] as? NSNumber)?.intValue == 1
+        keepsStorage = (config["storage"] as? NSNumber)?.intValue == 1
         knowsModes = (config["modes"] as? NSNumber)?.intValue == 1
         takesModeUp = !knowsModes || (config["mode_up"] as? NSNumber)?.intValue == 1
     }
@@ -267,6 +273,7 @@ final class Desktop: ObservableObject {
         Self.keepsRecords = false
         Self.keepsCasebook = false
         Self.keepsCompare = false
+        Self.keepsStorage = false
         Self.keepsWorkflows = false
         Self.workflowsOn = false
         unreached = false
@@ -284,6 +291,7 @@ final class Desktop: ObservableObject {
         Self.keepsRecords = false
         Self.keepsCasebook = false
         Self.keepsCompare = false
+        Self.keepsStorage = false
         Self.keepsWorkflows = false
         Self.workflowsOn = false
         try? FileManager.default.removeItem(at: Self.recipeFile)      // 11-19: that computer's recipe list
@@ -1046,10 +1054,30 @@ final class Desktop: ObservableObject {
     /// How many casebook notes of the current mode went with the chats he deleted.
     static let notesRemoved = PassthroughSubject<Int, Never>()
 
-    func forgetChat(_ id: UUID, rooms: [String]) {
-        if !owedChats.contains(id.uuidString) { owedChats.append(id.uuidString) }
-        owedRooms[id.uuidString] = rooms
+    /// One write for all of them, before their files go.
+    func forgetChats(_ chats: [(id: UUID, rooms: [String])]) {
+        var ids = owedChats, rooms = owedRooms
+        let had = Set(ids)
+        for c in chats {
+            if !had.contains(c.id.uuidString) { ids.append(c.id.uuidString) }
+            rooms[c.id.uuidString] = c.rooms
+        }
+        owedChats = ids
+        owedRooms = rooms
         settleChats()
+    }
+
+    /// The deleted chats the computer has yet to hear of; with a mode, those of that mode only.
+    func owedDeletes(in room: String? = nil) -> [UUID] {
+        let rooms = owedRooms
+        return owedChats.filter { room == nil || rooms[$0]?.last == room }.compactMap { UUID(uuidString: $0) }
+    }
+
+    /// Fixer was closed between a delete and its files going: they go now.
+    func finishDeletes() {
+        for id in owedDeletes() where FileManager.default.fileExists(atPath: History.folder(id).path) {
+            History.delete(id)
+        }
     }
 
     /// Tells the computer which chats are gone. Only an id it names as gone is settled; the rest go again: when Fixer

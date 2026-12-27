@@ -24,6 +24,9 @@ struct HistoryScreen: View {
     @State private var renaming: ChatSummary?
     @State private var newName = ""
     @State private var erased = false           // Erase Everything has run from here: nothing is listed again
+    @State private var selecting = false
+    @State private var picked: Set<UUID> = []
+    @State private var asking = false
 
     enum Filter: String, CaseIterable {
         case all = "All", unread = "Unread", working = "Working", pinned = "Pinned"
@@ -33,6 +36,7 @@ struct HistoryScreen: View {
         watched
             .fxMenu(isPresented: $menuOpen, alignment: .topTrailing,
                     insets: EdgeInsets(top: 52, leading: 16, bottom: 0, trailing: 16)) {
+                FxMenuRow("Select", icon: "checkmark.circle") { selecting = true }
                 FxMenuRow("Free Up Computer", icon: "memorychip") { tidy = .free }
                 FxMenuRow("Erase Everything", icon: "trash", tint: Fx.danger) { tidy = .erase }
             }
@@ -43,6 +47,13 @@ struct HistoryScreen: View {
                 TextField("Name", text: $newName)
                 Button("Rename") { rename() }
                 Button("Cancel", role: .cancel) { renaming = nil }
+            }
+            .confirmationDialog(chosen.count == 1 ? "Delete Chat?" : "Delete \(chosen.count) Chats?",
+                                isPresented: $asking, titleVisibility: .visible) {
+                Button("Delete", role: .destructive) { deletePicked() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This can’t be undone.")
             }
     }
 
@@ -58,27 +69,75 @@ struct HistoryScreen: View {
             }
             .onReceive(Desktop.notesRemoved) { n in toast = FxToast(n == 1 ? "1 Note Removed" : "\(n) Notes Removed") }
             .task { await askIfLocked() }
-            .onChange(of: library.state) { _, now in if now != .unlocking { reload() } }
+            .onChange(of: library.state) { _, now in
+                if now != .unlocking { reload() }
+                if now == .locked { endSelect() }
+            }
             .onChange(of: chat.busy == nil) { _, _ in reload() }
             .onChange(of: chat.jobs.count) { _, _ in reload() }
             .onChange(of: chat.doneCount) { _, _ in reload() }
-            .onChange(of: modes.room) { _, _ in renaming = nil; query = ""; lockedNote = nil; reload() }
+            .onChange(of: modes.room) { _, _ in renaming = nil; query = ""; lockedNote = nil; endSelect(); reload() }
     }
 
     private var page: some View {
-        FxPage(archived ? "Archived" : "History") {
-            if !archived {
+        FxPage(title) {
+            if selecting {
+                FxCircleButton("xmark", label: "Cancel") { endSelect() }
+            } else if !archived {
                 FxCircleButton("square.and.pencil", label: "New Chat") { chat.newChat(); leave() }
                 FxCircleButton("ellipsis", label: "Options") { menuOpen.toggle() }
+            } else if !shown.isEmpty {
+                FxButton("Select", kind: .small) { selecting = true }
             }
         } content: {
             if !archived { top }
-            if lockedCount > 0, library.state != .unlocked, !archived { lockedRow }
+            if lockedCount > 0, library.state != .unlocked, !archived, !selecting { lockedRow }
             if let lockedNote {
                 Text(lockedNote).font(FxFont.small).foregroundStyle(Fx.danger).padding(.top, Space.tight)
             }
             list
+            if selecting {
+                Color.clear.frame(height: Size.primary + 16)      // the last row can scroll clear of the bar
+            }
         }
+        .overlay(alignment: .bottom) {
+            if selecting {
+                SelectBar(all: allPicked, count: chosen.count,
+                          selectAll: { picked = allPicked ? [] : picked.union(selectable) },
+                          delete: { asking = true })
+            }
+        }
+    }
+
+    // MARK: select and delete
+
+    private var title: String {
+        if selecting { return chosen.isEmpty ? "Select Chats" : "\(chosen.count) Selected" }
+        return archived ? "Archived" : "History"
+    }
+
+    /// The chats listed now that have nothing running.
+    private var selectable: Set<UUID> { Set(shown.filter { !isWorking($0) }.map(\.id)) }
+
+    private var chosen: Set<UUID> { picked.intersection(selectable) }
+
+    private var allPicked: Bool { !selectable.isEmpty && selectable.isSubset(of: picked) }
+
+    private func endSelect() {
+        selecting = false
+        picked = []
+        asking = false
+    }
+
+    private func deletePicked() {
+        let ids = chosen
+        guard !ids.isEmpty else { return }
+        reading?.cancel()                       // a list read before this would bring the rows back
+        chat.deleteConversations(Array(ids))
+        items.removeAll { ids.contains($0.id) }
+        endSelect()
+        toast = FxToast(ids.count == 1 ? "1 Chat Deleted" : "\(ids.count) Chats Deleted")
+        reload()
     }
 
     private var top: some View {
@@ -133,7 +192,7 @@ struct HistoryScreen: View {
                 if !archived { label("Recent") }
                 ForEach(rest) { c in row(c) }
             }
-            if !archived, archivedCount > 0 { archivedRow(archivedCount) }
+            if !archived, !selecting, archivedCount > 0 { archivedRow(archivedCount) }
         }
     }
 
@@ -141,7 +200,33 @@ struct HistoryScreen: View {
         FxLabel(title, inset: 0).padding(.top, Space.group).padding(.bottom, Space.tight)
     }
 
-    private func row(_ c: ChatSummary) -> some View {
+    @ViewBuilder private func row(_ c: ChatSummary) -> some View {
+        if selecting {
+            pickRow(c)
+        } else {
+            openRow(c)
+        }
+    }
+
+    private func pickRow(_ c: ChatSummary) -> some View {
+        let on = chosen.contains(c.id)
+        let working = isWorking(c)
+        return Button {
+            picked.formSymmetricDifference([c.id])
+        } label: {
+            FxPlainRow(c.title, detail: detail(c), picked: on) {
+                PickMark(on: on)
+            } trailing: {
+                status(c)
+            }
+        }
+        .buttonStyle(FxPressStyle())
+        .disabled(working)
+        .opacity(working ? 0.4 : 1)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    private func openRow(_ c: ChatSummary) -> some View {
         Button {
             guard !swipingRow else { return }        // the end of a swipe is not a tap on the row
             Task { await openConversation(c) }
@@ -190,11 +275,7 @@ struct HistoryScreen: View {
 
     // MARK: what a row says
 
-    private func isWorking(_ c: ChatSummary) -> Bool {
-        (chat.conversation.id == c.id && chat.busy != nil)
-            || chat.jobs.contains { $0.conversation == c.id }
-            || chat.scanLive?.conversation == c.id
-    }
+    private func isWorking(_ c: ChatSummary) -> Bool { chat.isWorking(c.id) }
 
     /// Its work goes on only after my yes.
     private func waitsForMe(_ c: ChatSummary) -> Bool {

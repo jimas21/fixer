@@ -241,6 +241,22 @@ final class LibraryStore: ObservableObject {
         counts = LibraryVault.inventory()
     }
 
+    /// Many at once: saves still in flight land first, the files go off the main thread, the list changes once.
+    func delete(_ ids: [UUID]) async {
+        await flush()
+        await Task.detached(priority: .userInitiated) { for id in ids { LibraryVault.delete(id) } }.value
+        let gone = Set(ids)
+        every.removeAll { gone.contains($0.id) }
+        arrivedWhileUnlocking.removeAll { gone.contains($0.meta.id) }
+        for id in ids {
+            deks[id] = nil
+            thumbs.removeObject(forKey: id as NSUUID)
+            removeTempVideo(id)
+        }
+        counts = LibraryVault.inventory()
+        CreateStore.shared.forget(libraryIDs: gone)
+    }
+
     // MARK: clear everything
 
     /// Erases every item that isn't protected; returns how many went. Waits for saves still in flight first.

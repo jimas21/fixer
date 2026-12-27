@@ -9,7 +9,6 @@ struct SettingsScreen: View {
     @ObservedObject private var skills = Skills.shared
     @ObservedObject private var voices = Voices.shared
     @EnvironmentObject private var router: AppRouter
-    @State private var stored: String?          // what Fixer keeps on this iPhone
 
     var body: some View {
         NavigationStack {
@@ -58,7 +57,7 @@ struct SettingsScreen: View {
     private var generalGroup: some View {
         FxGroup("General") {
             open(.privacy, "Privacy")
-            open(.storage, "Storage", value: stored)
+            open(.storage, "Storage")
             open(.about, "About")
         }
     }
@@ -80,31 +79,14 @@ struct SettingsScreen: View {
         case .pictures: PicturesPage()
         case .video: VideoSettings()
         case .privacy: PrivacyPage(chat: chat)
-        case .storage: StoragePage()
+        case .storage: StoragePage(chat: chat)
         case .about: AboutPage()
         }
     }
 
     private func refresh() async {
-        let bytes = await Task.detached(priority: .utility) { SettingsScreen.bytesOnPhone() }.value
-        stored = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
         if desktop.isOn { await skills.refresh() }
         if desktop.isOn, voices.here { await voices.refresh() }
-    }
-
-    private nonisolated static func bytesOnPhone() -> Int64 {
-        let fm = FileManager.default
-        var total: Int64 = 0
-        for directory in [FileManager.SearchPathDirectory.documentDirectory, .applicationSupportDirectory, .cachesDirectory] {
-            for root in fm.urls(for: directory, in: .userDomainMask) {
-                guard let walk = fm.enumerator(at: root, includingPropertiesForKeys: [.totalFileAllocatedSizeKey]) else { continue }
-                for case let url as URL in walk {
-                    let values = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey])
-                    total += Int64(values?.totalFileAllocatedSize ?? 0)
-                }
-            }
-        }
-        return total
     }
 
     static var version: String {

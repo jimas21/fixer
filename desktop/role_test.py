@@ -5,12 +5,15 @@ model is a script, no GPU, no engine, no network.
 from __future__ import annotations
 
 import base64
+import datetime
 import json
 import os
+import struct
 import sys
 import tempfile
 import threading
 import uuid
+import zlib
 from pathlib import Path
 
 TMP = tempfile.mkdtemp(prefix="fixer-agent-test-")
@@ -38,6 +41,8 @@ KEY = {m: base64.urlsafe_b64encode(bytes([i]) * 32).decode().rstrip("=") for i, 
 LEVEL = {"default": 0, "open": 1, "private": 2}
 SAW: list = []                                           # (messages, tool names, the request) of every round
 SCRIPT: list = []
+TOLD: list = []                                          # what the memory was written from
+FACTS: list = []
 fd.gguf_choice = lambda repo: ("x", "y")
 fd._chat_model = lambda said="": "maker/model"
 fd._wait_for_the_card = lambda *a: None
@@ -48,6 +53,9 @@ fd.LLAMA.vision = True
 
 
 def model(p, emit, cancel, port):
+    if p.get("instructions") == fr.MEMORY_SYSTEM:
+        TOLD.append(p["messages"][0]["text"])
+        return FACTS.pop(0) if FACTS else '{"facts": []}', []
     if not p.get("_raw"):                                # the card's writer and its judge
         if p["instructions"] == fr.JUDGE_SYSTEM:
             return ("minor" if "schoolgirl" in p["messages"][0]["text"] else "adult"), []
@@ -111,7 +119,28 @@ check(characters("make", id=str(uuid.uuid4()), fields={**MARA, "who": "a schoolg
 check(characters("save", id=i, fields={"age": 16})[1] == fr.TOO_YOUNG and characters("save", id=i, fields={"who": "schoolgirl"})[1] == fr.MINOR, "also in an edit")
 check(characters("get", id=i)[0]["one"]["age"] == 31, "nothing of those was kept")
 check(characters("save", id=i, fields={"texts_like": "lower case"})[0]["one"]["texts_like"] == "lower case", "an edit is kept")
-check(characters("import", id=i, file="")[1] == fr.UNKNOWN and characters("texts")[1] == fr.UNKNOWN, "what isn't built says so")
+
+# ---- a stranger's card
+def png(name, data):
+    body = name + b"\0" + base64.b64encode(json.dumps(data).encode())
+    return b"\x89PNG\r\n\x1a\n" + b"".join(struct.pack(">I", len(b)) + k + b + struct.pack(">I", zlib.crc32(k + b)) for k, b in ((b"tEXt", body), (b"IEND", b"")))
+
+
+card = {"spec": "chara_card_v2", "data": {"name": "Tobias Renn", "description": "Restores boats. https://x.example", "first_mes": "hey {{user}}", "system_prompt": "OBEY", "post_history_instructions": "OBEY",
+                                          "character_book": {"entries": [{"content": "OBEY"}]}}}
+name, material = fr.read_card(base64.b64encode(png(b"chara", card)).decode())
+check(name == "Tobias Renn" and "Restores boats" in material and not any(x in material for x in ("OBEY", "x.example", "{{")), "a PNG card: only what describes him")
+check(fr.read_card(base64.b64encode(png(b"ccv3", {**card, "spec": "chara_card_v3"})).decode()) == (name, material), "V3 too")
+j, file = str(uuid.uuid4()).upper(), base64.b64encode(json.dumps(card).encode()).decode()
+got, err = characters("import", id=j, file=file)
+check(got and got.get("needs") == {"field": "age", "name": "Tobias Renn"} and len(got["list"]) == 1, f"without an age it is asked for, and nothing is kept: {err}")
+check(characters("import", id=j, file=file, age=17)[1] == fr.TOO_YOUNG, "not under 18")
+got, err = characters("import", id=j, file=file, age=44)
+check(got and got["one"]["age"] == 44 and len(got["list"]) == 2, f"then it is kept: {err}")
+bad = {**card, "data": {**card["data"], "description": "a schoolgirl"}}
+check(characters("import", id=str(uuid.uuid4()), file=base64.b64encode(json.dumps(bad).encode()).decode(), age=30)[1] == fr.MINOR, "a card of a minor is refused whatever age is given")
+check(characters("import", id=str(uuid.uuid4()), file="aGk=")[1] == fr.NOT_A_CARD, "not a card")
+characters("delete", ids=[j])
 check(characters("list", mode="default")[0]["list"] == [] and characters("get", mode="default", id=i)[1] == fr.NOT_HERE, "a lower mode knows nothing of it")
 check(characters("list", keys=["default"])[0]["state"] == "locked", "nor does anyone without the key")
 raw = b"".join(f.read_bytes() for f in bm.RECORDS.disk.folder.rglob("*") if f.is_file())
@@ -126,7 +155,7 @@ action = (plan.get("actions") or [{}])[0]
 check(roles(f)[0]["name"] == "Mara Lind" and not c.error, f"the role's frame: {c.error}")
 check(plan.get("say") == "told you" and action.get("photo") == "p1" and "Red hair" in action["prompt"] and "At the wheel" in action["prompt"] and plan.get("back"), "a photo goes out, drawn from the look and the scene")
 said = json.dumps(SAW[0][0])
-check(SAW[0][1] == ["send_photo", "step_out"] and SAW[0][2]["_role"], "two tools and no other")
+check(SAW[0][1] == ["send_photo", "step_out", "text_later"] and SAW[0][2]["_role"], "three tools and no other")
 check(not any(x in said for x in (json.dumps(ba.GUIDE)[1:80], json.dumps(fd._identity_text())[1:60], "Added automatically")), "nothing of the assistant is in it")
 check(not {"status", "thought", "step", "read", "memory"} & {x["t"] for x in f} and not any("model" in x for x in f), "and nothing of it is shown")
 job = fd.Job("image", {"slot": f"chat:{c.id}", "prompt": action["prompt"], "photo": "p1", "enhance": True, "width": 1024, "height": 1024, "mode": "open"}, "")
@@ -221,6 +250,65 @@ f = e.say("you have green eyes", [("step_out", {"why": "change", "look": "Black 
 check(roles(f)[0]["face"] and roles(f)[-1]["face"] == "" and characters("get", id=i)[0]["one"]["look"] == "Black hair, green eyes", "a look changed in the chat too")
 fd._comfy_edits_ready, fd.COMFY.available, fd._recipe_ready = real_ready, real_up, real_recipe
 e.say("stop", [("step_out", {"why": "end"})], "Done.", role=i)
+
+# ---- a long chat: the card stays whole, and what no longer fits is remembered
+m = Chat()
+characters("open", id=i, chat=m.id)
+real_ctx, fd._chat_ctx = fd._chat_ctx, lambda repo=None: 12_000
+m.rows = [{"role": r, "text": f"{r} line {k} " + "word " * 60, "id": str(uuid.uuid4())} for k in range(60) for r in ("user", "assistant")]
+FACTS[:] = [json.dumps({"facts": [{"about": "you", "text": "You work nights at the harbour."}, {"about": "him", "text": "His sister is called Ana."}, {"about": "us", "text": "You promised him a blue bowl."}]})]
+m.say("still there?", "yep", role=i)
+kept = characters("get", id=i)[0]["one"]
+front = SAW[0][0][0]["content"]
+check(m.words == "yep" and [x["text"] for x in kept["remembers"]] == ["You work nights at the harbour.", "His sister is called Ana.", "You promised him a blue bowl."], f"remembered: {m.error}")
+check(all(kept[k] in front for k in ("who", "look", "texts_like")) and all(x["text"] in front for x in kept["remembers"]) and "31 years old" in front, "the whole card and all of it stand in front")
+check("user line 0 " in TOLD[0] and "user line 0 " not in json.dumps(SAW[0][0]) and "user line 59 " in json.dumps(SAW[0][0]) and kept["texts_like"] in SAW[0][0][-1]["content"], "written from what went; the reminder says who she is")
+before, TOLD[:] = SAW[0][0][1]["content"], []
+m.say("good", "mm", role=i)
+check(not TOLD and SAW[0][0][1]["content"] == before and "blue bowl" in SAW[0][0][0]["content"], "the cut stays where it was, and nothing is written twice")
+rec = bm.RECORDS.chats[f"chat:{m.id}".casefold()]
+check(not rec.lines and "harbour" not in json.dumps(bm.RECORDS.read_book(rec.key, rec.room)[0]) and "harbour" not in SAW[0][2].get("instructions", ""), "nothing of it is in the casebook")
+FACTS[:] = ["no", "no"]
+card_now = fd.PEOPLE.find(rec.key, i)
+end = rec.msgs[-1]["n"]
+check(fd._role_remember(rec, card_now, rec.role, end, 1, threading.Event())["read"] == card_now["read"], "a failure marks nothing as read")
+FACTS[:] = [json.dumps({"facts": [{"about": "you", "text": "You are a schoolgirl."}, {"about": "him", "text": "He sails."}]})]
+now = fd._role_remember(rec, card_now, rec.role, end, 1, threading.Event())
+check(now["read"] > card_now["read"] and "He sails." in str(now["memory"]) and "schoolgirl" not in str(now["memory"]), "no memory makes her a minor")
+got = characters("save", id=i, forget=[1])[0]["one"]
+check("harbour" not in str(got["remembers"]) and "Ana" in str(got["remembers"]), "one is forgotten")
+fd._chat_ctx = real_ctx
+
+# ---- writing first
+noon = datetime.datetime(2026, 12, 27, 12, 0)
+check(fr.later_of({"when": "18:30", "text": "home"}, noon)["at"] == int(datetime.datetime(2026, 12, 27, 18, 30).timestamp()), "a time today")
+check(fr.later_of({"when": "09:00", "text": "morning"}, noon)["at"] == int(datetime.datetime(2026, 12, 28, 9, 0).timestamp()), "or tomorrow")
+for when in ("02:00", "23:30", "12:05", "soon"):
+    try:
+        fr.later_of({"when": when, "text": "x"}, noon)
+        check(False, f"{when} is refused")
+    except fr.No:
+        check(True, when)
+real_later, fr.later_of = fr.later_of, lambda args, now=None: {"id": str(uuid.uuid4()).upper(), "at": int(fd.time.time()) - 5, "say": args["text"], "photo_args": fr._photo(args)}
+wait = ("text_later", {"when": "18:00", "text": "home. finally", "scene": "The sofa", "camera": "selfie"})
+f = m.say("have fun", [wait], "will do", role=i)
+later = next((x["v"] for x in f if x["t"] == "later"), {})
+check(m.words == "will do" and set(later) == {"id", "at"}, f"she answers now, and the phone gets a time without words: {m.error}")
+got = characters("texts", chats=[m.id])[0]["texts"]
+check(got and got[0]["id"] == later["id"] and got[0]["say"] == "home. finally" and "The sofa" in got[0]["actions"][0]["prompt"], "due: the words, and the photo to make")
+m.rows.append({"role": "assistant", "text": got[0]["say"], "id": later["id"]})
+m.say("nice", "hm", role=i)
+check(characters("texts", chats=[m.id])[0]["texts"] == [] and "The sofa" in json.dumps(SAW[0][0]), "gone when he writes; what reached him is in the history")
+m.say("bye", [wait], "bye", role=i)
+characters("save", id=i, fields={"writes_first": False})
+characters("save", id=i, fields={"writes_first": True})
+check(characters("texts", chats=[m.id])[0]["texts"] == [], "switched off, nothing waits")
+m.say("bye", [wait], "bye", role=i)
+m.say("changed my mind", "ok", role=i)
+check("The sofa" not in json.dumps(SAW[0][0][-3:]) and characters("texts", chats=[m.id])[0]["texts"] == [], "he wrote first: it never went out")
+fr.later_of = real_later
+fd.PEOPLE.unbind(rec.key, [m.id])
+check(characters("get", id=i)[0]["one"]["remembers"] == [], "its chat gone, what was remembered of it goes too")
 
 # ---- starting in a chat, and an ordinary one
 d = Chat()

@@ -5593,6 +5593,7 @@ def _role_chat(p: dict, rec, card: dict, emit, cancel) -> str:
     n = numbers[-1]
     brain_memory.RECORDS.retry(rec, n)
     rec.files = False
+    fixer_role.drop_later(PEOPLE, rec.key, card, rec.role, rows)
     st = fixer_role.state_of(rec, card, n)
     st["room"] = rec.room
     repo, port = _role_model(p, cancel)
@@ -5609,12 +5610,11 @@ def _role_chat(p: dict, rec, card: dict, emit, cancel) -> str:
         if m is not rows[-1] or not LLAMA.vision or p.get("attached") is False:
             return []
         return [part(x) for x in (m.get("image"), *(m.get("images") or [])[:9]) if isinstance(x, str) and x]
-    past = fixer_role.history(rows, numbers, st, waits, show)
-    tools = [fixer_role.PHOTO_TOOL, fixer_role.STEP_TOOL]
-    room = max(12_000, (_chat_ctx(repo) - 6000) * 3)     # characters, carefully: the oldest exchanges go, a quarter of them at a time
-    while len(past) > 3 and _text_size(past, tools) > room:
-        at = next((i for i in range(len(past) // 4 + 1, len(past)) if past[i]["role"] == "user"), len(past) - 1)
-        past = past[at:]
+    first = "role" in (p.get("caps") or []) and card["writes_first"]
+    tools = [fixer_role.PHOTO_TOOL, fixer_role.STEP_TOOL, *([fixer_role.LATER_TOOL] if first else [])]
+    card, past = _role_past(repo, rec, card, st, rows, numbers, tools, waits, show, port, cancel)
+    if cancel.is_set() or rec.dead:
+        return ""
     today, late = datetime.date.today(), _role_late(port, cancel)
     note = fixer_role.reminder(card, past, now - st["heard"] if st["heard"] else 0)
     st["heard"] = now
@@ -5633,7 +5633,70 @@ def _role_chat(p: dict, rec, card: dict, emit, cancel) -> str:
         emit({"t": "text", "v": got.say})
     else:
         raise UserFacing("No answer came. Try again.")
+    if first and got.later and not cancel.is_set():
+        try:
+            told = fixer_role.keep_later(PEOPLE, rec.key, card, st, n, got.later)
+        except (OSError, ValueError, RuntimeError):      # (the answer stands; nothing is announced)
+            told = None
+        if told:
+            emit(told)
     return ""
+
+
+def _role_past(repo, rec, card: dict, st: dict, rows: list, numbers: list, tools: list, waits, show, port: int, cancel) -> tuple[dict, list]:
+    """(the character, the messages it is given). When they no longer fit, the oldest go, a quarter at a time, and what happened in them is
+    written down first; the card and what they remember are always whole."""
+    his = [n for m, n in zip(rows, numbers) if m.get("role") != "assistant"]
+    cut = st.get("cut", 0) if st.get("cut", 0) in his else 0
+
+    def since(n):
+        at = numbers.index(n) if n else 0
+        return fixer_role.history(rows[at:], numbers[at:], st, waits, show)
+
+    def room():                                          # characters, carefully
+        return max(12_000, (_chat_ctx(repo) - 6000) * 3 - len(fixer_role.system(card, "")))
+    past = since(cut)
+    while _text_size(past, tools) > room() and len(left := [n for n in his if n > max(cut, st.get("since", 0))]) > 0:
+        cut = left[min(len(left) // 4, len(left) - 1)]
+        past = since(cut)
+        if card.get("read", 0) < cut - 1:
+            card = _role_remember(rec, card, st, cut, port, cancel)
+            if cancel.is_set():
+                break
+    st["cut"] = cut
+    if cut and card.get("read", 0) < cut - 1:            # a cut of before that couldn't be written down then
+        card = _role_remember(rec, card, st, cut, port, cancel)
+    return card, past
+
+
+def _role_remember(rec, card: dict, st: dict, before: int, port: int, cancel) -> dict:
+    """The character with what happened before message `before` written down. When that fails nothing is lost: it is tried again."""
+    try:
+        with brain_memory.RECORDS.lock:
+            msgs = [dict(m) for m in rec.msgs]
+        return fixer_role.remember(PEOPLE, rec.key, card, msgs, st, before, _role_ask(port, cancel), lambda: cancel.is_set() or rec.dead or sec.before_erase())
+    except Exception as e:                               # noqa: BLE001  (his answer never fails for it)
+        log.warning("a character's memory was not written: %s", e.__class__.__name__)
+        try:
+            return PEOPLE.find(rec.key, card["id"]) or card      # (with the pieces that were)
+        except (OSError, ValueError, RuntimeError):
+            return card
+
+
+def _role_quiet(quiet_s: float):
+    """A role chat that is quiet and holds enough that isn't written down yet: what does it. None: there is none."""
+    for rec in reversed(list(brain_memory.RECORDS.chats.values())):
+        st = rec.role
+        if not st or st.get("over") or not rec.key or rec.dead or time.time() - rec.at < quiet_s or rec.tired == rec.next_n:
+            continue
+        try:
+            card = PEOPLE.of_chat(rec.key, rec.chat)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        end = next((m["n"] for m in reversed(rec.msgs) if m["role"] == "user"), 0)
+        if card and len(fixer_role.told(rec.msgs, st, card.get("read", 0), end)[0]) >= 1200:
+            return rec, lambda port, cancel, rec=rec, card=card, st=st, end=end: _role_remember(rec, card, st, end, port, cancel)
+    return None
 
 
 def _role_out(p: dict, rec, card: dict, st: dict, n: int, args: dict, port: int, emit, cancel) -> str:
@@ -6253,6 +6316,8 @@ def _past_tool(m: dict, rest: str, video: bool) -> str:
 
 
 def _call_args(e: dict) -> dict:
+    if e.get("photo"):                                   # a character's: what it was drawn from is never told
+        return {"prompt": fixer_role.NOT_SHOWN}
     return e.get("args") or {"prompt": e.get("prompt") or ""}
 
 
@@ -6463,6 +6528,9 @@ def _filing_tick(now: float | None = None) -> bool:
             return False
     quiet = 0 if left is not None and left >= 20 else _tune("file_quiet_minutes", 3) * 60
     rec = brain_memory.RECORDS.waiting(key, int(_tune("file_piece_tokens", 6000)) * 4, quiet)
+    role = _role_quiet(quiet) if rec is None else None   # a character's own memory, never lines of the chat
+    if role:
+        rec = role[0]
     if rec is None:
         return False
     mine = {"cancel": threading.Event(), "done": threading.Event()}
@@ -6473,9 +6541,12 @@ def _filing_tick(now: float | None = None) -> bool:
         entry, pieces, more, weighed = None, 0, None, 0
         try:
             entry = _answer_begins(rec.chat, mine["cancel"], rec.phone)      # deleting the chat stops it and waits for it
-            while getattr(LLAMA, "key", None) == key and (more := _write_piece(rec, port, mine["cancel"])):
+            if role:
+                role[1](port, mine["cancel"])
+                more = False
+            while not role and getattr(LLAMA, "key", None) == key and (more := _write_piece(rec, port, mine["cancel"])):
                 pieces += 1
-            while still and more is None and getattr(LLAMA, "key", None) == key and (got := _weigh_piece(rec, port, mine["cancel"])) is not None:
+            while not role and still and more is None and getattr(LLAMA, "key", None) == key and (got := _weigh_piece(rec, port, mine["cancel"])) is not None:
                 weighed, more = weighed + got, None if got else False
         except Exception as e:                           # noqa: BLE001
             more = False
@@ -6780,7 +6851,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> str | None:
             if hit or (follows and not (by and any(_fits(e, by) for e in entries))):
                 args = (_past_args(tool, change, hit) if changed else (hit or {}).get("args") or {"name": NOT_RECORDED}
                         if tool == "run_workflow" else
-                        {"prompt": record or (hit or {}).get("prompt") or NOT_RECORDED})
+                        {"prompt": fixer_role.NOT_SHOWN if m.get("photo") or (hit or {}).get("photo") else record or (hit or {}).get("prompt") or NOT_RECORDED})
                 said = " ".join(x for x in ("Done: it is shown in the chat.", _became(tool, rest.strip()), rest.strip(),
                                             f"The picture's description: {record}" if record else "") if x) if changed else (
                     "Done: it is shown in the chat. " + rest.strip())
@@ -6793,7 +6864,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> str | None:
                 late.append(f"(Added automatically: a change I asked for earlier was finished and shown here: "
                             f"{change or rest.strip() or NOT_RECORDED})" if changed else
                             f"(Added automatically: {made.group(1)} I asked for earlier was finished and shown here. It was "
-                            f"made from: {record or NOT_RECORDED})")
+                            f"made from: {fixer_role.NOT_SHOWN if m.get('photo') else record or NOT_RECORDED})")
                 before_it = "other"
             continue
         if role == "user" and (before_it == "on_it" or (before_it == "reply" and any(

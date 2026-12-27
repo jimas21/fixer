@@ -94,6 +94,10 @@ try:
 
     # fix 9: 5B
     check("Wan Video 2.2 TI2V-5B" not in fd.LORA_CIVITAI_BASE["wan22"], "5B removed from search labels")
+    check(fd.LORA_CIVITAI_BASE["moss"] == ["MOSS Image"] and fd.LORA_CIVITAI_BASE["krea2"] == ["Krea 2"],
+          "MOSS and Krea 2 add-ons are searched under the labels Civitai files them under, spelled exactly")
+    check(all(fd._resolve_family(b, None)[0] == f for f in ("moss", "krea2", "wan22") for b in fd.LORA_CIVITAI_BASE[f]),
+          "every label searched for a family is read back as that family")
     fam, why = fd._resolve_family("Wan Video 2.2 TI2V-5B", None)
     check(fam is None and why, "5B label -> (None, reason)")
     check(fd._resolve_family("Wan Video 2.2 I2V-A14B", None)[0] == "wan22", "14B still wan22")

@@ -15861,8 +15861,8 @@ CIVITAI_API = "https://civitai.com/api/v1"
 CIVITAI_TOKEN = ROOT / "civitai_token"
 LORA_FAMILIES = ("moss", "krea2", "qwen21", "qwen-edit", "wan22")     # 12-19: SDXL and Chroma removed
 LORA_CIVITAI_BASE = {                                   # family -> Civitai baseModel labels (a superset per engine, so the
-    "moss": ["MOSS-Image", "Moss Image", "Kromoss"],       # 12-19: Kromoss is a MOSS-Image-Base finetune
-    "krea2": ["Krea 2", "Krea-2", "Krea2"],
+    "moss": ["MOSS Image"],                                # 12-27: Civitai matches a label exactly; its one MOSS label, Kromoss add-ons included
+    "krea2": ["Krea 2"],
     "qwen21": ["Qwen", "Qwen 2.1"], "qwen-edit": ["Qwen", "Qwen 2.1"],   # Civitai labels Qwen LoRAs both ways
     "wan22": ["Wan Video 2.2 I2V-A14B", "Wan Video 2.2 T2V-A14B"],   # the 14B experts; the 5B model is not installed
 }

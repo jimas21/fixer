@@ -624,7 +624,7 @@ STARTS = {
          "fixer_update.py:_convert_to fixer_update.py:_lay_kernel fixer_update.py:_merge3 fixer_update.py:_mirror fixer_update.py:_probe "
          "fixer_update.py:_reads fixer_update.py:_spawn fixer_wall.py:_mark_tree fixerctl.py:_deploy_files fixerctl.py:_ps fixerctl.py:_visible "
          "fixerctl.py:cmd_undo fixerctl.py:kill_tree fixerctl.py:launch_detached fixerctl.py:local_headers tray.py:Tray._window "
-         "tray.py:Tray.open_folder tray.py:Tray.open_skills tray.py:Tray.toggle_startup tray.py:start_in_job",
+         "tray.py:Tray.open_folder tray.py:Tray.open_skills tray.py:Tray.open_workflows tray.py:Tray.toggle_startup tray.py:start_in_job",
     "H": "fixer_tunnel.py:Tunnel._start",
 }
 

@@ -95,44 +95,125 @@ ALLOWED = frozenset((
     "ImageUpscaleWithModel", "ImageSharpen", "ImageBlur", "ImageBlend", "ImageCrop", "ImageInvert", "ImageCompositeMasked",
 ))
 
-# The engine ignores an input a node doesn't declare, so one could stand there for Fixer alone to read. These are the types whose
-# inputs Fixer's own graphs write out: any other input on one of them is refused.
-DECLARED = {cls: frozenset(names.split()) for cls, names in {
-    "UNETLoader": "unet_name weight_dtype", "CLIPLoader": "clip_name type device", "VAELoader": "vae_name",
-    "CheckpointLoaderSimple": "ckpt_name", "LoraLoaderModelOnly": "model lora_name strength_model",
-    "LoadImage": "image upload",                          # (an export may carry the upload button's value)
-    "CLIPTextEncode": "text clip", "TextEncodeQwenImageEditPlus": "prompt clip vae image1 image2 image3",
-    "TextEncodeQwenImage21": "clip vae prompt negative_prompt resolution",
-    "TextEncodeMOSSImageEdit": "clip vae prompt edit_format image_strength",
-    "ConditioningZeroOut": "conditioning", "FluxKontextMultiReferenceLatentMethod": "conditioning reference_latents_method",
-    "WanImageToVideo": "positive negative vae width height length batch_size start_image",
-    "ModelSamplingAuraFlow": "model shift", "ModelSamplingFlux": "model max_shift base_shift width height",
-    "ModelSamplingSD3": "model shift", "CFGNorm": "model strength", "DifferentialDiffusion": "model strength",
-    "QwenImage21Cache": "model device dtype",
-    "KSampler": "model seed steps cfg sampler_name scheduler positive negative latent_image denoise",
-    "KSamplerAdvanced": "model add_noise noise_seed steps cfg sampler_name scheduler positive negative latent_image "
-                        "start_at_step end_at_step return_with_leftover_noise",
-    "SamplerCustomAdvanced": "noise guider sampler sigmas latent_image", "KSamplerSelect": "sampler_name",
-    "BasicScheduler": "model scheduler steps denoise", "SplitSigmasDenoise": "sigmas denoise", "RandomNoise": "noise_seed",
-    "BasicGuider": "model conditioning", "CFGGuider": "model positive negative cfg",
-    "EmptyLatentImage": "width height batch_size", "EmptySD3LatentImage": "width height batch_size",
-    "EmptyFlux2LatentImage": "width height batch_size", "VAEEncode": "pixels vae", "VAEDecode": "samples vae",
-    "SetLatentNoiseMask": "samples mask", "ImageScale": "image upscale_method width height crop",
-    "ImageScaleToTotalPixels": "image upscale_method megapixels resolution_steps",
-}.items()}
-GROWN = ("TextEncodeQwenImage21", "TextEncodeMOSSImageEdit")          # these also take images.image_N, as many as given
-# The inputs of the other allowed types aren't written out anywhere here: on those, no name that could say how many come.
-COUNT_NAMES = frozenset(("batch_size", "amount", "count", "repeat"))
-# The only nodes that make a batch (from their batch_size), and for each node that passes pictures on, what they come in by.
-MAKERS = frozenset(("EmptyLatentImage", "EmptySD3LatentImage", "EmptyFlux2LatentImage", "EmptyHunyuanLatentVideo",
-                    "Wan22ImageToVideoLatent", "WanImageToVideo", "WanFirstLastFrameToVideo"))
-CARRIES = {**{c: ("latent_image",) for c in SAMPLERS},
-           **{c: ("samples",) for c in ("VAEDecode", "VAEDecodeTiled", "SetLatentNoiseMask", "LatentUpscale", "LatentUpscaleBy")},
-           **{c: ("pixels",) for c in ("VAEEncode", "VAEEncodeTiled", "VAEEncodeForInpaint", "InpaintModelConditioning")},
-           **{c: ("image",) for c in ("ImageScale", "ImageScaleBy", "ImageScaleToTotalPixels", "FluxKontextImageScale",
-                                      "ImageUpscaleWithModel", "ImageSharpen", "ImageBlur", "ImageCrop", "ImageInvert")},
-           "ImageBlend": ("image1", "image2"), "ImageCompositeMasked": ("destination",),
+# What each allowed type declares, read from the engine's own source (flows_test ties TABLE_FROM to the installer's version):
+# type: (every input, those of them that take pictures or latents, the picture or latent kinds it puts out)
+TABLE_FROM = "0.49.0"  # ComfyUI: this line and the table under it are written by ci/flow_inputs.py, never by hand
+TABLE = {
+    "BasicGuider": ("model conditioning", "", ""),
+    "BasicScheduler": ("model scheduler steps denoise", "", ""),
+    "BetaSamplingScheduler": ("model steps alpha beta", "", ""),
+    "CFGGuider": ("model positive negative cfg", "", ""),
+    "CFGNorm": ("model strength pre_cfg", "", ""),
+    "CLIPLoader": ("clip_name type device", "", ""),
+    "CLIPSetLastLayer": ("clip stop_at_clip_layer", "", ""),
+    "CLIPTextEncode": ("text clip", "", ""),
+    "CLIPTextEncodeFlux": ("clip clip_l t5xxl guidance", "", ""),
+    "CLIPTextEncodeHunyuanDiT": ("clip bert mt5xl", "", ""),
+    "CLIPTextEncodeSD3": ("clip clip_l clip_g t5xxl empty_padding", "", ""),
+    "CLIPTextEncodeSDXL": ("clip width height crop_w crop_h target_width target_height text_g text_l", "", ""),
+    "CLIPTextEncodeSDXLRefiner": ("ascore width height text clip", "", ""),
+    "CheckpointLoaderSimple": ("ckpt_name", "", ""),
+    "ConditioningAverage": ("conditioning_to conditioning_from conditioning_to_strength", "", ""),
+    "ConditioningCombine": ("conditioning_1 conditioning_2", "", ""),
+    "ConditioningConcat": ("conditioning_to conditioning_from", "", ""),
+    "ConditioningSetArea": ("conditioning width height x y strength", "", ""),
+    "ConditioningSetAreaPercentage": ("conditioning width height x y strength", "", ""),
+    "ConditioningSetMask": ("conditioning mask strength set_cond_area", "", ""),
+    "ConditioningSetTimestepRange": ("conditioning start end", "", ""),
+    "ConditioningZeroOut": ("conditioning", "", ""),
+    "DifferentialDiffusion": ("model strength", "", ""),
+    "DisableNoise": ("", "", ""),
+    "DualCFGGuider": ("model cond1 cond2 negative cfg_conds cfg_cond2_negative style", "", ""),
+    "DualCLIPLoader": ("clip_name1 clip_name2 type device", "", ""),
+    "EmptyFlux2LatentImage": ("width height batch_size", "", "LATENT"),
+    "EmptyHunyuanLatentVideo": ("width height length batch_size", "", "LATENT"),
+    "EmptyLatentImage": ("width height batch_size", "", "LATENT"),
+    "EmptySD3LatentImage": ("width height batch_size", "", "LATENT"),
+    "ExponentialScheduler": ("steps sigma_max sigma_min", "", ""),
+    "Flux2Scheduler": ("steps width height", "", ""),
+    "FluxGuidance": ("conditioning guidance", "", ""),
+    "FluxKontextImageScale": ("image", "image", "IMAGE"),
+    "FluxKontextMultiReferenceLatentMethod": ("conditioning reference_latents_method", "", ""),
+    "ImageBlend": ("image1 image2 blend_factor blend_mode", "image1 image2", "IMAGE"),
+    "ImageBlur": ("image blur_radius sigma", "image", "IMAGE"),
+    "ImageCompositeMasked": ("destination source x y resize_source mask", "destination source", "IMAGE"),
+    "ImageCrop": ("image width height x y", "image", "IMAGE"),
+    "ImageInvert": ("image", "image", "IMAGE"),
+    "ImageScale": ("image upscale_method width height crop", "image", "IMAGE"),
+    "ImageScaleBy": ("image upscale_method scale_by", "image", "IMAGE"),
+    "ImageScaleToTotalPixels": ("image upscale_method megapixels resolution_steps", "image", "IMAGE"),
+    "ImageSharpen": ("image sharpen_radius sigma alpha", "image", "IMAGE"),
+    "ImageUpscaleWithModel": ("upscale_model image", "image", "IMAGE"),
+    "InpaintModelConditioning": ("positive negative vae pixels mask noise_mask", "pixels", "LATENT"),
+    "KSampler": ("model seed steps cfg sampler_name scheduler positive negative latent_image denoise", "latent_image", "LATENT"),
+    "KSamplerAdvanced": ("model add_noise noise_seed steps cfg sampler_name scheduler positive negative latent_image "
+                         "start_at_step end_at_step return_with_leftover_noise", "latent_image", "LATENT"),
+    "KSamplerSelect": ("sampler_name", "", ""),
+    "KarrasScheduler": ("steps sigma_max sigma_min rho", "", ""),
+    "LatentUpscale": ("samples upscale_method width height crop", "samples", "LATENT"),
+    "LatentUpscaleBy": ("samples upscale_method scale_by", "samples", "LATENT"),
+    "LoadImage": ("image upload", "", "IMAGE"),
+    "LoraLoader": ("model clip lora_name strength_model strength_clip", "", ""),
+    "LoraLoaderModelOnly": ("model lora_name strength_model", "", ""),
+    "ModelSamplingAuraFlow": ("model shift sampling", "", ""),
+    "ModelSamplingDiscrete": ("model sampling zsnr", "", ""),
+    "ModelSamplingFlux": ("model max_shift base_shift width height", "", ""),
+    "ModelSamplingSD3": ("model shift", "", ""),
+    "PrimitiveBoolean": ("value", "", ""),
+    "PrimitiveFloat": ("value", "", ""),
+    "PrimitiveInt": ("value", "", ""),
+    "PrimitiveString": ("value", "", ""),
+    "PrimitiveStringMultiline": ("value", "", ""),
+    "QuadrupleCLIPLoader": ("clip_name1 clip_name2 clip_name3 clip_name4", "", ""),
+    "QwenImage21Cache": ("model device dtype", "", ""),
+    "RandomNoise": ("noise_seed", "", ""),
+    "ReferenceLatent": ("conditioning latent", "latent", ""),
+    "SamplerCustom": ("model add_noise noise_seed cfg positive negative sampler sigmas latent_image", "latent_image", "LATENT"),
+    "SamplerCustomAdvanced": ("noise guider sampler sigmas latent_image", "latent_image", "LATENT"),
+    "SetLatentNoiseMask": ("samples mask", "samples", "LATENT"),
+    "SplitSigmas": ("sigmas step", "", ""),
+    "SplitSigmasDenoise": ("sigmas denoise", "", ""),
+    "StringConcatenate": ("string_a string_b delimiter", "", ""),
+    "TextEncodeMOSSImageEdit": ("clip prompt vae edit_format images.image_0 images.image_1 images.image_2 images.image_3 "
+                                "images.image_4 images.image_5 images.image_6 images.image_7 images.image_8 images.image_9 "
+                                "image_strength", "images.image_0 images.image_1 images.image_2 images.image_3 images.image_4 images.image_5 "
+                                "images.image_6 images.image_7 images.image_8 images.image_9", ""),
+    "TextEncodeQwenImage21": ("clip prompt negative_prompt vae resolution images.image_1 images.image_2 images.image_3 "
+                              "images.image_4 images.image_5 images.image_6 images.image_7 images.image_8 images.image_9 "
+                              "images.image_10 images.image_11 images.image_12 images.image_13 images.image_14 images.image_15 "
+                              "images.image_16", "images.image_1 images.image_2 images.image_3 images.image_4 images.image_5 images.image_6 "
+                              "images.image_7 images.image_8 images.image_9 images.image_10 images.image_11 images.image_12 "
+                              "images.image_13 images.image_14 images.image_15 images.image_16", "LATENT"),
+    "TextEncodeQwenImageEdit": ("clip prompt vae image", "image", ""),
+    "TextEncodeQwenImageEditPlus": ("clip prompt vae image1 image2 image3", "image1 image2 image3", ""),
+    "TripleCLIPLoader": ("clip_name1 clip_name2 clip_name3", "", ""),
+    "UNETLoader": ("unet_name weight_dtype", "", ""),
+    "UpscaleModelLoader": ("model_name", "", ""),
+    "VAEDecode": ("samples vae", "samples", "IMAGE"),
+    "VAEDecodeTiled": ("samples vae tile_size overlap temporal_size temporal_overlap", "samples", "IMAGE"),
+    "VAEEncode": ("pixels vae", "pixels", "LATENT"),
+    "VAEEncodeForInpaint": ("pixels vae mask grow_mask_by", "pixels", "LATENT"),
+    "VAEEncodeTiled": ("pixels vae tile_size overlap temporal_size temporal_overlap", "pixels", "LATENT"),
+    "VAELoader": ("vae_name", "", ""),
+    "Wan22ImageToVideoLatent": ("vae width height length batch_size start_image", "start_image", "LATENT"),
+    "WanFirstLastFrameToVideo": ("positive negative vae width height length batch_size clip_vision_start_image clip_vision_end_image "
+                                 "start_image end_image", "start_image end_image", "LATENT"),
+    "WanImageToVideo": ("positive negative vae width height length batch_size clip_vision_output start_image ref_pad_image",
+                        "start_image ref_pad_image",
+                        "LATENT"),
+}
+DECLARED = {cls: frozenset(inputs.split()) for cls, (inputs, _, _) in TABLE.items()}
+# The only nodes that make a batch, from their batch_size: a latent comes out and a batch_size goes in.
+MAKERS = frozenset(cls for cls, (inputs, _, out) in TABLE.items() if out == "LATENT" and "batch_size" in inputs.split())
+NEEDS = {"Wan22ImageToVideoLatent": "start_image"}        # (without it the engine puts out one latent, whatever batch_size says)
+# What doesn't pass through, though the types say it could (read in the engine's source): the source of a composite is cut or
+# repeated to the destination's batch, and the latent Qwen 2.1's encoder puts out is an empty one of 1, whatever it reads.
+STOPS = {"ImageCompositeMasked": ("source",), "TextEncodeQwenImage21": tuple(f"images.image_{i}" for i in range(1, 17))}
+# For each node that passes pictures on, what they come in by.
+CARRIES = {**{cls: tuple(x for x in pictures.split() if x not in STOPS.get(cls, ()))
+              for cls, (_, pictures, out) in TABLE.items() if pictures and out and cls not in MAKERS},
            SOCKET: ("images",), FRAMES: ("images",)}
+CARRIES = {cls: names for cls, names in CARRIES.items() if names}
 
 
 class Unusable(Exception):
@@ -365,18 +446,10 @@ def _allow_rule(run: dict, roots: list) -> None:
 
 
 def _input_rule(run: dict, roots: list) -> None:
-    """No input the node's type doesn't declare; where its inputs aren't known here, none that could say how many come."""
+    """No input the node's type doesn't declare: the engine ignores one, so it could stand there for Fixer alone to read."""
     for k, n in run.items():
-        if k in roots:
-            continue
-        cls, known = n["class_type"], DECLARED.get(n["class_type"])
-        for name in n["inputs"]:
-            if known is None:
-                wrong = name in COUNT_NAMES and not (name == "batch_size" and cls in MAKERS)
-            else:
-                wrong = name not in known and not (cls in GROWN and re.fullmatch(r"images\.image_[0-9]{1,2}", name))
-            if wrong:
-                raise Unusable("value")
+        if k not in roots and not n["inputs"].keys() <= DECLARED.get(n["class_type"], frozenset()):
+            raise Unusable("value")
 
 
 def _built(run: dict) -> set:
@@ -527,8 +600,9 @@ def _batches(run: dict, roots: list) -> list:
             seen.add(k)
             cls = run[k]["class_type"]
             if cls in MAKERS:
-                v = _source(run, k, "batch_size")[1]
-                most = max(most, int(v)) if _number(v) else most
+                if cls not in NEEDS or isinstance(run[k]["inputs"].get(NEEDS[cls]), list):
+                    v = _source(run, k, "batch_size")[1]
+                    most = max(most, int(v)) if _number(v) else most
             else:
                 todo += [from_ for name, from_, _ in _links(run[k]) if name in CARRIES.get(cls, ())]
         out.append(most)

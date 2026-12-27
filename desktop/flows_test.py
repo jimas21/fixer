@@ -9,10 +9,12 @@ from __future__ import annotations
 import base64
 import contextlib
 import copy
+import importlib.util
 import io
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -1055,56 +1057,367 @@ def case_batches():
 
     # Every name the count could read, on every node of the ordinary graph that doesn't declare it
     big = {"70": node("EmptyLatentImage", width=64, height=64, batch_size=4)}
+    counting = ("amount", "batch_size", "count", "repeat")
     tried = 0
     for nid in "12345678":
         cls = base()[nid]["class_type"]
-        for name in (*sorted(ff.COUNT_NAMES), "image", "images", "samples", "latent", "pixels", "destination"):
+        for name in (*counting, "image", "images", "samples", "latent", "pixels", "destination"):
             if name in ff.DECLARED[cls]:
                 continue
-            for v in (1, 4) if name in ff.COUNT_NAMES else (["70", 0],):
+            for v in (1, 4) if name in counting else (["70", 0],):
                 g = with_(base() if v != 1 else four, nid, **{name: v}) | big
                 tried += 1
                 check(said(g) == "Unsupported Value", f"{cls}.{name}={v!r}: {said(g)}")
     check(tried > 80, f"{tried} tried")
     check(said(with_(four, "9", batch_size=1)) == "Ready" and one(with_(four, "9", batch_size=1)).batches == [4], "a saving node is Fixer's own")
 
-    # A type whose inputs aren't listed: no name that counts, and nothing followed but what it passes pictures on by
+    # Further types the same: an input it doesn't declare is refused, and the walk alone follows only what it passes pictures on by
     more = {**NODES, **{c: NODES["VAEDecode"] for c in ("ImageInvert", "VAEDecodeTiled", "EmptyHunyuanLatentVideo")}}
 
     def after(g, **inputs):
         return with_(adds(g, n60=node("ImageInvert", image=["8", 0])) | {"70": big["70"]}, "9", images=["60", 0]) | {
             "60": node("ImageInvert", image=["8", 0], **inputs)}
-    for name in sorted(ff.COUNT_NAMES):
+    for name in counting:
         f = one(after(four, **{name: 1}), more)
         check(f.reason == "value", f"ImageInvert.{name}: {f.reason}")
     for name in ("image2", "images", "samples", "latent", "pixels", "destination"):
-        f = one(after(base(), **{name: ["70", 0]}), more)
-        check(f.reason == "" and f.batches == [1], f"ImageInvert.{name} is not followed: {f.reason} {f.batches}")
+        g = after(base(), **{name: ["70", 0]})
+        run, _, _, roots = ff.outputs(g, more)
+        check(one(g, more).reason == "value" and ff._batches(run, roots) == [1], f"ImageInvert.{name}: refused, and not followed")
     check(one(after(four), more).batches == [4], "a batch comes through it")
     tiled = adds(four, n8=node("VAEDecodeTiled", samples=["7", 0], vae=["3", 0]))
     check(one(tiled, more).batches == [4], "and through a tiled decode")
     check(said(with_(tiled, "8", batch_size=1), more) == "Unsupported Value", "which makes none")
     video = adds(base(), n6=node("EmptyHunyuanLatentVideo", width=64, height=64, length=1, batch_size=3))
     f = one(video, more)
-    check(f.reason == "" and f.batches == [3] and ff.shape(f, None, [])[1] == 3, f"a maker without a list keeps its batch: {f.reason} {f.batches}")
+    check(f.reason == "" and f.batches == [3] and ff.shape(f, None, [])[1] == 3, f"a video latent's batch is told: {f.reason} {f.batches}")
 
     check(set(ff.DECLARED) | ff.MAKERS | set(ff.CARRIES) - {ff.SOCKET, ff.FRAMES} <= ff.ALLOWED, "the tables name allowed nodes")
     for cls, names in ff.CARRIES.items():
         check(cls not in ff.DECLARED or set(names) <= ff.DECLARED[cls], f"{cls} passes pictures on by inputs it declares")
-    grown = {"1": node("TextEncodeQwenImage21", prompt="a", **{"images.image_3": "x"}), "2": node("TextEncodeQwenImage21", **{"images.image_x": 1})}
-    for k, ok in (("1", True), ("2", False)):
+    for cls, name, ok in (("TextEncodeQwenImage21", "images.image_3", True), ("TextEncodeQwenImage21", "images.image_16", True),
+                          ("TextEncodeQwenImage21", "images.image_x", False), ("TextEncodeQwenImage21", "images.image_0", False),
+                          ("TextEncodeQwenImage21", "images.image_17", False), ("TextEncodeMOSSImageEdit", "images.image_0", True),
+                          ("TextEncodeMOSSImageEdit", "images.image_10", False)):
+        check(taken(cls, name) == ok, f"{cls}.{name}: {'refused' if ok else 'taken'}")
+
+
+def taken(cls: str, *names: str) -> bool:
+    try:
+        ff._input_rule({"1": node(cls, **{n: 1 for n in names})}, [])
+        return True
+    except ff.Unusable:
+        return False
+
+
+# ---- ordinary workflows, as the engine's Export (API) writes them: every input each node declares
+
+def ksampler(model, positive, negative, latent, denoise: float = 1.0) -> dict:
+    return node("KSampler", model=model, seed=1, steps=20, cfg=4.0, sampler_name="euler", scheduler="simple", positive=positive,
+                negative=negative, latent_image=latent, denoise=denoise)
+
+
+def advanced(model, latent, noise: str, start: int, end: int) -> dict:
+    return node("KSamplerAdvanced", model=model, add_noise=noise, noise_seed=1, steps=4, cfg=1.0, sampler_name="euler", scheduler="simple",
+                positive=["20", 0], negative=["20", 1], latent_image=latent, start_at_step=start, end_at_step=end,
+                return_with_leftover_noise=noise)
+
+
+def loaders(clip: str = "stable_diffusion") -> dict:
+    return {"1": node("UNETLoader", unet_name="model.safetensors", weight_dtype="default"),
+            "2": node("CLIPLoader", clip_name="words.safetensors", type=clip, device="default"),
+            "3": node("VAELoader", vae_name="vae.safetensors")}
+
+
+def encode(text: str, clip) -> dict:
+    return node("CLIPTextEncode", text=text, clip=clip)
+
+
+def shown(g: dict, samples, vae=("3", 0), frames: int = 0) -> dict:
+    g["90"] = node("VAEDecode", samples=samples, vae=list(vae))
+    if frames:
+        g["91"] = node("CreateVideo", images=["90", 0], fps=frames)
+        g["92"] = node("SaveVideo", video=["91", 0], filename_prefix="video/ComfyUI", format="auto", codec="auto")
+    else:
+        g["91"] = node("SaveImage", images=["90", 0], filename_prefix="ComfyUI")
+    return g
+
+
+def custom(g: dict, guider: dict, sigmas: dict, latent) -> dict:
+    g.update({"40": node("RandomNoise", noise_seed=1), "41": guider, "42": node("KSamplerSelect", sampler_name="euler"), "43": sigmas,
+              "44": node("SamplerCustomAdvanced", noise=["40", 0], guider=["41", 0], sampler=["42", 0], sigmas=["43", 0], latent_image=latent)})
+    return g
+
+
+def scheduler(model, denoise: float = 1.0) -> dict:
+    return node("BasicScheduler", model=model, scheduler="simple", steps=8, denoise=denoise)
+
+
+def empty(cls: str, **more) -> dict:
+    return node(cls, width=1024, height=1024, batch_size=1, **more)
+
+
+def photo(g: dict) -> dict:
+    g["10"] = node("LoadImage", image="example.png", upload="image")
+    g["11"] = node("ImageScaleToTotalPixels", image=["10", 0], upscale_method="lanczos", megapixels=1.0, resolution_steps=16)
+    return g
+
+
+def exported() -> dict:
+    """{name: graph} for the model families Fixer draws with, and the common others."""
+    out = {}
+    g = loaders("krea2")
+    g.update({"6": encode("a fox", ["2", 0]), "7": node("ConditioningZeroOut", conditioning=["6", 0]), "8": empty("EmptyLatentImage"),
+              "9": ksampler(["1", 0], ["6", 0], ["7", 0], ["8", 0])})
+    out["Krea 2"] = shown(g, ["9", 0])
+    g = photo(loaders("krea2"))
+    g.update({"6": encode("a fox", ["2", 0]), "7": node("ConditioningZeroOut", conditioning=["6", 0]),
+              "12": node("ImageScale", image=["11", 0], upscale_method="area", width=1024, height=1024, crop="center"),
+              "8": node("VAEEncode", pixels=["12", 0], vae=["3", 0]), "9": ksampler(["1", 0], ["6", 0], ["7", 0], ["8", 0], 0.6)})
+    out["Krea 2 from a photo"] = shown(g, ["9", 0])
+
+    def qwen_edit(g: dict, model, clip, vae) -> dict:
+        photo(g)
+        for nid, text in (("20", "make it night"), ("21", "")):
+            g[nid] = node("TextEncodeQwenImageEditPlus", clip=clip, prompt=text, vae=vae, image1=["11", 0], image2=["10", 0], image3=["10", 0])
+        g.update({"22": node("FluxKontextMultiReferenceLatentMethod", conditioning=["20", 0], reference_latents_method="index_timestep_zero"),
+                  "23": node("FluxKontextMultiReferenceLatentMethod", conditioning=["21", 0], reference_latents_method="uxo/uno"),
+                  "8": node("VAEEncode", pixels=["11", 0], vae=vae), "9": ksampler(model, ["22", 0], ["23", 0], ["8", 0])})
+        return shown(g, ["9", 0], vae)
+    g = loaders("qwen_image")
+    g.update({"30": node("LoraLoaderModelOnly", model=["1", 0], lora_name="light.safetensors", strength_model=1.0),
+              "31": node("ModelSamplingAuraFlow", model=["30", 0], shift=3.1, sampling="flow"),
+              "32": node("CFGNorm", model=["31", 0], strength=1.0, pre_cfg=False)})
+    out["Qwen Image Edit"] = qwen_edit(g, ["32", 0], ["2", 0], ["3", 0])
+    out["Qwen Image Edit, one file"] = qwen_edit({"1": node("CheckpointLoaderSimple", ckpt_name="all.safetensors")},
+                                                 ["1", 0], ["1", 1], ["1", 2])
+
+    def qwen21(latent, sigmas, **images) -> dict:
+        g = loaders("qwen_image")
+        g["4"] = node("QwenImage21Cache", model=["1", 0], device="auto", dtype="default")
+        g["6"] = empty("EmptyLatentImage")
+        g["20"] = node("TextEncodeQwenImage21", clip=["2", 0], prompt="a fox", negative_prompt="", vae=["3", 0], resolution=1024, **images)
+        if images:
+            photo(g)
+        custom(g, node("CFGGuider", model=["4", 0], positive=["20", 0], negative=["20", 1], cfg=1.0), sigmas, latent)
+        return shown(g, ["44", 0])
+    out["Qwen Image 2.1"] = qwen21(["6", 0], scheduler(["4", 0]))
+    g = qwen21(["20", 2], node("SplitSigmasDenoise", sigmas=["45", 0], denoise=0.7), **{"images.image_1": ["11", 0], "images.image_2": ["10", 0]})
+    g["45"] = scheduler(["4", 0])
+    del g["6"]                                           # (its latent is the encoder's)
+    out["Qwen Image 2.1 edit"] = g
+    g = loaders("moss_image")
+    g.update({"6": encode("a fox", ["2", 0]), "7": encode("bad", ["2", 0]), "8": empty("EmptyFlux2LatentImage"),
+              "9": ksampler(["1", 0], ["6", 0], ["7", 0], ["8", 0])})
+    out["MOSS Image"] = shown(g, ["9", 0])
+    g = photo(loaders("moss_image"))
+    for nid in ("6", "7"):
+        g[nid] = node("TextEncodeMOSSImageEdit", clip=["2", 0], prompt="a hat", vae=["3", 0], edit_format="Moss-Image-Edit",
+                      image_strength=1.0, **{"images.image_0": ["11", 0], "images.image_1": ["10", 0]})
+    g.update({"8": empty("EmptyFlux2LatentImage"), "9": ksampler(["1", 0], ["6", 0], ["7", 0], ["8", 0])})
+    out["MOSS edit"] = shown(g, ["9", 0])
+
+    g = loaders("qwen_image")
+    g.update({"30": node("ModelSamplingFlux", model=["1", 0], max_shift=1.15, base_shift=0.5, width=1024, height=1024),
+              "6": encode("a poster", ["2", 0]), "8": empty("EmptyLatentImage")})
+    custom(g, node("BasicGuider", model=["30", 0], conditioning=["6", 0]), scheduler(["30", 0]), ["8", 0])
+    out["Ming Image"] = shown(g, ["44", 0])
+
+    def wan(latent_node: dict, latent) -> dict:
+        g = photo(loaders("wan"))
+        g.update({"4": node("UNETLoader", unet_name="low.safetensors", weight_dtype="default"),
+                  "5": node("ModelSamplingSD3", model=["1", 0], shift=5.0), "12": node("ModelSamplingSD3", model=["4", 0], shift=5.0),
+                  "6": encode("a fox runs", ["2", 0]), "7": encode("", ["2", 0]), "20": latent_node,
+                  "24": advanced(["5", 0], latent, "enable", 0, 2), "25": advanced(["12", 0], ["24", 0], "disable", 2, 4)})
+        return shown(g, ["25", 0], frames=16)
+    video = {"positive": ["6", 0], "negative": ["7", 0], "vae": ["3", 0], "width": 640, "height": 640, "length": 81, "batch_size": 1,
+             "start_image": ["11", 0]}
+    # (no allowed node puts out a clip_vision_output: it stands here for its name alone)
+    out["Wan 2.2 14B video"] = wan(node("WanImageToVideo", **video, clip_vision_output=["10", 0], ref_pad_image=["10", 0]), ["20", 2])
+    out["Wan first and last frame"] = wan(node("WanFirstLastFrameToVideo", **video, end_image=["10", 0], clip_vision_start_image=["10", 0],
+                                               clip_vision_end_image=["10", 0]), ["20", 2])
+    g = photo(loaders("wan"))
+    g.update({"5": node("ModelSamplingSD3", model=["1", 0], shift=8.0), "6": encode("a fox runs", ["2", 0]), "7": encode("", ["2", 0]),
+              "20": node("Wan22ImageToVideoLatent", vae=["3", 0], width=1280, height=704, length=121, batch_size=1, start_image=["11", 0]),
+              "9": ksampler(["5", 0], ["6", 0], ["7", 0], ["20", 0])})
+    out["Wan 2.2 5B video"] = shown(g, ["9", 0], frames=24)
+    g = {**loaders(), "2": node("DualCLIPLoader", clip_name1="a.safetensors", clip_name2="b.safetensors", type="hunyuan_video", device="default"),
+         "6": encode("a fox runs", ["2", 0]), "30": node("FluxGuidance", conditioning=["6", 0], guidance=6.0),
+         "31": node("ModelSamplingSD3", model=["1", 0], shift=7.0), "8": node("EmptyHunyuanLatentVideo", width=848, height=480, length=73, batch_size=1)}
+    custom(g, node("BasicGuider", model=["31", 0], conditioning=["30", 0]), scheduler(["31", 0]), ["8", 0])
+    g = shown(g, ["44", 0], frames=24)
+    g["90"] = node("VAEDecodeTiled", samples=["44", 0], vae=["3", 0], tile_size=256, overlap=64, temporal_size=64, temporal_overlap=8)
+    out["HunyuanVideo"] = g
+
+    xl = dict(width=1024, height=1024, crop_w=0, crop_h=0, target_width=1024, target_height=1024)
+    g = {"1": node("CheckpointLoaderSimple", ckpt_name="base.safetensors"), "2": node("CheckpointLoaderSimple", ckpt_name="refiner.safetensors"),
+         "5": node("CLIPSetLastLayer", clip=["1", 1], stop_at_clip_layer=-2),
+         "6": node("CLIPTextEncodeSDXL", clip=["5", 0], text_g="a fox", text_l="a fox", **xl),
+         "7": node("CLIPTextEncodeSDXL", clip=["5", 0], text_g="bad", text_l="bad", **xl),
+         "15": node("CLIPTextEncodeSDXLRefiner", ascore=6.0, width=1024, height=1024, text="a fox", clip=["2", 1]),
+         "16": node("CLIPTextEncodeSDXLRefiner", ascore=2.5, width=1024, height=1024, text="bad", clip=["2", 1]),
+         "8": empty("EmptyLatentImage"),
+         "20": node("KSamplerAdvanced", model=["1", 0], add_noise="enable", noise_seed=1, steps=25, cfg=8.0, sampler_name="euler",
+                    scheduler="normal", positive=["6", 0], negative=["7", 0], latent_image=["8", 0], start_at_step=0, end_at_step=20,
+                    return_with_leftover_noise="enable"),
+         "21": node("KSamplerAdvanced", model=["2", 0], add_noise="disable", noise_seed=0, steps=25, cfg=8.0, sampler_name="euler",
+                    scheduler="normal", positive=["15", 0], negative=["16", 0], latent_image=["20", 0], start_at_step=20,
+                    end_at_step=10000, return_with_leftover_noise="disable")}
+    out["SDXL with refiner"] = shown(g, ["21", 0], ("2", 2))
+    g = {"1": node("CheckpointLoaderSimple", ckpt_name="old.safetensors"), "2": encode("a fox", ["1", 1]), "3": encode("bad", ["1", 1]),
+         "4": node("LoraLoader", model=["1", 0], clip=["1", 1], lora_name="style.safetensors", strength_model=1.0, strength_clip=1.0),
+         "8": empty("EmptyLatentImage"), "9": ksampler(["4", 0], ["2", 0], ["3", 0], ["8", 0]),
+         "10": node("LatentUpscale", samples=["9", 0], upscale_method="nearest-exact", width=1536, height=1536, crop="disabled"),
+         "11": node("LatentUpscaleBy", samples=["10", 0], upscale_method="bilinear", scale_by=1.0),
+         "12": ksampler(["4", 0], ["2", 0], ["3", 0], ["11", 0], 0.5)}
+    g = shown(g, ["12", 0], ("1", 2))
+    g.update({"20": node("UpscaleModelLoader", model_name="4x.safetensors"),
+              "21": node("ImageUpscaleWithModel", upscale_model=["20", 0], image=["90", 0]),
+              "22": node("ImageScaleBy", image=["21", 0], upscale_method="lanczos", scale_by=0.5),
+              "23": node("ImageSharpen", image=["22", 0], sharpen_radius=1, sigma=1.0, alpha=0.2),
+              "91": node("SaveImage", images=["23", 0], filename_prefix="ComfyUI")})
+    out["SD with add-on, two passes and an upscaler"] = g
+    g = {**loaders("flux"), "2": node("DualCLIPLoader", clip_name1="a.safetensors", clip_name2="b.safetensors", type="flux", device="default"),
+         "6": node("CLIPTextEncodeFlux", clip=["2", 0], clip_l="a fox", t5xxl="a fox", guidance=3.5),
+         "30": node("ModelSamplingFlux", model=["1", 0], max_shift=1.15, base_shift=0.5, width=1024, height=1024),
+         "31": node("FluxGuidance", conditioning=["6", 0], guidance=3.5), "8": empty("EmptySD3LatentImage")}
+    custom(g, node("BasicGuider", model=["30", 0], conditioning=["31", 0]), scheduler(["30", 0]), ["8", 0])
+    out["Flux"] = shown(g, ["44", 0])
+    g = photo(loaders("flux2"))
+    g.update({"6": encode("a fox", ["2", 0]), "12": node("VAEEncode", pixels=["11", 0], vae=["3", 0]),
+              "13": node("ReferenceLatent", conditioning=["6", 0], latent=["12", 0]),
+              "31": node("FluxGuidance", conditioning=["13", 0], guidance=4.0), "8": empty("EmptyFlux2LatentImage")})
+    custom(g, node("BasicGuider", model=["1", 0], conditioning=["31", 0]),
+           node("Flux2Scheduler", steps=20, width=1024, height=1024), ["8", 0])
+    out["Flux 2"] = shown(g, ["44", 0])
+    g = {**loaders("sd3"), "2": node("TripleCLIPLoader", clip_name1="a.safetensors", clip_name2="b.safetensors", clip_name3="c.safetensors"),
+         "5": node("ModelSamplingSD3", model=["1", 0], shift=3.0), "6": encode("a fox", ["2", 0]), "7": encode("bad", ["2", 0]),
+         "20": node("ConditioningZeroOut", conditioning=["7", 0]),
+         "21": node("ConditioningSetTimestepRange", conditioning=["20", 0], start=0.1, end=1.0),
+         "22": node("ConditioningSetTimestepRange", conditioning=["7", 0], start=0.0, end=0.1),
+         "23": node("ConditioningCombine", conditioning_1=["21", 0], conditioning_2=["22", 0]), "8": empty("EmptySD3LatentImage"),
+         "9": ksampler(["5", 0], ["6", 0], ["23", 0], ["8", 0])}
+    out["SD 3.5"] = shown(g, ["9", 0])
+    return out
+
+
+def survey_of(g: dict) -> "ff.Flow":
+    """`g` judged by the checks alone, with every file it names taken as installed."""
+    nodes = {c: {"module": "nodes", "output": False, "category": "x", "uploads": []} for c in ff.ALLOWED}
+    nodes.update({c: NODES[c] for c in (*OUTS, "CreateVideo")})
+    nodes["LoadImage"]["uploads"] = ["image"]
+    save(only=g)
+    return ff.survey(folder(), nodes, lambda kind, name: (name, False), set(), str, lambda title: False, fresh=True)[0]
+
+
+def case_table():
+    """The table of inputs is the engine's own, for the engine the installer takes; what Export writes is taken, nothing else."""
+    installer = HERE / "install.ps1"
+    if installer.is_file():                              # (that one stays in the repository)
+        takes = re.search(r'^\$ComfyVersion = "([^"]+)"', installer.read_text(encoding="utf-8-sig"), re.M).group(1)
+        check(ff.TABLE_FROM == takes, f"the node inputs are from ComfyUI {ff.TABLE_FROM}, the installer takes {takes}: run ci/flow_inputs.py")
+    check(set(ff.TABLE) == ff.ALLOWED, f"every allowed type has its row: {sorted(set(ff.TABLE) ^ ff.ALLOWED)}")
+    for cls, names in ff.DECLARED.items():
+        check(taken(cls, *names) and not taken(cls, *names, "bogus"), f"{cls}: its own inputs and no other")
+    check(not [(c, n) for c, names in ff.DECLARED.items() for n in names if any(w in n for w in ff.PATH_WORDS)],
+          "no declared input reads as a path")
+    check(ff.MAKERS == {"EmptyLatentImage", "EmptySD3LatentImage", "EmptyFlux2LatentImage", "EmptyHunyuanLatentVideo",
+                        "Wan22ImageToVideoLatent", "WanImageToVideo", "WanFirstLastFrameToVideo"}, f"the makers: {sorted(ff.MAKERS)}")
+    one_image = ("FluxKontextImageScale", "ImageBlur", "ImageCrop", "ImageInvert", "ImageScale", "ImageScaleBy", "ImageScaleToTotalPixels",
+                 "ImageSharpen", "ImageUpscaleWithModel")
+    check(ff.CARRIES == {**{c: ("latent_image",) for c in ff.SAMPLERS},
+                         **{c: ("samples",) for c in ("VAEDecode", "VAEDecodeTiled", "SetLatentNoiseMask", "LatentUpscale", "LatentUpscaleBy")},
+                         **{c: ("pixels",) for c in ("VAEEncode", "VAEEncodeTiled", "VAEEncodeForInpaint", "InpaintModelConditioning")},
+                         **{c: ("image",) for c in one_image}, "ImageBlend": ("image1", "image2"),
+                         "ImageCompositeMasked": ("destination",), ff.SOCKET: ("images",), ff.FRAMES: ("images",)},
+          f"what passes pictures on: {ff.CARRIES}")
+
+    graphs = exported()
+    check(len(graphs) >= 12, f"{len(graphs)} ordinary workflows")
+    for label, g in graphs.items():
+        f = survey_of(g)
+        check(f.reason == "", f"{label}: {f.reason and ff.REASONS[f.reason][0]}")
+        for nid, n in g.items():
+            if n["class_type"] in ff.ALLOWED:
+                left = ff.DECLARED[n["class_type"]] - set(n["inputs"])
+                check(all(x.startswith("images.image_") for x in left), f"{label} writes every input of {n['class_type']}: not {sorted(left)}")
+                check(survey_of(with_(g, nid, bogus=1)).reason == "value", f"{label}: {n['class_type']}.bogus is refused")
+    with_lora = graphs["SD with add-on, two passes and an upscaler"]
+    check(survey_of(with_(with_lora, "4", bogus=7)).reason == "value", "LoraLoader.bogus is refused")
+
+    # Wan 2.2's latent puts out one, whatever its batch_size says, until it has a start image
+    def latent(**more) -> dict:
+        g = base()
+        g["6"] = node("Wan22ImageToVideoLatent", vae=["3", 0], width=64, height=64, length=1, batch_size=4, **more)
+        return g
+    for what, g, comes in (("no start image", latent(), 1), ("a start image", latent(start_image=["40", 0]) | {
+            "40": node("LoadImage", image="example.png")}, 4)):
+        f = survey_of(g)
+        check(f.reason == "" and ff.shape(f, None, [])[1] == comes, f"Wan 2.2 latent of 4, {what}: {f.reason} {f.batches}")
+        made = next(n["inputs"] for n in ff.fill(f, "", 1, 3).values() if n["class_type"] == "Wan22ImageToVideoLatent")
+        check(ff.shape(f, 3, [])[1] == 3 and made["batch_size"] == 1, f"{what}: asked for 3, three runs of one")
+    g = latent()
+    g.update({"60": node("EmptyLatentImage", width=64, height=64, batch_size=4), "61": ksampler(["1", 0], ["4", 0], ["5", 0], ["60", 0]),
+              "62": node("VAEDecode", samples=["61", 0], vae=["3", 0]),
+              "63": node("ImageBlend", image1=["8", 0], image2=["62", 0], blend_factor=0.5, blend_mode="normal")})
+    g["9"]["inputs"]["images"] = ["63", 0]
+    f = survey_of(g)
+    check(f.reason == "" and f.batches == [4], f"blended with a batch of 4 it is 4: {f.reason} {f.batches}")
+
+
+def case_generator():
+    """ci/flow_inputs.py on a made-up source: both forms of a node, grown inputs, and what it won't guess at."""
+    script = HERE.parent / "ci" / "flow_inputs.py"
+    if not script.is_file():                             # (that one stays in the repository)
+        return
+    spec = importlib.util.spec_from_file_location("flow_inputs", script)
+    made = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(made)
+    src = ROOT / "made-up-engine"
+    put(src / "comfy_api" / "latest" / "_io.py", b"class TemplatePrefix:\n    def __init__(self, input, prefix, min: int=1, max: int=3):\n        pass\n")
+    put(src / "nodes.py", b"""class Old:
+    @classmethod
+    def INPUT_TYPES(s):
+        return {"required": {"image": (sorted(files), {"image_upload": True}), "how": (s.ways,)},
+                "optional": {"latent": ("LATENT",)}, "hidden": {"who": "UNIQUE_ID"}}
+    RETURN_TYPES = ("IMAGE", "MASK")
+class Child(Old):
+    pass
+NODE_CLASS_MAPPINGS = {"Old": Old, "Child": Child}
+""")
+    put(src / "comfy_extras" / "nodes_new.py", b"""class New:
+    def define_schema(cls):
+        t = io.MatchType.Template("t", [io.Image, io.Mask])
+        return io.Schema(node_id="New", inputs=[
+            io.MatchType.Input("image", template=t), io.Int.Input("batch_size", default=1, optional=True),
+            io.Autogrow.Input("a", template=io.Autogrow.TemplatePrefix(input=io.Image.Input("image"), prefix="p", min=1)),
+            io.Autogrow.Input("b", template=io.Autogrow.TemplateNames(io.Latent.Input("l"), names=[f"l_{i}" for i in range(1, 3)]))],
+            outputs=[io.MatchType.Output(template=t)])
+class Changing:
+    def define_schema(cls):
+        return io.Schema(node_id="Changing", inputs=[io.DynamicCombo.Input("kind", options=[])], outputs=[])
+""")
+    got = made.rows(src, ["Old", "Child", "New"], ff.UPLOADS)
+    old = ("image upload how latent", "latent", "IMAGE")
+    check(got == {"Old": old, "Child": old,
+                  "New": ("image batch_size a.p0 a.p1 a.p2 b.l_1 b.l_2", "image a.p0 a.p1 a.p2 b.l_1 b.l_2", "IMAGE")}, f"read: {got}")
+    for cls in ("Changing", "Nowhere"):
         try:
-            ff._input_rule({k: grown[k]}, [])
-            check(ok, f"{grown[k]}: taken")
-        except ff.Unusable:
-            check(not ok, f"{grown[k]}: refused")
+            made.rows(src, [cls], ff.UPLOADS)
+            check(False, f"{cls}: written without being read")
+        except SystemExit as e:
+            check(cls in str(e), f"{cls} is named: {e}")
+    lines = made.written("9.9", got)
+    space: dict = {}
+    exec(compile(lines, "table", "exec"), space)         # noqa: S102 - the generator's own made-up table
+    check(space["TABLE"] == got and space["TABLE_FROM"] == "9.9" and lines.startswith('TABLE_FROM = "9.9"'), "and written as it was read")
 
 
 def main() -> int:
     install()
     for case in (case_off_changes_nothing, case_tool_words, case_refusals, case_fields, case_fill_and_outputs, case_folder, case_names,
                  case_18, case_action, case_echo, case_job, case_server,
-                 case_counts, case_paths, case_small, case_values, case_batches):
+                 case_counts, case_paths, case_small, case_values, case_batches, case_table, case_generator):
         try:
             case()
         except Exception:                                # noqa: BLE001

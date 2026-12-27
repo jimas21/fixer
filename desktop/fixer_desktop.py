@@ -17342,6 +17342,9 @@ class JobQueue:
             self._drop(job, None)
             job.results = []
             return
+        if not job.hidden and job.started is not None:       # 12-26: how long it waited and ran, to compare speeds by
+            log.info("%s job %s: waited %.1f s, ran %.1f s", job.op, "failed" if err is not None else "done",
+                     job.started - job.created, job.finished - job.started)
         watching = bool(job.subs)
         if err is not None:
             job.state, job.error = "failed", _plain(err)

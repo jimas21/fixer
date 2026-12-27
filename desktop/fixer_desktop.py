@@ -46,6 +46,10 @@ Protocol (version "fixer1"):
   casebook        the linked notes of one mode, for the phone's screen: {"action": list|open|undo|remove,"mode","vault",
                   "id","lines","change"}; every one answers {"t":"info","casebook":{"mode","state","entries","changes",
                   "entry","done"}} (job_casebook).
+  storage         one kind of content at once, for one mode: {"action": count|delete,"mode","mode_level","vault","kind"}. count
+                  answers {"t":"info","storage":{"mode","kinds":[{"kind","count","size","working"}] (casebook, projects,
+                  downloads, queue, compare, voices; count -1: it can't be read),"chats":[ids],"working_chats":[ids]}}; delete,
+                  of one kind, {"mode","kind","deleted","working","left","now":{"count","size"}} (_op_storage).
   code            the page of the mode Code, for one chat of Default's room: {"action": state|steps|output|diff|files|file|stop|
                   job_stop|undo|projects|open,"slot","mode","model","vault",...}; each answers {"t":"info","code":{"action",
                   ...}} (job_code, fixer_code.Page). A slot is Code when chat_slots holds it with "kind":"code".
@@ -14786,6 +14790,7 @@ def _phone_config_for_send() -> dict:
     if not cfg.get("history_chars"):                     # his own value in the file wins
         cfg["history_chars"] = _history_chars()
     cfg["mode_up"] = 1                                   # 12-25: a chat may go on in a more sensitive mode
+    cfg["storage"] = 1                                   # 12-27: counts and deletes one kind of content (op "storage")
     if own := [g for g in PICK_PRIORITY if g not in PICKS]:
         cfg["make_explicit_groups"] = own                # 12-25: Make's Explicit section: the owner's own groups
     if _tune("chat_record", 1) >= 1:
@@ -18003,6 +18008,7 @@ JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job
         "song_write": job_song_write, "album": job_album, "artwork": job_artwork, "video_scan": job_video_scan,
         "voices": job_voices, "voice": job_voice, "speak": _no_job, "casebook": job_casebook, "code": job_code,
         "stop_all": _no_job, "queue": _no_job, "free_memory": _no_job, "forget_chat": _no_job,   # these answer on the event loop
+        "storage": _no_job,
         "leave": _no_job, "uninstall": job_uninstall}
 
 
@@ -18554,7 +18560,7 @@ IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_reci
              "compare",                                     # 12-26: the blind test's sheets and picks
              "vpn", "web_lookup",                           # 12-27: the switch, the sign-in and the phone's lookups never wait
              "describe_photo", "analyze_macro", "recommend_macros"}   # brain prompt slot, like chat
-ASYNC_OPS = {"queue", "stop_all", "free_memory", "leave", "forget_chat", "speak"}
+ASYNC_OPS = {"queue", "stop_all", "free_memory", "leave", "forget_chat", "speak", "storage"}
 
 
 def _comfy_stop_now():
@@ -19991,20 +19997,26 @@ def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | 
                 ENGINE.unload()
             DREW.difference_update(drew)
     read = [c for c in chats if seen or (SERVED.get(c) and SERVED[c] == engine)]
-    if read:                                             # only stopping the engine lets go of a chat it has read
-        repo = LLAMA.repo
-        if not in_use:
-            LLAMA.stop()
-        if in_use or LLAMA.alive():
-            for c in read:
-                left.setdefault(chats[c], []).append("the chat model's memory")
-        elif repo and LEFT_AT is None:                   # he is still here: the model comes back by itself
-            threading.Thread(target=lambda: _quietly(lambda: LLAMA.ensure(repo, gguf_choice(repo), lambda s: None)),
-                             daemon=True).start()
+    if read and _engine_holds_on(in_use):
+        for c in read:
+            left.setdefault(chats[c], []).append("the chat model's memory")
     for c in chats:
         if chats[c] not in left:
             SERVED.pop(c, None)
     return left
+
+
+def _engine_holds_on(in_use: bool) -> bool:
+    """Only stopping the engine lets go of words it has read. True: it still has them (it is in use, or did not stop)."""
+    repo = LLAMA.repo
+    if not in_use:
+        LLAMA.stop()
+    if in_use or LLAMA.alive():
+        return True
+    if repo and LEFT_AT is None:                         # he is still here: the model comes back by itself
+        threading.Thread(target=lambda: _quietly(lambda: LLAMA.ensure(repo, gguf_choice(repo), lambda s: None)),
+                         daemon=True).start()
+    return False
 
 
 FETCHED_LOOK_S = 600                                     # how often the sweep looks through what was fetched
@@ -20045,12 +20057,237 @@ def _sweep() -> None:
             fixer_fetch.age(_tune("fetch_media_hours", 24) * 3600, _chat_works, _tune("fetch_keep_days", 30))
             fixer_place.prune_kept()                     # a server that runs for months lets go of them too
         BLIND.sweep()                                    # 12-26: a blind test untouched for a week
+        if BOOK_LATER:                                   # 12-27: a casebook was deleted while the chat model was in use
+            _book_lets_go()
     except Exception as e:                               # noqa: BLE001
         log.warning("sweep: %s", e.__class__.__name__)
 
 
+# ---- 12-27: one kind of content deleted at once (the phone's Storage screen), without Erase Everything. A kind is cut down to
+# exactly this phone and mode before anything is counted, and a delete chooses with the same functions as the count, so a mode
+# learns nothing of another one. Voices have no mode; Compare shows where its page shows it. Chosen chats go by forget_chat,
+# and what the Library and the song list hold is on the phone alone.
+STORAGE_KINDS = ("casebook", "projects", "downloads", "queue", "compare", "voices")
+STORAGE_PING_S = 15                                      # silence on the line while files go
+STORAGE_LOCK = threading.Lock()                          # one delete at a time
+BOOK_LATER: set[str] = set()                             # chats whose casebook words the chat model still holds
+
+
+def _anothers(slot: str, phone: str, mode: str) -> bool:
+    """A sealed mode's chat of another phone that is still paired: not this one's to see (as _enter_room has it)."""
+    if mode == brain_memory.DEFAULT:
+        return False
+    with ROOM_LOCK:
+        was = _room_of(_chat_of(slot).casefold())
+    return bool(was) and was["phone"] != phone and KEYSTORE.get(was["phone"]) is not None
+
+
+def _storage_chats(phone: str, mode: str) -> list[str]:
+    disk, known = brain_memory.RECORDS.disk, {}
+    try:
+        if disk.folder and disk._list().exists():
+            known = dict(sec.load_json_object(disk._list()).get("chats") or {})
+    except Exception as e:                               # noqa: BLE001 - then those in memory
+        log.warning("the list of chats can't be opened: %s", e.__class__.__name__)
+    with ROOM_LOCK:
+        known.update(ROOMS)
+    return sorted(k[5:] for k, r in known.items()
+                  if re.fullmatch(r"chat:[0-9a-f-]{36}", k) and r.get("phone") == phone and r.get("mode") == mode)
+
+
+def _book_count(mode: str, keys: dict) -> int:
+    """-1: its key did not come, or it can't be opened."""
+    if mode not in keys:
+        return -1
+    try:
+        return len(brain_memory.RECORDS.on_phone(keys[mode], mode, "list")["entries"])
+    except (OSError, ValueError, RuntimeError):
+        return -1
+
+
+def _book_answers(phone: str, mode: str) -> bool:
+    """Is an answer under way in this mode? It may be writing into the casebook."""
+    with ANSWERS_LOCK:
+        live = [c for c, es in ANSWERS.items()
+                if any(e["phone"] in ("", phone) and not e["done"].is_set() for e in es)]
+    with ROOM_LOCK:
+        return any((_room_of(c) or {}).get("mode") == mode for c in live)
+
+
+def _book_lets_go() -> None:
+    """The chat model lets go of a deleted casebook it has read. While it is in use the chats wait here for _sweep."""
+    chats, engine = list(BOOK_LATER), getattr(LLAMA, "key", None)
+    read = [c for c in chats if engine and SERVED.get(c) == engine]
+    if read:
+        _filing_stop(2)
+        # (ANSWERS: a reply that runs beside the line counts in neither of the others)
+        if _engine_holds_on(bool(ANSWERS) or CHATS_ACTIVE > 0 or QUEUE.busy() or getattr(LLAMA, "starting", False)):
+            return
+        for c in read:
+            SERVED.pop(c, None)
+    BOOK_LATER.difference_update(chats)
+
+
+def _project_busy(pid: str, p: dict) -> bool:
+    return (any(x.s.get("pid") == pid for x in list(fixer_work.LIVE.values()))
+            or any(j.pid == pid and not j.ended for j in list(fixer_term.JOBS.values()))
+            or any(_chat_works(s) for s in p["slots"]))
+
+
+def _downloads(phone: str, mode: str) -> list[dict]:
+    return [c for c in fixer_fetch.cards() if c["mode"] == mode and c["phone"] == phone]
+
+
+def _download_busy(c: dict) -> bool:
+    return c["state"] == "going" or c["id"] in fixer_fetch.LIVE or _chat_works(c["slot"])
+
+
+def _storage_row(kind: str, phone: str, mode: str, level: int, keys: dict) -> dict:
+    """How much there is of one kind kept on disk, and how many of them Delete All would leave. -1: it can't be read."""
+    count = size = working = 0
+    try:
+        if kind == "casebook":
+            count, working = _book_count(mode, keys), int(_book_answers(phone, mode))
+        elif kind == "projects":
+            for pid, p in fixer_work.of_mode(mode, lambda s: _anothers(s, phone, mode)).items():
+                count, size = count + 1, size + fixer_work.size_of(pid)
+                working += _project_busy(pid, p)
+        elif kind == "downloads":
+            for c in _downloads(phone, mode):
+                if c["state"] != "placed":               # that one is where he put it
+                    count += 1
+                    size += fixer_fetch.whole_size(c) if c["state"] in ("ready", "stopped", "failed") else 0
+                    working += _download_busy(c)
+        elif kind == "compare":
+            count = int(BLIND.mine(phone, mode, level) is not None)
+        elif kind == "voices":
+            count = len(list(VOICES.glob("*.voice")))
+    except Exception as e:                               # noqa: BLE001
+        log.warning("storage: a kind could not be counted: %s", e.__class__.__name__)
+        count, size, working = -1, 0, 0
+    return {"kind": kind, "count": count, "size": size, "working": int(working)}
+
+
+def _storage_delete(kind: str, phone: str, mode: str, level: int, keys: dict) -> tuple[int, int, int]:
+    """One kind goes (the queue's history: on the event loop, _queue_delete). (Deleted, left because it is working, left for
+    another reason.) Nothing that runs or waits is stopped, but for Compare's own drawing."""
+    deleted = working = left = 0
+    with STORAGE_LOCK:
+        if kind == "casebook":
+            if mode not in keys:
+                return 0, 0, 0
+            if _book_answers(phone, mode):
+                return 0, 1, 0
+            had = _book_count(mode, keys)
+            _filing_stop(2)
+            with brain_memory.RECORDS.lock:              # a filer checks its cancel under this lock
+                _filing_stop()
+                well, chats = brain_memory.RECORDS.forget_book(keys[mode], mode)
+            for k in [k for k in list(THOUGHTS) if _chat_of(k).casefold() in chats]:
+                THOUGHTS.pop(k, None)
+            BOOK_LATER.update(chats)
+            _book_lets_go()
+            deleted, left = (had if had >= 0 else 1, 0) if well else (0, 1)
+        elif kind == "projects":
+            deleted, working, left = fixer_work.forget_mode(mode, _project_busy, lambda s: _anothers(s, phone, mode))
+        elif kind == "downloads":
+            for c in _downloads(phone, mode):
+                counted = c["state"] != "placed"
+                if _download_busy(c):
+                    working += counted
+                    continue
+                for a in fixer_yes.open_asks():          # a question about it is closed
+                    if any(p.get("item") == c["id"] for p in a["parts"]):
+                        fixer_yes.close(a["id"])
+                if fixer_fetch.remove(c["id"]):
+                    deleted += counted
+                else:
+                    left += 1
+        elif kind == "compare":
+            if BLIND.mine(phone, mode, level) is not None:
+                deleted, left = (1, 0) if BLIND.erase() else (0, 1)
+        elif kind == "voices":
+            # not _forget_voices: that also drops the takes waiting in chats and stops the speaker
+            with VOICE_LOCK:
+                for f in list(VOICES.glob("*.voice")):
+                    try:
+                        f.unlink(missing_ok=True)
+                        VOICE_SEEN.pop(f.name, None)
+                        deleted += 1
+                    except OSError:
+                        left += 1
+    return deleted, working, left
+
+
+def _queue_history(phone: str, mode: str) -> tuple[list, list]:
+    """(Failed rows of the Queue screen, its speed records) of exactly this phone and mode. A finished result that was not
+    collected is not history, nor is a report kept on disk. On the event loop, as every look at the line."""
+    jobs = [j for j in QUEUE.held() if j.state == "failed" and not j.hidden and j.op not in KEPT_OPS
+            and j.phone == phone and j.mode == mode]
+    with ROOM_LOCK:
+        records = [r for r in list(TIMINGS) if r.get("room") == (phone, mode)]
+    return jobs, records
+
+
+def _queue_delete(phone: str, mode: str) -> tuple[int, int, int]:
+    jobs, records = _queue_history(phone, mode)
+    for j in jobs:
+        QUEUE.cancel(j, "cancelled", _announce=False)
+    with ROOM_LOCK:
+        keep = [r for r in list(TIMINGS) if r.get("room") != (phone, mode)]
+        TIMINGS.clear()
+        TIMINGS.extend(keep)
+    QUEUE._announce()
+    return len(jobs) + len(records), 0, 0
+
+
+async def _op_storage(payload: dict, send, phone: str) -> bool:
+    """{"action": "count" | "delete", "kind", "mode", "mode_level", "vault"}. True: the phone is gone, nothing more is sent."""
+    loop, gone = asyncio.get_running_loop(), False
+    keys = _take_keys(payload)
+    action, kind = payload.get("action"), payload.get("kind")
+    # an app that says no mode is never taken to mean Default here
+    if not _says_mode(payload) or action not in ("count", "delete") or (action == "delete" and kind not in STORAGE_KINDS):
+        raise UserFacing("Your computer doesn't know that request.")
+    mode = _room_named(payload["mode"])
+    _hear_level(payload, phone, mode)
+    level = 0 if mode == brain_memory.DEFAULT else 2 if payload.get("mode_level") == 2 else 1
+
+    async def work(fn, *args):
+        """Off the loop, with a ping while it takes long. A phone that leaves does not stop it."""
+        nonlocal gone
+        task = loop.run_in_executor(None, sec.marked(fn), *args)
+        while not (await asyncio.wait({task}, timeout=STORAGE_PING_S))[0]:
+            if not gone:
+                try:
+                    await send({"t": "ping"})
+                except Exception:                        # noqa: BLE001
+                    gone = True
+        return task.result()
+
+    async def row(k: str) -> dict:
+        if k == "queue":
+            jobs, records = _queue_history(phone, mode)
+            return {"kind": k, "count": len(jobs) + len(records), "size": 0, "working": 0}
+        return await work(_storage_row, k, phone, mode, level, keys)
+
+    if action == "count":
+        chats = await work(_storage_chats, phone, mode)
+        busy = await work(lambda: [i for i in chats if _chat_works("chat:" + i)])
+        out = {"mode": mode, "kinds": [await row(k) for k in STORAGE_KINDS], "chats": chats, "working_chats": busy}
+    else:
+        deleted, working, left = (_queue_delete(phone, mode) if kind == "queue"
+                                  else await work(_storage_delete, kind, phone, mode, level, keys))
+        now = await row(kind)
+        out = {"mode": mode, "kind": kind, "deleted": deleted, "working": working, "left": left,
+               "now": {"count": now["count"], "size": now["size"]}}
+    if not gone:
+        await send({"t": "info", "storage": out})
+    return gone
+
+
 ASYNC_HANDLERS = {"queue": _op_queue, "stop_all": _op_stop_all, "free_memory": _op_free_memory, "leave": _op_leave,
-                  "forget_chat": _op_forget_chat, "speak": _op_speak}
+                  "forget_chat": _op_forget_chat, "speak": _op_speak, "storage": _op_storage}
 
 
 def _drop_expired_pairings():

@@ -455,6 +455,18 @@ class Blind:
         self._save(d)
         return True
 
+    def mine(self, phone: str, mode: str, level: int) -> dict | None:
+        """For Storage: the test, when its page would show it here. Unlike _owns this writes nothing: a test nobody has opened
+        stays nobody's. None: none to show, or it can't be read."""
+        with self.lock:
+            try:
+                d = self._load(INDEX)
+                if d is None or d["phone"] != phone or not (mode == d["mode"] or level > d["level"]):
+                    return None
+            except Exception:                              # noqa: BLE001
+                return None
+            return d
+
     def _sheets_total(self, d: dict) -> int:
         made = sum(1 for s in d["sheets"] if s["letters"] != {})
         if d["makers"] is None:

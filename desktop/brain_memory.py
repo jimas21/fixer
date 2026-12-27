@@ -1134,6 +1134,55 @@ class Records:
                 done = self.change(key, text, held, book, what, gone=True, out=out, of=number)
             return {**screen(book, i), **({"done": done} if done else {})}
 
+    def forget_book(self, key: bytes, mode: str) -> tuple[bool, set[str]]:
+        """Delete All of a mode's casebook: both copies, with what could be undone, and every mark in a chat's record that would
+        file one of its lines again. (Whether all of that could be done, the chats whose words may still hold some of it.)"""
+        def unfile(lines: list) -> bool:
+            todo = [x for x in lines if x.get("book") not in (mode, False)]
+            for x in todo:
+                x["book"] = False
+            return bool(todo)
+
+        with self.lock:
+            disk, room, chats, loaded, well = self.disk, Disk.room(key), set(), set(), True
+            if disk.folder and not all([disk._erase(disk.folder / room / name) for name in Disk.BOOKS]):
+                return False, chats                      # nothing is opened first: a damaged one goes as well
+            try:
+                if owed := disk.owed(key):
+                    disk.paid(key, owed)
+            except Exception:                            # noqa: BLE001 - the list can't be read: it stays owed
+                well = False
+            for chat, rec in self.chats.items():
+                if rec.room == mode and rec.key == key:
+                    rec.front.pop("index", None)
+                    self.strip_thinking(rec)
+                    unfile(rec.lines)
+                    loaded.add(chat)
+                    chats.add(chat)
+                    try:
+                        self.save(rec)
+                    except (OSError, RuntimeError):
+                        well = False
+            try:
+                listed = sec.load_json_object(disk._list()).get("chats") or {} if disk.folder and disk._list().exists() else {}
+            except Exception:                            # noqa: BLE001
+                listed, well = {}, False
+            for chat, e in listed.items():
+                if chat in loaded or e.get("id") != room:
+                    continue
+                try:
+                    data = disk._open(chat, key)
+                    changed = unfile(data["lines"])
+                except Exception:                        # noqa: BLE001 - one that can't be opened files nothing either
+                    continue
+                chats.add(chat)
+                if changed:
+                    try:
+                        disk.save(chat, key, data)
+                    except (OSError, RuntimeError, ValueError):
+                        well = False
+            return well, chats
+
     def settle(self, keys: dict) -> tuple[int, bool]:
         """Erases what is owed to the casebooks these keys open. Returns (how many lines, whether all of it could be done)."""
         went, well = 0, True

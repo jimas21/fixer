@@ -801,6 +801,63 @@ def forget_all(seconds: float | None = None, only: tuple[set[str], set[str]] | N
         return False, 0
 
 
+def of_mode(mode: str, another=lambda slot: False) -> dict[str, dict]:
+    """The projects of one mode, for Storage. `another(slot)`: the chat there is another phone's, in a sealed mode: not listed.
+    Raises when the list can't be opened."""
+    if not _book().exists():
+        return {}
+    return {pid: p for pid, p in _load()["projects"].items() if p["mode"] == mode and not any(another(s) for s in p["slots"])}
+
+
+def size_of(pid: str) -> int:
+    """The bytes kept of a project: its files, packages and earlier states. A link is never followed."""
+    tops = [_home(pid), _kept(pid), *([_at(pid)] if _at(pid).parent.name == "Projects" else [])]
+    total, todo = 0, [str(p) for p in tops if p.is_dir()]
+    while todo:
+        with contextlib.suppress(OSError), os.scandir(todo.pop()) as inside:
+            for e in inside:
+                with contextlib.suppress(OSError):
+                    if e.is_symlink() or os.path.isjunction(e.path):
+                        continue
+                    if e.is_dir():
+                        todo.append(e.path)
+                    else:
+                        total += e.stat().st_size
+    return total
+
+
+def forget_mode(mode: str, busy, another=lambda slot: False) -> tuple[int, int, int]:
+    """Delete All projects of one mode, with the work sessions and requests about them. (Gone, left because `busy(pid, project)`
+    says something is under way, left for another reason.)"""
+    gone, working, left = set(), 0, 0
+    pids = list(of_mode(mode, another))                  # before the lock: `another` asks for the server's, which is taken first
+    if not pids:
+        return 0, 0, 0
+    with _LOCK:
+        d = _load()
+        for pid in pids:
+            p = d["projects"].get(pid)
+            if not p or p["mode"] != mode:
+                continue
+            if busy(pid, p):
+                working += 1
+                continue
+            for h in list(_heads().values()):
+                if h["pid"] == pid:
+                    _erase(h["id"])
+            if _put_away(d, pid):
+                gone.add(pid)
+            else:
+                left += 1
+        _store(d)
+    if gone and _asks_file().exists():
+        sec.update_json(_asks_file(), lambda a: a.update(asks=[x for x in a.get("asks") or [] if x.get("pid") not in gone]),
+                        indent=None)
+    _clear_aside()                                       # what something still holds is noted, and goes at the next start
+    held = sum(o.get("pid") in gone for o in _leftovers())
+    return len(gone) - held, working, left + held
+
+
 def unbox(pid: str) -> None:
     """Before a real run: a project of before 12-25 was made for the box alone."""
     d = _load()

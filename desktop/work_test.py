@@ -322,7 +322,9 @@ def case_work_that_did_not_start_shuts_nothing():
     def session(slot, pid):                              # work that goes on by itself, as the computer keeps it
         fw._keep({"id": os.urandom(8).hex(), "job": "j1", "slot": slot, "title": "links", "state": "finished", "at": 1.0, "pid": pid, "own": False, "plan": []})
     real = fw.Work.call
-    for what, slot, its, opens in (("this chat's work", "chat:a", "elsewhere", False), ("another chat's work on this project", "chat:b", None, False),
+    # (12-26, with what came in on record: an address that stood in his file as it came opens whatever work goes on; what the work
+    #  wrote is refused by that record, see case_a_file_of_a_project_makes_known_what_it_came_with)
+    for what, slot, its, opens in (("this chat's work", "chat:a", "elsewhere", True), ("another chat's work on this project", "chat:b", None, True),
                                    ("another chat's work on another project", "chat:b", "elsewhere", True)):
         def then(self, name, args, *more, _slot=slot, _its=its):         # it begins while the answer goes on, not by a call of this chat
             got = real(self, name, args, *more)

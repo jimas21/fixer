@@ -91,7 +91,7 @@ def tensors(p: Path) -> dict:
             head = json.loads(f.read(n))
         rows = {k: v for k, v in head.items() if k != "__metadata__"}
         end = max(int(v["data_offsets"][1]) for v in rows.values())
-    except (ValueError, KeyError, TypeError, AttributeError, IndexError, struct.error):
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError, struct.error):
         raise Trouble("that is not a .safetensors file; other weight files can run code, so they are not taken") from None
     if size != 8 + n + end:
         raise Trouble("the file is cut off")

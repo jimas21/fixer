@@ -338,15 +338,15 @@ def _of_pictures(env) -> list[Row]:
         for key, label, kind, lo, hi in (("steps", "Steps", I, *m["numbers"]["steps"]), ("cfg", "Guidance", N, *m["numbers"]["cfg"]),
                                          ("sampler", "Sampler", "choice", {x: x for x in m["samplers"]}, None),
                                          ("scheduler", "Schedule", "choice", {x: x for x in m["schedules"]}, None)):
-            out.append(Row(f"picture:{m['file']}:{key}", f"{m['name']}: {label}", m["family"][key], kind, lo, hi,
+            out.append(Row(f"picture:{m['id']}:{key}", f"{m['name']}: {label}", m["family"][key], kind, lo, hi,
                            group="Added Picture Models", where="picture"))
     return out
 
 
 def _picture(r: Row, env) -> tuple[dict, str]:
     """The added model a row is about, and which of its settings."""
-    file, key = r.key[8:].rsplit(":", 1)
-    m = next((m for m in env.picture_models() if m["file"] == file), None)
+    ident, key = r.key[8:].rsplit(":", 1)
+    m = next((m for m in env.picture_models() if m["id"] == ident), None)
     if m is None:
         raise Trouble("that setting isn't there any more")
     return m, key
@@ -425,8 +425,8 @@ def _write(r: Row, v, env) -> None:
         ident, key = r.key[6:].rsplit(":", 1)
         env.set_model(ident, key, v)
     elif r.where == "picture":
-        file, key = r.key[8:].rsplit(":", 1)
-        env.set_picture(file, key, v)
+        m, key = _picture(r, env)
+        env.set_picture(m["file"], key, v)
     elif r.where == "slot":
         env.point(r.key[5:], v)
     elif r.where == "voice":

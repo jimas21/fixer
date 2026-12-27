@@ -100,6 +100,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import weakref
 from pathlib import Path
 
@@ -4651,7 +4652,7 @@ def _models_facts(slot: str = "") -> str:
         d = r.get("defaults", {})
         if r.get("added"):
             L.append(f"- {r['name']} (id {rid}, {'ready' if ready else 'needs ' + _added_missing(r['added'])}): the file "
-                     f"{r['unet']} that was added, drawn as {CREATE_RECIPES[r['added']]['name']} is; {d.get('steps', '?')} steps, "
+                     f"{rid[len(ADDED):]}.safetensors that was added, drawn as {CREATE_RECIPES[r['added']]['name']} is; {d.get('steps', '?')} steps, "
                      f"guidance {d.get('cfg', '?')}, sampler {d.get('sampler', '?')}")
             continue
         size = sum(_tree_size(_snapshot(n)) for n in r.get("needs", []))
@@ -6900,9 +6901,9 @@ class _HandsEnv:
     @staticmethod
     def picture_said(to: Path, kind: str) -> str:
         """What putting a picture model's file in place came to."""
-        said = f"`{to.name}` is with the picture models ({kind.replace('_', ' ')})"
-        r = _added_recipes().get(ADDED + to.stem) if kind == "diffusion_models" else None
-        if not r or r["unet"] != to.name:
+        said = f"`{_id_stem(to.stem)}{to.suffix}` is with the picture models ({kind.replace('_', ' ')})"
+        r = next((x for x in _added_recipes().values() if x["unet"] == to.name), None) if kind == "diffusion_models" else None
+        if not r:
             return said + ". It is not in the list of models to choose until there is a recipe for it."
         if r["held"]:
             return said + " and can be chosen once the comparison is revealed."
@@ -6913,7 +6914,7 @@ class _HandsEnv:
     def picture_models() -> list[dict]:
         """The added models that have settings of their own to change (fixer_knobs.py)."""
         keys = ("steps", "cfg", "sampler", "scheduler")
-        return [{"file": r["unet"], "name": r["name"], "now": {k: r["defaults"][k] for k in keys}, "own": r["mine"],
+        return [{"id": r["id"], "file": r["unet"], "name": r["name"], "now": {k: r["defaults"][k] for k in keys}, "own": r["mine"],
                  "family": {k: CREATE_RECIPES[r["added"]]["defaults"][k] for k in keys},
                  "samplers": PICTURE_SAMPLERS, "schedules": PICTURE_SCHEDULES, "numbers": PICTURE_NUMBERS}
                 for r in _added_recipes().values() if not r["held"]]
@@ -6999,7 +7000,8 @@ class _HandsEnv:
     def models() -> list[dict]:
         """Every model here, with the parts of picture models the chat put there: {"id", "name", "kind", "size"}."""
         return [{k: m[k] for k in ("id", "name", "kind", "size")} for m in _installed_models()] + [
-            {"id": f"added/{f.parent.name}/{f.name}", "name": f.stem, "kind": "picture", "size": f.stat().st_size} for f in sorted(PICTURES_ADDED.glob("*/*.safetensors"))]
+            {"id": _added_part(f), "name": _kept(f.stem)[:40] or "model", "kind": "picture", "size": f.stat().st_size}
+            for f in sorted(PICTURES_ADDED.glob("*/*.safetensors"))]
 
     @staticmethod
     def model_files(ident: str) -> list[Path]:
@@ -7007,7 +7009,7 @@ class _HandsEnv:
         if (pack := _chat_packs().get(ident)) is not None:
             return list(fe.parts(pack)) if _gguf(pack) else [pack]
         if ident.startswith("added/"):
-            return [f for f in PICTURES_ADDED.glob("*/*.safetensors") if ident == f"added/{f.parent.name}/{f.name}"]
+            return [f for f in PICTURES_ADDED.glob("*/*.safetensors") if ident == _added_part(f)]
         repos = next((m["repos"] for m in _installed_models() if m["id"] == ident), [])
         return [d for r in repos if (d := _snapshot(r)) is not None]
 
@@ -12206,8 +12208,10 @@ def _file_family(f: Path) -> str:
         if _FAMILY_SEEN.get(str(f), ("",))[0] != seen:
             try:
                 family = fixer_place.picture_family(fixer_place.tensors(f))
-            except fixer_place.Trouble:                  # not whole, or not such a file
-                family = ""
+            except OSError:                              # held just now: looked at again next time
+                raise
+            except Exception:                            # noqa: BLE001 - not whole, not such a file, or made to break
+                family = ""                              # the reader: that one file is not listed
             if family == "moss" and "kromoss" in f.name.lower():
                 family = "kromoss"
             _FAMILY_SEEN[str(f)] = (seen, family)
@@ -12239,11 +12243,37 @@ def _set_picture(file: str, key: str, value) -> None:
     sec.update_json(PICTURE_SETTINGS, how)
 
 
+def _kept(stem: str) -> str:
+    """What of a file's name may be said: letters, digits, spaces, - _ . and brackets. Control, direction and
+    line-break characters and everything else are left out."""
+    return "".join(c for c in unicodedata.normalize("NFC", stem) if c.isalnum() or c in " -_.()[]")
+
+
+def _id_stem(stem: str) -> str:
+    """A file's name inside an id, 64 characters at most with "added:". One that had something left out, or was too
+    long, ends in a few letters of its sum: two files never get one id, and an id never depends on the other files."""
+    kept, room = _kept(stem), 64 - len(ADDED)
+    if kept == stem and kept.strip() and len(kept) <= room:
+        return kept
+    mark = " [" + hashlib.sha256(stem.encode("utf-8", "surrogatepass")).hexdigest()[:6] + "]"
+    return (" ".join(kept.split())[:room - len(mark)].rstrip() or "model") + mark
+
+
+def _added_part(f: Path) -> str:
+    """What the chat's tools call a file in models\\added."""
+    return f"added/{f.parent.name}/{_id_stem(f.stem)}{f.suffix}"
+
+
+def _name_key(name: str) -> str:
+    """What two names have in common when one passes for the other."""
+    return "".join(c for c in unicodedata.normalize("NFKC", name).casefold() if c.isalnum())
+
+
 def _model_name(stem: str) -> str:
     """A file's name as a model's: spaces for _ and -, without the words for how its numbers are stored."""
     words = [w for w in re.split(r"[\s_\-]+", stem) if w
              and not re.fullmatch(r"(?i)u?int8|fp8|fp16|fp32|bf16|nvfp4|mxfp8|convrot|scaled|e4m3fn", w)]
-    name = " ".join(words) or stem
+    name = (" ".join(words) or stem.strip())[:40].rstrip() or "Model"
     return name[:1].upper() + name[1:]
 
 
@@ -12266,7 +12296,7 @@ def _added_missing(family: str) -> str:
 
 def _held_files() -> set:
     """The files that are makers in a blind test under way."""
-    return {TRIAL_RECIPES[m]["unet"] for m in BLIND.holds() if m in TRIAL_RECIPES}
+    return {TRIAL_RECIPES[m]["unet"].casefold() for m in BLIND.holds() if m in TRIAL_RECIPES}   # (Windows: any case)
 
 
 def _added_recipes() -> dict[str, dict]:
@@ -12278,25 +12308,46 @@ def _added_recipes() -> dict[str, dict]:
     theirs = {QWEN21_UNET} | {name for repo, name in ((MOSS_REPO, MOSS_UNET), (KROMOSS_REPO, KROMOSS_UNET),
                                                       *((KREA2_REPO, n) for n in KREA2_UNETS.values()))
                               if files and _has(repo, f"diffusion_models/{name}")}
+    said = _picture_settings({f.name for f in files})
     found = [(f, family) for f in files if f.name not in theirs and (family := _file_family(f))]
     if not found:
         return {}
+    held, out, taken = _held_files(), {}, set()
+    theirs_alike = {_name_key(x) for rid, r in CREATE_RECIPES.items() for x in (rid, r["name"])}
+    # names kept whole first: they have the plain name when another cleans to it too
+    for f, family in sorted(found, key=lambda x: _id_stem(x[0].stem) != x[0].stem):
+        base, mine = CREATE_RECIPES[family], _own_settings(said.get(f.name))
+        stem = plain = _model_name(_kept(f.stem))
+        word = "added" if _name_key(plain) in theirs_alike else ""      # it cannot pass for a built-in one
+        n, tag = 1, f" ({word})" if word else ""
+        while (name := stem[:40 - len(tag)].rstrip() + tag).casefold() in taken:
+            n += 1
+            tag = f" ({word} {n})" if word else f" ({n})"
+        taken.add(name.casefold())
+        rid = first = ADDED + _id_stem(f.stem)
+        k = 1
+        while rid in out:                                # a file named just like another's marked id
+            k += 1
+            rid = f"{first[:60]} {k}"
+        out[rid] = {**base, "id": rid, "name": name, "added": family, "unet": f.name, "note": None,
+                    "needs": [], "ready": lambda family=family: not _added_missing(family),
+                    "defaults": {**base["defaults"], **mine}, "mine": mine, "held": f.name.casefold() in held}
+    return out
+
+
+def _picture_settings(here: set) -> dict:
+    """PICTURE_SETTINGS, without what was kept for files that are gone."""
+    if not PICTURE_SETTINGS.is_file():
+        return {}
     try:
         said = sec.load_settings(PICTURE_SETTINGS)
-    except Exception:                                    # noqa: BLE001 - none there, or one that can't be read
-        said = {}
-    held, out = _held_files(), {}
-    names = {r["name"].lower() for r in CREATE_RECIPES.values()}
-    for f, family in found:
-        base, mine = CREATE_RECIPES[family], _own_settings(said.get(f.name) if isinstance(said, dict) else None)
-        name = _model_name(f.stem)
-        if name.lower() in names:
-            name = f.stem.replace("_", " ") + ("" if f.stem.replace("_", " ").lower() not in names else " (added)")
-        names.add(name.lower())
-        out[ADDED + f.stem] = {**base, "id": ADDED + f.stem, "name": name, "added": family, "unet": f.name, "note": None,
-                               "needs": [], "ready": lambda family=family: not _added_missing(family),
-                               "defaults": {**base["defaults"], **mine}, "mine": mine, "held": f.name in held}
-    return out
+        if not isinstance(said, dict):
+            return {}
+        if gone := set(said) - here:
+            sec.update_json(PICTURE_SETTINGS, lambda d: [d.pop(x, None) for x in gone])
+        return said
+    except Exception:                                    # noqa: BLE001 - one that can't be read or written now
+        return {}
 
 
 def _recipes() -> dict[str, dict]:
@@ -12304,10 +12355,21 @@ def _recipes() -> dict[str, dict]:
     return {**CREATE_RECIPES, **_added_recipes()}
 
 
-def _added_choice(p) -> dict | None:
-    """The added maker a request names."""
+def _added_named(p) -> str:
+    """The added maker's id a request names, "" = it names none."""
     c = p.get("model_choice") if isinstance(p, dict) else None
-    return _added_recipes().get(c) if isinstance(c, str) and c.startswith(ADDED) else None
+    return c if isinstance(c, str) and c.startswith(ADDED) else ""
+
+
+def _added_choice(p) -> dict | None:
+    """The added maker a request names, None = it names none. One that is named and not listed (its file gone, not
+    whole or another kind now) is an error: no other maker draws in its place."""
+    if not (c := _added_named(p)):
+        return None
+    if not (r := _added_recipes().get(c)):
+        raise UserFacing("The picture model you chose isn't ready to use: its file is gone, unfinished or not a kind "
+                         "that works here. Nothing was made.")
+    return r
 
 
 def _all_here(r: dict) -> dict:
@@ -18088,6 +18150,27 @@ def _trial_refused(p: dict, emit, cancel):
                      else "Test picture models only make new pictures, so nothing was made.")
 
 
+def _is_change(p: dict) -> bool:
+    """A chat request that changes its picture as Make does: "refine", "vary", or a painted spot with its mask."""
+    spot = isinstance(p.get("mask"), str) and p["mask"] and str(p.get("prompt") or "").strip()
+    return bool(spot or p.get("refine") or p.get("vary"))
+
+
+def _added_refusal(op: str, p) -> str:
+    """Why a picture request that names an added maker is not run at all, "" = it runs. Any request when it isn't
+    listed; a change to a picture also when a part of it is missing (_chat_change sends that one on as it came, and a
+    photo editor would take it as a plain edit)."""
+    if op != "image" or not _added_named(p):
+        return ""
+    try:
+        _added_choice(p)
+        if p.get("image") and _is_change(p):
+            _picture_recipe({k: val for k, val in p.items() if k != "image"})
+    except UserFacing as e:
+        return str(e)
+    return ""
+
+
 def _chat_change(op: str, p):
     """12-17: the chat changing its whole picture ("refine": merge the change into the picture's description, then
     edit, turn the camera or draw again) or asking for "More like this" ("vary") is a Make change under the hood, so
@@ -18096,7 +18179,7 @@ def _chat_change(op: str, p):
     if op != "image" or not isinstance(p, dict) or not p.get("image") or _trial_misused(op, p):
         return op, p
     spot = isinstance(p.get("mask"), str) and p["mask"] and str(p.get("prompt") or "").strip()
-    if not (spot or p.get("refine") or p.get("vary")):
+    if not _is_change(p):
         return op, p
     try:
         if not COMFY.available():
@@ -18155,9 +18238,13 @@ def _target(op: str, payload: dict):
     """Which function runs this request (the routing that lived inside run_streaming)."""
     if _trial_misused(op, payload):
         return _trial_refused
+    if why := _added_refusal(op, payload):
+        def refused(p: dict, emit, cancel):
+            raise UserFacing(why)
+        return refused
     target = _in_worker(op) if op in WORKER_OPS else JOBS[op]
     safe = isinstance(payload, dict) and payload.get("safe") is True
-    if op == "image" and not payload.get("image") and (_trial_choice(payload) or _added_choice(payload)  # (a test or added
+    if op == "image" and not payload.get("image") and (_trial_choice(payload) or _added_named(payload)   # (a test or added
             or COMFY.available() and (safe or _chat_recipe(payload.get("model")) or _picture_recipe(payload))):     # entry:
         # never the old helper)
         target = job_comfy_image                       # ComfyUI recipes for new pictures (11-19: always when 18+ off)

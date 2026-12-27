@@ -520,8 +520,8 @@ final class Desktop: ObservableObject {
         payload["background"] = true
         let vault = keeps ? RoomKeys.vault(for: past() + [mode.room], making: true) : nil
         if let vault { payload["vault"] = vault }
-        let turn = (turns[slot ?? ""] ?? 0) + 1
-        turns[slot ?? ""] = turn
+        let turnNo = (turns[slot ?? ""] ?? 0) + 1
+        turns[slot ?? ""] = turnNo
         let mine = JobIDBox()
         let queued: @Sendable (String) -> Void = { mine.id = $0; job($0) }
         var frames: AsyncThrowingStream<[String: Any], Error>
@@ -577,7 +577,7 @@ final class Desktop: ObservableObject {
                 // Stop was pressed: losing the connection no longer ends the reply, so the computer is told.
                 // A mode change is not Stop: the reply goes on and is collected later.
                 guard case .cancelled = reason, hold?.left != true else { return }
-                Task { @MainActor in await Desktop.shared.stopReply(mine.id, slot: slot, turn: turn) }
+                Task { @MainActor in await Desktop.shared.stopReply(mine.id, slot: slot, turn: turnNo) }
             }
         }
     }

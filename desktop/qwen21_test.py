@@ -903,15 +903,20 @@ def case_new_models():
         wf = fd._recipe_workflow(r, v, 832, 1216, 5, [("a.safetensors", 0.8)])
         k = wf["8"]["inputs"]
         check(wf["6"]["inputs"]["width"] == 832 and k["steps"] == r["defaults"]["steps"] and wf["10"]["class_type"]
-              == "SaveImageWebsocket" and k["model"][0].startswith("20"), f"{rid}: its graph, steps and add-ons")
+              == "SaveImageWebsocket" and (wf["11"]["inputs"] if rid == "moss" else k)["model"][0].startswith("20"), f"{rid}: its graph, steps and add-ons")
         fd._start_from(wf, r["builder"], "p.png", 832, 1216, 0.5)
         check(wf["6"]["class_type"] == "VAEEncode" and wf["8"]["inputs"]["denoise"] == 0.5, f"{rid}: start from a photo")
         pw = fd._paint_workflow(r, v, 512, 512, 1, [], "c.png", "m.png", 0.4)
         check(pw["6"]["class_type"] == "SetLatentNoiseMask" and pw["8"]["inputs"]["model"] == ["44", 0], f"{rid}: paint")
     m = fd._recipe_workflow(fd.CREATE_RECIPES["moss"], {**fd.CREATE_RECIPES["moss"]["defaults"], "prompt": "x",
                                                         "negative": "blurry"}, 1024, 1024, 1)
-    check(m["2"]["inputs"]["type"] == "moss_image" and m["8"]["inputs"]["cfg"] == 2.5 and m["5"]["inputs"]["text"] == "blurry",
-          "MOSS-Image: its reader, CFG 2.5, the 'Leave out' words as they are with 18+ on")
+    check(m["2"]["inputs"]["type"] == "moss_image" and m["8"]["inputs"]["cfg"] == 3.0 and m["11"]["inputs"]["single_layers"] == "22" and m["5"]["inputs"]["text"] == "blurry",
+          "MOSS-Image: its reader, CFG 3, the 'Leave out' words as they are with 18+ on")
+    moss = fd.CREATE_RECIPES["moss"]
+    how = lambda **v: (lambda g: (g["8"]["inputs"]["steps"], g["8"]["inputs"]["cfg"], g["8"]["inputs"]["sampler_name"], "11" in g))(  # noqa: E731
+        fd._recipe_workflow(moss, {**moss["defaults"], "prompt": "x", **v}, 1024, 1024, 1))
+    check(how(brain_explicit=True) == (50, 2.5, "er_sde", False) and how(brain_explicit=False) == (50, 3.0, "euler", True)
+          and how(brain_explicit=True, steps=20) == (20, 3.0, "euler", True), "an explicit picture has its own settings, unless he chose some")
     fd._TL.safe = True
     try:
         m = fd._recipe_workflow(fd.CREATE_RECIPES["moss"], {**fd.CREATE_RECIPES["moss"]["defaults"], "prompt": "x",
@@ -921,8 +926,13 @@ def case_new_models():
         fd._TL.safe = False
     kr = fd._recipe_workflow(fd.CREATE_RECIPES["kromoss"], {**fd.CREATE_RECIPES["kromoss"]["defaults"], "prompt": "x"},
                              1024, 1024, 1)
-    check(kr["1"]["inputs"]["unet_name"] == fd.KROMOSS_UNET and kr["200"]["inputs"]["lora_name"] == fd.KROMOSS_TURBO
-          and kr["8"]["inputs"]["cfg"] == 1.0 and kr["8"]["inputs"]["steps"] == 8, "Kromoss: its turbo add-on always on, 8 steps, CFG 1")
+    check(kr["1"]["inputs"]["unet_name"] == fd.KROMOSS_UNET and kr["200"]["inputs"]["lora_name"] == (fd.KROMOSS_REC if fd._kromoss_rec_there() else fd.KROMOSS_TURBO)
+          and kr["8"]["inputs"]["cfg"] == (1.75 if fd._kromoss_rec_there() else 1.0) and kr["8"]["inputs"]["steps"] == 8, "Kromoss: its turbo add-on always on, 8 steps")
+    real, fd._kromoss_rec_there = fd._kromoss_rec_there, lambda: True
+    kr = fd._recipe_workflow(fd.CREATE_RECIPES["kromoss"], {**fd.CREATE_RECIPES["kromoss"]["defaults"], "prompt": "x"}, 1024, 1024, 1)
+    fd._kromoss_rec_there = real
+    check(kr["200"]["inputs"]["lora_name"] == fd.KROMOSS_REC and kr["200"]["inputs"]["strength_model"] == 0.7
+          and kr["8"]["inputs"]["cfg"] == 1.75, "with the maker's add-on: at 0.7, CFG 1.75")
     k2 = fd._recipe_workflow(fd.CREATE_RECIPES["krea2"], {**fd.CREATE_RECIPES["krea2"]["defaults"], "prompt": "x"},
                              1024, 1024, 1)
     check(k2["2"]["inputs"]["type"] == "krea2" and k2["5"]["class_type"] == "ConditioningZeroOut"
@@ -2099,6 +2109,8 @@ def case_added_makers():
                 img, g = draw(model_choice=rid, safe=safe)
                 _, want = draw(model_choice=base, safe=safe)
                 want = json.loads(json.dumps(want))
+                if skip := want.pop("11", None):         # the skipped layer is the built-in model's alone
+                    want["8"]["inputs"]["model"] = skip["inputs"]["model"]
                 want["1"]["inputs"]["unet_name"] = (k.name if rid == fox else "Plain-Moss.safetensors")
                 check(g == want and img["recipe"] == rid and img["tool"] == name,
                       f"{rid}, safe {safe}: the family's graph with this file, always-on add-on and all")
@@ -2130,10 +2142,10 @@ def case_added_makers():
         env = fd._HandsEnv()
         row = kn._find("Plain Moss: Steps", env, "default")
         said = kn._apply(row, kn._value(row, "30"), "default", env, "a chat")
-        check(row.group == "Added Picture Models" and "25 → 30" in said
+        check(row.group == "Added Picture Models" and "50 → 30" in said
               and draw(model_choice=moss)[1]["8"]["inputs"]["steps"] == 30, f"settings sets it: {said}")
         kn._apply(row, kn._value(row, "default"), "default", env, "a chat")
-        check(draw(model_choice=moss)[1]["8"]["inputs"]["steps"] == 25, "and default is the family's again")
+        check(draw(model_choice=moss)[1]["8"]["inputs"]["steps"] == 50, "and default is the family's again")
         check("Plain Moss" in kn._list("Added Picture Models", env, "default"), "and lists them")
         check(moss in fd._macro_vocab(False) and fox in fd._macro_vocab(False), "the chat model's model lists have them")
 

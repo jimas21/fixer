@@ -12813,7 +12813,8 @@ def _moss_ready() -> bool:
 
 def _kromoss_ready() -> bool:
     return (_comfy_version() >= (0, 46, 0) and _has(MOSS_REPO, f"text_encoders/{MOSS_TE}", f"vae/{MOSS_VAE}")
-            and _has(KROMOSS_REPO, f"diffusion_models/{KROMOSS_UNET}", f"experimental/{KROMOSS_TURBO}"))
+            and _has(KROMOSS_REPO, f"diffusion_models/{KROMOSS_UNET}")
+            and (_kromoss_rec_there() or _has(KROMOSS_REPO, f"experimental/{KROMOSS_TURBO}")))
 
 
 def _moss_edit_ready() -> bool:
@@ -13061,12 +13062,15 @@ CREATE_RECIPES = {
         # 12-19: an everyday model listed under 18+ too ("both modes").
         "name": "MOSS-Image", "kind": "image", "builder": "moss", "lora_family": "moss",
         "note": "New. Photo-real and fine with explicit pictures, follows long descriptions and lettering. "
-                "Uses 'Leave out'. 25 steps.",
+                "Uses 'Leave out'. 50 steps.",
         "needs": [MOSS_REPO], "ready": lambda: _moss_ready(),
-        "defaults": {"steps": 25, "cfg": 2.5, "sampler": "er_sde", "scheduler": "simple", "shift": 5.0},
+        # 12-27, the owner's blind round of MOSS against itself: the maker's card for everyday pictures, and for explicit
+        # ones 50 steps with the sampler from before and no skipped layer. 25 steps gave the only bad hands.
+        "defaults": {"steps": 50, "cfg": 3.0, "sampler": "euler", "scheduler": "simple", "shift": 5.0},
+        "explicit_defaults": {"steps": 50, "cfg": 2.5, "sampler": "er_sde", "scheduler": "simple"}, "skip_layers": "22",
         "negative": True, "default_negative": MOSS_NEGATIVE, "detail_pass": False, "uses_shift": False,
         "both_modes": True,
-        "cfg_help": "How strictly it follows your words. 2.5 is what it was made for; above 4 gets harsh.",
+        "cfg_help": "How strictly it follows your words. 3 is what it was made for; above 4 gets harsh.",
     },
     "kromoss": {
         # 12-19: Chroma's successor by the same author, 8 steps with its turbo LoRA (always on).
@@ -13074,7 +13078,8 @@ CREATE_RECIPES = {
         "note": "New, by Chroma's author: Chroma's natural detail in 8 steps instead of 40. Fine with explicit "
                 "pictures. No 'Leave out'.",
         "needs": [MOSS_REPO, KROMOSS_REPO], "ready": lambda: _kromoss_ready(),
-        "defaults": {"steps": 8, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "shift": 5.0},
+        # 12-27, its own blind round: the maker's guidance and add-on (_kromoss_turbo; the add-on from before keeps guidance 1)
+        "defaults": {"steps": 8, "cfg": 1.75, "sampler": "euler", "scheduler": "simple", "shift": 5.0},
         "negative": False, "detail_pass": False, "uses_shift": False, "uses_cfg": False, "both_modes": True,
     },
     "krea2": {
@@ -13314,7 +13319,7 @@ def _added_missing(family: str) -> str:
     for kind, name, what in (("text_encoders", reader, "text reader"), ("vae", vae, "VAE")):
         if not (_added(kind, name) or _has(repo, f"{kind}/{name}")):
             return f"the {label} {what}"
-    if family == "kromoss" and not _has(KROMOSS_REPO, f"experimental/{KROMOSS_TURBO}"):
+    if family == "kromoss" and not (_kromoss_rec_there() or _has(KROMOSS_REPO, f"experimental/{KROMOSS_TURBO}")):
         return "Kromoss's turbo add-on"
     return "" if _comfy_version() >= (0, 46, 0) else "a newer ComfyUI"
 
@@ -15058,6 +15063,24 @@ def _model_prompt_grammar(builder: str, prompt: str, negative: str | None) -> tu
     return prompt, negative
 
 
+def _moss_settings(r: dict, v: dict, prompt: str) -> tuple[dict, dict]:
+    """(values, recipe) as MOSS-Image or Kromoss draws them. MOSS: an explicit picture has settings of its own, unless the owner chose
+    some; the skipped layer is the built-in model's alone. Kromoss: the maker's add-on when it is here, else the older one."""
+    if r.get("trial"):
+        return v, r
+    if r["builder"] == "kromoss":
+        if _kromoss_rec_there():
+            return v, {**r, "turbo": (KROMOSS_REC, 0.70)}
+        return ({**v, "cfg": 1.0} if v["cfg"] == CREATE_RECIPES["kromoss"]["defaults"]["cfg"] else v), r
+    if r.get("added"):
+        return v, {**r, "skip_layers": ""}
+    own, flag = r["explicit_defaults"], v.get("brain_explicit")
+    explicit = flag if isinstance(flag, bool) else _is_explicit(prompt)
+    if explicit and not getattr(_TL, "safe", False) and all(v.get(k) == r["defaults"][k] for k in own):
+        return {**v, **own}, {**r, "skip_layers": ""}
+    return v, r
+
+
 def _recipe_workflow(r: dict, v: dict, w: int, h: int, seed: int, loras: list | None = None) -> dict:
     """The ComfyUI workflow for recipe `r` with values `v` (the recipe's defaults filled in by the caller)."""
     prompt = v.get("prompt") or "high quality photo"
@@ -15071,6 +15094,7 @@ def _recipe_workflow(r: dict, v: dict, w: int, h: int, seed: int, loras: list | 
         return _qwen21_workflow(prompt, w, h, seed, v.get("cfg", 1.0), negative or "", addon, loras, te=r.get("te"),
                                 unet=r.get("unet"), own=r.get("mine"))
     if builder in ("moss", "kromoss"):
+        v, r = _moss_settings(r, v, prompt)
         return _moss_workflow(prompt, negative or "", w, h, seed, v["steps"], v["cfg"], v["sampler"], v["scheduler"],
                               loras, kromoss=builder == "kromoss", unet=r.get("unet"), turbo=r.get("turbo"),
                               skip_layers=r.get("skip_layers", ""))

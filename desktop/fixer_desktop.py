@@ -107,6 +107,8 @@ from pathlib import Path
 ROOT = Path(os.environ.get("FIXER_HOME", r"D:\FixerDesktop"))
 import fixer_secure as sec  # noqa: E402  (sealing at rest, the hidden folders; standard library only)
 import fixer_wall  # noqa: E402  (the same)
+import fixer_tunnel  # noqa: E402  (the VPN: standard library until it connects)
+fixer_tunnel.install(ROOT)                               # 12-27: under the link guard, so before that is put on
 
 SHOWN = []
 if __name__ == "__main__" and "--selfcheck" not in sys.argv:
@@ -569,7 +571,25 @@ def ensure_files(repo: str, files: list[tuple[str, int]], status, kind: str = "m
                          f"{gb(max(0, cap - used))} of {CAP_GB:.0f} GB are free. Remove a model first: in the model "
                          f"list, press and hold one marked “On your computer”.")
     status(f"Downloading {kind} ({max(1, round(need / 1024 ** 3))} GB)…")
+    _hf_through_python()
     return snapshot_download(repo, allow_patterns=names, **pin, **_signed_in())
+
+
+_HF_WAS: list = []
+
+
+def _hf_through_python() -> None:
+    """12-27: with the VPN on, downloads go over Python's sockets: hf-xet has network code of its own."""
+    on = _vpn_on()
+    if not on and not _HF_WAS:
+        return
+    from huggingface_hub import constants
+
+    if on:
+        _HF_WAS[:] = _HF_WAS or [constants.HF_HUB_DISABLE_XET]
+        constants.HF_HUB_DISABLE_XET = True
+    elif _HF_WAS:
+        constants.HF_HUB_DISABLE_XET = _HF_WAS.pop()
 
 
 # ---------------------------------------------------------------- which chat model answers (names from the llama.cpp days)
@@ -702,6 +722,114 @@ class _KillWithMe:
 
 
 _JOB = _KillWithMe()
+
+
+# ---- Fixer's own VPN (12-27, fixer_tunnel.py): made here, given the server's connections by main()
+TUNNEL = fixer_tunnel.Tunnel(ROOT, settings=lambda: (_tune_text("vpn_region", "auto"), _tune("vpn_idle_minutes", 5)), job_add=_JOB.add)
+
+
+def _vpn_on() -> bool:
+    return sec.vpn_on(ROOT)
+
+
+def _restart_self() -> None:
+    """A direct connection could not be closed: Fixer starts anew, from outside the job that would end with it."""
+    log.warning("a direct connection stayed open with the VPN on; Fixer restarts")
+    fixer_update._spawn(fixer_update._python(True), [fixer_update.ROOT / "fixerctl.py", "restart"], fixer_update.ROOT, must_escape=True)
+
+
+def _vpn_stop_programs() -> int:
+    """Ends what may hold a connection of its own (or was told the switch's other position). How many were running."""
+    n = 0
+
+    def step(running, stop):
+        nonlocal n
+        try:
+            was = int(running())
+            if was:
+                stop()
+                n += was
+        except Exception as e:                           # noqa: BLE001 - one failing never skips the next
+            log.warning("a program could not be stopped for the VPN: %s", e.__class__.__name__)
+    step(lambda: BROWSER.running(), lambda: BROWSER.stop())
+    step(lambda: WORKER.alive, lambda: WORKER.stop())
+    step(lambda: COMFY.running(), lambda: COMFY.stop())
+    try:                                                 # behind the wall: terminal jobs, local connections, tools' services, all else
+        n += fixer_wall.stop_all()
+    except Exception as e:                               # noqa: BLE001
+        log.warning("a program could not be stopped for the VPN: %s", e.__class__.__name__)
+    step(lambda: sum(isinstance(p, subprocess.Popen) and p.poll() is None for p in list(fixer_self.SERVICES.procs.values())),
+         lambda: fixer_self.SERVICES.stop())
+    for tidy in (fixer_term.kill, fixer_links._stop):    # what kept track of them lets go
+        try:
+            tidy()
+        except Exception as e:                           # noqa: BLE001
+            log.warning("a program could not be stopped for the VPN: %s", e.__class__.__name__)
+    return n
+
+
+def _vpn_set(turn_on: bool) -> tuple[str, int]:
+    """The switch. (why it was not done, or ""; how many programs were stopped)."""
+    if turn_on:
+        if not fixer_tunnel.OFFER:
+            return "", 0                                 # this version has no way to carry everything yet
+        if not TUNNEL.account.signed_in():
+            return "Sign In Needed", 0
+        if TUNNEL.account.read().get("refused"):
+            return "Sign-In Refused", 0
+    try:
+        fixer_tunnel.write_switch(ROOT, turn_on, _change_local)
+    except Exception as e:                               # noqa: BLE001 - (off: a mark or a setting that stays keeps it on)
+        log.warning("the VPN switch was not saved: %s", e.__class__.__name__)
+        return "Not Saved", 0
+    if turn_on:
+        fixer_tunnel.cut_direct(restart=_restart_self)
+    stopped = _vpn_stop_programs()
+    if turn_on:
+        TUNNEL.wake()
+    else:
+        TUNNEL.stop()
+    return "", stopped
+
+
+def job_vpn(p: dict, emit, cancel):
+    """The app's page of the VPN. The answer is always one frame; a damaged request is the only error."""
+    user, password = str(p.pop("user", "") or ""), str(p.pop("password", "") or "")      # first: in no record of the request
+    action, failed, stopped = p.get("action"), "", 0
+    if action == "set" and isinstance(p.get("on"), bool):
+        failed, stopped = _vpn_set(p["on"])
+    elif action == "set" and re.fullmatch(r"[a-z0-9_-]{2,40}", str(p.get("region") or "")):
+        try:
+            _change_local(lambda d: d.update(vpn_region=p["region"]))
+            TUNNEL.changed()
+        except Exception:                                # noqa: BLE001
+            failed = "Not Saved"
+    elif action == "sign_in" and user and password and len(user) < 200 and len(password) < 300:
+        try:
+            TUNNEL.account.sign_in(user, password)
+        except Exception as e:                           # noqa: BLE001
+            log.warning("the sign-in could not be saved: %s", e.__class__.__name__)
+            failed = "Not Saved"
+        else:
+            failed = TUNNEL.check()
+    elif action == "sign_out":
+        if _vpn_on():
+            failed = "Turn Off VPN First"
+        else:
+            TUNNEL.stop()
+            TUNNEL.account.sign_out()
+    elif action == "check":
+        failed = TUNNEL.check()
+    elif action == "state":
+        TUNNEL.note = ""                                 # it has been seen once after this
+    else:
+        raise UserFacing("That request can't be read.")
+    said = TUNNEL.status()
+    emit({"t": "info", "vpn": {**said, "why": failed or said["why"], "search": "none", "stopped": stopped}})
+
+
+SENTRY = fixer_tunnel.Sentry(_vpn_on, skip=lambda: {TUNNEL.link.proc.pid} if TUNNEL.link else set(),
+                             told=lambda: setattr(TUNNEL, "note", "Program Stopped"))
 
 
 # ---- The chat engine: Basalt (12-23) ------------------------------------------------------------------------------
@@ -1912,6 +2040,8 @@ class _InUbuntu(subprocess.Popen):
     the processes in Ubuntu."""
 
     def __init__(self, command: list[str], first: str | None = None):
+        if _vpn_on():                                    # 12-27: Linux has its own network, past the VPN
+            raise OSError("the engine in Linux is off while the VPN is on")
         super().__init__(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         _JOB.add(self)
@@ -3864,6 +3994,7 @@ def _worker_main(inbox, outbox, env: dict | None = None):
         os.environ.update(env)
         tempfile.tempdir, sys.pycache_prefix = env["TEMP"], env["PYTHONPYCACHEPREFIX"]
     sec.confine(ROOT)                                    # 12-24: like the server: writes only inside its own folder
+    sec.net_wall(ROOT)                                   # 12-27: and with the VPN on nothing of it goes out
     lower_priority()
     lock = threading.Lock()
 
@@ -6887,6 +7018,18 @@ class _HandsEnv:
         link, timeout, headers=headers, data=data, method=method, watch=watch))      # fixer_links.py
     free = staticmethod(lambda: shutil.disk_usage(ROOT).free)
 
+    # ---- the VPN (fixer_knobs.py): the chat may turn it on, never off
+    vpn_is_on = staticmethod(lambda: _vpn_on())
+    vpn_changed = staticmethod(lambda: TUNNEL.changed())
+
+    @staticmethod
+    def vpn_on_now() -> str:
+        """"" when it is on, else why it is not."""
+        if not fixer_tunnel.OFFER:
+            return "the VPN can't be switched on in this version yet"
+        why, _ = _vpn_set(True)
+        return why
+
     # ---- keeping a skill (fixer_learn.py)
 
     kept = staticmethod(lambda: KEPT)
@@ -7582,6 +7725,8 @@ class Browser:
         with self.lock:
             if sec.before_erase():                         # an answer from before an erase, still stopping: it neither starts nor uses it
                 raise UserFacing("The browser on your computer was stopped.")
+            if _vpn_on():                                # 12-27: its own connections can't be carried yet
+                raise UserFacing("The browser is off while the VPN is on.")
             if self.running():
                 return
             if not self.available():
@@ -9514,6 +9659,8 @@ def _image_results(q: str, safe: bool, page: int = 1) -> list[dict]:
     """Picture search through SearXNG, engines taking turns so that no single one's order decides. Nothing is kept."""
     import urllib.parse
     import urllib.request
+    if _vpn_on():                                        # 12-27: the search server goes out over the home line
+        raise brain_files.Trouble(fixer_tunnel.NO_SEARCH)
     engines = _tune_text("image_engines", "bing images,yandex images,pinterest,flickr,openverse,wikicommons.images,naver images,brave.images")
     ask = {"q": q, "format": "json", "categories": "images", "engines": engines, "safesearch": 2 if safe else 0, "pageno": page}
     try:
@@ -9541,6 +9688,8 @@ def _web_results(q: str, n: int, page: int = 1) -> list[dict]:
     import urllib.request
     if not q:
         raise UserFacing("Nothing to search for.")
+    if _vpn_on():                                        # 12-27: the search server goes out over the home line
+        raise UserFacing(fixer_tunnel.NO_SEARCH)
     # 12-23: from the NAS, Bing matches one word of the question ("best shoe" gave Best Buy) and drowned the good
     # results; these two answer the whole question. Every engine only when both have nothing.
     data: dict = {}
@@ -13517,6 +13666,8 @@ def _checked_ydl_cls():
 
     class _CheckedDL(yt_dlp.YoutubeDL):
         def __init__(self, params=None, *a, **kw):
+            if _vpn_on():                              # 12-27: node runs the site's script and could connect by itself
+                params = {**(params or {}), "js_runtimes": {}}
             super().__init__({"logger": _Silent(), **(params or {})}, *a, **kw)
 
         def urlopen(self, req):                        # every request yt-dlp itself makes: its host must be public
@@ -13533,7 +13684,29 @@ def _checked_ydl_cls():
                     pass
                 raise
             return res
+    _no_ffmpeg_fetch()
     return _CheckedDL
+
+
+def _no_ffmpeg_fetch() -> None:
+    """12-27: ffmpeg, to which yt-dlp hands a live stream, has its own network code: not while the VPN is on."""
+    try:
+        from yt_dlp.downloader.external import ExternalFD
+    except ImportError:                                  # (a test's stand-in for yt-dlp) with the VPN on: nothing unguarded
+        if _vpn_on():
+            raise fixer_tunnel.down(said=fixer_tunnel.VIDEO) from None
+        return
+
+    if getattr(ExternalFD.real_download, "_fixer_vpn", False):
+        return
+    real = ExternalFD.real_download
+
+    def real_download(self, *a, **kw):
+        if _vpn_on():
+            raise fixer_tunnel.down(said=fixer_tunnel.VIDEO)
+        return real(self, *a, **kw)
+    real_download._fixer_vpn = True
+    ExternalFD.real_download = real_download
 
 
 def _song_reference_url(url: str, p: dict, followed: str | None = None) -> tuple[str, Path]:
@@ -14258,8 +14431,11 @@ def _phone_config_for_send() -> dict:
         cfg = sec.load_settings(PHONE_CONFIG)
     except Exception:
         cfg = {}
-    if SEARCH_URL:
+    cfg["vpn"] = "on" if _vpn_on() else "off"             # 12-27: a string: the app keeps only strings and lists
+    if SEARCH_URL and cfg["vpn"] == "off":
         cfg["search_url"] = SEARCH_URL                 # the phone's own search when the computer is off
+    else:
+        cfg.pop("search_url", None)
     cfg["default_personality"] = _default_personality()      # what Custom Instructions and Reset show is what is used
     if SPEAKER.available():
         cfg["speech"] = _speech_said()            # 12-25: absent = this computer doesn't speak
@@ -15567,6 +15743,7 @@ def _erase_speaker(now: dict, again: bool) -> bool:
 
 def _erase_browser(now: dict, again: bool) -> bool:
     """The built-in browser, with its folder; it restarts on next use."""
+    TUNNEL.stop()                                        # 12-27: its key and the names it looked up (the sign-in and the switch stay)
     if again and BROWSER.running() and BROWSER.proc is not now["had"]["BROWSER"]:
         return _erase_old(BROWSER_PRIVATE, now["at"])    # started since: only what is older goes
     return BROWSER.stop()
@@ -17559,6 +17736,7 @@ def job_compare(p: dict, emit, cancel):
 
 
 JOBS["compare"] = job_compare
+JOBS["vpn"] = job_vpn
 
 
 async def blind_runner(app):
@@ -17573,6 +17751,7 @@ IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_reci
              "song_write", "uninstall", "macros_get", "voices", "casebook", "code",
              "lora_search", "lora_thumb", "lora_inspect",   # 11-21: read-only lookups, never queue behind a job
              "compare",                                     # 12-26: the blind test's sheets and picks
+             "vpn",                                         # 12-27: the switch and the sign-in never wait
              "describe_photo", "analyze_macro", "recommend_macros"}   # brain prompt slot, like chat
 ASYNC_OPS = {"queue", "stop_all", "free_memory", "leave", "forget_chat", "speak"}
 
@@ -19543,7 +19722,7 @@ def _shutdown_cleanup():
                 proc.kill()
         except Exception:                              # noqa: BLE001
             pass
-    for step in (LLAMA.stop_for_good, MEMORY.empty, WORKER.stop, COMFY.stop, SPEAKER.stop, BROWSER.stop):
+    for step in (LLAMA.stop_for_good, MEMORY.empty, WORKER.stop, COMFY.stop, SPEAKER.stop, BROWSER.stop, TUNNEL.stop):
         try:
             step()
         except Exception:                              # noqa: BLE001
@@ -19685,7 +19864,7 @@ def _seal_configs_at_rest() -> None:
     place. Best-effort and idempotent: a file is sealed only after a verified round-trip, and one that can't be sealed
     is left EXACTLY as it was and logged — never crashing startup. A legacy plaintext file is still read fine until it
     migrates, so this can't break pairing. (keys.json carries the AES keys, so it must not sit in plaintext on disk.)"""
-    for path in (KEYS, MACROS_FILE, COMFY_LORAS / "library.json", CIVITAI_TOKEN, ROOT / "hf_token"):
+    for path in (KEYS, MACROS_FILE, COMFY_LORAS / "library.json", CIVITAI_TOKEN, ROOT / "hf_token", ROOT / "pia_account"):
         try:
             if sec.migrate(path, json_only=path.suffix == ".json", lock=(path == KEYS)) == "sealed":   # 8: keys.json under its lock
                 log.warning("sealed %s at rest", path.name)
@@ -19723,6 +19902,9 @@ def main():
     sec.temp_inside(ROOT, empty=True)                  # what versions before this one left in ROOT/tmp
     sec.temp_inside(ROOT, folder=sec.run_folder(ROOT) / "tmp")   # before anything can write: temp files inside, and
     sec.confine(ROOT)                                  # nothing this server's code writes lands outside its folder
+    sec.net_wall(ROOT)                                 # 12-27: nor, with the VPN on, goes out around it
+    fixer_tunnel.carry_with(TUNNEL)
+    SENTRY.start()
     fixer_self.begin()
     threading.Thread(target=lambda: _quietly(fixer_update.drop_asks), daemon=True, name="old-requests").start()
     try:

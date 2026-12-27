@@ -50,7 +50,7 @@ TRAY_MUTEX = os.environ.get("FIXER_TRAY_MUTEX", r"Global\FixerDesktopTray")
 NO_WINDOW = 0x08000000
 TALKS = ""
 DEPLOY_FILES = ["fixer_desktop.py", "brain_agent.py", "brain_files.py", "brain_memory.py", "brain_skills.py", "skill_store.py", "capabilities.py", "browser_service.py", "video_scan.py", "fixer_secure.py", "comfy_guard.py", "tray.py", "taehv.py", "pair.py", "fixerctl.py", "client_test.py", "uninstall.ps1",
-                "trace_test.py", "browser_test.py", "fixer_update.py", "fixer_self.py", "fixer_box.py", "fixer_work.py", "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_blind.py", "fixer_knobs.py", "fixer_learn.py", "fixer_links.py", "fixer_courier.py", "fixer_wall.py", "fixer_term.py", "fixer_code.py", "fixer_tools.py", "fixer_engines.py", "tool_starters.py", "fixer_probe.py", "fixer_anchor.py", "fixer_drill.py"]
+                "trace_test.py", "browser_test.py", "fixer_update.py", "fixer_self.py", "fixer_box.py", "fixer_work.py", "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_blind.py", "fixer_knobs.py", "fixer_learn.py", "fixer_links.py", "fixer_courier.py", "fixer_wall.py", "fixer_term.py", "fixer_code.py", "fixer_tools.py", "fixer_engines.py", "tool_starters.py", "fixer_probe.py", "fixer_anchor.py", "fixer_drill.py", "fixer_tunnel.py"]
 SHELLS = {"powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "bash.exe", "sh.exe"}
 OWN_SCRIPTS = re.compile(r"""(^|[\\/"\s])(tray|pair|fixerctl)\.py\b""")
 
@@ -815,6 +815,14 @@ def _after_deploy(fu, args, seen: bool) -> None:
         print(f"saved as generation {gen} (the server is off, so it was not tested; the way back that was kept stays as it is)")
 
 
+def _by_hand() -> None:
+    """12-27: with the VPN on, the checks of a deploy run by the owner's hand still run: behind the wall, their Python kept off the
+    internet (fixer_wall.BY_HAND). The server never sets this."""
+    with contextlib.suppress(Exception):
+        import fixer_wall
+        fixer_wall.BY_HAND[:] = [True]
+
+
 def cmd_deploy(args) -> int:
     global _HOLDING
     if HERE.resolve() == ROOT.resolve():
@@ -832,6 +840,7 @@ def cmd_deploy(args) -> int:
     _HOLDING = True
     try:
         if fu:
+            _by_hand()
             if fu.journal().get("state") in fu.IN_FLIGHT:
                 fu._resume()                            # puts the files back and starts Fixer again as it was
                 print("an update Fixer was installing had been cut short; the previous files were put back first")
@@ -1116,6 +1125,16 @@ def cmd_settings(args) -> int:
                 if now.get(k, ...) != base.get(k, ...):
                     kept.append(k)
             text = json.dumps({**{k: v for k, v in new.items() if k not in kept}, **{k: now[k] for k in kept if k in now}}, indent=2)
+        if args[0] == "local.json" and sec.vpn_on(ROOT):     # 12-27: a copy never turns the VPN off
+            d = json.loads(text)
+            try:
+                stays = float(d.get("vpn")) >= 1
+            except (TypeError, ValueError):
+                stays = False
+            if not stays:
+                d["vpn"] = 1
+                text = json.dumps(d, indent=2)
+                print("the VPN stays on: only the app's page or `fixerctl.py vpn --off` turns it off")
         for attempt in range(10):                        # Windows refuses while the server is reading it
             try:
                 sec.save_settings(p, text, ROOT)
@@ -1186,6 +1205,47 @@ def _answers_keyless(port: int, path: str) -> bool:
         return False
 
 
+def _change_local(how) -> None:
+    """local.json changed in place, under the lock the server takes for its own changes."""
+    sec, p = _sec(), ROOT / "local.json"
+    with sec.file_lock(p):
+        try:
+            d = sec.load_settings(p)
+        except FileNotFoundError:
+            d = {}
+        if not isinstance(d, dict):
+            raise ValueError("not a settings file")
+        how(d)
+        sec.save_settings(p, json.dumps(d, indent=2), ROOT)
+
+
+def cmd_vpn(args) -> int:
+    """Fixer's VPN. `vpn` says how it stands; `vpn --off` turns it off, also while the server is stopped. The sign-in is typed
+    on the phone."""
+    sec = _sec()
+    import fixer_tunnel
+    if args not in ([], ["--off"]):
+        print(cmd_vpn.__doc__)
+        return 2
+    if args:
+        try:
+            fixer_tunnel.write_switch(ROOT, False, _change_local)
+        except Exception as ex:                          # noqa: BLE001
+            print(f"not turned off, the VPN stays on ({type(ex).__name__})")
+            return 1
+        print("the VPN is off")
+        return 0
+    try:
+        region = str(sec.load_settings(ROOT / "local.json").get("vpn_region") or "auto")
+    except Exception:                                    # noqa: BLE001
+        region = "auto"
+    print(f"switch   {'on' if sec.vpn_on(ROOT) else 'off'}")
+    print(f"sign-in  {'saved' if fixer_tunnel.Account(ROOT).signed_in() else 'none'}")
+    print(f"region   {region}")
+    print(f"program  {'ready' if fixer_tunnel.Program(ROOT, None).present() else 'not installed'}")
+    return 0
+
+
 def cmd_private(args) -> int:
     """Checks, from the outside, that an ordinary command finds nothing: hidden folders, sealed files, local ports. Prints
     verdicts only, never names or contents. Exit 0 = all closed."""
@@ -1203,7 +1263,7 @@ def cmd_private(args) -> int:
     say(not loose, "skills and their list: " + ("behind the hidden name" if not loose else "under a plain name"))
     n = _visible(ROOT / "tmp")
     say(not n, f"folder tmp: {n or 0} names visible")
-    names = [ROOT / n for n in (*sec.SETTINGS, "keys.json", "macros.json", "civitai_token", "hf_token", "local_key", "hidden.json")]
+    names = [ROOT / n for n in (*sec.SETTINGS, "keys.json", "macros.json", "civitai_token", "hf_token", "local_key", "hidden.json", "pia_account")]
     names += [p for n in sec.SETTINGS for p in ROOT.glob(n + ".bak*")]
     plain = [p.name for p in names if p.is_file() and not sec.is_sealed(p)]
     say(not plain, "settings, styles, keys and their old copies: " + ("sealed" if not plain else "readable: " + ", ".join(plain)))
@@ -1232,7 +1292,8 @@ def cmd_private(args) -> int:
 
 COMMANDS = {"status": cmd_status, "stop": cmd_stop, "start": cmd_start, "restart": cmd_restart, "deploy": cmd_deploy,
             "own": cmd_own, "history": cmd_history, "undo": cmd_undo, "adopt": cmd_adopt, "self": cmd_self,
-            "handover": cmd_handover, "log": cmd_log, "settings": cmd_settings, "open-up": cmd_open_up, "private": cmd_private}
+            "handover": cmd_handover, "log": cmd_log, "settings": cmd_settings, "open-up": cmd_open_up, "private": cmd_private,
+            "vpn": cmd_vpn}
 
 
 def in_a_job() -> bool:

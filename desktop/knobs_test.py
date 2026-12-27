@@ -112,6 +112,7 @@ def _read_by_the_code() -> dict:
                 out.setdefault(n.args[2].value, [])
             elif name == "get" and on in ("LOCAL", "local") and first:
                 out.setdefault(first, [])
+    out.setdefault("vpn", []).append(0)                  # 12-27: fixer_secure.vpn_on reads it (no _tune there)
     for level, most in fd.THINK_MOST.items():            # "think_most_" + level
         out["think_most_" + level] = [most]
     for fam in fd.FAMILIES.values():

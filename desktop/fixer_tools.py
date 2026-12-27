@@ -36,6 +36,7 @@ from pathlib import Path
 import fixer_engines as fe
 import fixer_fetch as ff
 import fixer_secure as sec
+import fixer_tunnel
 import fixer_update as fu
 import fixer_wall as wall
 import tool_starters
@@ -643,6 +644,8 @@ def portable_words(card: dict) -> str:
 
 def open_installer(src: Path, card: dict) -> str:
     """After his yes: starts it as a double click would. Windows' own question comes on the PC's screen, and only he can answer it."""
+    if sec.vpn_on(fu.ROOT):                              # 12-27: Windows starts it: nothing holds it to the VPN
+        return fixer_tunnel.INSTALLERS
     to = src.with_name(ff.clean_name(card["name"]))
     shutil.copyfile(src, to)
     try:

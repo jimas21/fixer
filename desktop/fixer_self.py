@@ -321,6 +321,7 @@ def places() -> list[tuple[str, str]]:
         ("box/, wall/", "the Python for isolated projects; what the write wall is tried on"),
         ("*.json", "settings, macros, lists and small state, most of them sealed: not code, so not read here. The settings tool shows the settings"),
         ("civitai_token, hf_token, hand", "sealed: keys, never shown"),
+        ("pia_account, vpn/", "sealed: the sign-in of the VPN; the VPN's program and its switch"),
         ("*.log", "the logs: numbers and fixed words, no chats"),
         (s + "memory/", "sealed: chat records and casebooks"),
         (s + "blind/", "sealed: a blind comparison of picture makers, when the owner runs one"),
@@ -2092,6 +2093,15 @@ SERVICE_START = ("import runpy, sys; script, root = sys.argv[1:3]; sys.path.inse
                  "s.temp_inside(root); s.confine(root); sys.argv = [script]; runpy.run_path(script, run_name='__main__')")
 
 
+PROGRAMS_OFF = "programs are off while the VPN is on"
+
+
+def _vpn_on() -> bool:
+    """Is Fixer's VPN switched on (12-27)? A frozen kernel's copy of fixer_secure from before it knows none."""
+    on = getattr(fu._fx()._sec(), "vpn_on", None)
+    return bool(on and on(fu.ROOT))
+
+
 class _Walled:
     """A program under tools/ that runs behind the wall, with what Services asks of a process."""
 
@@ -2135,6 +2145,9 @@ class Services:
         tool = script.startswith("tools/")
         if not (tool or script in fu.managed()) or not 3001 <= port <= 3999:
             self.said[name] = "failed: not one of my scripts, or not a port of mine"
+            return
+        if not tool and _vpn_on():                       # 12-27: its own connections can't be carried yet
+            self.said[name] = "failed: " + PROGRAMS_OFF
             return
         self.said[name] = "starting"
         p = _Walled(s, port) if tool else subprocess.Popen([sys.executable, "-u", "-c", SERVICE_START, str(fu.ROOT / script), str(fu.ROOT)], cwd=str(fu.ROOT), stdin=subprocess.DEVNULL,

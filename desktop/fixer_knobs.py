@@ -44,6 +44,9 @@ class Trouble(RuntimeError):
     """Said to the chat model as it is."""
 
 
+OFF_IS_HIS = "Only you can turn the VPN off, in Settings."             # 12-27: said to the owner as it is
+
+
 # ---------------------------------------------------------------- the table
 
 class Row:
@@ -176,6 +179,9 @@ _TABLE = {
         Row("voice_threads", "Processor Threads for Speaking", 8, I, 1, 32, "at the speaker's next start"),
     ),
     "Web": (
+        Row("vpn", "Use VPN", 0, S, what="Fixer's own internet use goes through the VPN"),        # 12-27: the chat can only turn it on
+        Row("vpn_region", "VPN Region", "auto", T, r"[a-z0-9_-]{2,40}", what="auto or a region's name"),
+        Row("vpn_idle_minutes", "VPN Rests After", 5, N, 1, 240, "minutes without use"),
         Row("search_engines", "Search Engines", "google cse,yahoo,yandex", T, _LIST, what="names with commas between"),
         Row("image_engines", "Picture Search Engines", "bing images,yandex images,pinterest,flickr,openverse,wikicommons.images,naver images,brave.images", T, _LIST, what="names with commas between"),
         Row("hunt_s", "Picture Search Time", 240, I, 10, 3600, "seconds inside an answer"),
@@ -391,6 +397,8 @@ def _own(r: Row, env):
 
 
 def _now(r: Row, env):
+    if r.key == "vpn":                                   # its mark counts too, whatever local.json says
+        return 1.0 if env.vpn_is_on() else 0
     if r.where == "local":
         v = env.local().get(r.key, os.environ.get("FIXER_" + r.key.upper()))
         if v in (None, ""):
@@ -698,7 +706,13 @@ def _when(r: Row) -> str:
 
 def _apply(r: Row, v, ctx_mode: str, env, by: str) -> str:
     old, before = _own(r, env), _shown(r, _now(r, env))
-    _write(r, v, env)
+    if r.key == "vpn":
+        if why := env.vpn_on_now():
+            raise Trouble(f"{r.label} stays off: {why}")
+    else:
+        _write(r, v, env)
+    if r.key == "vpn_region":
+        env.vpn_changed()
     shown = f"{before} → {_shown(r, _now(r, env))}"
     note(r.key, r.label, old, v, shown, by, ctx_mode, env.engine_mark() if r.when == "model" else None)
     if r.when == "model":
@@ -717,6 +731,8 @@ def _his_word(r: Row, v, ctx) -> bool:
 def _want(r: Row, v, ctx, undo: str = "") -> str:
     """Does it, or puts it in the question of this answer."""
     env = ctx.env
+    if r.key == "vpn" and not (v and float(v) >= 1):
+        return OFF_IS_HIS
     if v == _own(r, env) or not undo and v == _now(r, env):
         return f"{r.label} is {_shown(r, _now(r, env))} already."
     part = {"do": "set", "path": r.key, "label": r.label, "value": v, "undo": undo, "shown": f"{_shown(r, _now(r, env))} → "
@@ -735,6 +751,8 @@ def _want(r: Row, v, ctx, undo: str = "") -> str:
 
 
 def _do(part: dict, r: Row, ctx) -> str:
+    if r.key == "vpn" and not (part["value"] and float(part["value"]) >= 1):     # also not by a stored question
+        return OFF_IS_HIS
     said = _apply(r, part["value"], ctx.mode, ctx.env, "undo" if part.get("undo") else "a chat")
     if part.get("undo"):
         _change(lambda all_: [{**x, "undone": True} if x["id"] == part["undo"] else x for x in all_])

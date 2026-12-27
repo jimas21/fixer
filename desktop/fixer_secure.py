@@ -28,10 +28,13 @@ from __future__ import annotations
 import base64
 import contextlib
 import ctypes
+import errno
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -205,6 +208,212 @@ def confined() -> bool:
     except OSError:
         pass
     return False
+
+
+# ---- Fixer's own VPN (12-27): the switch, and the wall under every public connection
+# The switch alone says whether a public connection may go direct; the tunnel's state never does. fixer_tunnel.py carries the
+# connections; this file holds what must be true without it: what "on" means, and an audit hook that can't be taken off.
+VPN_MARK = ("vpn", "on")                   # beside local.json's "vpn": either of the two says on
+# what is asked for, by these names and no others, while the tunnel itself is built (PIA's two, and GitHub for the program)
+SETUP_HOSTS = ("serverlist.piaservers.net", "www.privateinternetaccess.com", "github.com", "objects.githubusercontent.com",
+               "release-assets.githubusercontent.com")
+_LOCAL_ENDS = (".localhost", ".local", ".lan", ".internal", ".home.arpa")
+_NET_EVENTS = frozenset(("socket.connect", "socket.sendto", "socket.sendmsg", "socket.getaddrinfo", "socket.gethostbyname",
+                         "socket.gethostbyaddr"))
+_VPN = threading.local()                   # .setup: the marks of the thread that builds the tunnel; .home; .inside
+_NET: list = []                            # [root] once net_wall has run
+
+
+class VpnDown(OSError):
+    """A public connection that is refused because of the VPN. `said`: the words for the chat; `label`: for the app's page."""
+
+    def __init__(self, said: str, label: str = ""):
+        super().__init__(errno.ENETDOWN, said)
+        self.said, self.label = said, label
+
+    def __str__(self) -> str:
+        return self.said
+
+
+def vpn_on(root: str | os.PathLike) -> bool:
+    """Is the VPN switched on? The mark, or "vpn" in local.json, says so. What can't be read counts as on; only a missing file says
+    nothing. No environment variable is asked."""
+    try:
+        os.stat(os.path.join(root, *VPN_MARK))
+        return True
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return True
+    try:
+        v = load_settings(os.path.join(root, "local.json"))
+        if not isinstance(v, dict):
+            return True
+        v = v.get("vpn")
+        return v not in (None, "") and float(v) >= 1
+    except FileNotFoundError:
+        return False
+    except Exception:                                      # noqa: BLE001
+        return True
+
+
+_NUMERIC = re.compile(r"(0x[0-9a-f]+|[0-9]+)([.](0x[0-9a-f]+|[0-9]+)){0,3}", re.I)   # 2130706433, 127.1, 0x8080808 are addresses too
+
+
+def literal_address(host: str):
+    """The address a text stands for without any lookup, or None: it is a name."""
+    host = str(host).split("%")[0]
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    if _NUMERIC.fullmatch(host):
+        try:
+            return ipaddress.ip_address(socket.inet_aton(host))
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def address_inside(host: str) -> bool | None:
+    """Is this literal address one of this PC's or of the home network (not public)? None: it is no literal address."""
+    ip = literal_address(host)
+    if ip is None:
+        return None
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
+            or ip.is_unspecified or not ip.is_global)
+
+
+def local_name(host: str) -> bool:
+    """A name that Windows answers from this PC or the home network."""
+    h = str(host or "").strip().rstrip(".").lower()
+    return not h or "." not in h and ":" not in h or h == "localhost" or h.endswith(_LOCAL_ENDS) or h == socket.gethostname().lower()
+
+
+@contextlib.contextmanager
+def building_tunnel(allow=()):
+    """While open, this thread may look up SETUP_HOSTS and connect to what they answered with (port 443), and to the (ip, port)
+    pairs of `allow` (the servers of PIA's signed list)."""
+    was = getattr(_VPN, "setup", None)
+    _VPN.setup = set(was or ()) | {(str(i), int(p)) for i, p in allow}
+    try:
+        yield
+    finally:
+        _VPN.setup = was
+
+
+def setup_name(host) -> bool:
+    return getattr(_VPN, "setup", None) is not None and str(host or "").rstrip(".").lower() in SETUP_HOSTS
+
+
+def setup_found(addresses, port: int = 443) -> None:
+    """What one of SETUP_HOSTS answered with: the mark allows these."""
+    marks = getattr(_VPN, "setup", None)
+    if marks is not None:
+        marks.update((str(a), int(port)) for a in addresses)
+
+
+def setup_allows(host: str, port) -> bool:
+    marks = getattr(_VPN, "setup", None)
+    return marks is not None and (str(host), port) in marks
+
+
+@contextlib.contextmanager
+def home_lookup(name: str):
+    """While open, this thread may ask Windows for this one name (the search server for the VPN, which is at home)."""
+    was = getattr(_VPN, "home", None)
+    _VPN.home = str(name).rstrip(".").lower()
+    try:
+        yield
+    finally:
+        _VPN.home = was
+
+
+def _may_look_up(name) -> bool:
+    if name is None:
+        return True
+    name = name.decode("ascii", "replace") if isinstance(name, (bytes, bytearray)) else str(name)
+    return (address_inside(name) is not None or local_name(name) or setup_name(name)
+            or name.rstrip(".").lower() == getattr(_VPN, "home", None))
+
+
+def _may_reach(host, port) -> bool:
+    host = host.decode("ascii", "replace") if isinstance(host, (bytes, bytearray)) else str(host)
+    if host in ("", "<broadcast>"):
+        return True
+    inside = address_inside(host)
+    if inside is None:
+        return local_name(host)
+    return inside or setup_allows(host, port)
+
+
+def _net_refuse() -> None:
+    raise VpnDown("The VPN is on, and this would have gone out around it, so it was refused.", "Not Connected")
+
+
+def _net_on() -> bool:
+    """For the walls only: also on in a trial of code (FIXER_NO_PUBLIC, which can only add refusals)."""
+    return os.environ.get("FIXER_NO_PUBLIC") == "1" or vpn_on(_NET[0])
+
+
+def _net_guard(event: str, args) -> None:
+    if event not in _NET_EVENTS or getattr(_VPN, "inside", False):
+        return
+    _VPN.inside = True
+    try:
+        if not _net_on():
+            return
+        if event in ("socket.connect", "socket.sendto", "socket.sendmsg"):
+            sock, address = args[0], args[1]
+            if address is None or sock.family not in (socket.AF_INET, socket.AF_INET6):
+                return
+            if not _may_reach(address[0], address[1]):
+                _net_refuse()
+        elif event == "socket.gethostbyaddr":              # a reverse lookup of a public address is a question to the outside too
+            if not (address_inside(args[0]) if address_inside(args[0]) is not None else _may_look_up(args[0])):
+                _net_refuse()
+        elif not _may_look_up(args[0]):
+            _net_refuse()
+    finally:
+        _VPN.inside = False
+
+
+def _wall_asyncio() -> None:
+    """asyncio on Windows connects and sends through calls that raise no audit event."""
+    if sys.platform != "win32":
+        return
+    from asyncio import windows_events
+
+    proactor = windows_events.IocpProactor
+    if getattr(proactor.connect, "_fixer_vpn", False):
+        return
+    connect, sendto = proactor.connect, proactor.sendto
+
+    def check(conn, address) -> None:
+        if address is not None and conn.family in (socket.AF_INET, socket.AF_INET6) and _net_on() and not _may_reach(address[0], address[1]):
+            _net_refuse()
+
+    def walled_connect(self, conn, address):
+        check(conn, address)
+        return connect(self, conn, address)
+
+    def walled_sendto(self, conn, buf, flags=0, addr=None):
+        check(conn, addr)
+        return sendto(self, conn, buf, flags, addr)
+    walled_connect._fixer_vpn = True
+    proactor.connect, proactor.sendto = walled_connect, walled_sendto
+
+
+def net_wall(root: str | os.PathLike) -> None:
+    """From here on this process's Python refuses every direct public connection and every lookup of an internet name while the
+    VPN is on. It can't be taken off, and it sees the calls of code that kept the original functions. It covers Python code, not
+    the programs it starts, and not native code that opens its own connections."""
+    if _NET:
+        return
+    _NET.append(os.fspath(root))
+    _wall_asyncio()
+    sys.addaudithook(_net_guard)
 
 
 # ---- nothing readable by an ordinary command (12-24: nothing is left as plain text, or visible to a directory listing
@@ -1195,3 +1404,7 @@ def migrate(path: str | os.PathLike, json_only: bool = True, lock: bool = False)
     if read_text(p) != text:             # and confirm what's now on disk reads back identically
         raise RuntimeError("post-migrate verify failed")
     return "sealed"
+
+
+if os.environ.get("FIXER_NO_PUBLIC") == "1":   # a check of code in the owner's own deploy while the VPN is on (fixer_wall)
+    net_wall(os.environ.get("FIXER_HOME", r"D:\FixerDesktop"))

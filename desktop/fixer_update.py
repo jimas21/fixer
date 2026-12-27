@@ -113,7 +113,7 @@ PROTECTED = {"fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_self.py"
              "comfy_guard.py", "uninstall.ps1", "run_tests.py", "skill_store.py", "fixer_box.py", "fixer_work.py",
              "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_courier.py",
              "fixer_wall.py", "tray.py", "fixer_tools.py", "fixer_engines.py", "fixer_knobs.py", "fixer_term.py", "fixer_code.py", "fixer_learn.py", "fixer_links.py", "fixer_anchor.py", "fixer_drill.py",
-             "brain_memory.py", "seal_back.py"}          # 12-25: his yes, and what it lets out
+             "brain_memory.py", "seal_back.py", "fixer_tunnel.py"}          # 12-25: his yes, and what it lets out
 KERNEL_FILES = ("fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_secure.py", "pair.py", "fixer_anchor.py", "fixer_drill.py",
                 "fixer_wall.py")
 GUARDS = {"fixer_update.py": "installing changes and going back", "fixerctl.py": "starting, stopping and deploying", "fixer_probe.py": "the test message after an install",
@@ -125,13 +125,15 @@ GUARDS = {"fixer_update.py": "installing changes and going back", "fixerctl.py":
           "fixer_tools.py": "which programs are installed", "fixer_knobs.py": "which settings ask", "fixer_term.py": "what the terminal may do",
           "fixer_learn.py": "which skills are kept", "fixer_engines.py": "how the chat engine is started",
           "fixer_links.py": "connections, and their keys", "fixer_code.py": "the page for coding", "fixer_anchor.py": "Put Fixer Back", "fixer_drill.py": "the trial of new recovery code",
-          "brain_memory.py": "how chats and memories are kept and sealed", "seal_back.py": "turning sealed records back"}
+          "brain_memory.py": "how chats and memories are kept and sealed", "seal_back.py": "turning sealed records back",
+          "fixer_tunnel.py": "how Fixer goes online"}
 NEEDED = {"fixer_desktop.py", "tray.py", "fixer_self.py", *KERNEL_FILES}      # without one of these nothing starts, or nothing goes back
 # suites that guard: the safety behaviour and the going-back itself. The frozen kernel's copies run on every change, also on one that
 # changes them; what no longer holds is listed in the question
 PINNED = {"explicit_safe_test.py", "guard_test.py", "session_test.py", "lookup_test.py", "tray_test.py", "uninstall_test.py",
           "update_test.py", "anchor_test.py", "recovery_test.py", "recovery_cuts_test.py", "resealed_test.py", "self_test.py", "probe_test.py", "song_test.py", "browser_test.py",
-          "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py", "work_session_test.py", "fetch_test.py", "knobs_test.py", "learn_test.py", "links_test.py", "tools_test.py", "engines_test.py", "wall_test.py", "term_test.py", "code_mode_test.py"}     # 12-25: alone in testing _blocked
+          "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py", "work_session_test.py", "fetch_test.py", "knobs_test.py", "learn_test.py", "links_test.py", "tools_test.py", "engines_test.py", "wall_test.py", "term_test.py", "code_mode_test.py",     # 12-25: alone in testing _blocked
+          "tunnel_test.py", "vpn_leak_test.py", "vpn_test_fakes.py"}
 NOT_SUITES = {"client_test.py", "trace_test.py", "video_scan_e2e.py"}      # tools that need the live server
 # A run of code that is not installed yet is always behind the wall. This suite can't be: it sets up the box for projects, and Windows gives a
 # program behind the wall nothing in a folder that a box may use. So it is not run in a check; he is told when the change is about the box
@@ -146,12 +148,14 @@ STATIC = {"brain_agent.py": ("MY_WORD", "owner_text", "_read_wording", "_blocked
                                "_song_host_public", "_SongNetGuard", "_install_song_net_guard", "_seal_configs_at_rest",
                                "_ip_not_public", "_checked_peer", "_PrivatePeer",
                                "_open_checked", "_his_links", "_HandsEnv", "_hands", "_yes_sources", "job_chat", "_chat_turn", "_chat_agent", "_chat_carry",
-                               "_open_questions", "_voice_answer", "_WorkStart", "_work_on", "_hands_on", "_mode_of", "job_code")}
+                               "_open_questions", "_voice_answer", "_WorkStart", "_work_on", "_hands_on", "_mode_of", "job_code",
+                               "job_vpn", "_vpn_set", "_vpn_stop_programs")}
 # where a request is on its way to becoming his words: what these hand it to is deep too, one step down (_handed). The name: the call after
 # which his words are taken, "" = all of it
 WORDS = {"job_chat": "", "_chat_turn": "", "_chat_agent": "Turn"}
 # of these, which call nearly all of their file, only the constants they read are followed, not what they call
-BIG = {"handle", "local_quit", "_HandsEnv", "_hands", "_yes_sources", "job_chat", "_chat_turn", "_chat_agent", "_chat_carry", "_open_questions", "_WorkStart", "_work_on", "job_code"}
+BIG = {"handle", "local_quit", "_HandsEnv", "_hands", "_yes_sources", "job_chat", "_chat_turn", "_chat_agent", "_chat_carry", "_open_questions", "_WorkStart", "_work_on", "job_code",
+       "job_vpn", "_vpn_set", "_vpn_stop_programs"}       # 12-27: (they name the programs they stop: following that would take in the whole file)
 MARKS = {"_approved", "_alone"}  # what a request carries once he said yes, or when the computer goes on by that yes: naming it on another line is deep too
 # the files that guard as a whole, and the two of which parts do: what sets something in one of these from another file is named
 _INTO = {"fixer_desktop.py": "the server: who may talk to Fixer, and what counts as your word", "brain_agent.py": "what the chat model may do by itself"}
@@ -159,17 +163,19 @@ _INTO = {"fixer_desktop.py": "the server: who may talk to Fixer, and what counts
 STORES = {"fixer_secure.py", "brain_memory.py", "seal_back.py", "fixer_work.py", "fixer_yes.py", "fixer_self.py", "fixer_fetch.py", "fixer_place.py",
           "fixer_links.py", "fixer_learn.py", "fixer_term.py", "fixer_knobs.py", "skill_store.py", "fixer_desktop.py", "fixerctl.py", "pair.py",
           "brain_skills.py", "fixer_tools.py"}
+_ONLINE = "how Fixer goes online"
 _WHO, _KEY, _RULE, _NET, _ASK = ("who may talk to Fixer", "the lock between the phone and Fixer", "the rule about explicit content", "what on your network it may reach", "what counts as your word or your yes")
 PART_GUARDS = {**{n: _ASK for n in ("job_chat", "_chat_turn", "_chat_agent", "_chat_carry", "_open_questions", "_voice_answer", "_WorkStart", "_work_on", "_hands_on", "_mode_of",
                                     "job_code", *MARKS)}, "MY_WORD": _ASK, "owner_text": _ASK, "_read_wording": _ASK, "_yes_sources": _ASK, "_hands": _ASK, "_HandsEnv": _ASK, "_blocked": "which links it may open",
                "Links": "which links it may open", "_his_links": "which links it may open", "seal": _KEY, "unseal": _KEY, "Keys": _KEY, "ReplayGuard": _KEY, "confirm_pairing": "pairing a phone",
                "_safe_payload": _RULE, "_words_explicit": _RULE, "_explicit_rule": _RULE, "_seal_configs_at_rest": "sealing settings", "_song_host_public": _NET, "_SongNetGuard": _NET,
-               "_install_song_net_guard": _NET, "_ip_not_public": _NET, "_checked_peer": _NET, "_PrivatePeer": _NET, "_open_checked": _NET}       # (any other: _WHO)
+               "_install_song_net_guard": _NET, "_ip_not_public": _NET, "_checked_peer": _NET, "_PrivatePeer": _NET, "_open_checked": _NET,
+               "job_vpn": _ONLINE, "_vpn_set": _ONLINE, "_vpn_stop_programs": _ONLINE}       # (any other: _WHO)
 DOOR = {"handle", "_deny", "seal", "unseal", "Keys", "ReplayGuard", "confirm_pairing", "_from_this_pc", "_local_ok", "_local_host_ok", "local_quit"}
 KINDS = (".json", ".ps1", ".cmd", ".txt", ".html")       # 12-26: what else may belong to its code: the shipped ones, and what Fixer makes
 SHIPPED = {"uninstall.ps1", "requirements.txt", "requirements-lock.txt", "comfyui-lock.txt", "local.example.json"}
 KEPT_BY_IT = {"keys.json", "macros.json", "tray.json", "hidden.json", "jobs.json", "names.json", "library.json"}      # what Fixer writes while it runs
-SEALED = ("keys.json", "macros.json", ".fixer-private/library.json", "civitai_token", "hf_token")
+SEALED = ("keys.json", "macros.json", ".fixer-private/library.json", "civitai_token", "hf_token", "pia_account")
 NOT_OURS = re.compile(r"(token|secret|credential|[.]bak|[.]new$|[.]old$)", re.I)
 IN_FLIGHT = {"swapping", "probing", "reverting"}
 KEEP = 12
@@ -1045,6 +1051,15 @@ def drop_request() -> None:
     (SELF / "ask.json").unlink(missing_ok=True)
 
 
+DEAD_PROXY = "http://127.0.0.1:9"
+
+
+def _vpn_on() -> bool:
+    """Is Fixer's VPN switched on (12-27)? A frozen kernel's copy of fixer_secure from before it knows none."""
+    on = getattr(_fx()._sec(), "vpn_on", None)
+    return bool(on and on(ROOT))
+
+
 def _norm(package: str) -> str:
     return re.sub(r"[-_.]+", "-", package.split("==")[0]).lower()
 
@@ -1064,6 +1079,8 @@ def _uv(args: list[str], limit: float = 300, index: bool = False) -> tuple[int, 
     # what it keeps (packages, the index, a Python should it ever want one) stays in the install; kept, so that what was fetched once
     # installs again without the network
     env = {**os.environ, "UV_CACHE_DIR": str(SELF / "uv" / "cache"), "UV_PYTHON_INSTALL_DIR": str(SELF / "uv" / "python"), "UV_TOOL_DIR": str(SELF / "uv" / "tools")}
+    if _vpn_on():                                        # 12-27: nothing of it goes out around the VPN; the port leads nowhere
+        env.update(HTTPS_PROXY=DEAD_PROXY, HTTP_PROXY=DEAD_PROXY, ALL_PROXY=DEAD_PROXY, NO_PROXY="127.0.0.1,localhost", UV_NO_CONFIG="1")
     r = subprocess.run([exe, *args, *more], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=limit, env=env,
                        stdin=subprocess.DEVNULL, creationflags=NO_WINDOW if sys.platform == "win32" else 0)
     return r.returncode, r.stdout + r.stderr
@@ -2621,6 +2638,8 @@ def back(target: str | None = None) -> dict:
         to = target or m.get("parent")
         if not to or not gen_ok(to):
             return {"result": "nothing", "why": "the version before is no longer kept"}
+        if _vpn_on() and "fixer_tunnel.py" not in ((manifest(to) or {}).get("files") or {}):
+            return {"result": "nothing", "why": "That version has no VPN. Turn the VPN off first."}
         was = _was()
         _note("staged", gen=to, prev=here, was=was)
         if not _wait_idle(_knob("IDLE_S", 900)):

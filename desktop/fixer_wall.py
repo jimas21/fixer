@@ -38,8 +38,11 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
+
+import fixer_secure as sec
 
 HOME = Path(os.environ.get("FIXER_HOME", r"D:\FixerDesktop"))
 OPEN = ("Projects", "tools", "tmp")                      # in HOME: programs may always write here
@@ -82,6 +85,9 @@ TRIAL = MINE - 0x200                                     # code on trial (fixer_
 _ME = f"S-1-16-{MINE}"
 _LOW = f"S:(ML;OICI;NW;;;S-1-16-{RANK})"
 _SHUT = f"S:(ML;OICI;NWNRNX;;;{_ME})"                    # the rank of this program, and nothing lower may read it either
+
+
+PROGRAMS_OFF = "programs are off while the VPN is on"
 
 
 class Off(Exception):
@@ -746,8 +752,27 @@ class Running:
         self.stop()
 
 
+_LIVE: "weakref.WeakSet[Running]" = weakref.WeakSet()    # 12-27: the runs that have not been stopped, for the VPN switched on
+BY_HAND: list = []                                       # set by fixerctl's deploy, run by the owner's own hand: never by the server
+
+
+def stop_all() -> int:
+    """Ends every program behind the wall that this process started. How many were still running."""
+    n = 0
+    for run in list(_LIVE):
+        n += run.wait(0) is None
+        run.stop()
+    return n
+
+
 def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: tuple | None, flags: int, rank: int = RANK,
             shown: bool = False) -> Running:
+    # 12-27: with the VPN on a program's own connections would go round it, and nothing carries them yet: none is started. A
+    # check of code in the owner's own deploy runs, told that its Python may not go out (fixer_secure.net_wall).
+    if vpn := sec.vpn_on(HOME):
+        if not BY_HAND:
+            raise Busy(PROGRAMS_OFF)                     # (it passes: nothing is remembered about the wall)
+        env = {**env, "FIXER_NO_PUBLIC": "1"}
     env = env if shown else {**HEADLESS, **env}
     if isinstance(argv, str):
         line = argv
@@ -786,6 +811,10 @@ def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: 
                                        block, ctypes.c_wchar_p(str(cwd)), ctypes.byref(si), ctypes.byref(pi)):
             raise Off(f"Windows did not start it (error {ctypes.get_last_error()})")
         run, job = Running(job, pi), None
+        _LIVE.add(run)
+        if sec.vpn_on(HOME) and not vpn:                 # switched on while it was being started
+            run.stop()
+            raise Busy(PROGRAMS_OFF)
         return run
     finally:
         if room is not None:

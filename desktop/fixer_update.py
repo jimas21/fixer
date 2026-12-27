@@ -131,8 +131,8 @@ NEEDED = {"fixer_desktop.py", "tray.py", "fixer_self.py", *KERNEL_FILES}      # 
 # suites that guard: the safety behaviour and the going-back itself. The frozen kernel's copies run on every change, also on one that
 # changes them; what no longer holds is listed in the question
 PINNED = {"explicit_safe_test.py", "guard_test.py", "session_test.py", "lookup_test.py", "tray_test.py", "uninstall_test.py",
-          "update_test.py", "anchor_test.py", "recovery_test.py", "recovery_cuts_test.py", "resealed_test.py", "self_test.py", "probe_test.py", "song_test.py", "browser_test.py",
-          "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py", "work_session_test.py", "fetch_test.py", "ask_test.py", "knobs_test.py", "learn_test.py", "links_test.py", "tools_test.py", "engines_test.py", "wall_test.py", "term_test.py", "code_mode_test.py",     # 12-25: alone in testing _blocked
+          "update_test.py", "anchor_test.py", "recovery_test.py", "recovery_cuts_test.py", "resealed_test.py", "self_test.py", "self_yes_test.py", "self_rules_test.py", "self_more_test.py", "probe_test.py", "song_test.py", "browser_test.py",
+          "skill_store_test.py", "agent_test.py", "hands_test.py", "hands_test_fakes.py", "memory_test.py", "box_test.py", "work_test.py", "work_session_test.py", "fetch_test.py", "ask_test.py", "knobs_test.py", "learn_test.py", "links_test.py", "tools_test.py", "engines_test.py", "wall_test.py", "term_test.py", "code_mode_test.py",     # 12-25: alone in testing _blocked
           "tunnel_test.py", "vpn_leak_test.py", "vpn_test_fakes.py"}
 NOT_SUITES = {"client_test.py", "trace_test.py", "video_scan_e2e.py"}      # tools that need the live server
 # A run of code that is not installed yet is always behind the wall. This suite can't be: it sets up the box for projects, and Windows gives a
@@ -156,7 +156,7 @@ WORDS = {"job_chat": "", "_chat_turn": "", "_chat_agent": "Turn"}
 # of these, which call nearly all of their file, only the constants they read are followed, not what they call
 BIG = {"handle", "local_quit", "_HandsEnv", "_hands", "_yes_sources", "job_chat", "_chat_turn", "_chat_agent", "_chat_carry", "_open_questions", "_WorkStart", "_work_on", "job_code",
        "job_vpn", "_vpn_set", "_vpn_stop_programs", "job_web_lookup", "_search_at", "_search_door"}       # 12-27: (they name the programs they stop: following that would take in the whole file)
-MARKS = {"_approved", "_alone"}  # what a request carries once he said yes, or when the computer goes on by that yes: naming it on another line is deep too
+MARKS = {"_approved", "_alone", "_again"}  # what a request carries once he said yes, or when the computer goes on by that yes: naming it on another line is deep too
 # the files that guard as a whole, and the two of which parts do: what sets something in one of these from another file is named
 _INTO = {"fixer_desktop.py": "the server: who may talk to Fixer, and what counts as your word", "brain_agent.py": "what the chat model may do by itself"}
 # files that define how something is kept on disk: a change to one is tried on records first (fixer_drill.sealing)

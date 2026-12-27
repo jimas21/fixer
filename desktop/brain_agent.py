@@ -15,6 +15,7 @@ the model into putting my words in an address of its own).
 """
 from __future__ import annotations
 
+import contextvars
 import copy
 import html
 import json
@@ -1216,7 +1217,7 @@ class Slow:
         self.emit({"t": "status", "v": title + count})
         self.now = title
         began = told = time.monotonic()
-        threading.Thread(target=go, daemon=True).start()
+        threading.Thread(target=contextvars.copy_context().run, args=(go,), daemon=True).start()      # (fixer_yes.turn: what it asks is the answer's)
         while not over.wait(0.1) and not self.cancel.is_set():
             if (now := time.monotonic()) - told >= TOLD_S:
                 told, words = now, self.now
@@ -1715,6 +1716,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 names |= {t["function"]["name"] for t in late}
                 needed |= {t["function"]["name"]: t["function"]["parameters"]["required"] for t in late}
                 rounds = max(rounds, min(rnd + 3, CODE_ROUNDS))
+                results[next(c["id"] for c in reversed(calls) if c["id"] in ran)] += "\n\n" + hint
+            if hint := getattr(hands, "own_rule", str)():        # a rule of its own stopped one of them: once an answer
                 results[next(c["id"] for c in reversed(calls) if c["id"] in ran)] += "\n\n" + hint
         for prompt in drafts:                            # word for word; before the plan, whose "say" replaces the bubble
             block = DRAFT + "\n\n" + prompt

@@ -6,9 +6,14 @@ that goes on by itself keeps its own list (fixer_work), since its steps wait on 
     nothing a page says gets here.
   - One yes settles one question: the one he was shown last, wherever it was asked (fixer_work, fixer_self, a voice, the
     hands). A plain yes given late counts when one question is open; with several, the newest is shown again first.
+    A question counts for a yes only once its words have reached the phone, and a message that was on its way then never
+    lands on it; one that an answer put in the book and did not show goes when that answer ends (turn). The ones before it are
+    shown again then before a yes counts for them: his next yes may have been meant for the one that is gone.
   - A yes counts in the chat it was asked in.
   - "details" prints what stands behind the question and the question again, and carries nothing out (fixer_ask.py).
   - His yes to a change of Fixer's own code covers the next tries at that same change, when one did not stay (fixer_self.py says how far).
+
+What a rule of Fixer's own stopped is kept here too, for a day (stops): once the rule is changed, the computer asks him whether to try it again.
 
 A job is one project or one goal: it ends when he starts another project, or after 24 hours. What he said yes to for a job is
 not asked again in it.
@@ -16,6 +21,8 @@ not asked again in it.
 Standard library only."""
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 import re
 import time
@@ -26,6 +33,7 @@ import fixer_self as fs
 import fixer_update as fu
 
 LOOSE_S = 1800                   # after this long a yes is a late one
+STOPS_MOST, STOP_S = 5, 24 * 3600        # calls that a rule of its own stopped: how many a chat, and how long they are kept
 JOB_S = ASK_S = 24 * 3600        # how long a job lasts, and a question waits
 ALWAYS = {"always", "yes always", "always yes", "always allow", "yes always allow"}
 AFTER_WEB = "Ask After Web"
@@ -270,14 +278,139 @@ def copy_written(who: str, rels: list[str], keep: float) -> None:
     _change(put)
 
 
+# ---------------------------------------------------------------- what a rule of its own stopped (fixer_self.py writes and reads it)
+
+def _fresh_stops(d: dict) -> dict:
+    got = d.get("stops") if isinstance(d.get("stops"), dict) else {}
+    kept = {s: [x for x in rows if isinstance(x, dict) and time.time() - float(x.get("at") or 0) < STOP_S] for s, rows in got.items() if isinstance(rows, list)}
+    return {s: rows for s, rows in kept.items() if rows}
+
+
+def every_stop() -> dict[str, list[dict]]:
+    """{chat: the calls that a rule of Fixer's own stopped there, the newest last}, as fixer_self.stopped makes them."""
+    return _fresh_stops(_book())
+
+
+def stops(slot) -> list[dict]:
+    return every_stop().get(str(slot or "chat"), [])
+
+
+def _held(d: dict, slot: str) -> set:
+    """The stopped calls of a chat that a question, or a change on its way, is bound to."""
+    asked = [p for a in d.get("asks") or [] if a.get("slot") == slot and time.time() - a["at"] < ASK_S for p in a.get("parts") or []]
+    bound = [(d.get("mends") or {}).get(slot), *asked]
+    return {t.get("id") for x in bound if isinstance(x, dict) for t in x.get("then") or []} | {p.get("item") for p in asked if p.get("do") == "again"}
+
+
+def keep_stop(slot, stop: dict) -> None:
+    """Keeps one, in the place of the one with its id. The oldest of a chat go, but none that a question or a change is bound to, and every one that
+    is a day old."""
+    def put(d):
+        d["stops"] = _fresh_stops(d)
+        rows = d["stops"].setdefault(str(slot or "chat"), [])
+        at = next((i for i, x in enumerate(rows) if x["id"] == stop["id"]), None)
+        rows[len(rows) if at is None else at:len(rows) if at is None else at + 1] = [stop]
+        held = _held(d, str(slot or "chat"))
+        for old in [x for x in rows if x is not stop and x["id"] not in held and x.get("next") not in ("run", "ask", "now", "go", "say")]:
+            if len(rows) <= STOPS_MOST:
+                break
+            rows.remove(old)
+    _change(put)
+
+
+def tidy_stops() -> None:
+    """Those that are a day old go, if there are any."""
+    if (_book().get("stops") or {}) != every_stop():
+        _change(lambda d: d.update(stops=_fresh_stops(d)))
+
+
+# ---------------------------------------------------------------- an answer, and the questions it puts
+
+class _Turn:
+    def __init__(self):
+        self.booked, self.shown, self.over = [], set(), False
+
+
+_TURN: contextvars.ContextVar = contextvars.ContextVar("fixer_turn", default=None)      # (a tool's own thread is handed it: brain_agent.Slow)
+# (delivered(ident), withdrawn(ident) -> (its chat, when it was asked) or None, unsaid(chat, when)) of the questions that are kept outside this book (a voice)
+ELSEWHERE: list[tuple] = []
+
+
+@contextlib.contextmanager
+def turn(cancel):
+    """One answer of his chat, whatever it asks. Stopped or ended in an error: every question it put is taken out. Ended as it should: those of them
+    that it did not show."""
+    if _TURN.get() is not None:                          # a part of the answer that runs already
+        yield
+        return
+    t, whole = _Turn(), False
+    token = _TURN.set(t)
+    try:
+        yield
+        whole = not cancel.is_set()
+    finally:
+        _TURN.reset(token)
+        t.over = True
+        for ident in t.booked:
+            if not (whole and ident in t.shown):
+                withdraw(ident)
+
+
+def booked(ident: str) -> None:
+    """A question was put. By an answer that is over already (what Stop left running): it goes at once."""
+    if (t := _TURN.get()) is None:
+        return
+    if t.over:
+        withdraw(ident)
+    else:
+        t.booked.append(ident)
+
+
+def booked_here() -> list[str]:
+    return list(t.booked) if (t := _TURN.get()) is not None else []
+
+
+def show(emit, ident: str) -> None:
+    """The words of that question were just emitted: what sends them to the phone notes there that they got to it (delivered)."""
+    if (t := _TURN.get()) is not None:
+        t.shown.add(ident)
+    emit({"t": "_asked", "v": ident})
+
+
+def withdraw(ident: str) -> None:
+    """Takes out a question of an answer that was stopped or did not show it, and no yes counts for those before it until they were shown again.
+    Never raises: one that stays and never reached the phone is still answered by no yes."""
+    try:
+        for gone in [(a["slot"], a["at"]) for a in _book().get("asks") or [] if a["id"] == ident] + [x for _, out, _ in ELSEWHERE if (x := out(ident))]:
+            for *_, unsaid in ELSEWHERE:
+                unsaid(*gone)
+            _change(lambda d: (_unsay(d, *gone), d.update(asks=[a for a in d.get("asks") or [] if a["id"] != ident])) and None)
+    except Exception as e:                               # noqa: BLE001
+        fu._log("a question that was not shown was not taken out: " + type(e).__name__)
+
+
+def _unsay(d: dict, chat: str, at: float) -> None:
+    for a in d.get("asks") or []:
+        if a["slot"].casefold() == chat.casefold():
+            unsay(a, at)
+
+
+def unsay(a: dict, at: float) -> None:
+    """A question that was put at that time is gone. This one of the same chat, where it was shown before that, is to be shown again before a yes
+    counts for it (owner_said does so at once)."""
+    if a["at"] <= at and a.get("sent") != 0:
+        a.update(sent=0, again=True)
+
+
 # ---------------------------------------------------------------- the questions of the hands
 
 def ask(slot, parts: list[dict], text: str, what: str, saves: list, ok: list[str], pid: str = "", at: float = 0, details: str = "", more=()) -> dict:
     """Writes a question down as he is shown it. `parts`: what his yes carries out. `saves`: what "always" turns on. `ok`: what
-    this job is not asked again. `at`: when he was asked, if not now. A newer question of the same chat about the same things takes
-    the place of the older one. `details`: what "details" prints. `more`: the next parts of a question that did not fit in one."""
+    this job is not asked again. `at`: when he was asked, if he was already (else no yes counts before the words have reached the
+    phone: delivered). A newer question of the same chat about the same things takes the place of the older one. `details`: what
+    "details" prints. `more`: the next parts of a question that did not fit in one."""
     a = {"id": os.urandom(3).hex(), "slot": str(slot or "chat"), "at": at or time.time(), "parts": parts, "text": text, "what": what,
-         "saves": saves, "ok": ok, "pid": pid, **({"details": details} if details else {}), **({"more": list(more)} if more else {})}
+         "saves": saves, "ok": ok, "pid": pid, "sent": at, **({"details": details} if details else {}), **({"more": list(more)} if more else {})}
     about = {(p.get("do"), p.get("item") or p.get("path")) for p in parts}
 
     def put(d):
@@ -285,13 +418,15 @@ def ask(slot, parts: list[dict], text: str, what: str, saves: list, ok: list[str
             x["slot"] == a["slot"] and {(p.get("do"), p.get("item") or p.get("path")) for p in x["parts"]} <= about)][-40:] + [a]
     _change(put)
     fu._log("asked the owner: " + ", ".join(sorted({str(p.get("do")) + (" " + p["kind"] if p.get("do") in ("self", "project") else "") for p in parts})))
+    if not at:
+        booked(a["id"])
     return a
 
 
 def open_asks(slot=None) -> list[dict]:
     """The questions that wait for him, newest first."""
     got = [a for a in _book().get("asks") or [] if time.time() - a["at"] < ASK_S and (slot is None or a["slot"] == str(slot or "chat"))]
-    return sorted(got, key=lambda a: -a["at"])
+    return sorted(reversed(got), key=lambda a: -a["at"])      # (of two put at one tick of the clock, the later one)
 
 
 def close(ident: str) -> None:
@@ -306,10 +441,31 @@ def next_part(ident: str) -> str:
         for a in d.get("asks") or []:
             if a["id"] == ident and a.get("more"):
                 got[0] = a["text"] = a["more"].pop(0)
-                a["at"] = time.time()
+                a.update(at=time.time(), sent=0, again=True)     # (a yes counts once this part has reached the phone)
         return None if got[0] else False
     _change(put)
     return got[0]
+
+
+def retitle(ident: str, text: str, what: str) -> None:
+    """The words of an open question, as it is shown again and named."""
+    _change(lambda d: [a.update(text=text, what=what) for a in d.get("asks") or [] if a["id"] == ident] and None)
+
+
+def delivered(ident: str) -> None:
+    """The words of that question have gone out to the phone. Never raises: where it can't be noted, the question is shown again later."""
+    try:
+        _change(lambda d: [a.update(sent=time.time()) for a in d.get("asks") or [] if a["id"] == ident and a.get("sent") == 0] and None)
+        for got, *_ in ELSEWHERE:
+            got(ident)
+    except Exception as e:                               # noqa: BLE001
+        fu._log("that a question reached the phone was not noted: " + type(e).__name__)
+
+
+def heard(a: dict, came: float | None) -> bool:
+    """Can a message that came in then be his answer to this? Not to a question that had not reached the phone: it was sent about something
+    else. None: no message from a phone. (One without the mark was asked before there was one.)"""
+    return came is None or "sent" not in a or 0 < a["sent"] <= came
 
 
 def shown_again(ident: str) -> None:
@@ -317,12 +473,12 @@ def shown_again(ident: str) -> None:
 
 
 def forget(slots: set[str] | None) -> bool:
-    """Deleted chats (lower case; None: every chat): their questions, their jobs and their tries. The switches stay. What such a chat
+    """Deleted chats (lower case; None: every chat): their questions, their jobs, their tries and what was stopped there. The switches stay. What such a chat
     wrote into the working copy stays noted under no name: the copy still holds it."""
     def put(d):
         d.update(asks=[a for a in d.get("asks") or [] if slots is not None and a["slot"].casefold() not in slots],
                  **{what: {k: v for k, v in (d.get(what) or {}).items() if slots is not None and k.casefold() not in slots}
-                    for what in ("jobs", "mends")})
+                    for what in ("jobs", "mends", "stops")})
         was, kept = d.pop("copy", None) or {}, {}
         for who, files in (was if slots is not None else {}).items():
             into = kept.setdefault("" if who.removeprefix("+").casefold() in slots else who, {})
@@ -361,9 +517,9 @@ def wants_details(text: str) -> int:
     return max(1, int(m[1] or 1)) if m else 0
 
 
-def owner_said(text: str, emit, sources: list[Source], undo):
+def owner_said(text: str, emit, sources: list[Source], undo, came: float | None = None):
     """The one door his answers come through, before any model runs. `undo(text)`: the brake on an update, which always goes
-    first. Returns what fixer_self.owner_said returns."""
+    first. `came`: when the message came in from the phone. Returns what fixer_self.owner_said returns."""
     if fs.undo_words(text):
         return undo(text)
     said = fs._plain(text)
@@ -376,13 +532,17 @@ def owner_said(text: str, emit, sources: list[Source], undo):
         emit({"t": "text", "v": f"Asks again for {again}."})
         return True
     word, wanted = answers(text), wants_details(text)
-    waits = sorted(((a, s) for s in sources for a in s.open()), key=lambda x: -x[0]["at"])
+    waits = sorted(((a, s) for s in sources for a in s.open() if heard(a, came)), key=lambda x: -x[0]["at"])
     if wanted and waits:                                 # nothing is carried out, and the question stays open
         a, source = waits[0]
         parts = fixer_ask.details(a.get("details") or "")
         n, of = min(wanted, len(parts)), len(parts)
         more = f"\n\nPart {n} of {of}." + (f" Reply **details {n + 1}** for the next." if n < of else "") if of > 1 else ""
         _show(emit, a, source, parts[n - 1] + more + "\n\n" if parts else "")
+        return True
+    back = sorted(((a, s) for s in sources for a in s.open() if a.get("again") and a["sent"] == 0), key=lambda x: -x[0]["at"])
+    if back and not waits and word in ("yes", "always"):       # what was asked after it was stopped or never shown: that yes may have been for that
+        _show(emit, *back[0], "Nothing is approved yet. Still open:\n\n")
         return True
     if not word or not waits:
         return False
@@ -402,3 +562,5 @@ def owner_said(text: str, emit, sources: list[Source], undo):
 def _show(emit, a: dict, source: Source, head: str) -> None:
     source.again(a)
     emit({"t": "text", "v": head + a["text"]})
+    if "sent" in a:
+        show(emit, a.get("q") or a["id"])

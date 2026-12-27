@@ -94,8 +94,25 @@ def _text(env, link: str, most: int = 16 * 2 ** 20) -> str:
         r.close()
 
 
+def starter_thing(name: str, row: dict) -> dict:
+    """What identifies the file of a known tool as it is listed now: every link that would be fetched, with the sum the list gives for it."""
+    import fixer_self
+    links = [[fixer_self.plain_link(r["url"]), r["sha"]] for r in (row, *row.get("more", ()))]
+    return {"starter": name, "link": links[0][0], "links": links}
+
+
 def find(name: str, env) -> dict:
     """The file of a known tool, as its maker lists it now: {"name", "url", "size", "sha"}."""
+    row = listed(name, env)
+    if any(official(r["url"]) != name for r in (row, *row.get("more", ()))):
+        e = ff.ruled(Trouble(f"{name} is listed at an address that is not its maker's"))
+        e.thing = starter_thing(name, row)              # what it would have fetched: what he is shown, and all that a repeat may fetch
+        raise e
+    return row if row["sha"] else {**row, "sha": published_sum(row["url"], env)}
+
+
+def listed(name: str, env) -> dict:
+    """The file of a known tool as its list names it now, at whatever address. find() takes it only from its maker's."""
     s = tool_starters.STARTERS[name]
     want = str(s.get("version") or "")
     try:
@@ -116,9 +133,7 @@ def find(name: str, env) -> dict:
         row = None
     if not row:
         raise Trouble(f"the list of {name} versions doesn't look as expected; a link to its portable archive works too")
-    if any(official(r["url"]) != name for r in (row, *row.get("more", ()))):
-        raise Trouble(f"{name} is listed at an address that is not its maker's")
-    return row if row["sha"] else {**row, "sha": published_sum(row["url"], env)}
+    return row
 
 
 def _fits(s: dict, rows: list[dict]) -> dict | None:
@@ -279,13 +294,14 @@ class _Out:
     def one(self) -> None:
         self.files += 1
         if self.files > MOST_FILES:
-            raise Trouble("the archive holds too many files to be a tool, so nothing of it is kept")
+            raise ff.ruled(Trouble("the archive holds too many files to be a tool, so nothing of it is kept"))
 
     def took(self, n: int) -> None:
         self.left -= n
         if self.left < 0:
-            raise Trouble("there is not enough room to unpack it" if self.room < self.most else
-                          "the archive unpacks to far more than its size allows for, so nothing of it is kept")
+            if self.room < self.most:
+                raise Trouble("there is not enough room to unpack it")
+            raise ff.ruled(Trouble("the archive unpacks to far more than its size allows for, so nothing of it is kept"))
 
     def folder(self, parts: list[str]) -> None:
         self.one()
@@ -515,7 +531,7 @@ def _tries(root: Path, name: str) -> tuple[list[str], list[tuple[str, str]]]:
 
 def _answers(root: Path, tries: list[tuple[str, str]], path: list[str]) -> tuple[str, str, str]:
     """(program, how it was asked, the first line it said), or Trouble: it goes nowhere."""
-    dead = set()
+    dead, ran = set(), False
     (fu.ROOT / "tmp").mkdir(parents=True, exist_ok=True)
     for rel, ask in tries:
         exe = root.joinpath(*_parts(rel))
@@ -526,7 +542,9 @@ def _answers(root: Path, tries: list[tuple[str, str]], path: list[str]) -> tuple
             dead.add(rel)
         if code == 0 and _version(words):
             return rel, ask, next(x.strip() for x in words.splitlines() if x.strip())[:200]
-    raise Trouble(f"{Path(tries[0][0]).name} does not answer when it is asked for its version, so it is not put in use")
+        ran = ran or code == 0
+    no = Trouble(f"{Path(tries[0][0]).name} does not answer when it is asked for its version, so it is not put in use")
+    raise ff.ruled(no) if ran else no                    # it ran and named no version: a judgement; it did not run: it is broken
 
 
 # ---------------------------------------------------------------- a tool
@@ -729,7 +747,8 @@ def engine_in(src: Path, card: dict, env) -> tuple[str, dict]:
         code, words = behind([str(root.joinpath(*kind["program"].split("/"))), kind["ask"]], root)
         version = (m[m.lastindex] if (m := re.search(kind["version"], words, re.M)) else "") if kind["version"] else _version(words)
         if code != 0 or not version:
-            raise Trouble("the engine does not answer when it is asked for its version, so it is not put in place")
+            no = Trouble("the engine does not answer when it is asked for its version, so it is not put in place")
+            raise no                                     # (no rule to offer: an engine is only put in place after his yes, where nothing is offered)
         _libraries(root, others, room)
         if kind.get("serves") and not _serves(root, kind):
             raise Trouble("the engine does not start here, or a library is missing, so it is not put in place" +

@@ -1905,7 +1905,7 @@ def _asks(slot=None) -> list[dict]:
 
 
 def _ask_him(**a) -> dict:
-    a = {"id": os.urandom(3).hex(), "at": time.time(), "state": "open", **a}
+    a = {"id": os.urandom(3).hex(), "at": time.time(), "state": "open", "sent": 0, **a}
     sec.update_json(_asks_file(), lambda d: d.update(asks=[x for x in d.get("asks") or [] if time.time() - x["at"] < ASK_S][-40:] + [a]),
                     indent=None)
     fu._log("asked the owner: " + a["kind"] + " for a project")
@@ -1981,8 +1981,22 @@ _REPLY = {"run": "Reply **yes**, **always** or **no**. Always turns Ask After We
 def questions(slot) -> list[dict]:
     """What waits here for his yes in this chat, for the yes book (fixer_yes.Source), newest first."""
     said = lambda a: "Add " + a["what"] if a["kind"] == "packages" else re.sub("^(copy|runn)ing", lambda m: "Copy" if m[1] == "copy" else "Run", a["what"])  # noqa: E731
-    return [{"id": a["id"], "at": a["at"], "text": f"**{said(a)}?**\n\n{_REPLY.get(a['kind'], 'Reply **yes** or **no**.')}"}
-            for a in sorted(_asks(slot), key=lambda a: -a["at"]) if a["state"] == "open"]
+    return [{"id": a["id"], "at": a["at"], "text": f"**{said(a)}?**\n\n{_REPLY.get(a['kind'], 'Reply **yes** or **no**.')}",
+             **{k: a[k] for k in ("sent", "again") if k in a}} for a in sorted(reversed(_asks(slot)), key=lambda a: -a["at"]) if a["state"] == "open"]
+
+
+def delivered(ident: str) -> None:
+    """As fixer_yes.delivered, for a question kept here: its words have gone out to the phone."""
+    if any(a["id"] == ident and a.get("sent") == 0 for a in _asks()):
+        sec.update_json(_asks_file(), lambda d: [a.update(sent=time.time()) for a in d.get("asks") or [] if a["id"] == ident and a.get("sent") == 0]
+                        and None, indent=None)
+
+
+def unsaid(chat: str, at: float) -> None:
+    """As fixer_yes.unsay, for the questions kept here."""
+    import fixer_yes
+    if mine := [a["id"] for a in _asks() if a["state"] == "open" and a["slot"].casefold() == chat.casefold()]:
+        sec.update_json(_asks_file(), lambda d: [fixer_yes.unsay(a, at) for a in d.get("asks") or [] if a["id"] in mine] and None, indent=None)
 
 
 def shown_again(ident: str) -> None:
@@ -1994,7 +2008,7 @@ def owner_said(text: str, emit, slot, go_on=None, only: str = "", always: bool =
     (fixer_yes.owner_said) found to be the last he was shown, else the newest here. True: dealt with; a Note: the answer carries
     on, told what he approved; False: he said no; None: nothing for this place. `always`: and from here on. `go_on(session, its old job)`: takes up work that
     had ended meanwhile."""
-    waits = sorted((a for a in _asks(slot) if a["state"] == "open" and only in ("", a["id"])), key=lambda a: -a["at"])[:1]
+    waits = sorted((a for a in reversed(_asks(slot)) if a["state"] == "open" and only in ("", a["id"])), key=lambda a: -a["at"])[:1]
     if not waits:
         return None
     import fixer_yes
@@ -2222,10 +2236,12 @@ class Session:
                           for x in s["plan"]], **more}
 
     def say(self, kind: str, text: str = "", file: tuple[str, bytes] | None = None, **more) -> None:
-        """A message in the chat, or a file: kept until the phone has it, also over a restart."""
+        """A message in the chat, or a file: kept until the phone has it, also over a restart. One that asks him carries the id of its question
+        ("_q", never sent): a yes counts for it once the message has reached the phone."""
         with self.lock:
+            asks = (more.get("ask") or {}).get("id")
             f = {"t": "file", "name": file[0], "v": base64.b64encode(file[1]).decode()} if file else {
-                "t": "info", "hunt": text, "work": self.card(kind, **more)}
+                "t": "info", "hunt": text, "work": self.card(kind, **more), **({"_q": asks} if asks and asks != "own" else {})}
             self.s["n"] += 1
             self.out.append({**f, "n": self.s["n"]})
             _keep_out(self.s["id"], self.out)
@@ -2259,6 +2275,12 @@ class Session:
         if f.get("t") == "status":
             v = str(f.get("v") or "")
             self.status(f"{self._where()}: {v[:1].lower()}{v[1:]}")
+        elif f.get("t") == "_asked":                     # the words just said are a question of the yes book (fixer_yes.show)
+            with self.lock:
+                if self.out:
+                    self.out[-1] = {**self.out[-1], "_q": f["v"]}
+                    _keep_out(self.s["id"], self.out)
+            self.emit(f)
         elif f.get("t") == "file":
             self.say("state", file=(f["name"], base64.b64decode(f["v"])))
         elif f.get("t") == "text" and (v := str(f.get("v") or "").strip()):

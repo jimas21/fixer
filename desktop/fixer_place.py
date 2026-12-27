@@ -314,7 +314,7 @@ def _gguf(part: dict, env) -> tuple[str, dict]:
         files, names = [ff.held_file(c) for c in cards], [_real_name(c) for c in cards]
         try:
             facts = fe.gguf_fits(files, names)
-        except fe.Bad as e:
+        except fe.Bad as e:                              # (its check of what is in the files)
             raise Trouble(str(e)) from None
         except OSError:
             raise Trouble("a part of it is not here any more; get it again") from None
@@ -331,7 +331,7 @@ def _gguf(part: dict, env) -> tuple[str, dict]:
             raise Trouble(NO_ENGINE)
         need, most = sum(f.stat().st_size for f in files), env.model_room()
         if most and need > most:
-            raise Trouble(f"it is {ff.size_words(need)}, and this PC can hold a chat model of about {ff.size_words(most)}; a smaller version of it (Q4 or less) may fit")
+            raise ff.ruled(Trouble(f"it is {ff.size_words(need)}, and this PC can hold a chat model of about {ff.size_words(most)}; a smaller version of it (Q4 or less) may fit"))
         s = fe.split(names[0])
         stem = ff.clean_name((s[0][:50] if s else re.sub(r"(?i)\.gguf$", "", part["name"])) + ".gguf")[:-5]
         to = [env.chat_folder() / (f"{stem}-{i + 1:05d}-of-{len(files):05d}.gguf" if s else f"{stem}.gguf") for i in range(len(files))]
@@ -365,6 +365,14 @@ def _repo(card: dict) -> dict[str, dict]:
     """What this chat has fetched of the folder a file with raw weights is from: {name: item}."""
     top = card["url"].rpartition("/")[0]
     return {c["url"].rpartition("/")[2]: c for c in ff.cards(card["slot"]) if top and c["url"].rpartition("/")[0] == top and ff.held_file(c).is_file()}
+
+
+def _several(card: dict) -> list[list[str]]:
+    """[[id, fingerprint], ...] of the files that go in place with this item, itself among them: the parts of a split model, or the folder of
+    raw weights."""
+    kind = _weights(card)
+    rows = _parts(card) if kind == "gguf" else [c for _, c in sorted(_repo(card).items())] if kind == "raw" else [card]
+    return [[c["id"], c["got"]] for c in rows]
 
 
 def _family(card: dict, facts: dict | None = None) -> str:
@@ -784,6 +792,38 @@ def _from_project(kind: str, want: str, ctx, out: list) -> dict:
     return out[0]
 
 
+def meant(args: dict, ctx) -> tuple[dict, dict | None]:
+    """As fixer_fetch.meant: the item by its id, a folder of his by its whole path, a file of the project by its path and what is in it now."""
+    kind, want, to = (str(args.get(k) or "").strip() for k in ("as", "item", "to"))
+    if kind not in TABLE:
+        return args, None                                # (undo takes the last one back, whatever that is by then)
+    out = dict(args)
+    if kind == "pc_folder":
+        try:
+            out["to"] = str(_folder(to, ctx.env))
+        except Trouble:
+            return args, None
+    c, sure = ff.one_of(ctx.slot, want)
+    if c:
+        if not sure:
+            return args, None
+        out["item"] = c["id"]
+        here = {"to": str(out.get("to") or ""), "project": ctx.work.turn.pid if kind == "project" and ctx.work else ""}
+        if kind == "chat_model" and len(files := _several(c)) > 1:       # every one of them, as it is now
+            here["parts"] = files
+        return out, {**ff.thing(c, ff.held_file(c).is_file()), **here}
+    if ctx.work and kind in (*LIBRARIES, "pc_folder"):
+        sha = hashlib.sha256()
+        try:
+            for n, p in sorted(ctx.work.take_out(want)):
+                with open(p, "rb") as f:
+                    sha.update(n.encode("utf-8", "replace") + b"\0" + hashlib.file_digest(f, "sha256").digest())
+        except (OSError, fixer_work.Trouble):
+            return args, None
+        return out, {"project": ctx.work.turn.pid, "path": want, "got": sha.hexdigest(), "to": str(out.get("to") or "")}
+    return args, None
+
+
 def call(name: str, args: dict, ctx) -> tuple[str, bool]:
     if name == "models":
         return _models(args, ctx), False
@@ -819,6 +859,8 @@ def _place(args: dict, ctx, copies: list) -> tuple[str, bool]:
     his = bool(card and card["source"] == "him")
     part = {"do": "place", "as": kind, "name": title, "to": to, "use": use,
             **({"item": card["id"]} if card else {"path": want}), **({"why": str(args["why"])[:300]} if args.get("why") else {})}
+    if files := (getattr(ctx, "pin", None) or {}).get("parts"):        # a call made again: with the files he was shown and no others
+        part["pin"] = files
     if kind == "chat_model":
         part["slot"] = ctx.env.slot_name()
         if not there:
@@ -1137,6 +1179,8 @@ def _saved(part: dict, names: list[str], ctx) -> None:
 def put(card: dict, part: dict, env, work=None) -> str:
     """One fetched item to its place; also the last step of a side job (then without the chat's project)."""
     src = ff.held_file(card)
+    if part.get("pin") and _several(card) != part["pin"]:
+        raise Trouble("the files of that model are not the ones you were shown, so nothing is put in place")
     if part["as"] == "chat_model" and part.get("use") and card["state"] == "placed" and not src.is_file() and (at := _there(card, env)):
         said, back = _again(part, at, env)
         _note(card["slot"], card["id"], part["name"], back, env)

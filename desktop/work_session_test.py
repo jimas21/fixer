@@ -106,8 +106,9 @@ class Server:
 
 def chat(slot="chat:a", ask="please build it", held=None, mode="default"):
     frames = []
-    me = fs.Turn(slot, ask, frames.append)
-    w = fw.Work(slot, mode, me, frames.append, threading.Event(), held=lambda: held or {}, moved=True)
+    hear = lambda f: None if f["t"] == "_asked" else frames.append(f)  # noqa: E731   (that a question was shown is not a frame for the phone)
+    me = fs.Turn(slot, ask, hear)
+    w = fw.Work(slot, mode, me, hear, threading.Event(), held=lambda: held or {}, moved=True)
     w.start = Server(slot, mode)
     w.frames = frames
     return w

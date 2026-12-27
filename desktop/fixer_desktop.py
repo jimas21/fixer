@@ -86,6 +86,7 @@ import collections
 import concurrent.futures
 import contextlib
 import fnmatch
+import functools
 import gc
 import hashlib
 import hmac
@@ -5939,12 +5940,25 @@ def _asked_kind(ask: dict) -> str:
     return ", ".join(sorted(kinds)) or ("voice" if ask.get("id") == "voice" else "work")
 
 
+def _a_turn(does):
+    """12-27: a question that an answer puts in the yes book counts for a yes only once it reached the phone, and goes when the answer did not show it
+    (fixer_yes.turn)."""
+    @functools.wraps(does)
+    def run(p, emit, cancel, *more):
+        with fixer_yes.turn(cancel):
+            return does(p, emit, cancel, *more)
+    return run
+
+
+@_a_turn
 def _chat_turn(p: dict, emit, cancel):
     global LAST_BRAIN
     p["_queue"] = _jobs_for(p)                           # the line is cut down to what this room may know
     # First, before any words are looked at: a carry has none of mine, so it can never be an old "approve" or "undo" again.
     if isinstance(p.get("carry"), dict):
         return _chat_carry(p, emit, cancel)
+    if p.get("_again"):                                  # the computer makes a stopped call again (_begin_again): no message, and no model
+        return _call_again(p, emit, cancel)
     alone = p.get("_alone")                              # the computer began it (_begin_try): there is no message of his in it
     stepped = ""                                         # he spoke past a character, to the assistant
     if found := _role_of(p, emit):                       # before his words are looked at: a yes to a character is no approval
@@ -5969,7 +5983,8 @@ def _chat_turn(p: dict, emit, cancel):
                                   if isinstance(m, dict) and m.get("role") != "assistant"), "")
     # 12-25: whatever asked, it is the question he was shown last that a yes or no answers, and only that one
     asked_by = _yes_sources(as_sent, emit, cancel)
-    voice_last = max((a["at"] for a in asked_by[1].open()), default=0) >= max((a["at"] for s in asked_by for a in s.open()), default=0)
+    heard = lambda s: [a["at"] for a in s.open() if fixer_yes.heard(a, p.get("_came"))]  # noqa: E731
+    voice_last = bool(heard(asked_by[1])) and max(heard(asked_by[1])) >= max(x for s in asked_by for x in heard(s))
     word = "undo" if fixer_self.undo_words(mine) else fixer_yes.answers(mine)
     asks = sorted((a for s in asked_by for a in s.open()), key=lambda a: -a["at"]) if word else []
     answering, about = time.monotonic() if word == "undo" or asks else None, "itself" if word == "undo" else _asked_kind(asks[0]) if asks else ""
@@ -5977,13 +5992,15 @@ def _chat_turn(p: dict, emit, cancel):
         log.info("his answer: %s to %s", word, about)
         emit({"t": "status", "v": "Working…"})
     try:
-        said = False if alone or stepped else fixer_yes.owner_said(mine, emit, asked_by, lambda _: bool(fixer_self.undo_now(emit)))
+        said = False if alone or stepped else fixer_yes.owner_said(mine, emit, asked_by, lambda _: bool(fixer_self.undo_now(emit)), p.get("_came"))
     finally:
         if answering:
             log.info("his answer: %s to %s done in %.1f s", word, about, time.monotonic() - answering)
     if said is True:
         _ask_frame(as_sent, emit, cancel, 0)             # another one may be open still
         return
+    if isinstance(said, fixer_self.Again):               # his yes to "Try again": that call, and no model
+        return _call_again({**as_sent, "_again": str(said)}, emit, cancel)
     if not alone and not stepped and not said and not fixer_yes.answers(mine) and voice_last:      # the name of one of several voices, or a longer yes
         _voice_answer(mine, as_sent.get("slot"))
     if isinstance(said, str):                            # his yes, and the answer carries on as one he approved
@@ -6644,6 +6661,7 @@ def _fit_chat(p: dict, port: int, cancel, window: int, msgs: list, marks: list, 
     return got, k, n
 
 
+@_a_turn
 def _chat_agent(p: dict, emit, cancel, port: int) -> str | None:
     """12-23: a chat turn where the model has real tools and decides for itself (brain_agent.py). Phones that can take
     a "plan" frame say "agent" in their caps and send the personality alone; the rest of the prompt is written here."""
@@ -7412,6 +7430,8 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         elif frame.get("t") == "text" and brain_agent.DRAFT in frame["v"]:
             replies.append(frame["v"])                   # a shown prompt counts as reply in the log line
         emit(frame)
+        if frame.get("t") == "plan" and ctx.get("hands"):
+            ctx["hands"].put_out(emit)
 
     def read(url):
         text = _read_page(url, cancel)
@@ -7476,7 +7496,10 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                 _carry_drop(slot, entry)
         if not cancel.is_set() and (line := under()):
             emit({"t": "text", "v": "\n\n" + line})
+            if ctx.get("hands"):
+                ctx["hands"].put_out(emit)
         if not cancel.is_set():
+            _voice_shown(slot, emit, parked or "".join(replies).strip())
             _ask_frame(p, emit, cancel, asked_from)
         ended = (stopped() if cancel.is_set() else "failed" if broke[0] else "done" if planned[0] or ctx.get("became") else
                  "length" if end.get("finish") == "length" else "empty" if not "".join(replies).strip() else
@@ -7541,6 +7564,8 @@ def _ask_frame(p: dict, emit, cancel, since: float) -> None:
     """The question under this answer once more as a frame of its own, for an app that shows it with buttons."""
     if _code_caps(p) and (asks := _open_questions(p, emit, cancel)) and asks[0]["at"] >= since - 1:
         emit({"t": "ask", "v": fixer_code.question(asks[0])})
+        if "sent" in asks[0]:
+            fixer_yes.show(emit, asks[0].get("q") or asks[0]["id"])
 
 
 def _code_note(p: dict, rec) -> str:
@@ -7576,7 +7601,7 @@ class _CodeEnv:
         return was
 
     def asks(self) -> list[dict]:
-        return _open_questions(self.p, self.emit, self.cancel)
+        return _open_questions(self.p, self.emit, self.cancel)      # (the page looks by itself, seen or not: that shows him no question)
 
     def model(self) -> dict:
         repo = _chat_model(self.p.get("model"))
@@ -7937,9 +7962,12 @@ def _yes_sources(p: dict, emit, cancel) -> list:
 
     def voice():
         v = VOICE_ASKED.get(chat)
-        return [{"id": "voice", "at": v["at"], "text": "**Add that voice?**\n\nReply **yes** or **no**."}] if v and not v["ok"] else []
+        return [{"id": "voice", "at": v["at"], "text": "**Add that voice?**\n\nReply **yes** or **no**.",
+                 **{k: v[k] for k in ("q", "sent", "again") if k in v}}] if v and not v["ok"] else []
 
     def hands(text, ask, always):
+        if ask["parts"][0]["do"] == "again":             # "Try again": the answer itself makes the call (_call_again)
+            return fixer_self.again_answer(slot, ask, fixer_yes.answers(text), emit)
         me, steps, early = fixer_self.Turn(slot, "", emit), None, []
         me.how = _how(p)
         if "steps" in (p.get("caps") or []):             # what his yes starts is a step like any other, and is shown at once
@@ -8201,16 +8229,24 @@ async def _tries() -> None:
     while True:
         try:
             more, ready = await loop.run_in_executor(None, fixer_self.to_carry_on)
-            for slot, rec in ready:
+            again = await loop.run_in_executor(None, fixer_self.to_repeat, _question_open)      # (after the look above: that notes how an install ended)
+            for begin, slot, what in [*((_begin_again, *x) for x in again), *((_begin_try, *x) for x in ready)]:
                 if not (CHATS_ACTIVE or QUEUE.busy() or QUEUE.waiting() or LLAMA.paused_for):       # his own chats, pictures and videos go first
-                    await _begin_try(slot, rec)
+                    await begin(slot, what)
                     break                                    # (the next one when this one is over)
         except Exception as e:                               # noqa: BLE001 - he is told at his next message
             log.warning("a change that did not stay was not taken up: %s", e.__class__.__name__)
             return
-        if not more:
+        if not (more or again or await loop.run_in_executor(None, fixer_self.repeats_wait)):
             return
         await asyncio.sleep(TRIES_LOOK_S)
+
+
+def _still_his(chat: str, how: dict) -> bool:
+    """May the computer begin something in that chat: the phone is paired, the chat is there, and still in that mode?"""
+    with ROOM_LOCK:
+        room = _room_of(chat)
+    return KEYSTORE.get(how.get("phone") or "") is not None and not brain_memory.RECORDS.deleted(chat) and (not room or room["mode"] == _mode_of(how))
 
 
 async def _begin_try(slot: str, rec: dict) -> Job | None:
@@ -8218,11 +8254,8 @@ async def _begin_try(slot: str, rec: dict) -> Job | None:
     loop, how, chat, at = asyncio.get_running_loop(), rec["how"], _chat_of(slot).casefold(), rec["at"]
 
     def can() -> bool:
-        with ROOM_LOCK:
-            room = _room_of(chat)
         repo = _chat_model(how.get("model"))
-        return (KEYSTORE.get(how.get("phone") or "") is not None and not brain_memory.RECORDS.deleted(chat) and (not room or room["mode"] == _mode_of(how))
-                and _tune("chat_agent", 1) >= 1 and gguf_choice(repo) is not None and _model_settings(repo).get("tools", True)     # (words alone would fix nothing)
+        return (_still_his(chat, how) and _tune("chat_agent", 1) >= 1 and gguf_choice(repo) is not None and _model_settings(repo).get("tools", True)     # (words alone would fix nothing)
                 and fixer_self.take_up(slot, at))
     if not await loop.run_in_executor(None, can):
         await loop.run_in_executor(None, fixer_self.put_down, slot, at, False)
@@ -8233,6 +8266,122 @@ async def _begin_try(slot: str, rec: dict) -> Job | None:
     QUEUE.start_side(job, loop)
     job.task.add_done_callback(lambda _: loop.run_in_executor(None, fixer_self.put_down, slot, at, not job.stop_reason and job.error is None))
     return job
+
+
+# 12-27: what a rule of Fixer's own stopped, once that rule was changed and the change stays (fixer_self.stopped): the computer asks "Try again: <the
+# whole call>?", and only his yes makes it, once. The question waits for the phone as a background reply does. No model runs.
+
+def _question_open(slot: str) -> bool:
+    """Does anything wait for his yes in this chat (as _yes_sources has them)?"""
+    voice = VOICE_ASKED.get(_chat_of(slot).casefold())
+    return bool(fixer_work.questions(slot) or voice and not voice["ok"] or fixer_hands.waiting(slot))
+
+
+async def _begin_again(slot: str, s: dict) -> Job | None:
+    """The reply in which he is asked; None: not here, and the chat is told at his next message, or not yet, while another question waits."""
+    loop, how, ident = asyncio.get_running_loop(), s.get("how") or {}, s["id"]
+    if await loop.run_in_executor(None, _question_open, slot):
+        return None
+    if not await loop.run_in_executor(None, lambda: _still_his(_chat_of(slot).casefold(), how) and fixer_self.take_again(slot, ident)):
+        await loop.run_in_executor(None, fixer_self.leave_to_chat, slot, ident)
+        return None
+    job = Job("chat", {**{k: v for k, v in how.items() if k not in ("phone", "asked")}, "slot": slot, "ack": True, "messages": [{"role": "user", "text": fixer_self.BY_ITSELF}],
+                       "_alone": s["installed"], "_again": ident, "_phone": how["phone"], "_loop": loop}, how["phone"])
+    QUEUE.start_side(job, loop)
+    job.task.add_done_callback(lambda _: loop.run_in_executor(None, fixer_self.again_over, slot, ident, "cut off"))      # (when it did not get that far)
+    return job
+
+
+_HERE = "It was fetched before"
+
+
+def _done_words(tool: str, got: str) -> str:
+    """What came of a call that was made again, for him. A download says itself whether anything was fetched."""
+    if tool != "fetch" or got.startswith("Fetched:"):
+        return "Done."
+    return "It is here already, so nothing was fetched." if got.startswith(_HERE) else "Downloading now."
+
+
+@_a_turn
+def _call_again(p: dict, emit, cancel) -> None:
+    """A stopped call whose rule was changed. First the computer asks him (a skill's own question, which adds nothing, is that question). After his yes
+    the call is made, under the rules as they are now; it may ask its own. Stopped again: he is told why, and it ends there."""
+    slot, ident, began = str(p["slot"]), str(p["_again"]), time.time()
+    s = next((s for s in fixer_yes.stops(slot) if s["id"] == ident and s.get("next") in ("now", "go")), None)
+    if not s:
+        return
+    say = lambda text: emit({"t": "text", "v": text + "\n\n"})  # noqa: E731
+    tool, args, result, over, first = s["tool"], dict(s["args"]), "cut off", False, s["next"] == "now"
+    me, steps = fixer_self.Turn(slot, "", emit), _steps_for(p, emit, None, None, 0)
+    try:
+        if first:
+            emit(_agent_frame(p))
+        if not fixer_self._still_in(s):                  # undone, gone back or changed again since
+            result = "the change is no longer in"
+            say(f"**Not tried again:** {fixer_self._no_longer_in(s)}")
+            return
+        shop = _skills(emit, slot, _mode_of(p)).shop if tool == "suggest_skill" else None
+        hands = None if tool == "suggest_skill" else _hands(p, me, emit, cancel, _work_on(p, me, emit, cancel), "")
+        if hands:
+            hands.pin = s.get("is")                      # the call may act on that and nothing else
+        if (shop or hands) and not fixer_self.same_thing(s, hands, shop):    # by its id, and only as it was when it was stopped
+            result = "it is not the same any more"
+            say(f"**Not tried again:** What was stopped is gone or has changed since:\n{s['words']}")
+            return
+        if first:
+            result = "he is asked"                       # (the record stays open for his answer)
+            say(f"**Installed:** {fixer_self._names(s['files'])}" + (f" ({s['tries']} tries)" if s["tries"] > 1 else ""))
+            if tool != "suggest_skill":
+                say(fixer_self.again_ask(slot, ident))
+                _ask_frame(p, emit, cancel, began)
+                fixer_self.reached(slot, ident, emit)
+                return
+        else:
+            say(f"**Trying again:** {s['words']}")
+        step, held = steps.begin(brain_agent.step_of(tool, args)), []
+        try:
+            if tool == "suggest_skill":                  # its text is shown under the heading, so it is held back for that
+                fixer_self.mark_outside(slot)            # what strangers wrote, as when the chat asks for it
+                got = shop.handle(tool, args, slot, held.append) if shop else "Not done: skills are not suggested in chat now."
+            elif hands:
+                links = brain_agent.Links()
+                if s.get("source") in ("him", "search", "page"):         # who gave the link then, as the computer noted it
+                    links.add(str(args.get("link") or ""), s["source"])
+                got = hands.call(tool, args, False, links)[0]
+            else:
+                got = "Not done: this is switched off on the computer."
+        except Exception as e:                           # noqa: BLE001 - he is told, whatever it was
+            got = f"That didn't work ({type(e).__name__})."
+        question = hands.written() if hands and not cancel.is_set() else ""      # (shown below only where the call is said to have gone on)
+        new = [a for a in fixer_yes.open_asks(slot) if a["at"] >= began]       # (a skill's question is shown by the call itself)
+        worked = bool(new) or tool != "suggest_skill" and brain_agent._worked(tool, args, got)
+        steps.end(step, str(got), not worked)
+        if cancel.is_set():
+            return
+        if first and new and (head := fixer_self.again_shown(slot, ident, new[0]["id"])):
+            say(head)
+        for f in held:
+            emit(f)
+        if isinstance(got, fixer_self.Stopped):
+            result, over = "stopped again", True
+            say("\n\n".join(x for x in (f"**Stopped again:** {got.why.rstrip('.')}.{got.rule}", got.shown, "Nothing more is tried.") if x))
+        elif not worked:
+            result = "it was not one file" if isinstance(got, fixer_hands.Found) else "it did not work"
+            why = re.sub(r"^Not (?:offered\.|asked:) | Tell him so in a sentence\.$", "", str(got)) if tool == "suggest_skill" else brain_agent._why(got, 300) + "."
+            say(f"**Not done:** {why.replace('He already has it', 'You have it already').replace('he said', 'you said')}" +
+                (f"\n{got.shown}" if isinstance(got, fixer_hands.Found) else ""))
+        else:
+            result = "you were asked" if new else "it was here already" if tool == "fetch" and got.startswith(_HERE) else "it was not stopped"
+            if out := [*(hands.told() if hands else []), *([question] if question else [])] or ([] if new else [_done_words(tool, got)]):
+                say("\n\n".join(out))
+                if question:
+                    hands.put_out(emit)
+        _ask_frame(p, emit, cancel, began)
+        if first and new:
+            fixer_self.reached(slot, ident, emit)
+    finally:
+        fixer_self.again_over(slot, ident, result, over)
+        log.info("trying a stopped call again: %s", result)
 
 
 def _repository(link: str) -> bytes:
@@ -9423,6 +9572,43 @@ def _his_link(link: str, p: dict) -> bool:
     return link in brain_agent.Links(_his_links(p))
 
 
+def _voice_put(chat: str) -> None:
+    """The question about a voice was put: as one in the yes book, it counts for a yes once its words reached the phone (the model says them)."""
+    q = "voice-" + secrets.token_hex(3)
+    VOICE_ASKED[chat].update(q=q, sent=0)
+    fixer_yes.booked(q)
+
+
+def _voice_shown(slot, emit, said) -> None:
+    """The answer in which it was put has words: they are the question."""
+    v = VOICE_ASKED.get(_chat_of(slot).casefold())
+    if v and said and v.get("sent") == 0 and v.get("q") in fixer_yes.booked_here():
+        fixer_yes.show(emit, v["q"])
+
+
+def _voice_delivered(q: str) -> None:
+    for v in list(VOICE_ASKED.values()):
+        if v.get("q") == q and v.get("sent") == 0:
+            v["sent"] = time.time()
+
+
+def _voice_withdrawn(q: str) -> tuple | None:
+    for chat, v in list(VOICE_ASKED.items()):
+        if v.get("q") == q:
+            VOICE_ASKED.pop(chat, None)
+            return chat, v["at"]
+    return None
+
+
+def _voice_unsaid(chat: str, at: float) -> None:
+    if (v := VOICE_ASKED.get(_chat_of(chat).casefold())) and v.get("q"):
+        fixer_yes.unsay(v, at)
+
+
+fixer_yes.ELSEWHERE.append((_voice_delivered, _voice_withdrawn, _voice_unsaid))
+fixer_yes.ELSEWHERE.append((fixer_work.delivered, lambda _: None, fixer_work.unsaid))      # (a work's question is put by no answer: it goes with the work)
+
+
 def _voice_answer(text: str, slot) -> None:
     """His message, read before the model sees it: a yes to the voice file he was shown, or the name of one of several. Only
     this lets a link the model found be added, so it can't ask and add within one answer."""
@@ -9463,11 +9649,13 @@ def _add_voice(args: dict, p: dict) -> str:
         if len(found) > 1:                               # "as" without its " 2": he says "Sky"
             VOICE_ASKED[chat] = {"at": time.time(), "ok": set(), "links": {
                 y["link"]: {y["name"], y["name"][:-3], re.sub(r" \d+$", "", y["as"])} - {"Voice"} for y in found}}
+            _voice_put(chat)
             return (f"Not added yet. {x['from']} has {len(found)} voice files: " + ", ".join(y["name"] for y in found[:40])
                     + ". Ask me which one, then add it with source: " + "; ".join(y["link"] for y in found[:40]))
         link = x["link"]
         if not his and link not in asked["ok"]:
             VOICE_ASKED[chat] = {"at": time.time(), "ok": set(), "links": {link: set()}}
+            _voice_put(chat)
             size = f"its size ({x['size'] / 1e6:.1f} MB)" if x["size"] else "that the site doesn't say its size"
             return (f"Not added yet. Tell me its name ({x['name']}), where it is from ({x['from']}) and {size}, and ask if it is the "
                     f"one. After my yes, add it with source {link}")
@@ -19201,6 +19389,7 @@ class Job:
         self.count = 0                                       # results so far; the numbers stay when old ones are dropped
         self.error: str | None = None
         self.acked = False
+        self.asked: list[str] = []                           # questions its words put, noted as delivered when a phone got them
         self.subs: set = set()
         self.loop = None                                     # set by submit
         self._pos: int | None = None                         # last position announced
@@ -19214,6 +19403,11 @@ class Job:
                 self.last_words = obj.get("v") or ""
             return
         t = obj.get("t")
+        if t == "_asked":                                    # (for the computer itself: never sent; a watcher notes it as the words go out)
+            self.asked.append(obj["v"])
+            for q in list(self.subs):
+                q.put_nowait(obj)
+            return
         if t == "progress":
             self.progress = obj.get("v")
         elif t == "status":
@@ -20065,6 +20259,14 @@ async def _watch(job: Job, send, phone: str, reattach: bool = False, after: int 
         send = _vpn_beside(send, job.vpn_was)
     q: asyncio.Queue = asyncio.Queue()
     job.subs.add(q)
+    earlier = list(job.asked)                            # (no await between the two: each question comes to this watcher once)
+
+    async def out(obj: dict):                            # a question that a frame carries reached the phone when the frame did: its own phone
+        ident = obj.get("v") if obj.get("t") == "_asked" else obj.get("_q")
+        if obj.get("t") != "_asked":
+            await send({k: v for k, v in obj.items() if k != "_q"} if "_q" in obj else obj)
+        if ident and job.phone == phone:
+            await asyncio.get_running_loop().run_in_executor(None, fixer_yes.delivered, ident)
     if after and job.op in ("hunt", *KEPT_OPS) and job.phone == phone:      # it has these: a long hunt needn't hold or send them again
         job.results = [r for r in job.results if r["n"] > after]
         if job.op == "work":
@@ -20085,7 +20287,9 @@ async def _watch(job: Job, send, phone: str, reattach: bool = False, after: int 
             await send({"t": "work", "v": card})
         for r in list(job.results):                # results published before this watcher (re-attach)
             if r["n"] > after:
-                await send(r)
+                await out(r)
+        for ident in earlier if job.phone == phone else ():
+            await asyncio.get_running_loop().run_in_executor(None, fixer_yes.delivered, ident)
         if job.state == "running":
             if job.status:
                 await send({"t": "status", "v": job.status})
@@ -20102,7 +20306,7 @@ async def _watch(job: Job, send, phone: str, reattach: bool = False, after: int 
                     continue
                 if obj is _END:
                     break
-                await send(obj)                    # live frames, results included (they carry "n")
+                await out(obj)                     # live frames, results included (they carry "n")
         if job.stop_reason:
             await send({"t": "info", "stopped": job.stop_reason})
             end = time.monotonic() + 3                 # an answer says how far it came, once what it was doing has let go
@@ -20951,6 +21155,7 @@ def _vpn_beside(send, was: bool):
 
 async def handle(request: web.Request) -> web.StreamResponse:
     global LAST_CHAT, CHATS_ACTIVE, LAST_SEEN, LEFT_AT, FREE_AFTER_MIN, FREE_AFTER_SAVED
+    came = time.time()                                 # when his message came in (fixer_yes.owner_said)
     op = request.match_info["op"]
     if op not in JOBS:
         return web.Response(status=404)
@@ -20989,6 +21194,9 @@ async def handle(request: web.Request) -> web.StreamResponse:
 
     async def send(obj: dict):
         nonlocal seq
+        if obj.get("t") == "_asked":                   # what was written before it holds a question: the phone has it now
+            await asyncio.get_running_loop().run_in_executor(None, fixer_yes.delivered, obj["v"])
+            return
         frame = seal(key, json.dumps(obj).encode(), f"{aad}|{seq}".encode())
         # 11-17: a phone suspended in the background stops reading; an unbounded write would hang on a full buffer
         # forever. At least ~200 KB/s, so a 10 MB video over a slow away connection isn't cut off.
@@ -21075,7 +21283,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
             if op == "chat" and isinstance(payload, dict) and payload.get("background") is True:
                 payload = {k: v for k, v in payload.items() if not k.startswith("_")}      # private keys: never from the phone
                 payload.update(_queue=[j for j in QUEUE.snapshot() if j["kind"] != "chat"], _eta_s=QUEUE.eta_running(),
-                               _phone=phone, _loop=loop, ack=True)
+                               _phone=phone, _loop=loop, _came=came, ack=True)
                 job = Job(op, payload, phone)
                 payload = None
                 QUEUE.start_side(job, loop)
@@ -21088,6 +21296,8 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 payload.pop("_slot", None)
                 payload.pop("_loop", None)
                 payload.pop("_alone", None)
+                payload.pop("_again", None)
+                payload["_came"] = came
             if op in ("code", "compare", "characters") and isinstance(payload, dict):
                 payload = {**{k: v for k, v in payload.items() if not k.startswith("_")}, "_phone": phone}
             if op == "warm" and isinstance(payload, dict):

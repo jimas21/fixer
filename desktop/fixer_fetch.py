@@ -63,6 +63,13 @@ class Several(Exception):
 
 # ---------------------------------------------------------------- words
 
+def ruled(e: Exception) -> Exception:
+    """Marks a refusal, where it is made, as a rule of Fixer's own: a judgement that he may want changed (fixer_self.py offers that). Without the
+    mark it is an ordinary refusal: a slip in the call, how things are just now, what a site said, what guards Fixer."""
+    e.own_rule = True
+    return e
+
+
 def clean_name(name: str) -> str:
     """A file name from a site, as Windows can keep it and as he can trust it: no control or direction characters (they can make
     an .exe read as a .jpg), 80 characters at most, the real ending always there."""
@@ -333,16 +340,48 @@ def _civitai(u, env) -> tuple[str, list[dict], str]:
         got = _json(env, f"https://civitai.com/api/v1/models/{model[1]}")
         version = ((got or {}).get("modelVersions") or [{}])[0].get("id")
     got = _json(env, f"https://civitai.com/api/v1/model-versions/{version}") or {}
-    rows, bad = [], False
+    rows, bad = [], []
     for x in got.get("files") or []:
         if x.get("pickleScanResult") not in (None, "Success") or x.get("virusScanResult") not in (None, "Success"):
-            bad = True
+            bad.append(_row(x.get("name") or "", x.get("downloadUrl") or "", 0, (x.get("hashes") or {}).get("SHA256")))
             continue
         rows.append({**_row(x.get("name") or "", x.get("downloadUrl") or "", 0, (x.get("hashes") or {}).get("SHA256")),
                      "nsfw": bool((got.get("model") or {}).get("nsfw"))})      # (its size is only roughly known: the file's own answer says it)
     if bad and not rows:
-        raise Trouble("Civitai's own safety scan has not passed that file")
+        e = ruled(Trouble("Civitai's own safety scan has not passed that file"))
+        e.refused = bad                                  # the files of that version: what was stopped (known)
+        raise e
     return (got.get("model") or {}).get("name") or "Civitai", rows, "file" if v and len(rows) == 1 else ""
+
+
+def file_link(link: str) -> str:
+    """The address of the one file a link means, where that is known without asking the site: a link to a file itself, as look_up would fetch it.
+    "" = a page or a list, where another file can stand by the time it is fetched."""
+    try:
+        u = urllib.parse.urlsplit(link)
+        host = re.sub(r"^www\.", "", (u.hostname or "").lower())
+    except ValueError:
+        return ""
+    if u.scheme.lower() != "https" or not host:
+        return ""
+    if host == "huggingface.co":
+        m = re.match(r"/((?:datasets/|spaces/)?)([\w.-]+/[\w.-]+)(?:/(tree|blob|resolve|raw)/([^/]+)(?:/(.*?))?)?/?$", u.path)
+        if not m or m[2].startswith(("api/", "docs/", "blog/", "papers/")):
+            return link
+        if m[3] not in ("blob", "resolve", "raw") or not m[5]:
+            return ""
+        return f"https://huggingface.co/{m[1]}{m[2]}/resolve/{m[4]}/{urllib.parse.quote(urllib.parse.unquote(m[5]))}"
+    if host == "github.com":
+        m = re.match(r"/([\w.-]+)/([\w.-]+?)(?:\.git)?(?:/(.*?))?/?$", u.path)
+        if not m or m[1] in ("features", "topics", "search", "orgs", "settings", "marketplace"):
+            return link
+        rest = m[3] or ""
+        if b := re.match(r"(?:blob|raw)/(.+)", rest):
+            return f"https://raw.githubusercontent.com/{m[1]}/{m[2]}/{b[1]}"
+        return "" if not rest or re.match(r"releases(?:/latest|/tag/[^/]+)?$", rest) else link
+    if host in ("civitai.com", "civitai.red"):
+        return link if re.fullmatch(r"/api/download/models/\d+", u.path) else ""
+    return link
 
 
 def look_up(link: str, env) -> tuple[str, list[dict], bool]:
@@ -669,7 +708,8 @@ def go(ident: str, env, emit, cancel) -> None:
                 else:
                     text += "\n\n" + env.put(card, card["then"])
             except Exception as e:                       # noqa: BLE001 - fetched all the same
-                text += f"\n\nNot put in place: {_words(e)}."
+                import fixer_self
+                text += f"\n\nNot put in place: {_words(e)}." + fixer_self.rule_named(e)
     except Stopped:
         return
     except Trouble as e:
@@ -858,6 +898,43 @@ def _mine(ctx, ident: str) -> dict:
     return c
 
 
+def one_of(slot, want: str) -> tuple[dict | None, bool]:
+    """(the item of this chat that `want` means, as _mine takes it; is that all it can mean: its id, or a name that only one file has)."""
+    here = cards(slot)
+    if c := next((c for c in here if c["id"] == want), None):
+        return c, True
+    hits = [c for c in here if want and c["name"].casefold() == want.casefold()]
+    return (hits[-1], len({(c["link"], c["url"], c["sha"], c["got"]) for c in hits}) == 1) if hits else (None, False)
+
+
+def thing(c: dict, there: bool = True) -> dict:
+    """What identifies an item to him: the link it came from, who gave that, and its own fingerprints. "lost": it can be named but not acted on (no
+    link to show, a copy of a project's file, or its file is deleted already), so it is never tried."""
+    got = {"id": c["id"], "name": c["name"], "link": "" if c.get("made") else c["link"] or c["url"], "url": c["url"], "source": c["source"],
+           "sha": c["sha"], "got": c["got"]}
+    return got if there and got["link"] else {**got, "lost": True}
+
+
+def meant(args: dict, ctx, look: bool = True) -> tuple[dict, dict | None]:
+    """For a call that may be made again later (fixer_self.py): its arguments with ids in the place of names, and what identifies the thing it
+    means now. None (not exactly one thing) or "lost": the computer never makes the call again. `look`: the maker's list may be read, to say which
+    link a known tool is."""
+    import fixer_self
+    link, want = (str(args.get(k) or "").strip() for k in ("link", "item"))
+    if link:
+        if url := file_link(link):                       # (the file itself: "url", without which it is never tried again)
+            url = fixer_self.plain_link(url)
+            return args, {"link": url, "want": want, "url": url}
+        return args, {"link": fixer_self.plain_link(link), "want": want}
+    tool = _tools().starter_name(want)
+    if tool and not any(want.casefold() in (c["id"], c["name"].casefold()) for c in cards(ctx.slot)):
+        return {**args, "item": tool}, _tools().starter_thing(tool, _tools().listed(tool, ctx.env)) if look and ctx.env else None
+    c, sure = one_of(ctx.slot, want)
+    if not (c and sure):
+        return args, None
+    return {**args, "item": c["id"]}, thing(c)
+
+
 def _state(c: dict) -> str:
     live = LIVE.get(c["id"])
     if c["state"] == "going" and c.get("convert"):
@@ -893,6 +970,9 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
         if tool and not any(want.casefold() in (c["id"], c["name"].casefold()) for c in cards(ctx.slot)):
             ctx.emit({"t": "status", "v": f"Looking for {tool}"})
             row = _tools().find(tool, ctx.env)
+            pin = getattr(ctx, "pin", None) or {}        # a call made again: exactly the links he was shown
+            if pin.get("starter") and _tools().starter_thing(tool, row)["links"] != [[x, y] for x, y in pin["links"]]:
+                raise Trouble(f"{tool} is listed at another link than the one you were shown, so nothing was fetched")
             link = want = ""
             c = new_card(ctx.slot, ctx.mode, ctx.phone, grant=ctx.grant_kept(), link=row["url"], url=row["url"], site=site_of(row["url"]),
                          name=clean_name(row["name"]), size=row["size"], sha=row["sha"], source="starter", listed=True,
@@ -927,6 +1007,20 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
 def _asked(c: dict, args: dict) -> dict:
     """Its part of a question."""
     return {"do": "get", "item": c["id"], **({"why": str(args["why"])[:300]} if args.get("why") else {})}
+
+
+def _refused_thing(link: str, want: str, bad: list[dict]) -> dict:
+    """What a safety scan stopped, where that is exactly one file (of `bad`, those of one version): its own address, which is all that a
+    "Try again" may fetch, and its checksum where the site gave one ("sum"). Else there is no "url", and nothing is tried again."""
+    import fixer_self
+    url, name = file_link(link), want                    # (a link to a file is the file: it stays as it is)
+    hits = [r for r in bad if not want or r["name"].casefold() == want.casefold()]
+    if not url:
+        url, name = (file_link(hits[0]["url"]), hits[0]["name"]) if len(hits) == 1 else ("", want)
+    if not url:
+        return {"link": fixer_self.plain_link(link), "want": want}
+    url = fixer_self.plain_link(url)
+    return {"link": url, "want": name, "url": url, **({"sum": hits[0]["sha"]} if len(hits) == 1 and hits[0]["sha"] else {})}
 
 
 def _tools():
@@ -968,8 +1062,21 @@ def _unknown(link: str, ctx) -> str:
 def known(link: str, want: str, source: str, ctx, card: dict | None = None) -> dict:
     """The card of a file at a link that may be opened."""
     ctx.emit({"t": "status", "v": f"Looking at {site_of(link)[:40]}"})
-    title, rows, one = look_up(link, ctx.env)
+    try:
+        title, rows, one = look_up(link, ctx.env)
+    except Trouble as e:
+        if (bad := getattr(e, "refused", None)) is not None:
+            e.thing = _refused_thing(link, want, bad)
+        raise
     row = pick(title, rows, one, want)
+    pin = getattr(ctx, "pin", None) or {}                # a call made again: the file he was shown and no other
+    if "want" in pin and pin.get("url"):
+        import fixer_self
+        if fixer_self.plain_link(row["url"]) != pin["url"]:
+            raise Trouble("the site gives another file there than the one you were shown, so nothing was fetched")
+        if pin.get("sum") and row["sha"] not in ("", pin["sum"]):
+            raise Trouble("what is in that file has changed since it was stopped, so nothing was fetched")
+        row = {**row, "sha": pin.get("sum") or row["sha"]}       # (where the site gives none now: what comes in is held to it)
     new = {"link": link, "url": row["url"], "site": site_of(link), "name": clean_name(row["name"]), "size": row["size"], "sha": row["sha"],
            "source": source, "listed": bool(want) or not one, **({"nsfw": row["nsfw"]} if "nsfw" in row else {})}
     if not new["sha"] and _tools().official(new["url"]):
@@ -1060,9 +1167,9 @@ def approved(part: dict, ctx, then: dict | None = None) -> str:
     if not c["url"]:                                     # a link he was shown: it may be opened now
         try:
             c = known(c["link"], c.get("want") or "", "asked", ctx, c)
-        except Several as e:
+        except Several:                                  # (what is there is told where every refusal is: fixer_hands)
             remove(c["id"])
-            return listing(e.title, e.rows)
+            raise
     said, _ = start(c, ctx)
     c = load(c["id"]) or c
     if then and c["state"] == "ready":

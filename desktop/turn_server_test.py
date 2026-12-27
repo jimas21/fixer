@@ -787,6 +787,192 @@ async def case_it_carries_on_by_itself():
         fd.KEYSTORE, fd.QUEUE.loop, fd.QUEUE.wake = keys, was, wake
 
 
+async def case_a_stopped_call_again():
+    """12-27: a rule of its own stopped a call, and a change of that rule went in. The computer asks him "Try again" by itself, and his yes makes the call
+    once, with no model either time."""
+    fs, fu, loop = fd.fixer_self, fd.fixer_update, asyncio.get_running_loop()
+    calls, said, hold = [], [], threading.Event()
+    hold.set()
+    args = {"id": "a/b/comfyui", "reason": "r"}
+
+    class Shop:
+        still = asks = False
+        tool_names = {"suggest_skill"}
+
+        def meant(self, ident):
+            return {"id": ident, "digest": "0", "source": "kit"}
+
+        def handle(self, name, a, slot, emit):
+            calls.append((name, a, slot, {x.get("next") for x in fy.stops(slot)}))
+            hold.wait(10)
+            if self.still:
+                return fs.stopped(slot, name, a, "Not offered.", ("skill_store.py", "_policy"), "It shows signs", shown="run.md line 4: x")
+            if self.asks:
+                fy.ask(slot, [{"do": "skill", "item": a["id"], "request": {"id": a["id"], "name": "comfyui", "commit": "0" * 40, "digest": "0", "dangers": 0}}], "Add it?", "Add it?", [], [])
+                emit({"t": "text", "v": "**Add the skill?** Reply **yes** or **no**."})
+                return "He has been shown the skill."
+            return "The skills catalogue couldn't be used (OSError)."
+    shop = Shop()
+
+    def went_in(slot, tool="suggest_skill", a=args, result="installed", source="", rule="skill_store.py", **more):
+        """What stands in the book when the new version runs: the call was stopped, and the change of its rule was handed over from a message of his."""
+        me = fs.Turn(slot, "install the comfyui skill", lambda f: None, mends=True)
+        (fu.ROOT / rule).write_text("def _policy():\n    return 1\n", encoding="utf-8")
+        fs.stopped(slot, tool, a, "Not offered.", (rule, "_policy"), "It shows signs", label="Add the skill comfyui", source=source, me=me,
+                   thing=shop.meant(a["id"]) if tool == "suggest_skill" else None)
+        fu.work_clear()
+        fu.work_write(rule, "def _policy():\n    return 2\n", by=slot)
+        sent = {"slot": slot, "mode": "default", "mode_level": 0, "model": "slot:Default", "caps": ["agent", "steps", "carry"], "personality": "me",
+                "messages": [{"role": "user", "text": "yes"}], "_loop": loop, "_phone": "me", **more}
+        fs._go(slot, fs._yes(fs._scope(), 0, fs._then(slot)), "c1", fd._how(sent))
+        if result == "installed":
+            (fu.ROOT / rule).write_text(fu.work_read(rule), encoding="utf-8")
+        fu._outcome(result, "", cand="c1", files=[rule])
+
+    async def settled(s=6):
+        await asyncio.sleep(0.05)
+        end = time.monotonic() + s
+        while (not fd.TRIES_WATCH.done() or fs.AGAIN_NOW or fs.RUNS_NOW) and time.monotonic() < end:
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.05)
+
+    async def shown(slot) -> str:
+        got = []
+
+        async def send(f):
+            got.append(f)
+        job = next(j for j in fd.QUEUE.side if j.op == "chat" and j.slot == slot)
+        await fd._watch(job, send, "me", reattach=True)
+        fd.QUEUE.ack(job)
+        said.append(got)
+        return words(got)
+
+    def reply(word, slot, came=None) -> str:
+        """His message, as the server takes it; `came`: when it came in."""
+        got = []
+        try:
+            fd._chat_turn({"slot": slot, "mode": "default", "mode_level": 0, "model": "slot:Default", "caps": ["agent", "steps", "carry"], "personality": "me",
+                           "messages": [{"role": "user", "text": word}], "_phone": "me", "_came": came or time.time()}, got.append, threading.Event())
+        except fd.UserFacing as e:                       # (it answered nothing, so it went on to a chat model, and there is none here)
+            return f"to the model: {e}"
+        return words(got)
+    real = fd._skills
+
+    def skills(*a, **k):
+        got = real(*a, **k)
+        got.shop = shop
+        return got
+    fd.KEYSTORE, keys = types.SimpleNamespace(get=lambda phone: b"k" if phone == "me" else None), fd.KEYSTORE
+    was, wake, runner = fd.QUEUE.loop, fd.QUEUE.wake, fd.queue_runner(None)
+    try:
+        with logged(), swapped((fu, "spawn_kernel", lambda c: 1), (fd, "TRIES_LOOK_S", 0.05), (fd, "_skills", skills),
+                               (fd, "_chat_llama_once", lambda *a: calls.append("a model") or ("", [])), (fd.LLAMA, "ensure", lambda *a: calls.append("a model") or 1)):
+            shop.asks = True
+            went_in("chat:Skill")
+            # the server starts again, on the new version; not beside an answer to him
+            fd.CHATS_ACTIVE += 1
+            await runner.__anext__()
+            await asyncio.sleep(0.4)
+            check(not calls and fy.stops("chat:Skill")[0]["next"] == "run", "his own chats go first")
+            fd.CHATS_ACTIVE -= 1
+            await settled()
+            check(calls == [("suggest_skill", args, "chat:Skill", {"now"})], f"the skill is shown for his yes, once, and no model: {calls}")
+            text = await shown("chat:Skill")
+            check("**Installed:** desktop/skill_store.py" in text and "**Try again:** Add the skill comfyui from `a/b/comfyui`?" in text
+                  and text.index("**Try again:**") < text.index("**Add the skill?**"), f"what he sees, waiting for the phone: {text}")
+            check(any(f["t"] == "agent" for f in said[-1]) and any(f["t"] == "step" for f in said[-1]), "with its step")
+            s, asks = fy.stops("chat:Skill")[0], fy.open_asks("chat:Skill")
+            check(s["next"] == "ask" and "how" not in s and len(asks) == 1 and asks[0]["what"] == "Try again: Add the skill comfyui from a/b/comfyui?"
+                  and asks[0]["parts"][0]["do"] == "skill", f"one question, the skill's own, named with the whole source: {s} {asks}")
+            check(fs.is_outside("chat:Skill") and fu.outcome()["seen"] and fs.outcome_note("chat:Skill") == "", "told once")
+            fs.AGAIN_NOW.clear()                         # (another start)
+            fd._watch_tries()
+            await settled()
+            check(len(calls) == 1, "never twice, a restart or not")
+            fy.close(asks[0]["id"])                      # (answered)
+            fd._watch_tries()
+            await settled()
+            check(fy.stops("chat:Skill")[0]["result"] == "you were asked" and len(calls) == 1, "and noted")
+            # stopped again: why, and it ends there
+            shop.still = True
+            went_in("chat:Still")
+            await settled()
+            text = await shown("chat:Still")
+            s = fy.stops("chat:Still")[0]
+            check("**Stopped again:** It shows signs." in text and "run.md line 4: x" in text and "Nothing more is tried." in text and s["over"] and len(calls) == 2, f"a second refusal stops: {text} {s}")
+            check(not fy.open_asks("chat:Still") and not fy.mends().get("chat:Still"), "no question and no further change comes of it")
+            fd._watch_tries()
+            await settled()
+            check(len(calls) == 2, "nothing more by itself")
+            # it did not work for another reason
+            shop.still = shop.asks = False
+            went_in("chat:Down")
+            await settled()
+            text = await shown("chat:Down")
+            check("**Not done:** The skills catalogue couldn't be used" in text and fy.stops("chat:Down")[0]["result"] == "it did not work", f"told: {text}")
+            # the hands: nothing before his yes, then the same rules, and the link as he gave it
+            n = len(calls)
+            link = {"action": "get", "link": "https://127.0.0.1/a.bin"}
+            went_in("chat:Fetch", "fetch", link, source="him", rule="fixer_fetch.py")
+            tried = []
+            with swapped((fh.OF["fetch"], "look_up", lambda *a: tried.append(a) or (_ for _ in ()).throw(fd.fixer_fetch.ruled(fh.OF["fetch"].Trouble("only whole https links can be fetched"))))):
+                await settled()
+                text = await shown("chat:Fetch")
+                check("**Try again:** Download from this link?\n`https://127.0.0.1/a.bin`" in text and not tried and fy.stops("chat:Fetch")[0]["next"] == "ask", f"it only asks: {text}")
+                check(not any(f["t"] == "_asked" for f in said[-1]) and fy.open_asks("chat:Fetch")[0]["sent"] > 0, "noted as at the phone, and the note is not sent")
+                text = reply("yes", "chat:Fetch")
+            check("**Trying again:** Download" in text and "**Stopped again:**" in text and tried and fy.stops("chat:Fetch")[0]["over"], f"on his yes a download meets every rule again: {text}")
+            # a yes that was on its way before the question got to the phone is about something else
+            went_in("chat:Early", "fetch", link, source="him", rule="fixer_fetch.py")
+            await settled()
+            early = time.time()
+            check(reply("yes", "chat:Early", early).startswith("to the model") and fy.stops("chat:Early")[0]["next"] == "ask" and fy.open_asks("chat:Early"),
+                  "not before the phone has it")
+            await asyncio.sleep(0.05)
+            await shown("chat:Early")
+            check(reply("yes", "chat:Early", early).startswith("to the model") and fy.stops("chat:Early")[0]["next"] == "ask", "nor one sent before it got there")
+            await asyncio.sleep(0.05)
+            check("Dropped." in reply("no", "chat:Early"), "one that came after it does")
+            went_in("chat:No", "fetch", link, source="him", rule="fixer_fetch.py")
+            await settled()
+            await shown("chat:No")
+            check("Dropped." in reply("no", "chat:No") and fy.stops("chat:No")[0]["result"] == "you said no" and len(tried) == 1, "his no")
+            # not when the change went back; not for a phone that is gone; what the computer does not repeat is left to the chat
+            went_in("chat:Back", result="stuck")
+            await settled()
+            check(len(calls) == n and not fy.stops("chat:Back")[0]["next"], "only after it is in for good")
+            went_in("chat:Gone", _phone="gone")
+            await settled()
+            check(len(calls) == n and fy.stops("chat:Gone")[0]["next"] == "say", "a phone that is gone")
+            went_in("chat:Command", "terminal", {"command": "x"})
+            await settled()
+            check(len(calls) == n and not fy.open_asks("chat:Command") and "Don't make that call unless my message asks" in fs.outcome_note("chat:Command"), "a command is left to the chat")
+            went_in("chat:Listing", "fetch", {"action": "drop", "item": "x"})
+            await settled()
+            check(len(calls) == n and not fy.open_asks("chat:Listing") and fy.stops("chat:Listing")[0]["next"] == "say", "and so is anything of fetch but get")
+            # cut off while it is at it: told, and not made again
+            hold.clear()
+            shop.asks = True
+            went_in("chat:Cut")
+            await asyncio.sleep(0.6)
+            check(fs.AGAIN_NOW == {"chat:Cut"} and fy.stops("chat:Cut")[0]["next"] == "now" and fs.outcome_note("chat:Cut") == "", "it is at it")
+            now = fy.stops("chat:Cut")[0]
+            hold.set()
+            await settled()
+            fy.keep_stop("chat:Cut", now)                # (as the book is when the server ended in the middle)
+            fd._watch_tries()
+            await settled()
+            check(len(calls) == n + 1 and "was cut off" in fs.outcome_note("chat:Cut") and fs.outcome_note("chat:Cut") == "", "said once, not made again")
+            # the chat is deleted meanwhile
+            went_in("chat:Deleted", result="stuck")
+            check(fy.forget({"chat:deleted"}) and not fy.stops("chat:Deleted"), "with the chat goes what was stopped in it")
+            check("a model" not in calls, "no model anywhere")
+    finally:
+        async for _ in runner:
+            pass
+        fd.KEYSTORE, fd.QUEUE.loop, fd.QUEUE.wake = keys, was, wake
+
+
 async def case_only_the_computer_can():
     """A phone can't send a message as one that the computer began, on either way in."""
     from aiohttp import web
@@ -795,25 +981,52 @@ async def case_only_the_computer_can():
     app = web.Application()
     app.router.add_post("/v1/{op}", fd.handle)
     real = fd.JOBS["chat"]
-    fd.JOBS["chat"] = lambda p, emit, cancel: got.append({k for k in p if k.startswith("_")})
+    came, asked = [], []
+    fd.JOBS["chat"] = lambda p, emit, cancel: (got.append({k for k in p if k.startswith("_")}), came.append(p["_came"]), emit({"t": "_asked", "v": "q1"}))
     try:
-        with swapped((fd.KEYSTORE, "get", lambda phone: key), (fd.KEYSTORE, "pending", lambda phone: False)):
+        with swapped((fd.KEYSTORE, "get", lambda phone: key), (fd.KEYSTORE, "pending", lambda phone: False), (fy, "delivered", asked.append)):
             async with TestClient(TestServer(app)) as client:
                 for more in ({"background": True}, {}):
                     stamp = str(int(time.time()))
-                    r = await client.post("/v1/chat", data=fd.seal(key, json.dumps({"slot": "chat:x", "messages": [], "_alone": 5.0, **more}).encode(), f"{fd.PROTOCOL}|chat|p1|{stamp}".encode()),
+                    r = await client.post("/v1/chat", data=fd.seal(key, json.dumps({"slot": "chat:x", "messages": [], "_alone": 5.0, "_again": "x", "_came": 9e12, **more}).encode(), f"{fd.PROTOCOL}|chat|p1|{stamp}".encode()),
                                           headers={"X-Fixer-Phone": "p1", "X-Fixer-Time": stamp})
                     await r.read()
     finally:
         fd.JOBS["chat"] = real
-    check(len(got) == 2 and not any("_alone" in k for k in got), f"{got}")
+    check(len(got) == 2 and not any({"_alone", "_again"} & k for k in got), f"{got}")
+    check(len(came) == 2 and all(abs(time.time() - x) < 60 for x in came) and asked == ["q1", "q1"], f"when it came is the server's word: {came} {asked}")
+
+
+async def case_a_question_arrives_with_its_frame():
+    """A question that a kept message carries reached the phone when that message did: its own phone, live and when it connects again. The mark is
+    not sent."""
+    fd.QUEUE.loop = asyncio.get_running_loop()
+    for phone, counts in (("me", True), ("other", False)):
+        job, got, sent = fd.Job("work", {"slot": "chat:a"}, "me"), [], []
+
+        async def send(o):
+            sent.append(o)
+        job.state = "running"
+        job.publish({"t": "info", "hunt": "asked before", "_q": "w1"})
+        with swapped((fy, "delivered", got.append)):
+            watch = asyncio.create_task(fd._watch(job, send, phone, reattach=True))
+            await asyncio.sleep(0.1)
+            job.publish({"t": "info", "hunt": "asked now", "_q": "w2"})
+            job.publish({"t": "_asked", "v": "w3"})
+            for q in list(job.subs):
+                q.put_nowait(fd._END)
+            await asyncio.wait_for(watch, 20)
+        words = [o.get("hunt") for o in sent if o.get("t") == "info"]
+        check(words == ["asked before", "asked now"] and not any("_q" in o or o.get("t") == "_asked" for o in sent), f"{phone}: {sent}")
+        check(got == (["w1", "w2", "w3"] if counts else []), f"{phone}: {got}")
 
 
 async def main():
     for case in (case_refusals, case_pictures_wait_for_the_card, case_how_a_reply_ends, case_a_failed_round, case_cut_for_size, case_stopped,
                  case_only_asked, case_the_thinking_is_found_again, case_stopped_before_the_model,
                  case_an_early_end_is_noted_once, case_an_early_end_is_on_the_disk, case_a_tool_carries_the_mark, case_stop_while_his_yes_is_carried_out,
-                 case_his_yes, case_one_after_the_other, case_what_his_yes_brought, case_it_carries_on_by_itself, case_only_the_computer_can):
+                 case_his_yes, case_one_after_the_other, case_what_his_yes_brought, case_it_carries_on_by_itself, case_a_stopped_call_again, case_only_the_computer_can,
+                 case_a_question_arrives_with_its_frame):
         try:
             if asyncio.iscoroutinefunction(case):
                 with swapped((fd, "_local_ok", lambda r: True)):

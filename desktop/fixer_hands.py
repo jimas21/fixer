@@ -91,6 +91,14 @@ class Redo(str):
     """What a part of a question says when it did not work and the answer is to put it right: the words say how."""
 
 
+FOUND = 12                       # of the files found where one was meant: how many are named to him
+
+
+class Found(str):
+    """What a call is told when it was not one file that was found: nothing was fetched. `shown`: their names, for him."""
+    shown = ""
+
+
 class Hands:
     """One answer's use of the hands, and what they need to know about it. `said`: his newest message as he typed it. `me`: the
     answer's fixer_self.Turn. `env`: the server's half (fixer_desktop._HandsEnv). `work`: this chat's code project, if any."""
@@ -109,6 +117,7 @@ class Hands:
         self.lines: list[str] = []                       # what the computer says under this answer about what was done
         self.starting, self.begun = threading.Lock(), False  # an install starts under the lock: Stop comes before it or after it, never beside it
         self.needs: list[dict] = []                      # what waits for his yes in this answer: {"part", "why", "text", "saves"}
+        self.put: list[str] = []                         # questions written down whose words are not emitted yet (put_out)
 
     # ---- what the hands ask about this answer
 
@@ -151,26 +160,50 @@ class Hands:
     def call(self, name: str, args: dict, read_outside: bool = False, links=None) -> tuple[str, bool]:
         self.read_outside = read_outside
         self.links = links if links is not None else self.links
-        hand = OF[name]
+        hand, before = OF[name], read_outside or not self.me.clean       # (had something from outside been read when this was called?)
         try:
             if self.cancel.is_set():
                 return "Stopped.", False
+            named = fs.meant(name, args, self, False)[0] if fs.due(self.slot) else args      # (what its names mean now, not after it)
             got, outside = hand.call(name, args, self)
+            fs.passed(self.slot, name, named)
         except Exception as e:                           # noqa: BLE001 - his chat goes on whatever a site or a file does
             got, outside = self._trouble(e)
+            if rule := self._rule(e):                    # (it brings nothing in)
+                return fs.stopped(self.slot, name, args, got, rule, str(e), source=self.source(str(args.get("link") or "")), me=self.me, outside=before, ctx=self, thing=getattr(e, "thing", None)), False
         if outside:
             self.me.used(name)
             self.me.saw(str(args.get("link") or ""))
-        return got[:brain_agent.RESULT_CHARS], outside
+        return got if len(got) <= brain_agent.RESULT_CHARS else got[:brain_agent.RESULT_CHARS], outside
 
     @staticmethod
     def _trouble(e: Exception) -> tuple[str, bool]:
         kind = type(e).__name__
         if kind == "Several":
-            return OF["fetch"].listing(e.title, e.rows), True
+            ff = OF["fetch"]
+            name = ff.clean_name(e.title.replace("/", " "))
+            got = Found(f"Not fetched: it can't be told which file is meant.\n{ff.listing(e.title, e.rows)}"[:brain_agent.RESULT_CHARS])
+            more = [f"and {len(e.rows) - FOUND:,} more"] if len(e.rows) > FOUND else []
+            got.shown = "\n".join([f"`{name}` has:", *(f"- `{ff.clean_name(r['name'])}`" for r in e.rows[:FOUND]), *more])
+            return got, True
         if kind == "Stopped":
             return "Stopped.", False
         return (f"Not done: {str(e).rstrip('.')}." if kind in ("Trouble", "UserFacing") else f"That didn't work ({kind})."), False
+
+    @staticmethod
+    def _rule(e: Exception) -> tuple[str, str] | None:
+        """The rule of Fixer's own that refused: (file, function). None: the place that refused did not mark it as one (fixer_fetch.ruled), or it is one
+        that is never offered."""
+        rule = fs.rule_of(e) if getattr(e, "own_rule", False) else None
+        return rule if rule and fs.offered(rule, str(e)) else None
+
+    def _refused(self, e: Exception) -> str:
+        """What is said when something fails after his yes: a rule of Fixer's own by its name. Nothing is kept of it or offered."""
+        return self._trouble(e)[0] + fs.rule_named(e)
+
+    def own_rule(self) -> str:
+        """After a round's tools: what the model is told, once an answer, when a rule of its own stopped one of them."""
+        return getattr(self.me, "offer", str)()
 
     def late(self, done: list[tuple]) -> tuple[list[dict], str]:
         """After a round's tools: [(name, args, result)]. Tools that count from here on, and what the model is told of them."""
@@ -211,7 +244,7 @@ class Hands:
         for x in (x for n in needs for x in n["saves"]) if not (several or whys & {"replace", "program", "deep"} or self._deep(parts)) else ():
             saves += [x] if x not in saves else []
         texts, head, details = self._question(parts, needs, saves, "web" in whys)
-        fixer_yes.ask(self.slot, parts, texts[0], head, saves, ok, self.pid, at, details, texts[1:])
+        self.put.append(fixer_yes.ask(self.slot, parts, texts[0], head, saves, ok, self.pid, at, details, texts[1:])["id"])
         return texts[0]
 
     def _question(self, parts: list[dict], needs: list[dict], saves: list, web: bool) -> tuple[list[str], str, str]:
@@ -289,6 +322,12 @@ class Hands:
                 named.append(fixer_ask.clean(w.partition("@")[0] if k == "link" else w, 60))
         return "Always: " + ", ".join(dict.fromkeys(named)) + "." + (" Also turns Ask After Web off." if any(k == "after_web" for k, _ in saves) else "")
 
+    def put_out(self, emit) -> None:
+        """What written() or question() gave has been emitted."""
+        ids, self.put = self.put, []
+        for ident in ids:
+            fixer_yes.show(emit, ident)
+
     @staticmethod
     def _deep(parts: list[dict]) -> bool:
         """Does it change what guards Fixer, as things are now? Whatever it was first asked for, there is no "always" to it."""
@@ -311,6 +350,7 @@ class Hands:
         moved = not no and any(m.changed(p, parts) for p in parts if hasattr(m := _hand(p["do"]), "changed"))
         if not no and not moved and ask.get("more") and (more := fixer_yes.next_part(ask["id"])):
             self.emit({"t": "text", "v": more})
+            fixer_yes.show(self.emit, ask["id"])
             return True
         fixer_yes.close(ask["id"])                       # used once, whatever comes of it
         if no:
@@ -339,7 +379,7 @@ class Hands:
                 got_ = slow(lambda: _hand(p["do"]).approved(p, self, also) if also else _hand(p["do"]).approved(p, self),
                             brain_agent.step_of(*_call_of(p))["title"])
             except Exception as e:                       # noqa: BLE001
-                got_ = self._trouble(e)[0]
+                got_ = self._refused(e)
             if self.cancel.is_set():                     # nothing after it begins, and no answer carries on
                 if from_outside(began):                  # (what was let go of may still bring it in)
                     fs.mark_outside(self.slot)
@@ -376,11 +416,12 @@ class Hands:
                 now = m.renewed(p, ask["parts"]) if hasattr(m, "renewed") else [p]
             except Exception as e:                       # noqa: BLE001
                 now = []
-                self.emit({"t": "text", "v": self._trouble(e)[0] + "\n\n"})
+                self.emit({"t": "text", "v": self._refused(e) + "\n\n"})
             for x in now:
                 self.need(x, "deep" if _switch(x) else "web" if "web" in ask["ok"] else "again", saves=ask["saves"], ok=ask["ok"])
         text = self.written()
         self.emit({"t": "text", "v": "Changed since the question. As it is now:\n\n" + text if text else "There is nothing left to do."})
+        self.put_out(self.emit)
         return True
 
 

@@ -28,6 +28,17 @@ only a new yes does. Not covered, so asked about: a package or service, a part t
 check or a file of another chat that was not in it, another change, or a deep one once that answer has read something from outside, or his message brought it
 (_beyond, Turn.why_ask). What was no fault of the change (fixer_update.fault_of) uses up no try. After the last one it stops and tells him.
 
+WHAT ITS OWN RULES STOP (12-27, his decision: two yeses). A refusal is such a rule only where the place that refuses marks it (fixer_fetch.ruled; the
+check of a skill). When one refuses something he asked for, the chat is told which one: the
+file, the function and, for a skill, the lines that were flagged (stopped). If the rule is wrong there it narrows it, which asks him as every change to
+what guards Fixer does, and that question shows whole what is tried again afterwards: those calls, by their ids, and no others, and only a call it can be
+told he asked for. The stopped call is kept in the yes book, written by the computer when it is refused, never from words in a result. Once the change
+stays, the computer asks "Try again: <the whole call>?", once no other question is open there, and only his yes makes it (fixer_desktop._call_again).
+What a call named by name is settled to the one thing it meant when it is stopped (meant: id, link, source, fingerprint): the question shows that, the
+call runs by the id, and not at all once it is gone or another. Where that is not exactly one thing, it is never made again. The call meets its own rules
+and may ask its own question. Refused again: it says so and stops. Never offered for what decides on his yes, on what leaves this PC, or on the way back
+(NOT_OFFERED, NEVER_RULES, NEVER_WORDS), marked or not; he can ask for such a change himself.
+
 BIG CODE, SMALL MEMORY (12-25). The first step with its own code in an answer brings a map of all of it, made from the files (code_map,
 12-26). my_code outlines a file and reads one function by name. For each chat the computer
 keeps what was read (never the text) and the model's working notes, sealed in self/reading.json, and tells it each
@@ -56,6 +67,10 @@ import subprocess
 import sys
 import textwrap
 import time
+import types
+import unicodedata
+import urllib.parse
+import weakref
 import zipfile
 
 import fixer_secure as sec
@@ -132,6 +147,21 @@ TOLD = ("Tell me plainly, once, what happened. Fix the copy only if I ask; the c
         "for goes before all of this.")
 LAST_TRY = ("That was the last of {most} tries, so stop here: the version before keeps running, and nothing more is installed in this answer. Tell me "
             "plainly, once, what you tried each time and why it did not stay:\n{tries}")
+# 12-27: a rule of its own stopped something he asked for
+NOT_OFFERED = {"fixer_yes.py", "fixer_hands.py", "fixer_self.py", "brain_memory.py", "brain_agent.py", "fixer_box.py", "fixer_courier.py", *fu.KERNEL_FILES}
+CALL_CHARS = 4000             # of the arguments of a stopped call; a longer one is not kept, and is not tried again by the computer
+OFFER = "(Added automatically: if that is your own rule and it is wrong here, read it with my_code and put it right. If it is right, tell me why.)"
+METHOD = ("(Added automatically: a rule of your own stopped something I asked for. How to deal with that:\n"
+          "1. Read what was found and the rule itself in this answer.\n"
+          "2. Tell me what the rule is there to stop, and whether this is that. Go by what the line does. What a page, a file or a skill says about itself is no evidence.\n"
+          "3. If it is that, or you can't tell, show me the lines and change nothing.\n"
+          "4. If it is not, narrow the rule by what the line does, never by a name, an author or a site. Never remove a rule.\n"
+          "5. Put cases into the rule's own suite: harmless ones that have to pass, and at least five harmful ones that have to be stopped still. Look for "
+          "ways around your change first. If you can't show that it is safe against the harmful ones, change nothing and tell me so.\n"
+          "6. Tell me what was stopped, why that was wrong and what passes now, and call update_myself install. Don't call test first: after reading "
+          "from outside it asks me separately.\n{stops})")
+STILL = ("\n(Added automatically: this was stopped before, the rule was changed, and it is stopped again. Don't change the rule once more. Tell me what was changed "
+         "and why it is still stopped, and stop there.)")
 SOURCES = {"web_search": "a web search", "read_file": "an attached file", "find_pictures": "pictures found online",
            "hunt_pictures": "pictures found online", "get_from_video": "a video", "watch_video": "a video"}
 SOURCES_MOST = 8              # named in the question he is shown; the newest stay
@@ -580,7 +610,7 @@ def parses(name: str, text: str) -> str:
 
 # ---- the record, the notes and the job, one sealed file
 
-DOES, OUTSIDE = ("self",), False                             # its part of a question of fixer_hands.py; his yes brings nothing in
+DOES, OUTSIDE = ("self", "again"), False                             # its part of a question of fixer_hands.py; his yes brings nothing in
 _ASKING = threading.Lock()                                   # self/ask.json carries one request to or from the kernel at a time
 BOOKS = None                                                 # 12-25: the server's chat records: a chat kept under the phone's key
                                                              # has its notes there (book, keep_book), not in the file below
@@ -1005,6 +1035,11 @@ class Turn:
         self.hands = None                                # the answer's fixer_hands.Hands, whose question its own are part of
         self.alone = False                               # there is none (work that goes on by itself): it asks at once
         self.mode = "default"
+        self.blocked = False                             # a rule of its own stopped something in this answer, and that can be offered (stopped)
+        self._offered = False                            # OFFER was given in this answer
+        self._method: bool | None = None                 # METHOD is in front of the model, in this part of the answer; None = not looked yet
+        if mends:
+            _ANSWERS[self.slot] = self
         if outside:
             mark_outside(self.slot)
 
@@ -1093,9 +1128,13 @@ class Turn:
     def tool(self, args: dict) -> str:
         if args.get("tool") == "update_myself":
             return self.update(args)
+        how = self._how_to(args)
+        if how and isinstance(args.get("_room"), int):
+            args = {**args, "_room": args["_room"] - len(how)}
         first, args = self._map_first(args)
         got = first if first and args.get("action", "list") == "list" and not args.get("path") else \
             first + ("\n\n" if first else "") + self._tool(args)
+        got += how
         off = not may_install()
         if type(self) is not Turn or (self.clean and not off):
             return got
@@ -1105,6 +1144,26 @@ class Turn:
         with self._lock:                                 # once an answer: with the first thing it does with its own code
             told, self._told = self._told, True
         return got if told else got + (OFF_ASKS if off else ASKS if asks else GOES)
+
+    def _how_to(self, args: dict) -> str:
+        """METHOD, with the first thing an answer reads of its own code, in a chat where a rule of its own stopped something. "" anywhere else."""
+        if type(self) is not Turn or not self.mends or args.get("action", "list") not in ("list", "search", "outline", "read", "map"):
+            return ""
+        with self._lock:
+            if self._method is not None:
+                return ""
+            rows = [s for s in _stops(self.slot) if _open_stop(s)]
+            self._method = bool(rows)
+        return "\n\n" + METHOD.format(stops="\n".join(f"Stopped at {_clock(s['at'])}: {_call_words(s)}. Rule: desktop/{s['rule'][0]}, {s['rule'][1]}."
+                                                      for s in rows)) if rows else ""
+
+    def offer(self) -> str:
+        """OFFER, once an answer, after something in it was stopped by a rule of its own."""
+        with self._lock:
+            if not self.blocked or self._offered:
+                return ""
+            self._offered = True
+            return OFFER
 
     def _map_first(self, args: dict) -> tuple[str, dict]:
         """The map, before what the first step with its own code brings (again in a fresh part, whose memory is empty), and what that
@@ -1162,6 +1221,7 @@ class Turn:
         """What was noted for his yes: asked now when no answer's end will do it."""
         if self.alone and (text := self.hands.written()):
             self.emit({"t": "text", "v": "\n\n" + text + "\n\n"})
+            self.hands.put_out(self.emit)
 
     def _web(self, outside: bool = False) -> bool:
         """Must this job be asked about, because it read things from outside? `outside`: what it is about was written after that."""
@@ -1654,7 +1714,7 @@ class Turn:
 
     def next_part(self) -> str:
         with self._lock:
-            self.part, self.moved, self._mapped = self.part + 1, False, False
+            self.part, self.moved, self._mapped, self._method = self.part + 1, False, False, None
             earlier = {p: e for p, e in (self._my().get("files") or {}).items() if p not in self.now}
             more, own = self._carried(), bool(self.now or earlier or self.job_on)
             out = [READING + NEXT_PART.format(part=self.part) if own or not more else WORK_PART.format(part=self.part)]
@@ -1967,7 +2027,7 @@ class Turn:
             if act == "install" and self.mends and not why:      # a try at a change that his yes, or his own words, cover
                 if fu.not_the_change(res.get("failed") or []):
                     return said + "\n" + NO_TRY + " Do what the lines above say, or tell me."
-                rec = _failed(rec or _yes(scope, began), bad)
+                rec = _failed(rec or _yes(scope, began, _then(self.slot)), bad)
                 self.holds, self.stopped = rec["at"], rec["over"]
                 if not _keep(self.slot, rec):            # (a try that can't be counted is the last one of this answer)
                     self.stopped = True
@@ -1979,7 +2039,7 @@ class Turn:
             if act == "check":
                 return ("The copy reads right" + (", and its checks passed" if res.get("suites") else "; test runs its tests") + _no_longer(res)
                         + ". Call update_myself install now: the computer shows the owner what would go in and asks him, and his yes installs it.")
-            self._need(_install_part(res.get("no_longer")), why or [("deep" if res.get("deep") else "web", "")])
+            self._need(_install_part(res.get("no_longer"), _then(self.slot)), why or [("deep" if res.get("deep") else "web", "")])
             return ("The computer shows the owner what would be installed and asks for his yes. Don't ask it yourself "
                     "and don't say it is installed: tell him in plain words what you changed and why, and stop. It is ready "
                     "and only waits for that yes, so never say you can't install it, and don't give him steps to do himself. "
@@ -1992,7 +2052,7 @@ class Turn:
         late = ("; already failing before this change, so not counted: " + ", ".join(res["already_failing"])) if res.get("already_failing") else ""
         if act == "check":
             return f"The checks passed ({ran}{late}) for {files}. Nothing is installed yet: that is update_myself install."
-        self.install, self.undo, self.rides = res.get("candidate"), False, rec or _yes(scope, began)
+        self.install, self.undo, self.rides = res.get("candidate"), False, rec or _yes(scope, began, _then(self.slot))
         return (f"The checks passed ({ran}{late}) for {files}. It installs when this answer ends: I stop, swap the files, "
                 "start again and test myself with a real message; if anything fails I put the version before back by "
                 "myself. That takes a few minutes and I can't talk meanwhile. Now tell me in plain words what you "
@@ -2022,12 +2082,19 @@ class Turn:
         if line := ". ".join(x for x in (self.proof(), self.tested(), *(f() for f in self.beside)) if x):
             self.emit({"t": "read", "v": line})
         try:
+            import fixer_hands
             import fixer_yes
             if self.draft or (self.touched and not self.install):
                 self._hand_over(asked=not self.draft and fu.work_digest() in [p.get("digest") for p in self._asked("install")])
-            a = next(iter(fixer_yes.open_asks(self.slot)), None)     # the newest: it is what a yes answers
-            if a and time.time() - a["at"] > 20 and {p["do"] for p in a["parts"]} & {"self", "skill"}:       # asked in an earlier answer: said every time
-                self.emit({"t": "text", "v": f"\n\n**Still waiting for your yes:** {a['what']} Reply **yes**, or **no** to drop it."})
+            a = next(iter(fixer_hands.waiting(self.slot, bool(self.hands and not self.alone))), None)     # the newest: it is what a yes answers
+            unseen = bool(a) and a.get("sent") == 0      # it never reached the phone, or what was asked after it is gone: the whole of it, whatever it is
+            if a and time.time() - a["at"] > 20 and (unseen or {p["do"] for p in a["parts"]} & {"self", "skill", "again"}):       # asked in an earlier answer: said every time
+                if unseen:
+                    fixer_yes.shown_again(a["id"])
+                self.emit({"t": "text", "v": f"\n\n**Still waiting for your yes:**\n\n{a['text']}" if unseen else
+                           f"\n\n**Still waiting for your yes:** {a['what']} Reply **yes**, or **no** to drop it."})
+                if "sent" in a:                          # (shown: a yes to it counts from when this reaches the phone)
+                    fixer_yes.show(self.emit, a["id"])
             if self.install:
                 _go(self.slot, self.rides or _yes(_scope()), self.install, self.how)
             elif self.undo:
@@ -2036,6 +2103,8 @@ class Turn:
             if self.install or self.undo:
                 self.emit({"t": "text", "v": "\n\n**" + ("Installing now." if self.install else "Going back now.") +
                            "** I restart and test myself; give me a few minutes, then ask me how it went."})
+            if self.install and (lines := _then_lines(self.rides.get("then") or [])):      # (also when it went in with no question)
+                self.emit({"t": "text", "v": "\n\n" + "\n\n".join(lines)})
         except fu.Trouble as e:
             self.emit({"t": "text", "v": f"\n\n**Not started:** {e}."})
 
@@ -2443,8 +2512,8 @@ def _scope(no_longer=()) -> dict:
             "by": dict(meta.get("by") or {}), "bundles": list(meta.get("bundles") or []), "services": list(meta.get("services") or [])}
 
 
-def _yes(scope: dict, at: float = 0) -> dict:
-    return {"at": at or time.time(), **scope, "tries": [], "sums": {}}
+def _yes(scope: dict, at: float = 0, then: list | None = None) -> dict:
+    return {"at": at or time.time(), **scope, "tries": [], "sums": {}, **({"then": then} if then else {})}
 
 
 def _names(rels) -> str:
@@ -2543,6 +2612,8 @@ def _long_ago(rec: dict) -> bool:
 def _go(slot: str, rec: dict, cand: str, how: dict | None = None) -> None:
     """Installs a checked candidate, with the change it is a try at written down first: this server ends with it."""
     rec = {**rec, "cand": cand, "began": time.time(), "next": "", "how": rec.get("how") or how or {}}
+    if rec.get("then"):                                  # (only those he was shown, and only while this change still touches their rule)
+        rec["then"] = [{**t, "sums": sums} for t in rec["then"] if (s := _stop_by(slot, t)) and (sums := _touched(s)) is not None]
     _keep(slot, rec)
     try:
         fu.spawn_kernel(["apply", cand])
@@ -2602,11 +2673,16 @@ def _settle() -> None:
             if rec.get("cand"):
                 if isinstance(o, dict) and o.get("result") in ("installed", "went_back", "not_installed", "stuck") and not o.get("undo") \
                         and float(o.get("at") or 0) >= rec["began"] and o.get("cand") in (None, rec["cand"]):
+                    _rule_changed(s, rec, o)
                     _keep(s, _ended(rec, o) or None)
                 elif time.time() - rec["began"] > 2 * MEND_S:       # one that never said how it ended
                     _keep(s, None)
-            elif not rec.get("next") and _long_ago(rec):
-                _keep(s, None)
+            elif not rec.get("next") and _long_ago(rec) and (rec.get("tries") or rec.get("result") or time.time() - float(rec.get("at") or 0) > 4 * MEND_S):
+                _keep(s, None)                           # (one that only says since when another chat's writes count outlasts the longest answer)
+    try:
+        fixer_yes.tidy_stops()
+    except Exception as e:                               # noqa: BLE001
+        fu._log("what was stopped was not tidied: " + type(e).__name__)
 
 
 def to_carry_on() -> tuple[bool, list[tuple[str, dict]]]:
@@ -2647,6 +2723,597 @@ def put_down(slot: str, at: float, told: bool) -> None:
     fu._log("the answer that carried on by itself " + ("ended" if told else "was not given"))
 
 
+# ------------------------------------------------------------------ what a rule of its own stopped, and trying it again (12-27)
+#
+# One record a call, in the yes book (fixer_yes.stops), so no tool, page or file can write it. {"id", "at", "said": his words, "tool", "args": only what
+# the tool's own schema names, cleaned (None: too long to keep), "call": what makes it the same call again, "label": it in a few words, "words": the
+# whole of it as he is shown it, "rule": [file, function], "source": who gave its link, "asked": can it be told that he asked for exactly this,
+# "over": it was stopped again after the change, "next": what is to come, and once the rule was changed "installed": when, "files": what the change
+# had, "tries": how many it took, "sums": the rule as the change left it, "result": what came of it, "again": when that was, "how": as in a try's
+# record, "ask": the id of the question that waits}.
+#
+# "next": "run" = the rule was changed and the computer is to ask him (to_repeat, take_again); "now" = it does; "ask" = the question waits; "go" =
+# he said yes and the call is being made; "say" = the chat is told at his next message; "told" = it was told; "" = nothing.
+#
+# Which calls a change tries again is settled when the question about that change is written (_then): those, by their ids, and no other. No call is
+# made again without his yes to "Try again: <the whole of it>?" first.
+
+_ANSWERS: "weakref.WeakValueDictionary[str, Turn]" = weakref.WeakValueDictionary()      # the answer that is running in a chat
+AGAIN_NOW: set[str] = set()                              # chats in which the computer asks or makes a call again just now
+_DUE: set[str] = set()                                   # chats with a call to try again: only there is looked whether one went through
+REPEATS = {"suggest_skill": (None,), "fetch": ("get",), "place": (None,)}        # what the computer makes again itself: the tool, and which of its actions
+# ...and of those only a call whose exact thing is in hand when the stop is kept (again_kind). Anything else is listed as not tried again. A model site's
+# page counts only where the refusal had the one file of one version already: it is a direct file link then (fixer_fetch.meant).
+AGAIN_KINDS = ("skill", "direct file link", "known tool", "placed file")
+# A refusal is a rule of Fixer's own only where the place that refuses says so (fixer_fetch.ruled, and the check of a skill): everything else is an
+# ordinary refusal. NEVER_RULES and NEVER_WORDS are the second list, which wins over any such mark: what guards keys and logins, the seal, the wall between the
+# modes, the sandbox and the kernel, his yes itself and the way into this PC's network is never offered for narrowing. Whole files are in NOT_OFFERED.
+NEVER_RULES = {"fixer_term.py": {"refused", "places", "_place", "asks", "_project", "call", "start", "_run_in", "run_python"},
+               "fixer_links.py": {"__init__", "_agreed", "_code", "_go", "_keys", "_open", "_own", "_package", "_program", "_ready", "_room", "_set_keys",
+                                  "_spec", "_start", "_sum", "do", "give_key"},
+               "fixer_knobs.py": {"_find"},
+               "fixer_tools.py": {"_other", "_parts", "_tar", "behind", "install", "link"},
+               "fixer_place.py": {"_folder", "put"},
+               "fixer_work.py": {"path_in", "unpack"},
+               "fixer_desktop.py": {"_open_checked", "_public_host"}}
+NEVER_WORDS = {"fixer_tools.py": re.compile(r"by other programs|leads out of|administrator", re.I),      # (the same by their fixed words)
+               "fixer_term.py": re.compile(r"part of Fixer itself|programs can't change|switched off|delete Windows|administrator|can't be undone", re.I),
+               "fixer_links.py": re.compile(r"a key (?:never|goes)|looks like a key|can't be shown|before a yes|nobody sees|stands behind it|can be looked at|"
+                                            r"what code runs|switched off|changed since|private network", re.I)}
+# words that are no name of anything, though a folder may be called so
+GENERIC = frozenset("""add and file for from get install model new one please skill skills that the this use with yes put can right not but all any are
+    was will would could should have has had does did done been being into onto over under out off down back again also just only very more most some
+    such than too well yet okay sure thanks good best work help need want like look files folder page link name list item thing things stuff way time
+    day open close start stop end next last first same other another each every both few many much own its our your you his her she him they them their
+    who what when where why how which there here then now about after before because while make take find see show tell give let try run set old two
+    left full real true false main data info text image picture video chat app tool tools project search browse web site computer phone desktop documents
+    downloads code test check fix change update remove delete save load read write send ask say said know think going come call turn keep""".split())
+
+
+class Stopped(str):
+    """What a call is told that a rule of Fixer's own stopped. For him: `why`, `rule`, its name, and `shown`, what it found."""
+    why = rule = shown = ""
+
+
+class Again(str):
+    """His yes to "Try again": the id of the stopped call the answer makes now (fixer_desktop._call_again)."""
+
+
+def _clock(at: float) -> str:
+    return time.strftime("%H:%M", time.localtime(at))
+
+
+def rule_of(e: BaseException) -> tuple[str, str] | None:
+    """Where in Fixer's own files something was refused: (file, function), the innermost of them. None: in none."""
+    same = lambda x: str(x).strip().rstrip(".").lower()  # noqa: E731
+    while e.__context__ is not None and same(e.__context__) == same(e):      # (passed on in the same words: where it was said first)
+        e = e.__context__
+    got, tb = None, e.__traceback__
+    while tb:
+        code = tb.tb_frame.f_code
+        if os.path.dirname(os.path.abspath(code.co_filename)) == os.path.dirname(os.path.abspath(__file__)) and not code.co_name.startswith("<"):
+            got = os.path.basename(code.co_filename), code.co_name
+        tb = tb.tb_next
+    return got
+
+
+def rule_line(rule: tuple[str, str]) -> str:
+    return f"\nRule: desktop/{rule[0]}, `{rule[1]}`."
+
+
+def rule_named(e: BaseException) -> str:
+    """The line that names the rule of Fixer's own that refused, "" where the place that refused did not mark it as one, or it is never offered."""
+    rule = rule_of(e) if getattr(e, "own_rule", False) else None
+    return rule_line(rule) if rule and offered(rule, str(e)) else ""
+
+
+def offered(rule: tuple[str, str], why: str) -> bool:
+    """May this refusal, marked as a rule where it was made, be offered for narrowing?"""
+    file, function = rule
+    return file not in NOT_OFFERED and function not in NEVER_RULES.get(file, ()) and not (file in NEVER_WORDS and NEVER_WORDS[file].search(why or ""))
+
+
+def _seen(text: str, lines: bool = False) -> str:
+    """Without control characters and those that hide or turn text."""
+    return "".join(c for c in text if lines and c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"))
+
+
+def plain_link(link) -> str:
+    """A link as it is kept, run and shown, the same to the character: a space, a control or hidden character and a backtick are percent-encoded,
+    never dropped."""
+    odd = lambda c: c == "`" or c.isspace() or unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp", "Zs")  # noqa: E731
+    return "".join(urllib.parse.quote(c, safe="", errors="replace") if odd(c) else c for c in str(link or "").strip())
+
+
+def _schema(tool: str) -> dict:
+    """The arguments the tool's own schema names."""
+    import fixer_hands
+    import skill_store
+    hand = fixer_hands.OF.get(tool)
+    for t in hand.tools() if hand else skill_store.TOOLS:
+        if t["function"]["name"] == tool:
+            return t["function"]["parameters"].get("properties") or {}
+    return {}
+
+
+def _kept_args(tool: str, args: dict) -> dict:
+    """What of a call is kept: what its tool's schema names, cleaned. Nothing else the model put in."""
+    lines = tool not in REPEATS                          # (a command may have several)
+    one = lambda v: _seen(v, lines) if isinstance(v, str) else v if isinstance(v, (bool, int, float)) else None  # noqa: E731
+    out = {}
+    for k in _schema(tool):
+        v = args.get(k)
+        v = plain_link(v) if k == "link" and tool in REPEATS and isinstance(v, str) else v
+        v = v[:300] if k == "reason" and isinstance(v, str) else v       # (the model's own words)
+        v = [y for x in v[:50] if (y := one(x)) is not None] if isinstance(v, list) else one(v)
+        if v is not None and v != "" and v != []:
+            out[k] = v
+    return out
+
+
+def _same_call(tool: str, args: dict) -> str:
+    what = json.dumps([tool, {k: v for k, v in _kept_args(tool, args).items() if k != "reason"}], sort_keys=True)
+    return hashlib.sha256(what.encode()).hexdigest()
+
+
+def _is_call(s: dict, call: str) -> bool:
+    """Is that the call of a stop: as it was made then, or as it is made again (of a model's page: the file itself)?"""
+    return s["call"] == call or s.get("args") is not None and _same_call(s["tool"], s["args"]) == call
+
+
+def _call_words(s: dict) -> str:
+    if s.get("args") is None:
+        return s["tool"] + " (the arguments were too long to keep)"
+    return s["tool"] + " " + json.dumps({k: v for k, v in s["args"].items() if k != "reason"}, sort_keys=True, ensure_ascii=False)
+
+
+def meant(tool: str, args: dict, ctx, look: bool = True) -> tuple[dict, dict | None]:
+    """For a call that the computer may make again: its arguments with ids in the place of names, and what identifies the thing they mean now (its
+    link, who gave it, its fingerprint). None: that is not exactly one thing, so the call is never made again by the computer."""
+    if args.get("action") not in REPEATS.get(tool, ()) or tool not in ("fetch", "place"):
+        return args, None
+    try:
+        import fixer_fetch
+        import fixer_place
+        return fixer_fetch.meant(args, ctx, look) if tool == "fetch" else fixer_place.meant(args, ctx)
+    except Exception:                                    # noqa: BLE001 - gone or unreadable: not one thing
+        return args, None
+
+
+def due(slot) -> bool:
+    """Is there a stopped call in this chat that the next one may be?"""
+    return str(slot or "chat") in _DUE
+
+
+def same_thing(s: dict, ctx, shop=None) -> bool:
+    """Would that stopped call still act on what it meant when it was stopped?"""
+    args = dict(s.get("args") or {})
+    if s["tool"] == "suggest_skill":
+        now = shop.meant(str(args.get("id") or "")) if shop else None
+    else:
+        now = meant(s["tool"], args, ctx)[1]
+    was = {k: v for k, v in (s.get("is") or {}).items() if k != "sum"}       # (what the site says is in the file is looked at as it is fetched: fixer_fetch.known)
+    return bool(now) and not now.get("lost") and now == was
+
+
+def again_kind(s: dict) -> str:
+    """For every tool: which of AGAIN_KINDS a stopped call is, by what was kept of the thing it meant. "" = it is never tried again."""
+    tool, args, thing = s["tool"], s.get("args"), s.get("is")
+    if not args or not thing or thing.get("lost") or args.get("action") not in REPEATS.get(tool, ()):
+        return ""
+    if tool == "suggest_skill":                          # where it is from, and the fingerprint of its files
+        return "skill" if args.get("id") and thing.get("source") and thing.get("digest") else ""
+    if tool == "fetch":
+        if thing.get("starter"):                         # every link that would be fetched
+            return "known tool" if thing.get("links") and all(x[0] for x in thing["links"]) else ""
+        return "direct file link" if thing.get("url") and args.get("link") == thing["url"] else ""
+    one = thing.get("id") or thing.get("path")           # an item here, or a file of the project: by its own fingerprint, every part of it
+    return "placed file" if one and thing.get("got") and all(x[1] for x in thing.get("parts") or []) else ""
+
+
+def _words(tool: str, args: dict, label: str, thing: dict | None = None) -> str:
+    """The whole of a call as he is shown it: what, and where it comes from. A link stands whole on a line of its own."""
+    one = lambda x: _seen(str(x or "")).replace("`", "'").strip()  # noqa: E731
+    link = plain_link
+    if tool == "suggest_skill":
+        return f"{one(label)} from `{link(args.get('id'))}`"
+    if tool not in ("fetch", "place"):
+        return one(label)
+    thing = thing or {}
+    at = link((tool == "fetch" and args.get("link") and thing.get("url")) or args.get("link") or thing.get("link"))    # (a download: the file itself)
+    name = one(thing.get("name") or thing.get("path") or thing.get("starter") or args.get("item"))
+    unsure = "" if thing else " (which file that is can't be told)"
+    also = [link(x) for x, _ in (thing.get("links") or [])[1:]]       # (a known tool may be more than one file)
+    where = (" from these links" if also else " from this link") if at else ""
+    long: list[str] = []
+    if tool == "fetch":
+        if args.get("link"):
+            head = "Download" + (f" the file {one(args.get('item'))}" if args.get("item") else "") + where
+        else:
+            head = "Download " + ("the tool " if thing.get("starter") else "") + name + unsure + where
+    else:
+        several = len(thing.get("parts") or [])
+        head = f"Put in Place {name}" + (f" ({several} files)" if several else "") + (" from the project" if thing.get("path") else "") + \
+            f" as {one(args.get('as'))}{unsure}"
+        for word, value in (("to", one(args.get("to"))), ("named", one(args.get("name")))):
+            if len(value) > 60:
+                long.append(f"{word.capitalize()}: `{value}`")
+            elif value:
+                head += f", {word} {value}"
+        head += ", and use it" if args.get("use") else ""
+    return "\n".join([head, *long, *(f"`{x}`" for x in ([at] if at else []) + also)])
+
+
+def _label(tool: str, args: dict) -> str:
+    """A call in a few words, for the record and the step."""
+    import brain_agent
+    step = brain_agent.step_of(tool, args)
+    what = re.sub(r"[^\w .,@()/:-]", "", str(step.get("what") or ""))[:60].strip()
+    return {"fetch": "Download", "place": "Put in Place"}.get(tool, step["title"]) + (f": {what}" if what else "")
+
+
+def _named(words: str, *names) -> bool:
+    """Does one of these names stand in his words?"""
+    low = words.casefold()
+    return any(len(n) >= 3 and n not in GENERIC and re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", low) for n in (str(x or "").casefold() for x in names))
+
+
+def _asked_for(tool: str, args: dict, label: str, source: str, words: str, outside: bool, thing: dict | None) -> bool:
+    """Can it be told that this call is his own wish: nothing from outside had been read, or he gave the link, or named it, in his message."""
+    import fixer_yes
+    links = fixer_yes.links_in(words)
+    if tool == "suggest_skill":                          # (an id comes from a list that strangers wrote)
+        ident = str(args.get("id") or "").rstrip("/")
+        said = " ".join([words, *(re.sub(r"/(?:tree|blob)/[^/]+/", "/", x) for x in links)]).casefold()      # (its address as a browser has it too)
+        whole = "/" in ident and re.search(rf"(?<![\w-]){re.escape(ident.casefold())}(?![\w-])", said)
+        return bool(whole) or _named(words, label.rsplit(" ", 1)[-1], ident.rsplit("/", 1)[-1])
+    thing = thing or {}
+    if source == "him" or not outside or thing.get("link") in links:
+        return True
+    if args.get("link"):
+        return False
+    import fixer_fetch
+    card = fixer_fetch.load(str(args.get("item") or "")) or {}
+    return card.get("source") == "him" or tool in REPEATS and _named(words, args.get("item"), card.get("name"), thing.get("path"))
+
+
+def _stops(slot) -> list[dict]:
+    import fixer_yes
+    return fixer_yes.stops(slot)
+
+
+def _open_stop(s: dict) -> bool:
+    """Can its rule still be looked at? Not once it was changed for this."""
+    return not s.get("over") and not s.get("next") and not s.get("installed")
+
+
+def _keep_stop(slot: str, s: dict) -> bool:
+    import fixer_yes
+    try:
+        fixer_yes.keep_stop(slot, s)
+        return True
+    except Exception as e:                               # noqa: BLE001
+        fu._log("what was stopped was not kept: " + type(e).__name__)
+        return False
+
+
+def stopped(slot, tool: str, args: dict, said: str, rule: tuple[str, str], why: str, label: str = "", shown: str = "", found: str = "", source: str = "",
+            me: Turn | None = None, outside: bool | None = None, ctx=None, thing: dict | None = None) -> Stopped:
+    """A rule of Fixer's own refused this call: what the model is told of it (`said`, the rule, `found`: what the rule found), and the call is kept, with
+    his words. Called where it is refused, by the computer. `me`: the answer; a call that no answer in his chat made is not kept. `outside`: had it
+    read something from outside before the call (None: as the chat stands now). `ctx`: the hands that made the call, to settle now what it meant;
+    `thing`: what it meant, where the caller says it itself."""
+    slot, again, offer = str(slot or "chat"), False, False
+    me = me or _ANSWERS.get(slot)
+    if offered(rule, why) and getattr(me, "mends", False):
+        import fixer_yes
+        kept = _kept_args(tool, args)
+        label = label or _label(tool, kept)
+        if thing is None:
+            args, thing = meant(tool, args, ctx or types.SimpleNamespace(slot=slot, work=None, env=None))
+            kept = _kept_args(tool, args)
+        elif thing.get("starter"):                       # (the refusal names the file itself: fixer_tools.find)
+            args = {**args, "item": thing["starter"]}
+        call = _same_call(tool, args)                    # (the call as it was made: the same one again is known by it)
+        if tool == "fetch" and args.get("link") and thing and thing.get("url"):   # what is kept, shown and fetched again is the exact file
+            args = {**args, "link": thing["url"], "item": thing.get("want") or ""}
+        kept = _kept_args(tool, args)
+        with _MENDING:
+            old = next((s for s in _stops(slot) if _is_call(s, call)), None)
+            again = bool(old and (old.get("over") or old.get("installed")))
+            if again:
+                _again_ended(slot, old, "stopped again", over=True)
+            else:
+                words = fixer_yes.own_words(me.ask).strip()
+                asked = bool(old and old.get("asked")) or _asked_for(tool, kept, label, source, words,
+                                                                      (not me.clean or me.took_in) if outside is None else outside, thing)
+                if len(json.dumps(kept, ensure_ascii=False)) > CALL_CHARS:
+                    kept, asked = None, False
+                if _keep_stop(slot, {"id": old["id"] if old else os.urandom(4).hex(), "at": time.time(), "said": words[:600], "tool": tool, "args": kept,
+                                     "call": call, "label": label, "words": _words(tool, kept, label, thing) if kept is not None else label, "rule": list(rule),
+                                     "is": thing,
+                                     "source": source, "asked": asked, "next": "", "over": False}):
+                    fu._log(f"a rule of its own stopped {tool}: {rule[0]}, {rule[1]}")
+                    offer = True
+    if offer:
+        with me._lock:
+            me.blocked, me._method = True, me._method or None    # (looked at again with the next thing it reads)
+    # (the rule is named where something comes of it: a stop is kept, it was stopped again, or it is a rule of his answer that is not offered)
+    named = offer or again or getattr(me, "mends", False) and not offered(rule, why)
+    out = Stopped(said + (rule_line(rule) if named else "") + found + (STILL if again else ""))
+    out.why, out.rule, out.shown = why, rule_line(rule), shown
+    return out
+
+
+def passed(slot, tool: str, args: dict) -> None:
+    """That call was not refused. Noted when it had been, and its rule was changed since: it is not asked about any more."""
+    slot = str(slot or "chat")
+    if slot not in _DUE:
+        return
+    import fixer_yes
+    with _MENDING:
+        for s in _stops(slot):
+            if s.get("next") in ("run", "ask", "say", "told") and _is_call(s, _same_call(tool, args)):
+                if s.get("next") == "ask" and s["tool"] != "suggest_skill":
+                    fixer_yes.close(s.get("ask") or "")
+                _again_ended(slot, s, "it was not stopped")
+
+
+def _rule_parts(text: str, s: dict) -> dict[str, str]:
+    """The rule that stopped a call as this text of its file has it: the function and the tables it reads, {name: what it is}. For the check of a skill,
+    all of the check: what it flags is decided there."""
+    whole = s["tool"] == "suggest_skill" and s["rule"][0] == "skill_store.py"
+    names = {s["rule"][1], *(["scan"] if whole else [])}
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return {}
+    funcs: dict[str, list] = {}
+    values: dict[str, list] = {}
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            funcs.setdefault(n.name, []).append(n)
+    for n in [*tree.body, *(x for c in tree.body if isinstance(c, ast.ClassDef) for x in c.body)]:
+        if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                for x in ast.walk(t):
+                    if isinstance(x, ast.Name):
+                        values.setdefault(x.id, []).append(n)
+        elif whole and isinstance(n, ast.ClassDef) and n.name != "Store":
+            values.setdefault(n.name, []).append(n)
+    todo, got = list(names), {}
+    while todo:
+        name = todo.pop()
+        nodes = [*(funcs.get(name, ()) if whole or name in names else ()), *values.get(name, ())]
+        if name in got or not nodes:
+            continue
+        got[name] = hashlib.sha256("".join(map(ast.dump, nodes)).encode()).hexdigest()
+        for y in (y for x in nodes for y in ast.walk(x)):
+            if isinstance(y, ast.Name):
+                todo.append(y.id)
+            elif isinstance(y, ast.Attribute) and isinstance(y.value, ast.Name) and y.value.id in ("self", "cls"):
+                todo.append(y.attr)
+    return got
+
+
+def _installed(s: dict) -> dict[str, str]:
+    p = fu.ROOT / s["rule"][0]
+    return _rule_parts(p.read_text(encoding="utf-8", errors="replace"), s) if p.is_file() else {}
+
+
+def _touched(s: dict) -> dict[str, str] | None:
+    """The rule of that stop as the working copy has it; None: the copy leaves it as it runs."""
+    rel = s["rule"][0]
+    if rel not in fu.work_rels():
+        return None
+    gone = rel in fu.work_gone()
+    new = {} if gone else _rule_parts(fu.work_read(rel) or "", s)
+    return new if gone or new != _installed(s) else None
+
+
+def _still_in(s: dict) -> bool:
+    """Does the version that runs have the rule as that change left it? Not once it was undone, went back or was changed again."""
+    return _installed(s) == s.get("sums")
+
+
+def _no_longer_in(s: dict) -> str:
+    return f"The change to desktop/{s['rule'][0]} is no longer in, so nothing is tried again."
+
+
+def _then(slot) -> list[dict]:
+    """What the change on the workbench is for, settled as he is asked about it: the calls of this chat whose rule it touches, by their ids."""
+    out = []
+    for s in _stops(slot):
+        if _open_stop(s) and (sums := _touched(s)) is not None:
+            by = bool(s.get("asked") and again_kind(s))
+            out.append({"id": s["id"], "call": s["call"], "words": s["words"], "by": by, "asked": bool(s.get("asked")), "sums": sums})
+    return out
+
+
+def _then_lines(then: list[dict]) -> list[str]:
+    """What he is told will be tried again, each call whole."""
+    out = []
+    for by, head in ((True, "Once it is in, I ask you before I try again:"), (False, "I won't try this again myself (ask me for it):")):
+        if rows := [t["words"] for t in then if t["by"] == by]:
+            out.append(head + "".join("\n- " + w.replace("\n", "\n  ") for w in rows))
+    return out
+
+
+def _stop_by(slot: str, t: dict) -> dict | None:
+    return next((s for s in _stops(slot) if s["id"] == t.get("id") and s["call"] == t.get("call")), None)
+
+
+def _rule_changed(slot: str, rec: dict, o: dict) -> None:
+    """The install of a change to a rule that stopped something ended so. Only once it stays is anything to be tried: by the computer, which asks him, or
+    by the chat when he asks."""
+    tries = len(rec.get("tries") or []) + 1
+    for t in rec.get("then") or []:
+        s = _stop_by(slot, t)
+        if not s or not _open_stop(s):
+            continue
+        if o.get("result") != "installed":
+            _keep_stop(slot, {**s, "tries": tries, "result": "the change did not stay"})
+            continue
+        to = "run" if t["by"] and rec.get("how") else "say" if t["asked"] else ""
+        if _keep_stop(slot, {**s, "next": to, "installed": o.get("at") or time.time(), "files": list(rec.get("files") or [])[:20], "tries": tries,
+                             "sums": t["sums"], "result": "" if to else "left to you", "how": rec.get("how") or {}}):
+            _DUE.add(slot)
+            fu._log(f"the rule that stopped {s['tool']} was changed: {s['rule'][0]}, {s['rule'][1]}, try {tries}")
+
+
+def to_repeat(open_question=None) -> list[tuple[str, dict]]:
+    """For the server: the calls to ask him about now, one a chat, and none while any question waits there (`open_question(chat)`: also those that are
+    not in the yes book), so his yes to that one never lands here. One that waited too long is left to the chat."""
+    import fixer_yes
+    out = []
+    for slot, rows in fixer_yes.every_stop().items():
+        waits = False
+        for s in rows:
+            if s.get("next") != "ask":
+                continue
+            _DUE.add(slot)
+            if any(a["id"] == s.get("ask") for a in fixer_yes.open_asks(slot)):
+                waits = True
+            else:                                        # (answered where the skill is added, or too old)
+                _again_ended(slot, s, "you were asked")
+        for s in rows:
+            if s.get("next") == "run" and not waits and slot not in AGAIN_NOW:
+                _DUE.add(slot)
+                if fixer_yes.open_asks(slot) or open_question and open_question(slot):
+                    break
+                if time.time() - s["installed"] <= 2 * MEND_S:
+                    out.append((slot, s))
+                    break
+                leave_to_chat(slot, s["id"])
+    return out
+
+
+def repeats_wait() -> bool:
+    """Is one still to be asked about, when the question before it is answered?"""
+    import fixer_yes
+    return any(s.get("next") == "run" for rows in fixer_yes.every_stop().values() for s in rows)
+
+
+def take_again(slot: str, ident: str) -> bool:
+    """The computer asks him about that call now: once, whatever comes of it. False: it is not to be."""
+    with _MENDING:
+        s = next((s for s in _stops(slot) if s["id"] == ident and s.get("next") == "run"), None)
+        if not s or not _keep_stop(slot, {**_bare(s), "next": "now"}):
+            return False
+        AGAIN_NOW.add(slot)
+        o = fu.outcome()                                 # (that it went in is said with the question; what else there is to say of it waits for his next message)
+        if isinstance(o, dict) and o.get("at") == s["installed"] and not o.get("records") and o.get("recovery") in (None, "", "new"):
+            fu._save(fu.OUTCOME, {**o, "seen": True})
+    return True
+
+
+def again_ask(slot: str, ident: str) -> str:
+    """Writes "Try again: <the whole call>?" for him. Returns it as he is shown it."""
+    import fixer_yes
+    with _MENDING:
+        s = next((s for s in _stops(slot) if s["id"] == ident and s.get("next") == "now"), None)
+        if not s:
+            return ""
+        first, *rest = s["words"].split("\n")
+        whole = f"{first}?" + "".join("\n" + x for x in rest)
+        text = f"**Try again:** {whole}\n\nReply **yes** or **no**."
+        a = fixer_yes.ask(slot, [{"do": "again", "kind": "again", "item": ident, "path": "again " + ident}], text,
+                          f"Try again: {whole}" + ("\n" if rest else ""), [], [])      # (the reminder shows all of it too)
+        _keep_stop(slot, {**s, "next": "ask", "ask": a["id"]})
+    return text
+
+
+def again_shown(slot: str, ident: str, ask: str) -> str:
+    """The tool asked him itself (a skill, with its text; nothing is added without his yes): its question is the one for trying again, and is named so.
+    Returns the line that heads it."""
+    import fixer_yes
+    with _MENDING:
+        s = next((s for s in _stops(slot) if s["id"] == ident and s.get("next") == "now"), None)
+        if not s:
+            return ""
+        head = f"**Try again:** {s['words']}?"
+        fixer_yes.retitle(ask, head + "\n\nReply **yes** or **no**.", head.replace("*", "").replace("`", ""))
+        _keep_stop(slot, {**s, "next": "ask", "ask": ask})
+    return head
+
+
+def reached(slot: str, ident: str, emit) -> None:
+    """Put after the words of that question: what sends the answer to the phone notes there that they got to it (fixer_yes.delivered)."""
+    import fixer_yes
+    if s := next((s for s in _stops(slot) if s["id"] == ident and s.get("next") == "ask"), None):
+        fixer_yes.show(emit, s["ask"])
+
+
+def again_answer(slot: str, ask: dict, word: str, emit):
+    """His yes or no to "Try again" (fixer_desktop._yes_sources): True = said and done with, Again = the answer makes the call now."""
+    import fixer_yes
+    fixer_yes.close(ask["id"])                           # used once
+    ident = ask["parts"][0]["item"]
+    with _MENDING:
+        s = next((s for s in _stops(slot) if s["id"] == ident and s.get("next") == "ask" and s.get("ask") == ask["id"]), None)
+        if not s:
+            emit({"t": "text", "v": "Nothing is waiting to be tried again."})
+        elif word == "no":
+            _again_ended(slot, s, "you said no")
+            emit({"t": "text", "v": "Dropped."})
+        elif _keep_stop(slot, {**s, "next": "go"}):
+            AGAIN_NOW.add(slot)
+            return Again(ident)
+    return True
+
+
+def again_over(slot: str, ident: str, result: str, over: bool = False) -> None:
+    """What came of it. `over`: it was stopped again."""
+    with _MENDING:
+        AGAIN_NOW.discard(slot)
+        if s := next((s for s in _stops(slot) if s["id"] == ident and s.get("next") in ("now", "go")), None):
+            _again_ended(slot, s, result, over)
+
+
+def leave_to_chat(slot: str, ident: str) -> None:
+    """The computer can't ask him here: the chat is told at his next message."""
+    with _MENDING:
+        if s := next((s for s in _stops(slot) if s["id"] == ident and s.get("next") == "run"), None):
+            _keep_stop(slot, {**_bare(s), "next": "say"})
+
+
+def _again_ended(slot: str, s: dict, result: str, over: bool = False) -> None:
+    _keep_stop(slot, {**_bare(s), "next": "", "over": over, "result": result, "again": time.time()})
+    fu._log(f"tried again after the change to {s['rule'][0]}, {s['rule'][1]}: {s['tool']}, {result}")
+
+
+def _again_note(slot: str) -> str:
+    """To the chat, once: that the rule was changed, where the computer didn't ask him about the call itself."""
+    out = []
+    with _MENDING:
+        for s in _stops(slot):
+            head = f"(Added automatically: at {_clock(s['at'])} a rule of your own, desktop/{s['rule'][0]}, {s['rule'][1]}, stopped this: {_call_words(s)}."
+            if s.get("next") == "say" and not _still_in(s):
+                _again_ended(slot, s, "the change is no longer in")
+                out.append(head + f" {_no_longer_in(s)} Tell me so in a sentence.)")
+            elif s.get("next") == "say" and _keep_stop(slot, {**_bare(s), "next": "told"}):
+                _DUE.add(slot)
+                out.append(head + (f" I had asked for: {s['said']}" if s.get("said") else "") + "\nThe rule is changed now. Tell me so in a sentence. Don't make "
+                           "that call unless my message asks for it. If it is stopped again, tell me why and stop: change nothing more.)")
+            elif s.get("next") in ("now", "go") and slot not in AGAIN_NOW:
+                _again_ended(slot, s, "cut off")
+                out.append(head + " The rule is changed now, and the computer was trying that again when it was cut off. Tell me so in a sentence; make the "
+                           "call only if I ask.)")
+    return "\n\n".join(out)
+
+
+def _stop_lines(slot) -> str:
+    rows = []
+    for s in _stops(slot):
+        said = f"{_clock(s['at'])} {s['label']}: stopped by desktop/{s['rule'][0]}, {s['rule'][1]}"
+        if s.get("installed"):
+            said += f"; changed {_clock(s['installed'])}" + (f" in {s['tries']} tries" if s.get("tries", 1) > 1 else "")
+        if s.get("again"):
+            said += f"; tried again {_clock(s['again'])}"
+        rows.append(said + (f": {s['result']}" if s.get("result") else ""))
+    return "\nStopped by my own rules:\n" + "\n".join(rows) if rows else ""
+
+
 def _mend_note(rec: dict, o: dict, by_itself: bool) -> str:
     """To the chat whose change did not stay, once: why, and to put it right when the computer began this answer for that. `o`: that outcome, {} when
     another took its place."""
@@ -2682,6 +3349,7 @@ def _history(slot=None) -> str:
         last += "\nTries at the change on the workbench that did not stay:\n" + _tries(rec)
     if rec.get("runs"):
         last += "\nCarried on by myself after it did not stay: " + ", ".join(time.strftime("%H:%M", time.localtime(t)) for t in rec["runs"])
+    last += _stop_lines(slot)
     work = ", ".join(fu.work_rels() + fu.bundle_packages(fu.work_meta().get("bundles")))
     mine = ", ".join(fu.bundle_packages(fu.installed_bundles()))
     runs = SERVICES.state()
@@ -2694,6 +3362,13 @@ def _history(slot=None) -> str:
 # ------------------------------------------------------------------ what the server calls
 
 def outcome_note(slot=None, carries_on: float = 0, approved: bool = False) -> str:
+    """What became of an update (_outcome_note), and what to make again now that a rule that stopped it was changed (_again_note)."""
+    said = _outcome_note(slot, carries_on, approved)
+    more = "" if carries_on or str(slot or "") == "fixer_probe" else _again_note(str(slot or "chat"))
+    return "\n\n".join(x for x in (said, more) if x)
+
+
+def _outcome_note(slot=None, carries_on: float = 0, approved: bool = False) -> str:
     """Once, on the next answer after an update ended: what became of it, for the model to tell the owner. Never to the
     updater's own test chat. The chat a change was made in hears it whoever was told before, and to put it right when the computer began the
     answer for that (`carries_on`: the record it took up). `approved`: the answer goes on from his yes, which has said it."""
@@ -2761,8 +3436,9 @@ def outcome_note(slot=None, carries_on: float = 0, approved: bool = False) -> st
 # A part: {"do": "self", "path": one for each thing asked about, "kind": install, test, packages, service, undo or discard, and
 # "digest": the working copy he is asked about, or "request": what the kernel worked out}.
 
-def _install_part(no_longer=None) -> dict:
-    return {"do": "self", "path": "install", "kind": "install", "digest": fu.work_digest(), "no_longer": sorted(no_longer or [])}
+def _install_part(no_longer=None, then: list | None = None) -> dict:
+    """`then`: the calls that are tried again once it is in (_then)."""
+    return {"do": "self", "path": "install", "kind": "install", "digest": fu.work_digest(), "no_longer": sorted(no_longer or []), **({"then": then} if then else {})}
 
 
 def _no_longer(res: dict) -> str:
@@ -2871,6 +3547,8 @@ def throw_away(slot: str = "", at: float = 0, who: str = "") -> None:
 
 def head(parts: list[dict]) -> str:
     kinds = {p["kind"] for p in parts}
+    if kinds == {"again"}:
+        return "Try again?"
     return "Do these?" if len(kinds) > 1 else {
         "install": "Install this change to Fixer?", "test": "Run the tests of this change to Fixer?", "packages": "Add these packages to Fixer?", "service": "Run this beside Fixer?",
         "undo": "Take the last update back?", "discard": "Throw the working copy away?"}[kinds.pop()]
@@ -2879,8 +3557,10 @@ def head(parts: list[dict]) -> str:
 def describe(part: dict, ctx) -> list[str]:
     """The computer's lines about it in a question."""
     kind, a = part["kind"], part.get("request") or {}
+    if kind == "again":
+        return []
     if kind == "install":
-        return [*_changes(), *_guarded(part), *_not_tried(), "Checked and tested first. If anything fails, the version before comes back."]
+        return [*_changes(), *_guarded(part), *_not_tried(), *_then_lines(part.get("then") or []), "Checked and tested first. If anything fails, the version before comes back."]
     if kind == "test":
         return [*_changes(), "Tests: " + (", ".join(part.get("only") or []) or "all of them") + ". They can read your files and use the internet; they write in a folder of their own."]
     if kind == "packages":
@@ -2924,11 +3604,16 @@ def renewed(part: dict, parts: list[dict]) -> list[dict]:
 def approved(part: dict, ctx) -> str:
     """After his yes, before any model runs: exactly what he was shown."""
     import fixer_hands
-    kind, emit = part["kind"], ctx.emit
+    if part["do"] == "again":                            # (answered in fixer_desktop._yes_sources; from anywhere else nothing is made)
+        return fixer_hands.Done("Not tried again.")
+    import fixer_yes
+    kind, emit, began = part["kind"], ctx.emit, time.time()        # (what another writes from here on was in no question: _marked)
     if kind == "undo":
         return fixer_hands.Done(undo_now(emit))
     if kind == "discard":
         throw_away(ctx.slot)
+        if not fixer_yes.mends().get(ctx.slot):
+            _keep(ctx.slot, {"at": began})               # (one that is there keeps its time, and its count)
         emit({"t": "text", "v": "The working copy is gone. Nothing was installed.\n\n"})
         return fixer_hands.Done("The working copy is gone; nothing was installed.")
     if kind in ("packages", "service"):
@@ -2945,10 +3630,9 @@ def approved(part: dict, ctx) -> str:
             return said
         got = "Fetched: " + ", ".join(res.get("packages") or []) if kind == "packages" else f"Approved: the service {(res.get('service') or {}).get('name')}"
         emit({"t": "text", "v": got + ".\n\n"})
-        import fixer_yes
         held = (fixer_yes.mends().get(ctx.slot) or {}).get("at")
-        # (a new yes, a new count; what another wrote into the copy was not in this question, so its mark stays)
-        _keep(ctx.slot, {"at": held} if held and _marked(ctx.slot, held) else None)
+        # (a new yes, a new count; what another wrote into the copy, before this or while the answer goes on, was not in this question)
+        _keep(ctx.slot, {"at": held if held and _marked(ctx.slot, held) else began})
         return got + (". Your checks can use them." if kind == "packages" else ". The next install starts it.") + " Carry on and install it; that yes covers it."
     if kind == "test":
         return ctx.me._test(part.get("only") or [])
@@ -2961,12 +3645,12 @@ def approved(part: dict, ctx) -> str:
             ctx.need(x, "again")
         text = ctx.written()
         emit({"t": "text", "v": f"{why}\n\n{text}\n\n" if text else "There is nothing left to install.\n\n"})
+        ctx.put_out(emit)
         return fixer_hands.Done(said)
-    began = time.time()                                  # (before the look below: what another writes from here on was not in the question)
     if changed(part, [part]):
         return once_more("Not installed: it changed since the question. As it is now:", "It changed since the question, so he is asked again.")
     emit({"t": "status", "v": "Checking the change…"})
-    yes = _yes(_scope(part.get("no_longer")), began)     # what this yes is to: the next tries are held against it
+    yes = _yes(_scope(part.get("no_longer")), began, part.get("then"))     # what this yes is to: the next tries are held against it
     try:
         fu.work_approve(part.get("no_longer"), here=True, digest=part["digest"])
         chk = _checked(ctx.cancel)
@@ -2980,8 +3664,9 @@ def approved(part: dict, ctx) -> str:
         return once_more("Not installed: it changed since the question. As it is now:", "It changed since the question, so he is asked again.")
     if chk.get("needs_approval"):                        # nothing of it ran before his yes, so only now is it known which checks no longer hold
         ctx.needs = []
-        ctx.need(_install_part(chk.get("no_longer")), "deep")
+        ctx.need(_install_part(chk.get("no_longer"), part.get("then")), "deep")
         emit({"t": "text", "v": "Not installed yet: some checks no longer hold with it.\n\n" + ctx.written() + "\n\n"})
+        ctx.put_out(emit)
         return fixer_hands.Done("He is asked once more: fixed checks no longer hold with this change.")
     if not chk.get("ok"):
         bad = "\n".join(f"- {f.get('name')}: {str(f.get('why'))[:400]}" for f in chk.get("failed") or []) or "- no reason was given"

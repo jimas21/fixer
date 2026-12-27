@@ -6644,7 +6644,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             return sec.marked(_voices_tool, begun)(args, p, emit)
         got = sec.marked(capabilities.handle, begun)(name, args, BROWSER if name != "use_page" else capabilities.Chat(
             BROWSER, page_key, p.get("slot"), cancel, ctx.get("hands") if page_key.startswith("chat:") else None, lambda: _his_sites(p),
-            (_tune("page_idle_min", 15), int(_tune("page_open_most", 3)), _tune("page_step_s", 15))))
+            (_tune("page_idle_min", 15), int(_tune("page_open_most", 3)), _tune("page_step_s", 15)), lambda: _his_words(p)))
         me.saw(str(args.get("url") or ""))
         return got
 
@@ -8485,6 +8485,11 @@ def _his_sites(p: dict) -> list[str]:
             names.typed(words)
             out += [brain_agent.host_of(x) for x in (*links, *("http://" + x for x in names.over))]
     return [x for x in dict.fromkeys(out) if x]
+
+
+def _his_words(p: dict) -> list[str]:
+    """What he wrote himself in this chat, a password in code marks as well: without what the phone adds, and without quoted lines."""
+    return [fixer_yes.own_words(str(m.get("text") or "").replace("`", '"')) for m in p.get("messages") or [] if isinstance(m, dict) and m.get("role") != "assistant"]
 
 
 def _his_link(link: str, p: dict) -> bool:

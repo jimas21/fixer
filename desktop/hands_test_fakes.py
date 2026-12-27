@@ -200,6 +200,7 @@ class Shop:
 
         import browser_service as bs
         self.hits, self.bs, shop = [], bs, self
+        self.pages: dict = {}                            # site and path -> a page of a test's own, or (code, address it leads to)
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def answer(self, body=""):
@@ -207,7 +208,9 @@ class Shop:
                 import time
                 host, path = self.headers["Host"], self.path.split("?")[0]
                 shop.hits.append((host, self.path, body))
-                got, more, code = _SHOP.get(path) if host == "shop.example" else _TRAP if path == "/trap" else None, {}, 200
+                got, more, code = shop.pages[host + path] if host + path in shop.pages else _SHOP.get(path) if host == "shop.example" else _TRAP if path == "/trap" else None, {}, 200
+                if isinstance(got, tuple):
+                    got, code, more = "", got[0], {"Location": got[1]}
                 form = dict(x.partition("=")[::2] for x in body.split("&"))
                 if path == "/find":
                     got = f"<title>Found</title><p>Results for {html.escape(self.path.partition('q=')[2])}</p><a href=/boat/3>Boat three</a>"
@@ -258,6 +261,8 @@ class Shop:
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = r"C:\FixerDesktop\browsers"
         if not Path(os.environ["PLAYWRIGHT_BROWSERS_PATH"]).is_dir():
             return False
+        real = self.bs._launch                           # (frames of away.example run in a process of their own, as those of big sites do)
+        self.bs._launch = lambda port: (lambda x: {**x, "args": [*x["args"], "--isolate-origins=http://away.example"]})(real(port))
         self.bs.BROWSER.start()
         return not self.bs.BROWSER.error
 

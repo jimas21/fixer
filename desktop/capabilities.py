@@ -24,6 +24,7 @@ to also show it pictures. `ctx` is supplied by the server and offers:
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import shutil
 import subprocess
@@ -136,10 +137,11 @@ SAID: dict[str, set[str]] = {}                           # chat -> the sites he 
 class Chat:
     """One answer's way to the page of its chat (`ctx` of `handle`). `key`: the chat and its mode, `slot`: the chat as the yes book knows it,
     `hands`: the answer's fixer_hands.Hands (None = nothing can be asked), `sites`: gives the sites he named in this chat, `numbers`:
-    (idle minutes, pages open at once, seconds for a step)."""
+    (idle minutes, pages open at once, seconds for a step), `words`: gives his own messages of this chat."""
 
-    def __init__(self, browser, key: str, slot, cancel, hands=None, sites=lambda: [], numbers=(15, 3, 15)):
+    def __init__(self, browser, key: str, slot, cancel, hands=None, sites=lambda: [], numbers=(15, 3, 15), words=lambda: []):
         self.browser, self.key, self.slot, self.cancel, self.hands, self.sites, self.numbers = browser, key, slot, cancel, hands, sites, numbers
+        self.words = words
 
     def available(self, cap=None) -> bool:
         return self.browser.available(cap)
@@ -178,6 +180,32 @@ class Chat:
         if "error" in got:
             raise got["error"]
         return got["back"]
+
+
+_PASSWORD = r"(?:pass(?:word|code|phrase|wort|wd)|pwd|pw|pin|kennwort)"
+_QUOTES = {'"': '"', "'": "'", "`": "`", "\u201c": "\u201d", "\u2018": "\u2019", "\u201e": "\u201c"}
+
+
+def his_password(text: str, words: list[str]) -> str:
+    """Did he give this as a password in his own messages (`words`)? "yes": he named it as one, and it is one word or stood in quotes.
+    "maybe": it has several words and begins where he gave one: where it ends is not known. Nothing a page says counts here."""
+    text, maybe = text.strip(), ""
+    for said in words if text else ():
+        for m in re.finditer(rf"\b{_PASSWORD}\b[*_]*(\s*(?:is|=|:|->|,)\s*|\s+)(?=([^\n]+))", said, re.I):
+            rests = [m[2]]
+            if re.match(r"(?:for|to|on|at|of)\s", m[2], re.I) and (far := re.search(r"(?:\s(?:is|=|->)|:)\s+(.+)", m[2][:200])):
+                rests.append(m[2][far.start(1):])
+            for rest in rests:
+                rest = rest.lstrip("* ")
+                end = rest.find(_QUOTES[rest[0]], 1) if rest[:1] in _QUOTES else -1
+                word = rest.split()[0] if rest.split() else ""
+                if text in ((rest[1:end],) if end > 0 else (word, word.rstrip(".,;:!?)*"))):
+                    return "yes"
+                if " " in text and rest.startswith(text):
+                    maybe = "maybe"
+        if " " not in text and re.search(rf"(?<!\S)[\"'`]?{re.escape(text)}[\"'`]?\s+(?:is|as)\s+(?:the|my)\s+{_PASSWORD}\b", said, re.I):
+            return "yes"
+    return maybe
 
 
 def _chat(slot) -> str:
@@ -292,6 +320,7 @@ _FAILED = {
     "gone": "there is no control {number} on the page any more; what is there now stands below",
     "off": "control {number} is not active now",
     "no field": "control {number} takes no typed words",
+    "no site": "control {number} stands in a frame of the page that belongs to no site, and nothing is typed there",
     "no tick": "control {number} can't be ticked; press it",
     "no list": "control {number} is not a list of the page's own; press it, and its choices become controls",
     "no change": "control {number} did not change",
@@ -322,7 +351,13 @@ WAITS = ("Waits for my yes: the computer shows me the question under your answer
 def _use_page(args: dict, ctx) -> object:
     from brain_agent import CANT_SEE, Page, whole
     url, steps = str(args.get("url") or "").strip(), clean_steps(args)
-    plain = lambda text: Page.of("", "", head=text, lists=False)  # noqa: E731 - (no address in it becomes a known one)
+    words = ctx.words() if isinstance(ctx, Chat) else []
+    his = {i for i, x in enumerate(steps) if x["do"] == "type" and his_password(x.get("text") or "", words)}      # (whatever its field is)
+
+    def plain(text):                                     # (no address in it becomes a known one)
+        got = Page.of("", "", head=text, lists=False)
+        got.secret = sorted(his)
+        return got
     if not isinstance(ctx, Chat):
         return plain("Not done: no page can stay open here.")
     if args.get("steps") and not steps:
@@ -332,7 +367,7 @@ def _use_page(args: dict, ctx) -> object:
     if any(x["do"] == "type" and x.get("text", "").strip("\u2022 ") == "" != x.get("text", "").strip() for x in steps):
         return plain("Not done: those dots only stand for what I typed in my message. Take the words from there, or ask me for them.")
     sees = args.get("_sees") is not False
-    r = ctx.act(url, steps, args.get("picture") is True and sees, list(args.get("_wrote") or []))
+    r = ctx.act(url, [{**x, "mine": True} if i in his else x for i, x in enumerate(steps)], args.get("picture") is True and sees, list(args.get("_wrote") or []))
     if r is None or r.get("stopped"):
         return plain("Stopped.")
     if not r.get("ok"):
@@ -356,7 +391,8 @@ def _use_page(args: dict, ctx) -> object:
         head.append(f'The page asked "{words}": {"it got no answer" if code == "prompt" else "answered with OK"}.' if code in ("dialog", "prompt") else _SAID[code].format(words))
 
     def told(got):                                       # what brain_agent.py needs to know beside the words
-        got.typed, got.secret, got.asks = r.get("typed") or [], r.get("secret") or [], failed.get("code") == "ask"
+        got.secret = sorted(his | set(r.get("secret") or []))
+        got.typed, got.asks = [i for i in r.get("typed") or [] if i not in got.secret], failed.get("code") == "ask"
         return got
     if "url" not in r:
         return told(plain(" ".join(head)))
@@ -391,23 +427,26 @@ def _use_page(args: dict, ctx) -> object:
 
 
 # ---- the question before something is typed on a site he did not name
-def _shown(text: str) -> str:
-    """Typed words as he is shown them: on one line, and nothing in them reads as part of the question."""
-    text = " ".join("".join(x if x.isprintable() else " " for x in text).replace("`", "'").split())
-    return f"`{text[:400]}`" + (f" and {len(text) - 400:,} more characters" if len(text) > 400 else "")
+YOURS = "your password"
+SHOWN_MOST = 5000                                        # characters of one text: more is never typed into one field
+
+
+def _shown(text: str, words: list[str]) -> str:
+    """Typed words as he is shown them: all of them, on one line, and nothing in them reads as part of the question. Only what he gave as a
+    password himself is named instead; what the page says its field is changes nothing."""
+    if his_password(text, words) == "yes":
+        return YOURS
+    text, half = " ".join("".join(x if x.isprintable() else " " for x in text).replace("`", "'").split()), SHOWN_MOST // 2
+    return f"`{text}`" if len(text) <= SHOWN_MOST else f"`{text[:half]}` ({len(text) - 2 * half:,} more characters here) `{text[-half:]}`"
 
 
 def _asked(asks: list[dict], steps: list[dict], ctx) -> str:
     """Puts what waits for his yes down for the question under this answer. What the model is told."""
-    sites: dict[str, list[str]] = {}
-    for x in asks:
-        texts = [(DOTS if x.get("secret") else _shown(steps[x["step"]].get("text") or ""))] if 0 <= x["step"] < len(steps) else [
-            *map(_shown, x.get("typed") or []), *([DOTS] if x.get("hidden") else [])]
-        for site in x.get("sites") or []:
-            sites.setdefault(site, []).extend(t for t in texts if t not in sites.get(site, []))
-    for x in asks:                                       # a field that is not there yet goes with the first site
-        if x.get("secret") and not x.get("sites") and sites and x["step"] >= 0 and DOTS not in next(iter(sites.values())):
-            next(iter(sites.values())).append(DOTS)
+    sites, words = {site: [] for x in asks for site in x.get("sites") or []}, ctx.words()
+    for x in asks:                                       # (a field that is not there yet goes with the first site)
+        texts = [_shown(steps[x["step"]].get("text") or "", words)] if 0 <= x["step"] < len(steps) else [_shown(t, words) for t in x.get("typed") or []]
+        for site in x.get("sites") or ([] if x.get("there") else list(sites)[:1]):
+            sites[site] += [t for t in texts if t not in sites[site]]
     no = [s for s in sites if s in ctx.said("type-no:")]
     if no or not ctx.hands or not sites:
         return (f"Not typed: I said no to typing on {', '.join(no)} in this chat. Go on without it, and say so. If I want it after all, I name the site." if no else

@@ -849,7 +849,7 @@ class Links:
         self.put: list[str] = []                         # what the model typed into web pages in this chat and can be an address,
         self._put: list[str] = []                        # and its letters: a page that shows it back makes no address of it known
         self.put_on: set[str] = set()                    # sites where something was typed that the record did not keep
-        self.unsure = False                              # files of a project may hold what the model wrote, and it is not known what
+        self.unsure = False                              # files of a project, or one he attaches, may hold what the model wrote, and it is not known what
         self.at = ""                                     # the site of the open page, for the row on the phone
         for u in his:
             self._keep(u, "him")
@@ -901,6 +901,20 @@ class Links:
         except (AttributeError, TypeError, ValueError, OverflowError, StopIteration):
             return None
         return cls.whole_call("" if call["tool"] == "send_to_me" else call["tool"], call["args"])
+
+    @classmethod
+    def file_kept(cls, args: dict) -> dict:
+        """The arguments of make_file for the record, which keeps the opening of a text only: with every address in it, or a word that there
+        were too many. The file can come back as one he attaches, long after this process forgot who wrote it."""
+        content, most = str(args.get("content") or ""), brain_memory.ARG_CHARS
+        if len(content) < most:
+            return args
+        out = {k: args[k] for k in ("name", "pictures") if args.get(k)}
+        for opening in (most, 60):
+            got = {**out, "content": content[:opening], "links": list(dict.fromkeys(cls.FIND.findall(content)))}
+            if len(json.dumps(got, ensure_ascii=False)) < most * 4:
+                return got
+        return {"name": str(args.get("name") or "")[:100], "content": content[:60], "not_kept": "links"}
 
     @staticmethod
     def brought_along(words: str) -> str:
@@ -957,7 +971,7 @@ class Links:
                 self.put_on.add(str(args["not_kept"]))
         elif name in ("connections", "use_connection"):
             self.typed_out(self.leaves(args))
-        self.unsure = self.unsure or name in WRITES_FILES
+        self.unsure = self.unsure or name in WRITES_FILES or name == "make_file" and bool(args.get("not_kept"))
         if name not in looked and name != "use_page":    # (a whole link in what a picture tool was given was let through by the guard then)
             self.heard({k: v for k, v in args.items() if not _linked(name, {k: v})})
 
@@ -967,7 +981,8 @@ class Links:
             rec = record.record
             for e in [e for es in list(rec.work.values()) for e in es]:
                 self.recall(e["tool"], e["args"], looked)
-            self.unsure = self.unsure or rec.since > 1   # the oldest are no longer kept
+            # calls that are no longer kept: of the oldest messages, or of an answer he had made again
+            self.unsure = self.unsure or rec.since > 1 or rec.next_r - 1 > sum(map(len, rec.work.values()))
             return True
         except AttributeError:
             return False
@@ -1250,7 +1265,12 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         if m["role"] == "user":
             words = words.replace(hidden, "") if hidden else words
             known.typed(words)
-            known.add(words if his is None else Links.brought_along(words), "him" if his is None else "page")
+            if his is None:
+                known.add(words, "him")
+            else:                                        # (a file that came along can be one the model wrote)
+                mine, files, inside = Links.brought_along(words).partition("\n\n(Added automatically: these files came with")
+                known.add(mine, "page")
+                known.add("" if known.unsure else files + inside, "page", (), True)
         for c in m.get("tool_calls") or ():
             earlier[c.get("id")] = Links.whole_call(c["function"]["name"], c["function"].get("arguments"))
             if not on_record:
@@ -1695,6 +1715,9 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 return
             for w, f in zip(work, futures):
                 got = f.result() or "Nothing found."
+                if w[1] == "make_file":
+                    known.heard(w[2])
+                    parsed[w[0]] = Links.file_kept(w[2])
                 if isinstance(got, tuple):
                     got, pictures = got
                     if pictures and not sees:
@@ -1713,9 +1736,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                         known.opened(str(w[2].get("url") or ""), got.at)
                     view = getattr(got, "view", "")      # (what is new after a step has no parts: the whole page has)
                     got = got.part(1 if view else w[2].get("part"), share, desk.on_page if desk else None, known.went.setdefault((w[1] + view, got.at), {}))
-                elif isinstance(got, brain_files.Own):   # a file it wrote itself
-                    pass
-                else:
+                elif w[1] != "read_file" or not known.unsure:
                     brought.add(w[0])
                 body, head, links = got.partition(LINKS_HEAD) if w[1] == "read_page" else (got, "", "")
                 if len(got) > share and links and len(links) < share // 2:      # the links at the end stay whole

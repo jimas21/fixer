@@ -41,6 +41,7 @@ import threading
 import time
 import unicodedata
 import urllib.parse
+from html.entities import codepoint2name
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOST = os.environ.get("FIXER_BROWSER_HOST", "127.0.0.1")
@@ -245,6 +246,7 @@ class _Browser:
         self.started = False
         self.lock = threading.Lock()
         self.pid = 0                                     # of Chromium
+        self.turns = None                                # hears of every page that is answered with another address
 
     def start(self) -> None:
         with self.lock:
@@ -255,7 +257,7 @@ class _Browser:
         self.ready.wait(120)
 
     def _launched(self, pw, launch: dict):
-        browser = pw.chromium.launch(**launch)
+        browser, self.turns = pw.chromium.launch(**launch), None
         try:
             session = browser.new_browser_cdp_session()
             self.pid = next(int(x["id"]) for x in session.send("SystemInfo.getProcessInfo")["processInfo"] if x["type"] == "browser")
@@ -263,6 +265,27 @@ class _Browser:
         except Exception:                                # noqa: BLE001
             self.pid = 0
         return browser
+
+    def hear_turns(self, browser) -> None:
+        """The route guard is called for the first address of a redirect only, and a 307 or 308 sends a form on as it is. Here every answer
+        that leads elsewhere is heard before it is followed, in every window and frame (on the page's own session a new window is heard
+        too late). Only "Aborted" stops one and leaves the page standing."""
+        if self.turns is not None:
+            return
+        session = browser.new_browser_cdp_session()
+
+        def came(e):
+            to = next((x["value"] for x in e.get("responseHeaders") or [] if x["name"].lower() == "location"), "") if 300 <= (e.get("responseStatusCode") or 0) < 400 else ""
+            how, what = "Fetch.continueRequest", {}
+            if to and _turned_away(e["request"], e["responseStatusCode"], to):
+                how, what = "Fetch.failRequest", {"errorReason": "Aborted"}
+            try:
+                session.send(how, {"requestId": e["requestId"], **what})
+            except Exception:                            # noqa: BLE001 - its page is gone
+                pass
+        session.on("Fetch.requestPaused", came)
+        session.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Response"}]})
+        self.turns = session
 
     def _worker(self) -> None:
         try:
@@ -462,8 +485,9 @@ def dom(url: str, selector: str, want_all: bool = False, attr: str = "", timeout
 # read are in this process and Chromium's memory only; nothing here writes a file or a log.
 #
 # What was typed goes only to a site of `typing` (those he named or said yes to; the server says which with every call):
-#   - a field is filled only when the page it stands on is such a site, and the address its form goes to;
-#   - a page that is opened by sending a form is held where it would carry what was typed to another site, whatever the page said before;
+#   - a field is filled only when the document it stands in belongs to such a site (_Live.site_of), and the address its form goes to;
+#   - a page that is opened by sending a form is held where it would carry what was typed to another site, whatever the page said before,
+#     also when the site it was sent to passes it on (hear_turns);
 #   - an address the model typed into a page is never asked for because that page made a link or a picture of it.
 STEPS_MOST, TYPED_MOST = 20, 5000                        # steps of one call; characters typed into one field
 SETTLE_S, QUIET_S = 6.0, 0.4                             # how long a page may go on loading after a step; when it counts as still
@@ -481,6 +505,9 @@ KEYS = {"enter": "Enter", "return": "Enter", "tab": "Tab", "escape": "Escape", "
         "arrowdown": "ArrowDown", "arrowleft": "ArrowLeft", "arrowright": "ArrowRight", "pageup": "PageUp", "pagedown": "PageDown",
         "home": "Home", "end": "End"}
 
+# Is it a field whose content is never read? (also one that only looks like a password field: its letters are shown as dots)
+_SECRET = r"""e => e.type === 'password' || /password|one-time-code|cc-/i.test(e.getAttribute('autocomplete') || '') || /passw|pwd/i.test((e.getAttribute('name') || '') + ' ' + (e.id || ''))
+    || !['', 'none'].includes(getComputedStyle(e).webkitTextSecurity || '')"""
 # What can be acted on in one document. `all`: what was numbered in it before (an element keeps its place in it), `secret`: fields whose
 # content is never read.
 _CONTROLS = r"""({all, secret, most}) => {
@@ -494,7 +521,7 @@ _CONTROLS = r"""({all, secret, most}) => {
     const own = e.labels ? [...e.labels].map(said).join(' ') : '';
     return line(by.map(x => x.innerText).join(' ') || e.getAttribute('aria-label') || own || e.getAttribute('placeholder') || e.title || e.alt || e.getAttribute('name') || e.id, 120);
   };
-  const hidden = e => secret.includes(e) || e.type === 'password' || /password|one-time-code|cc-/i.test(e.getAttribute('autocomplete') || '') || /passw|pwd/i.test((e.getAttribute('name') || '') + ' ' + (e.id || ''));
+  const hidden = e => secret.includes(e) || (__SECRET__)(e);
   const forms = [];
   const formOf = e => { const f = e.form || e.closest('form'); if (!f || !f.querySelectorAll) return -1; let i = forms.indexOf(f); if (i < 0) i = forms.push(f) - 1; return i; };
   const rank = (e, f) => {
@@ -539,17 +566,49 @@ _CONTROLS = r"""({all, secret, most}) => {
   const name = f => line(f.getAttribute('aria-label') || (f.querySelector('legend,h1,h2,h3') || {}).innerText || f.getAttribute('name') || f.id, 80);
   const goes = f => { try { return new URL(f.getAttribute('action') || location.href, document.baseURI).href; } catch (e) { return ''; } };
   return {rows: out, forms: forms.map(f => ({name: name(f), to: goes(f)})), text: document.body ? document.body.innerText.slice(0, 200000) : ''};
-}"""
+}""".replace("__SECRET__", _SECRET)
 _FIELD = r"""(all, i) => {
   const e = all[i]; if (!e || !e.isConnected) return null;
-  const f = e.form || e.closest('form'), own = e.getAttribute('autocomplete') || '';
+  const f = e.form || e.closest('form');
   let to = ''; if (f && f.getAttribute && f.getAttribute('action')) { try { to = new URL(f.getAttribute('action'), document.baseURI).href; } catch (x) {} }
   const link = e.closest('a[href]');
   return {tag: e.tagName, type: String(e.type || '').toLowerCase(), role: (e.getAttribute('role') || '').toLowerCase(), off: !!e.disabled || e.getAttribute('aria-disabled') === 'true', fixed: !!e.readOnly,
           edit: !!e.isContentEditable, to, href: link ? link.href : '', on: e.checked === true || e.getAttribute('aria-checked') === 'true',
-          secret: e.type === 'password' || /password|one-time-code|cc-/i.test(own) || /passw|pwd/i.test((e.getAttribute('name') || '') + ' ' + (e.id || '')),
+          secret: (__SECRET__)(e),
           label: String(e.getAttribute('aria-label') || (e.labels && e.labels[0] && e.labels[0].innerText) || e.getAttribute('placeholder') || e.getAttribute('name') || '').replace(/\s+/g, ' ').trim().slice(0, 80)};
+}""".replace("__SECRET__", _SECRET)
+# Puts a text into a field from inside its own document. Keys and Playwright's fill go to whatever has the focus when they arrive, and a frame
+# of another site can take the focus in between. "" = it is in; a field that made place for another one as it was entered (a password field
+# behind a plain one) gives that one.
+_TYPE = r"""([all, i, text]) => {
+  let e = all[i]; if (!e || !e.isConnected) return 'gone';
+  const now = () => { let a = e.getRootNode().activeElement || document.activeElement; while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement; return a; };
+  e.scrollIntoView({block: 'nearest'}); e.focus();
+  const other = document.activeElement;
+  if ((!e.isConnected || !e.getClientRects().length) && other && other !== e && ['INPUT', 'TEXTAREA'].includes(other.tagName)) e = other;
+  if (!e.isConnected) return 'gone';
+  if (e.disabled || e.readOnly) return 'off';
+  const flat = ['INPUT', 'TEXTAREA'].includes(e.tagName), was = flat ? e.value : null;
+  const by = flat && ['text', 'search', 'url', 'tel', 'password', 'email', 'number', 'textarea'].includes(e.type) || !flat;
+  let went = was === text;
+  if (!went && by && (now() === e || !flat && e.contains(now()))) {
+    if (flat) e.select(); else { const s = getSelection(), r = document.createRange(); r.selectNodeContents(e); s.removeAllRanges(); s.addRange(r); }
+    went = document.execCommand(text ? 'insertText' : 'delete', false, text) || !text && !(flat ? e.value : e.textContent);
+  }
+  if (!went) {
+    if (flat) Object.getOwnPropertyDescriptor(e.tagName === 'INPUT' ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype, 'value').set.call(e, text); else e.textContent = text;
+    e.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+    e.dispatchEvent(new Event('change', {bubbles: true}));
+    if (flat && text && !e.value) return 'not taken';
+  }
+  return '';
 }"""
+# Does a password field of this document hold it?
+_HOLDS = r"""text => {
+  const secret = __SECRET__, walk = top => [...top.querySelectorAll('*')].some(e => e.shadowRoot && walk(e.shadowRoot)
+    || ['INPUT', 'TEXTAREA'].includes(e.tagName) && e.type !== 'hidden' && (text.length < 3 ? e.value === text : e.value.includes(text)) && secret(e));
+  return walk(document);
+}""".replace("__SECRET__", _SECRET)
 
 
 class _No(Exception):
@@ -615,6 +674,51 @@ def _carries(said: str, typed: list[str]) -> bool:
     return any(t and (t in whole if len(t) >= 4 else t in values) for t in (" ".join(x.split()).casefold() for x in typed))
 
 
+# What was typed into a password field is looked for in what a text says once it is decoded, never by its spellings: percent codes (of any
+# character set, coded twice as well), "+", entities and script escapes are undone, and only plain letters and digits are compared.
+def _undone(text: str):
+    """The text, and the same with one layer of coding less each time."""
+    for _ in range(6):
+        yield text
+        was, text = text, urllib.parse.unquote(markup.unescape(re.sub(
+            r"\\(?:u\{?([0-9a-fA-F]{1,6})\}?|x([0-9a-fA-F]{2}))", lambda m: chr(min(int(m[1] or m[2], 16), 0x10FFFF)), text)), errors="replace")
+        if text == was:
+            return
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+class _Secret:
+    """One text that went into a password field, and how to find it."""
+
+    def __init__(self, text: str):
+        self.text, self.plain, raw = text, {p for x in _undone(text) if (p := _plain(x))}, text.encode("utf-8", "replace")
+        # too short, or with letters every character set codes in its own way: an address is not searched for it, it loses what may hold it
+        self.dim = not text.isascii() or min(map(len, self.plain), default=0) < 3
+        self.packed = [x for off in range(3) for x in [base64.b64encode(b"\0" * off + raw).decode()[(0, 2, 3)[off]:(off + len(raw)) * 8 // 6]] if len(x) >= 6]
+        self.packed += [x.replace("+", "-").replace("/", "_") for x in self.packed if "+" in x or "/" in x]
+        self.hex = raw.hex() if len(raw) >= 3 else ""
+        one = "".join(self._letter(x) for x in text)
+        self.find = re.compile(one if len(text) >= 3 else rf"(?<!\w){one}(?!\w)", re.I) if len(text) > 1 else None
+
+    @staticmethod
+    def _letter(x: str) -> str:
+        coded = lambda raw: "".join(f"%(?:25)*{b:02x}" for b in raw)  # noqa: E731
+        ways = [re.escape(x), coded(x.encode("utf-8", "replace")), rf"&(?:amp;)*#0*{ord(x)};", rf"&(?:amp;)*#x0*{ord(x):x};", rf"\\u\{{?0*{ord(x):x}\}}?"]
+        ways += [coded(bytes([ord(x)])), rf"\\x{ord(x):02x}"] if ord(x) < 256 else []
+        ways += [rf"&(?:amp;)*{n};" for n in ([codepoint2name[ord(x)]] if ord(x) in codepoint2name else ["apos"] if x == "'" else [])]
+        return "(?:" + "|".join(ways + ([r"\+", r"\s"] if x.isspace() else [])) + ")"
+
+    def said_in(self, text: str, least: int = 3) -> bool:
+        for x in _undone(text):
+            flat = _plain(x)
+            if any(len(p) >= least and p in flat for p in self.plain) or any(p in x for p in self.packed) or self.hex and self.hex in flat:
+                return True
+        return False
+
+
 class _Live:
     """The page a chat has open. Used on the worker's thread only, but for `dead`."""
 
@@ -627,11 +731,14 @@ class _Live:
         self.at: dict[int, tuple] = {}                   # number -> (frame, place in it)
         self.next, self.hidden = 1, set()                # hidden: (frame, place) of fields whose content is never read
         self.typed: list[str] = []
-        self.secrets: list[str] = []
+        self.secrets: list[_Secret] = []
+        self.clear: set[str] = set()                     # addresses that were there before the first of them was typed
+        self.entered: dict[int, dict] = {}               # of this call: step -> its field, its text, whether it went to a password field
+        self.earlier: list[dict] = []                    # the same of the calls before it
         self.wrote: list[str] = []                       # the addresses in what the model typed into pages of this chat, also before this page
         self.typing: list[str] = []
         self.offered: set[str] = set()                   # where the links of the page lead
-        self.held: list[str] = []                        # sites a request was held for
+        self.held: list[tuple] = []                      # (site a request was held for, what it would have carried there)
         self.said: list = []                             # what happened beside a step: (code, words)
         self.before: tuple | None = None                 # (address, its lines, its links) as the model was last shown it
         self.status, self.stop = None, threading.Event()
@@ -644,13 +751,29 @@ class _Live:
         host = _host_of(r.url)[1]
         if self.allowed(host):
             return True
-        page = r.is_navigation_request()
-        held = names_it(r.url, self.wrote)
-        if not held and page and self.typed:
-            held = _carries(r.post_data or "", self.typed) or r.url not in self.offered and _carries(urllib.parse.urlsplit(r.url).query, self.typed)
-        if held and page and (r.method != "GET" or not self._framed(r)):        # (in a frame it is an advert or the like: held, and no question)
-            self.held.append(host)
-        return not held
+        page, query = r.is_navigation_request(), urllib.parse.urlsplit(r.url).query
+        said = [r.post_data or ""] + ([query] if r.url not in self.offered else []) if page else []
+        return not self._hold(r.url, said, page and (r.method != "GET" or not self._framed(r)))     # (in a frame it is an advert or the like: held, and no question)
+
+    def _hold(self, url: str, said: list[str], ask: bool, blind: bool = False) -> bool:
+        """Is this request to a site he did not name held? `said`: what it carries. `blind`: it carries something that can't be read."""
+        named = names_it(url, self.wrote)
+        held = named or bool(self.typed) and (blind or any(_carries(x, self.typed) for x in said))
+        if held and ask:
+            self.held.append((_host_of(url)[1], [t for t in self.typed if any(_carries(x, [t]) for x in said) or named and names_it(url, addresses_in(t))] or [
+                *(self.typed if blind else ()), url]))
+        return held
+
+    def turned(self, request: dict, status: int, to: str) -> bool:
+        """A page or a form was answered with another address (`to`). Held as if it had been sent there."""
+        if self.allowed(_host_of(to)[1]):
+            return False
+        mine = [r for r in list(self.loading) if r.url == request["url"]]
+        said, blind = [urllib.parse.urlsplit(to).query], False
+        if status in (307, 308) and request["method"] != "GET":                  # (the form goes along as it is)
+            said.append(request.get("postData") or "")
+            blind = not request.get("postData") and bool(request.get("hasPostData"))
+        return self._hold(to, said, request["method"] != "GET" or not any(map(self._framed, mine)), blind)
 
     @staticmethod
     def _framed(r) -> bool:
@@ -668,9 +791,13 @@ class _Live:
         ask = d.type == "prompt"
         if d.type != "beforeunload":
             self.said.append(("prompt" if ask else "dialog", " ".join(str(d.message).split())[:300]))
-        (d.dismiss if ask else d.accept)()
+        try:
+            (d.dismiss if ask else d.accept)()
+        except Exception:                                # noqa: BLE001 - its page is gone
+            pass
 
     def open(self, browser) -> None:
+        BROWSER.hear_turns(browser)
         self.ctx = _new_context(browser, self.may)
         self.ctx.set_default_timeout(5000)
         self.ctx.on("request", lambda r: self.loading.__setitem__(r, r.is_navigation_request()))
@@ -758,6 +885,11 @@ class _Live:
         except Exception as e:                           # noqa: BLE001
             if type(e).__name__ != "TimeoutError" and "interrupted" not in str(e):
                 raise _No("page") from None
+            end = time.monotonic() + step_s              # on a busy PC even the request can take longer than that: until then nothing is still
+            while not self.loading and self.status is None and self.page.url == was:
+                if time.monotonic() > end:
+                    raise _No("page") from None
+                self.pause(0.1)
         self.settle(step_s)
         if not self.page.url.startswith("http") or self.status is None and self.page.url == was != url:
             raise _No("page")
@@ -778,24 +910,84 @@ class _Live:
         now["secret"] = now["secret"] or (frame, i) in self.hidden
         return frame, all_, i, now
 
-    def site_of(self, frame) -> str:
-        """The site a document belongs to, as the browser knows it; one without an address belongs to the page around it."""
-        while frame is not None:
-            scheme, host = _host_of(frame.url)
-            if scheme in ("http", "https"):
-                return host
-            frame = frame.parent_frame
-        return ""
+    def _origins(self, page) -> list[tuple]:
+        """(address, where it really comes from) of every document of a page, as Chromium itself has it: a document can say anything of
+        itself. One that is shut off from its own site (a sandbox) has no origin."""
+        out = self._origins_in(page)
+        for f in page.frames[1:]:                        # (Chromium may run a site's frames in a process of their own: those answer for themselves)
+            if f.url.startswith("http") and all(u != f.url.partition("#")[0] for u, _ in out):
+                try:
+                    out += self._origins_in(f)
+                except Exception:                        # noqa: BLE001 - it has none of its own, or is gone: it belongs to no site
+                    pass
+        return out
+
+    def _origins_in(self, target) -> list[tuple]:
+        session, got, at = self.ctx.new_cdp_session(target), [], {}
+        try:
+            session.on("Runtime.executionContextCreated", lambda e: got.append(e["context"]))
+            session.send("Runtime.enable")
+            todo = [session.send("Page.getFrameTree")["frameTree"]]
+            while todo:
+                x = todo.pop()
+                at[x["frame"]["id"]] = x["frame"]["url"]
+                todo += x.get("childFrames") or []
+        finally:
+            session.detach()
+        return [(at.get(x["auxData"].get("frameId")), x["origin"]) for x in got if (x.get("auxData") or {}).get("isDefault")]
+
+    def site_of(self, frame, origins: list | None = None) -> str:
+        """The site a document belongs to ("" = none, and nothing is typed there). One rule for every way a document can stand in another:
+          - with an address of the web, it belongs to the site of that address, if Chromium says that it comes from there;
+          - with any other address (data:, blob:, about:), it belongs to the document around it only if that one can read it. Then that one
+            made it. It never belongs to a site just because it stands in one."""
+        try:
+            origins = self._origins(frame.page) if origins is None else origins
+            while True:
+                scheme, host = _host_of(frame.url)
+                if scheme in ("http", "https"):
+                    real = {_host_of(o) for u, o in origins if u == frame.url.partition("#")[0]}
+                    return host if real == {(scheme, host)} else ""
+                if frame.parent_frame is None or frame.frame_element().evaluate("e => { try { return !!e.contentDocument } catch (x) { return false } }") is not True:
+                    return ""
+                frame = frame.parent_frame
+        except Exception:                                # noqa: BLE001 - it is gone, or on its way
+            return ""
 
     def wants(self, step: dict) -> dict:
         """What typing this step's text would need: the sites it goes to that he has not named or said yes to."""
         frame, _, _, now = self.find(step.get("number"))
         if not (here := self.site_of(frame)):
-            raise _No("no field", number=step.get("number"))
+            raise _No("no site", number=step.get("number"))
         sites = [here] + ([_host_of(now["to"])[1]] if _host_of(now["to"])[0] in ("http", "https") else [])
-        return {"secret": now["secret"], "label": now["label"], "sites": [x for x in dict.fromkeys(map(bare_host, sites)) if not self.allowed(x)]}
+        return {"secret": now["secret"] or step.get("mine") is True, "label": now["label"], "sites": [x for x in dict.fromkeys(map(bare_host, sites)) if not self.allowed(x)]}
 
-    def type_(self, step: dict) -> None:
+    def hide(self, text: str) -> None:
+        """From here on nothing that goes back says this."""
+        if text and all(x.text != text for x in self.secrets):
+            self.clear |= self.offered if not self.secrets else set()
+            self.secrets.append(_Secret(text))
+
+    def judge(self) -> None:
+        """What was typed, looked at again: a field can become a password field when it is entered, typed into or left, also in a later call."""
+        for x in [*self.earlier, *self.entered.values()]:
+            if x["secret"]:
+                continue
+            try:
+                now = x["all"].evaluate(_FIELD, x["i"])
+            except Exception:                            # noqa: BLE001 - its document is gone
+                now = None
+            try:
+                x["secret"] = bool(now and now["secret"]) or bool(x["text"]) and x["frame"].evaluate(_HOLDS, x["text"])
+            except Exception:                            # noqa: BLE001
+                pass
+            x["seen"] = x["seen"] or bool(now)
+            if x["secret"]:
+                self.hide(x["text"])
+                if now and now["secret"]:
+                    self.hidden.add((x["frame"], x["i"]))
+
+    def type_(self, step: dict, at: int) -> None:
         text = str(step.get("text") or "")
         frame, all_, i, now = self.find(step.get("number"))
         if now["type"] == "file":
@@ -806,20 +998,25 @@ class _Live:
             raise _No("off", number=step.get("number"))
         if len(text) > TYPED_MOST:
             raise _No("long")
-        if self.wants(step)["sites"]:
+        wants = self.wants(step)
+        if wants["sites"]:
             raise _No("ask")
-        if now["secret"]:
-            self.hidden.add((frame, i))
-            if text and text not in self.secrets:
-                self.secrets.append(text)
+        if wants["secret"]:
+            self.hide(text)
+            if now["secret"]:
+                self.hidden.add((frame, i))
         if text and text not in self.typed:              # before it is there: a page can send it at the first letter
             self.typed.append(text)
             self.wrote += addresses_in(text)
             del self.typed[:-200]
+        self.entered[at] = {"frame": frame, "all": all_, "i": i, "text": text, "secret": wants["secret"], "seen": False}
         try:
-            all_.evaluate_handle("(all, i) => all[i]", i).as_element().fill(text, timeout=4000)
+            went = all_.evaluate("(all, [i, text]) => (" + _TYPE + ")([all, i, text])", [i, text])
         except Exception:                                # noqa: BLE001 - never its words: they hold the text
-            raise _No("not taken", number=step.get("number")) from None
+            went = "not taken"
+        self.judge()
+        if went:
+            raise _No(went, number=step.get("number"))
 
     def press(self, step: dict, tick: bool | None = None) -> None:
         frame, all_, i, now = self.find(step.get("number"))
@@ -921,11 +1118,11 @@ class _Live:
         if words:
             raise _No("not there", seconds=f"{step_s:g}")
 
-    def step(self, step: dict, step_s: float) -> None:
+    def step(self, step: dict, step_s: float, at: int = 0) -> None:
         do = str(step.get("do") or "").strip().casefold()
         self.held.clear()
         if do == "type":
-            self.type_(step)
+            self.type_(step, at)
         elif do in ("press", "tick", "untick"):
             self.press(step, {"tick": True, "untick": False}.get(do))
         elif do == "choose":
@@ -943,16 +1140,32 @@ class _Live:
         if do != "wait":
             self.settle(step_s)
         if self.held:                                    # it stands where it stood: nothing went out
-            raise _No("ask", sites=list(dict.fromkeys(map(bare_host, self.held))))
+            if not self.page.url.startswith("http") and self.older:              # (a window that was opened for it has nothing in it)
+                self.page.close()
+                self.follow()
+            raise _No("ask", sites=list(dict.fromkeys(bare_host(x) for x, _ in self.held)))
 
     # ---- what it shows
-    def clean(self, text: str) -> str:
-        """Without a password that was typed, however the page spells it."""
+    def clean(self, text: str, cut: bool = True) -> str:
+        """Without a password that was typed, in whatever coding. An address that holds one is cut to its site and path."""
+        dim = cut and any(x.dim for x in self.secrets)
+        if not text or not self.secrets or not dim and not any(x.said_in(text) or x.find and x.find.search(text) for x in self.secrets):
+            return text
+        says = lambda x, least=3: any(y.said_in(x, least) for y in self.secrets)  # noqa: E731
+
+        def address(m):
+            whole, bare = m[0], re.split(r"[?#]", m[0], maxsplit=1)[0]
+            if bare == whole and "/" not in whole or not says(whole) and not (
+                    dim and bare != whole and urllib.parse.urljoin(self.page.url, markup.unescape(whole)) not in self.clear):
+                return whole
+            if not says(bare):
+                return bare
+            site = re.match(r"[a-z]+://[^/]+", bare, re.I)
+            return site[0] + "/" if site and not says(site[0]) else DOTS
+        text = "".join(re.sub(r"\S+", address, x) for x in re.split(r'(["<>\n])', text))
         for x in self.secrets:
-            if len(x) >= 3:
-                for y in dict.fromkeys((x, markup.escape(x), urllib.parse.quote(x), urllib.parse.quote(x, safe=""), urllib.parse.quote_plus(x), json.dumps(x)[1:-1])):
-                    text = text.replace(y, DOTS)
-        return text
+            text = x.find.sub(DOTS, text) if x.find else text
+        return "".join(DOTS if says(x, 6) else x for x in re.split(r'(["<>\n])', text))
 
     def _read(self, frame, most: int) -> dict:
         """The controls of one document, each with its number."""
@@ -1008,7 +1221,7 @@ class _Live:
         if not url.startswith("http"):
             return {"url": "", "title": "", "text": "", "html": "", "controls": [], "forms": [], "links": {}, "status": None}
         host_public(url)                                 # a refused page gives nothing back
-        frames, rows, forms, links, texts = self._frames(), [], [], {}, []
+        frames, rows, forms, links, texts, origins = self._frames(), [], [], {}, [], self._origins(self.page)
         self.docs = {f: d for f, d in self.docs.items() if f in self.page.frames or any(f in p.frames for p in self.older)}
         self.at = {}
         for f in frames:
@@ -1019,7 +1232,7 @@ class _Live:
                 if main:
                     raise
                 continue
-            base, here = len(forms), bare_host(self.site_of(f))
+            base, here = len(forms), bare_host(self.site_of(f, origins))
             for x in got["forms"]:
                 to = _host_of(x["to"])
                 forms.append({"name": x["name"], "to": bare_host(to[1]) if to[0] in ("http", "https") and bare_host(to[1]) != here else ""})
@@ -1030,7 +1243,7 @@ class _Live:
                 else:
                     x.pop("href", None)
                     rows.append(x)
-            texts.append(got["text"] if main else f"[Framed: {here}]\n{got['text'][:20_000]}" if got["text"].strip() else "")
+            texts.append(got["text"] if main else f"[Framed: {here or 'no site'}]\n{got['text'][:20_000]}" if got["text"].strip() else "")
         rows.sort(key=lambda x: x["rank"])               # (each keeps its order on the page)
         html = self.page.content()[:HTML_CAP]
         text = "\n\n".join(x for x in texts if x.strip())
@@ -1046,6 +1259,7 @@ class _Live:
             out["new"] = "\n".join(x for x in lines if x not in was[1])[:TEXT_CAP]
             out["new_links"] = [x for x in links if x not in was[2]]
         self.before = (spot, set(lines), set(links))
+        self.judge()
         for k in ("url", "title", "text", "html", "new"):
             if k in out:
                 out[k] = self.clean(out[k])
@@ -1053,7 +1267,7 @@ class _Live:
         out["forms"] = [{k: self.clean(v) for k, v in x.items()} for x in forms]
         out["links"], out["new_links"] = {self.clean(k): v for k, v in links.items()}, [self.clean(x) for x in out.get("new_links", [])]
         if shot:
-            out.update(self._shot(self.clean(text) != text))
+            out.update(self._shot(self.clean(text, False) != text))
         return out
 
     def _shot(self, tells: bool) -> dict:
@@ -1145,15 +1359,22 @@ def act(key: str, ident: str, url: str, steps: list, typing: list, wrote: list, 
                 WENT.pop(key, None)
             live.used = time.monotonic()                 # (in use again: it does not end as idle now)
         _tidy()
+        live.earlier, live.entered = [*live.earlier, *live.entered.values()][-STEPS_MOST:], {}
         live.stop, live.idle, live.typing, live.wrote, live.said = stop, idle_s, typing, [y for x in wrote for y in addresses_in(x)] + (live.wrote if live.typed else []), []
         out: dict = {"ok": True, "done": 0, "typed": [], "secret": []}
 
-        def kind(i: int) -> None:                        # a text for an ordinary field may be kept, one for a password never
-            if steps[i].get("do") == "type" and i not in out["typed"] + out["secret"]:
+        def kinds() -> None:                             # a text for an ordinary field may be kept, one for a password never
+            live.judge()
+            out["typed"], out["secret"] = [], []
+            for i, step in enumerate(steps):
+                if step.get("do") != "type":
+                    continue
                 try:
-                    out["secret" if live.wants(steps[i])["secret"] else "typed"].append(i)
-                except _No:
-                    pass
+                    x = live.entered.get(i) or {**live.wants(step), "seen": True}
+                except _No:                              # what field it is is not known
+                    x = {"secret": step.get("mine") is True, "seen": False}
+                if x["secret"] or x["seen"]:
+                    out["secret" if x["secret"] else "typed"].append(i)
         try:
             if new:
                 live.open(browser)
@@ -1162,18 +1383,17 @@ def act(key: str, ident: str, url: str, steps: list, typing: list, wrote: list, 
                 if url:
                     live.goto(url, step_s)
                 for i, step in enumerate(steps):
-                    kind(i)
                     try:
-                        live.step(step, step_s)
+                        live.step(step, step_s, i)
                     except (_No, _Stopped, Refused):
                         raise
                     except Exception:                    # noqa: BLE001 - never its words: they may hold what was typed
                         raise _No("failed") from None
+                    finally:
+                        live.judge()
                     out["done"] = i + 1
             except _No as e:
                 out["failed"] = {"code": e.code, **e.more}
-                for i in range(out["done"], len(steps)):
-                    kind(i)
                 if e.code == "ask":
                     out["asks"] = _asks(live, steps[out["done"]:], e.more.get("sites") or [], out["done"])
                 if e.code == "page" and new:             # nothing was opened: nothing stays
@@ -1181,7 +1401,11 @@ def act(key: str, ident: str, url: str, steps: list, typing: list, wrote: list, 
                     return out
             if live.dead:
                 raise _Stopped
+            kinds()                                      # (before it is shown: from here on a password is known as one)
+            if "choices" in (out.get("failed") or {}):
+                out["failed"]["choices"] = [live.clean(x) for x in out["failed"]["choices"]]
             out.update(live.view(shot, step_s))
+            kinds()
             out["said"] = [(code, live.clean(words)) for code, words in live.said][-12:]
             return out
         except _No:
@@ -1206,19 +1430,29 @@ def act(key: str, ident: str, url: str, steps: list, typing: list, wrote: list, 
 
 
 def _asks(live: _Live, steps: list, sites: list, at: int) -> list[dict]:
-    """What he has to be asked about: every text this call still wants to type, with the sites it would go to."""
+    """What he has to be asked about: every text this call still wants to type, with the sites it would go to. `there`: is its field on
+    the page yet? What he is shown of it is not decided here: the page has a say in what its fields are."""
     out = []
     for i, step in enumerate(steps):
         if step.get("do") == "type":
             try:
-                got = live.wants(step)
-            except _No:                                  # not on the page yet: what field it is is not known
-                got = {"secret": True, "label": "", "sites": []}
-            out.append({"step": at + i, **got})
-    if sites:                                            # a form that was held: it goes to these
-        out.append({"step": -1, "secret": False, "label": "", "sites": sites, "typed": [x for x in live.typed if x not in live.secrets][-10:],
-                    "hidden": bool(live.secrets)})
+                out.append({"step": at + i, "there": True, "sites": live.wants(step)["sites"]})
+            except _No:
+                out.append({"step": at + i, "there": False, "sites": []})
+    for site in sites:                                   # a form that was held: it goes to these
+        out.append({"step": -1, "there": True, "sites": [site], "typed": list(dict.fromkeys(t for x, texts in live.held if bare_host(x) == site for t in texts))})
     return out
+
+
+def _turned_away(request: dict, status: int, to: str) -> bool:
+    """Is a page that was answered with another address held back? Asked of the chat whose page asked for it, or of all if that is not known."""
+    with PAGES:
+        lives = [x for x in LIVE.values() if not x.dead]
+    try:
+        to = urllib.parse.urljoin(request["url"], to)
+        return any([x.turned(request, status, to) for x in [y for y in lives if any(r.url == request["url"] for r in list(y.loading))] or lives])
+    except Exception:                                    # noqa: BLE001 - an address nobody can read
+        return any(x.typed for x in lives)
 
 
 def _page(path: str, args: dict) -> dict:

@@ -140,10 +140,6 @@ JUDGE_SAMPLES = (" Pictures marked YES are ones the person liked and NO ones the
 JUDGE_FORM = ' Answer only with JSON: {"1": {"shows": "...", "score": 0}, "2": ...}'
 
 
-class Own(str):
-    """Words of a file the chat model wrote itself: no address in them is one it may open."""
-
-
 class Shelf:
     def __init__(self):
         self.lock = threading.RLock()
@@ -156,8 +152,7 @@ class Shelf:
                 del self.chats[k]
             c = self.chats.setdefault(slot, {"t": now, "items": {}, "n": 0, "files": {}, "scan": [], "sent": [], "had": set(),
                                              "looks": [], "hunt": None, "lock": threading.Lock(),
-                                             "words": {}, "fresh": set(),       # of recordings: what is said in them; made just now
-                                             "made": set()})                    # names of the files the model wrote
+                                             "words": {}, "fresh": set()})      # of recordings: what is said in them; made just now
             c["t"] = now
             while self._size() > SHELF_MAX and len(self.chats) > 1:
                 del self.chats[min((k for k in self.chats if k != slot), key=lambda k: self.chats[k]["t"])]
@@ -425,9 +420,7 @@ class Desk:
                 name, data = safe_name(f.get("name")), base64.b64decode(f.get("v") or "")
             except (ValueError, AttributeError):
                 continue
-            mine = any(c["files"].get(x) == data for x in c["made"])       # one it wrote that I give back is still its own
             c["files"][name] = data
-            (c["made"].add if mine else c["made"].discard)(name)
             said.append(name)
             c["words"].pop(name, None)
             c["fresh"].discard(name)
@@ -1147,8 +1140,7 @@ class Desk:
         parts = max(1, (len(text) + size - 1) // size)
         if text and part > parts:
             raise Trouble(f"it has {parts} parts")
-        own = Own if name in self.shelf.chat(self.slot)["made"] else str
-        return own(f"{name}, part {part} of {parts}:\n{text[(part - 1) * size:part * size]}" if text else f"{name}: shown below."), pics
+        return f"{name}, part {part} of {parts}:\n{text[(part - 1) * size:part * size]}" if text else f"{name}: shown below.", pics
 
     def _make(self, args: dict):
         name, content = safe_name(args.get("name"), "file.txt"), str(args.get("content") or "")
@@ -1177,7 +1169,6 @@ class Desk:
             raise Trouble(f"the {ext} file couldn't be built ({type(e).__name__})")
         self._out(name, data, "file")
         self.shelf.chat(self.slot)["files"][name] = data
-        self.shelf.chat(self.slot)["made"].add(name)
         return f"Delivered: {name} ({len(data) // 1024 + 1} KB) is in the chat now." + "".join("\n" + x for x in notes)
 
 

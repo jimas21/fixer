@@ -981,7 +981,7 @@ struct CreateScreen: View {
     /// Whether the computer has Qwen-Image 2.1 (the editor choice and its Explicit add-on only show then).
     var hasQwen21: Bool { recipes.contains { $0.id == "qwen21" } }
 
-    /// 12-19: MOSS-Image's own editor (offered when MOSS-Image is on the computer); Auto uses it for MOSS / Kromoss pictures.
+    /// 12-19: MOSS-Image's own editor (offered when MOSS-Image is on the computer).
     var hasMossEdit: Bool { recipes.contains { $0.id == "moss" } }
 
     /// 11-19: Qwen-Image 2.1 is an everyday model, always safe, so the computer no longer offers its add-on menu.
@@ -1012,9 +1012,7 @@ struct CreateScreen: View {
         case "qwen-explicit": "The same editor trained on explicit content: nudity and adult changes come out as asked."
         case "qwen21": "The new Qwen-Image 2.1: the same model as its pictures, so it starts at once after one. An everyday model: always safe."
         case "moss": "MOSS-Image's own editor: the model family of MOSS-Image and Kromoss pictures, so a change keeps their look. Up to 4 photos."
-        default: makeExplicit
-            ? "Picks for you: Qwen-Image 2.1 or MOSS edit for pictures made with them, Qwen Edit Explicit when your words are explicit or you're on an explicit model, otherwise Qwen Edit."
-            : "Picks for you: Qwen-Image 2.1 or MOSS edit for pictures made with them, otherwise Qwen Edit. 18+ is off for this session."
+        default: "Rapid-AIO for every picture. Up to 3 photos."
         }
     }
 

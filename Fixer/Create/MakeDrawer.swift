@@ -283,15 +283,16 @@ extension CreateScreen {
         return recipe?.loraFamily ?? ""
     }
 
-    /// 11-22: the computer edits with Qwen-Image 2.1 when the editor is 2.1, or Auto on a Qwen-Image 2.1 picture model.
-    var editsWith21: Bool { editor == "qwen21" || (editor == "auto" && recipeID == "qwen21") }
+    /// 12-27: the computer edits with Qwen-Image 2.1 or MOSS only when picked. Auto is Rapid-AIO on every picture, whose
+    /// add-ons are the Qwen Edit ones.
+    var editsWith21: Bool { editor == "qwen21" }
 
-    /// 12-19: MOSS-Image's editor, picked or Auto on a MOSS-Image / Kromoss picture (its add-ons are the MOSS family).
-    var editsWithMoss: Bool { hasMossEdit && (editor == "moss" || (editor == "auto" && ["moss", "kromoss"].contains(recipeID))) }
+    /// MOSS-Image's editor, picked (its add-ons are the MOSS family).
+    var editsWithMoss: Bool { hasMossEdit && editor == "moss" }
 
     var loraModelName: String {
         if mode == "video" { return "Wan 2.2 video" }
-        if photo != nil, photoMode != "start" { return editsWithMoss ? "MOSS edit" : editsWith21 ? "Qwen-Image 2.1" : "Qwen Edit" }
+        if photo != nil, photoMode != "start" { return editsWithMoss ? "MOSS edit" : editsWith21 ? "Qwen-Image 2.1" : editor == "qwen" ? "Qwen Edit" : "Rapid-AIO" }
         return recipe?.name ?? "this model"
     }
 

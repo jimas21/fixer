@@ -41,10 +41,10 @@ enum ModelSlot: String, CaseIterable, Identifiable {
         case .desktopImage: [
             // Sizes of the ComfyUI files the computer actually keeps (11-17).
             // 12-19: MOSS-Image, Kromoss and Krea 2 replaced Juggernaut and Chroma.
-            ModelEntry(id: "lodestones/Kromoss", name: "Kromoss", size: 6.6e9, note: "By Chroma's author: natural, phone-photo detail in 8 steps. Fine with explicit pictures; edited by MOSS edit."),
+            ModelEntry(id: "lodestones/Kromoss", name: "Kromoss", size: 6.6e9, note: "By Chroma's author: natural, phone-photo detail in 8 steps. Fine with explicit pictures."),
             ModelEntry(id: "Comfy-Org/Krea-2", name: "Krea 2 Turbo", size: 12.8e9, note: "The most photo-real, polished and cinematic. 8 steps. Explicit pictures need add-ons."),
-            ModelEntry(id: "Comfy-Org/MOSS-Image", name: "MOSS-Image", size: 15.8e9, note: "Photo-real, follows long descriptions and lettering, fine with explicit pictures, edits its own pictures. 25 steps."),
-            ModelEntry(id: "Comfy-Org/Qwen-Image-2.1", name: "Qwen-Image 2.1 Turbo", size: 14.3e9, note: "New. Follows long, exact descriptions and lettering well; makes and edits with the same model. The explicit add-on is a switch.")]
+            ModelEntry(id: "Comfy-Org/MOSS-Image", name: "MOSS-Image", size: 15.8e9, note: "Photo-real, follows long descriptions and lettering, fine with explicit pictures. 25 steps."),
+            ModelEntry(id: "Comfy-Org/Qwen-Image-2.1", name: "Qwen-Image 2.1 Turbo", size: 14.3e9, note: "New. Follows long, exact descriptions and lettering well. The explicit add-on is a switch.")]
         case .desktopVideo: [
             // Wan 2.2 image-to-video 14B in ComfyUI (11-17); the old 5B models were removed from the computer.
             ModelEntry(id: "Comfy-Org/Wan_2.2_ComfyUI_Repackaged", name: "Wan 2.2 14B", size: 38e9, note: "Turns words or a photo into a 5-second clip with natural motion. About 2-3 minutes per video.")]

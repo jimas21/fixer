@@ -309,8 +309,8 @@ struct MediaViewer: View {
                 FxSegmented("How", [FxOption("auto", "Auto"), FxOption("edit", "Keep Rest"), FxOption("redraw", "Redraw")],
                             selection: $changeMode)
             }
-            // Qwen-Image 2.1 repaints the spot at full strength (it has no "how much" setting).
-            if let recipe = item?.recipeID, recipe != "qwen21", !strokes.isEmpty, actions.change != nil { amountLine }
+            // 12-27: a spot is repainted by Rapid-AIO whatever drew the picture, so "how much" applies to each.
+            if item?.recipeID != nil, !strokes.isEmpty, actions.change != nil { amountLine }
             wordsLine
         }
     }

@@ -196,6 +196,9 @@ def put_back(ident: str, settings: bool = False, start: bool = True, say=print) 
     if not whole(ident):
         say("That copy is damaged.")
         return False
+    if fu._vpn_on() and "fixer_tunnel.py" not in read(ident)["files"]:     # 12-27: before anything is stopped
+        say("That copy has no VPN, and the VPN is on. Turn it off first: python desktop\\fixerctl.py vpn --off")
+        return False
     lock = fu.Lock("Put Fixer Back")
     if not lock.take(wait=2):
         say(f"Waiting: {fu.holder()} is running.")

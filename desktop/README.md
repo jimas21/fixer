@@ -289,6 +289,10 @@ reconnecting or broken, a connection waits for it or fails and says why; there i
 - **Searches** need a second search server that has no route of its own: `python searxng/set_vpn_search.py` puts it on
   the NAS (it changes the NAS); then set **VPN Search Server**. It reaches the tunnel through the computer, which should
   keep one home address. Without it, search is refused while the VPN is on.
+- **Services of its own, while on:** they start no other program, and are given a proxy that leads nowhere, so one that
+  reaches the internet through `urllib`, `requests` or the like finds none.
+- **Names of the home network** are those without a dot, and this PC's own. `.lan`, `.local` and `.internal` names go
+  the public way, so name a home server by its address.
 - **Refused while on:** the terminal and other programs behind the wall (so also tools that run as programs, local
   connections and changes to Fixer's own code), installers, the engine in Linux. Code of a project runs shut in, on a copy.
 - **Direct, by choice:** the phone's link to the computer (sealed, at home or through the away address), this PC and the

@@ -364,6 +364,8 @@ def case_proof():
     fu.configure(home=root)
     sec.update_json(root / "keys.json", lambda d: d.update(phones={"a": {"key": "made up"}}))
     key = sec.local_key(root)
+    import fixer_tunnel
+    fixer_tunnel.Account(root).sign_in("p0000000", "made up")     # 12-27: the VPN's sign-in
     (root / "self" / "gens" / "g1" / "sealed").mkdir(parents=True)
     fu._write(root / "self" / "gens" / "g1" / "sealed" / "keys.json", (root / "keys.json").read_bytes())
     old = root / "self" / "records" / "r1" / "keys.json"          # as a version before 12-26 left it
@@ -376,7 +378,7 @@ def case_proof():
     check(lock.take(), "the lock is taken")
     lock.release()
     files = [root / "keys.json", root / "local_key", root / "keys.json.lock", root / "local_key.lock", root / "self" / "gens" / "g1" / "sealed" / "keys.json", old,
-             fu.LOCK, root / "self" / "fixed.lock"]
+             fu.LOCK, root / "self" / "fixed.lock", root / "pia_account", root / "pia_account.lock"]
     check(all(p.is_file() for p in files), "they are all there")
     plain = HOME / "code" / "read_me.txt"
     plain.write_text("x")

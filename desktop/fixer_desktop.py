@@ -508,9 +508,16 @@ def _part_has_weights(part: Path) -> bool:
         return False
 
 
+def _hf_api():
+    """huggingface_hub's API by the same client as the downloads (12-27: never its own default while the VPN is on)."""
+    from huggingface_hub import HfApi
+    _hf_through_python()
+    return HfApi(**_signed_in())
+
+
 def ensure_model(repo: str, patterns: list[str], status, kind: str = "model", revision: str | None = None) -> str:
     """Downloads the files of `repo` matching `patterns` into the capped folder and returns its path. `revision`: that one and no newer."""
-    from huggingface_hub import HfApi, snapshot_download
+    from huggingface_hub import snapshot_download
 
     pin = {"revision": revision} if revision else {}
     try:
@@ -519,7 +526,7 @@ def ensure_model(repo: str, patterns: list[str], status, kind: str = "model", re
             return path
     except Exception:
         pass
-    info = HfApi(**_signed_in()).model_info(repo, files_metadata=True, **pin)
+    info = _hf_api().model_info(repo, files_metadata=True, **pin)
     files = wanted([(s.rfilename, s.size or 0) for s in info.siblings], patterns)
     return ensure_files(repo, files, status, kind, **pin)
 
@@ -638,9 +645,8 @@ def gguf_choice(repo: str):
         raise UserFacing(NO_ENGINE if _chat_packs() else NO_CHAT_MODEL)
     if repo in _GGUF_PICK:
         return _GGUF_PICK[repo]
-    from huggingface_hub import HfApi
     try:
-        info = HfApi(**_signed_in()).model_info(repo, files_metadata=True)
+        info = _hf_api().model_info(repo, files_metadata=True)
         files = [(x.rfilename, x.size or 0) for x in info.siblings]
     except Exception:
         files = _cached_files(repo)          # offline: whatever is already on disk
@@ -786,7 +792,61 @@ def _vpn_stop_programs() -> int:
             tidy()
         except Exception as e:                           # noqa: BLE001
             log.warning("a program could not be stopped for the VPN: %s", e.__class__.__name__)
+    # Last, as its lock may be held a while. The chat engine is not behind the wall. One started while off was given no dead
+    # proxy, one in Linux has its own network: both stop, and the next start is shut in, or in Windows. (Under its lock, so a
+    # start under way slips none by.)
+    with LLAMA.lock:
+        step(lambda: _vpn_on() and LLAMA.alive() and (LLAMA.linux or isinstance(LLAMA.proc, _InUbuntu) or not LLAMA.shut_in),
+             lambda: LLAMA.stop())
+    if _vpn_on() and MEMORY.proc is not None:            # the model file held in Linux
+        _quietly(lambda: MEMORY.empty("the VPN was switched on"))
     return n
+
+
+_VPN_ACTED: list = [False]                    # the switch as the server last acted on it
+_VPN_ACT_LOCK = threading.RLock()
+_VPN_WATCH: list = []
+
+
+def _vpn_follow(known: bool | None = None) -> int:
+    """Acts on the switch, whoever changed it: the app, the chat, or anything else that writes local.json. On: connections made
+    direct are cut and programs stopped. Off: the tunnel goes. `known`: the app's own tap, acted on also when nothing changed.
+    A switch that can't be read for the moment changes nothing here. How many programs were stopped."""
+    with _VPN_ACT_LOCK:
+        turn_on = sec.vpn_settled(ROOT) if known is None else known
+        if turn_on is None or known is None and turn_on == _VPN_ACTED[0]:
+            return 0
+        if turn_on:
+            fixer_tunnel.cut_direct(restart=_restart_self)
+        had_services = bool(fixer_self.SERVICES.procs)
+        stopped = _vpn_stop_programs()
+        _VPN_ACTED[0] = turn_on                          # (only now: what failed above is tried again by the watcher)
+        if turn_on:
+            TUNNEL.wake()
+        else:
+            _search_door_shut()
+            TUNNEL.stop()
+        if had_services:                                 # they start again, told the switch's new position
+            threading.Thread(target=lambda: _quietly(fixer_self.SERVICES.start), daemon=True, name="services").start()
+        return stopped
+
+
+def _vpn_watch_start() -> threading.Event:
+    """Looks at the switch twice a second: another writer of local.json is acted on as the app's tap is."""
+    if _VPN_WATCH:
+        return _VPN_WATCH[0]
+    _VPN_ACTED[0] = sec.vpn_on(ROOT)                     # as it stands before anything runs or is connected
+    done = threading.Event()                             # (set by the suite, to end its own)
+
+    def watch():
+        while not done.wait(0.5):
+            try:
+                _vpn_follow()
+            except Exception as e:                       # noqa: BLE001
+                log.warning("the VPN switch was not acted on: %s", e.__class__.__name__)
+    threading.Thread(target=watch, daemon=True, name="vpn-switch").start()
+    _VPN_WATCH.append(done)
+    return done
 
 
 def _vpn_set(turn_on: bool) -> tuple[str, int]:
@@ -798,23 +858,13 @@ def _vpn_set(turn_on: bool) -> tuple[str, int]:
             return "Sign In Needed", 0
         if TUNNEL.account.read().get("refused"):
             return "Sign-In Refused", 0
-    try:
-        fixer_tunnel.write_switch(ROOT, turn_on, _change_local)
-    except Exception as e:                               # noqa: BLE001 - (off: a mark or a setting that stays keeps it on)
-        log.warning("the VPN switch was not saved: %s", e.__class__.__name__)
-        return "Not Saved", 0
-    if turn_on:
-        fixer_tunnel.cut_direct(restart=_restart_self)
-    had_services = bool(fixer_self.SERVICES.procs)
-    stopped = _vpn_stop_programs()
-    if turn_on:
-        TUNNEL.wake()
-    else:
-        _search_door_shut()
-        TUNNEL.stop()
-    if had_services:                                     # they start again, told the switch's new position
-        threading.Thread(target=lambda: _quietly(fixer_self.SERVICES.start), daemon=True, name="services").start()
-    return "", stopped
+    with _VPN_ACT_LOCK:                                  # (so the watcher doesn't act on it first, and the count is this tap's)
+        try:
+            fixer_tunnel.write_switch(ROOT, turn_on, _change_local)
+        except Exception as e:                           # noqa: BLE001 - (off: a mark or a setting that stays keeps it on)
+            log.warning("the VPN switch was not saved: %s", e.__class__.__name__)
+            return "Not Saved", 0
+        return "", _vpn_follow(turn_on)
 
 
 def job_vpn(p: dict, emit, cancel):
@@ -890,7 +940,7 @@ def job_web_lookup(p: dict, emit, cancel):
     emit({"t": "info", "json": got})
 
 
-SENTRY = fixer_tunnel.Sentry(_vpn_on, skip=lambda: {TUNNEL.link.proc.pid} if TUNNEL.link else set(),
+SENTRY = fixer_tunnel.Sentry(lambda: sec.vpn_settled(ROOT) is True, skip=lambda: {TUNNEL.link.proc.pid} if TUNNEL.link else set(),
                              told=lambda: setattr(TUNNEL, "note", "Program Stopped"))
 
 
@@ -2291,6 +2341,7 @@ class LlamaBrain:
         self._asleep = False                 # 12-25: off the card with all it holds kept in RAM (_sleep, _wake)
         self.can_sleep: bool | None = None   # what this start's engine answered to that; None = not asked yet
         self.spec: dict | None = None        # 12-26: how the engine of this start is run and asked (fixer_engines.py)
+        self.shut_in = False                 # 12-27: this start's engine was given a proxy that leads nowhere
 
     def key_state(self) -> bool | None:
         """11-18: for /local/state: True = the running server refuses keyless requests (proven at start), False =
@@ -2453,7 +2504,7 @@ class LlamaBrain:
             exe, pack = found
             began = time.monotonic()
             memory = _from_memory(pack=pack)
-            linux = memory and began >= self.linux_off
+            linux = memory and began >= self.linux_off and not _vpn_on()     # 12-27: Linux is off while the VPN is on
             with self.lock:
                 self._cancelled(gen)
                 self._stop()
@@ -2533,8 +2584,10 @@ class LlamaBrain:
                         raise gone from None
                 else:
                     try:
+                        env = _basalt_env(self.spec)
+                        self.shut_in = env.get("HTTPS_PROXY") == fixer_update.DEAD_PROXY
                         proc = self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                                            stderr=subprocess.STDOUT, env=_basalt_env(self.spec), cwd=str(exe.parents[1]),
+                                                            stderr=subprocess.STDOUT, env=env, cwd=str(exe.parents[1]),
                                                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                     except OSError as e:                     # Windows can't run that file at all
                         log.warning("the chat engine %s can't be run (%s)", exe.parents[1].name, type(e).__name__)
@@ -3909,8 +3962,7 @@ class Engine:
             if overlay:
                 # A community retrain of the picture part only: the rest comes from the base model already here.
                 base_repo, filename, cls_name = overlay
-                from huggingface_hub import HfApi
-                size = next((s.size or 0 for s in HfApi(**_signed_in()).model_info(repo, files_metadata=True).siblings
+                size = next((s.size or 0 for s in _hf_api().model_info(repo, files_metadata=True).siblings
                              if s.rfilename == filename), 0)
                 swap_dir = ensure_files(repo, [(filename, size)], status, "image model add-on")
                 status("Loading image model…")
@@ -20053,6 +20105,7 @@ def main():
     fixer_tunnel.carry_with(TUNNEL)
     _gate()
     SENTRY.start()
+    _vpn_watch_start()
     fixer_self.begin()
     threading.Thread(target=lambda: _quietly(fixer_update.drop_asks), daemon=True, name="old-requests").start()
     try:

@@ -233,8 +233,28 @@ def case_uv() -> None:
     import urllib.request
     fake_tunnel()
     seen: list = []
-    real = fu.subprocess.run
+    real, popen = fu.subprocess.run, fu.subprocess.Popen
     fu.subprocess.run = lambda args, **kw: seen.append(kw.get("env") or {}) or subprocess.CompletedProcess(args, 0, "", "")
+
+    class Watched:                                       # started while off, it is watched: Popen, not run
+        returncode = 0
+
+        def __init__(self, args, **kw):
+            seen.append(kw.get("env") or {})
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+        def communicate(self, timeout=None):
+            return "", ""
+
+        def poll(self):
+            return 0
+
+    fu.subprocess.Popen = Watched
     try:
         turn(True)
         with contextlib.suppress(Exception):
@@ -247,7 +267,7 @@ def case_uv() -> None:
         with contextlib.suppress(Exception):
             fu._uv(["--version"], 30)
     finally:
-        fu.subprocess.run = real
+        fu.subprocess.run, fu.subprocess.Popen = real, popen
     gate = fd._gate()
     check(len(seen) == 3 and seen[0].get("HTTPS_PROXY") == gate.url() == seen[0].get("ALL_PROXY") and seen[0].get("UV_NO_CONFIG") == "1",
           "uv goes through the server's door")
@@ -291,6 +311,11 @@ def case_the_wall_alone() -> None:
     async def opened():
         await asyncio.wait_for(asyncio.open_connection("93.184.216.34", 80, local_addr=("127.0.0.1", 0)), 10)
     check(outcome(lambda: asyncio.run(opened())), "asyncio")
+    w = held()
+    for name in ("secret\u3002attacker\u3002com", "huggingface\uff0eco", "secret.lan", "127.0.0.1%x.attacker.com"):
+        for event, args in (("socket.connect", (w, (name, 443))), ("socket.sendto", (w, (name, 53))), ("socket.getaddrinfo", (name, 80, 0, 0, 0)),
+                            ("socket.gethostbyname", (name,))):
+            check("VPN is on" in outcome(lambda: sec._net_guard(event, args)), f"the wall alone refuses {event} of {name!a}")
     u = held(kind=socket.SOCK_DGRAM)
     for what, call in (("UDP sendto", lambda: u.sendto(b"x", ("93.184.216.34", 53))), ("UDP connect", lambda: u.connect(("93.184.216.34", 53))),
                        ("IPv6 connect", lambda: held(socket.AF_INET6, local="::1").connect(("2606:2800:220:1::1", 80))),
@@ -673,10 +698,345 @@ def case_off() -> None:
     check(not (ROOT / "vpn").exists() and not (ROOT / "pia_account").exists(), "no file of the VPN")
 
 
+# ---------------------------------------------------------------- what the attack found (12-27)
+
+# names a careless reader takes for one of this network: each is judged as the resolver would be given it
+ODD = (*(f"secret{dot}attacker{dot}com" for dot in "\u3002\uff0e\uff61\u2024\ufe52"), "secret\u200b\u3002com", "secret\u00adattacker\u3002com",
+       "secret\u3002attacker\u3002com.", "SECRET\uff0eATTACKER\uff0eCOM", "secret.attacker\u00ad.com", "secret.internal", "secret.lan",
+       "secret.local", "secret.home.arpa", "secret.localhost", "127.0.0.1%x.attacker.com", "fe80::1%a.attacker.com",
+       "127\u30020\u30020\u30021\u3002attacker\u3002com", b"secret\xe3\x80\x82attacker")
+UNCLEAN = ("secret\u00adattacker", "secret\u200battacker", "secret\u200dattacker", "secret\ufeffattacker", "secret\u2060attacker",
+           "secret\ufe0fattacker", "secret attacker", "secret\u3002\u3002attacker", b"secret\xe3\x80\x82attacker")
+
+
+def case_names() -> None:
+    """A name is judged in the form the resolver will use; one without a clean form is never looked up directly."""
+    fake_tunnel()
+    REC.clear()
+    outcome(lambda: socket.getaddrinfo("secret\u3002attacker\u3002com", 80))
+    check(REC.asked == ["secret.attacker.com"], f"(the recorder sees what would be sent: {REC.asked})")
+    for name in (*ODD, *UNCLEAN):
+        check(not sec.local_name(name), f"not a name of this network: {name!a}")
+    for name in ("", "localhost", "LOCALHOST.", "nas", "NAS.", "my_nas-2", "m\u00fcnchen", socket.gethostname()):
+        check(sec.local_name(name), f"a name of this network: {name!a}")
+    turn(True)
+
+    def udp(name):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.sendto(b"x", (name, 53))
+
+    def tcp(name):
+        with socket.socket() as s:
+            s.settimeout(20)
+            s.connect((name, 81))
+
+    def tcp_ex(name):
+        with socket.socket() as s:
+            s.settimeout(20)
+            _must(s.connect_ex((name, 81)))
+
+    ways = (lambda n: socket.getaddrinfo(n, 80), lambda n: socket.gethostbyname(n), udp, tcp, tcp_ex)
+    for name in (*ODD, *UNCLEAN):
+        REC.clear()
+        for way in ways:
+            outcome(lambda: way(name))
+        check(REC.clean and not REC.home, f"{name!a}: went out direct or asked Windows: {REC.public[:2]} {REC.asked[:2]} {REC.home[:2]}")
+    name = "secret\u3002attacker\u3002com"
+    for what, call in (("_public_host", lambda: fd._public_host(name)), ("_song_host_public", lambda: fd._song_host_public(name)),
+                       *((f"{f.__name__} {s}", lambda f=f, s=s: f(f"{s}://{name}/")) for f in (fd._open_checked, fd._read_page)
+                         for s in ("http", "https"))):
+        REC.clear()
+        fd.TUNNEL.failure = None
+        outcome(call)
+        check(REC.clean, f"{what}: went out direct or asked Windows: {REC.public[:2]} {REC.asked[:2]}")
+    REC.clear()
+    outcome(lambda: socket.getaddrinfo("nas", 80))
+    check(REC.home == ["nas"] and REC.clean, f"a name of one label is still Windows': {REC.home} {REC.asked}")
+    turn(False)
+
+
+def case_service_programs() -> None:
+    """A service of Fixer's own starts no other program while on: none of the ways Python has for it."""
+    fake_tunnel()
+    folder = Path(tempfile.mkdtemp(dir=ROOT))
+    (folder / "s.py").write_text(r"""
+import ctypes, os, pathlib, subprocess, sys, _winapi
+said = []
+def tried(what, call):
+    try:
+        call()
+        said.append(what + " ran")
+    except FileNotFoundError:
+        said.append(what + " ran")
+    except OSError as e:
+        said.append(what + (" refused" if "VPN" in str(e) else " " + type(e).__name__))
+tried("subprocess", lambda: subprocess.run([sys.executable, "-c", "pass"], check=True))
+tried("system", lambda: os.system("exit 0"))
+tried("spawn", lambda: os.spawnv(os.P_WAIT, sys.executable, ["python", "-c", "pass"]))
+tried("startfile", lambda: os.startfile("no-such-file-of-the-test.xyz"))
+tried("winapi", lambda: _winapi.CreateProcess(sys.executable, "python -c pass", None, None, False, 0x08000000, None, None, None))
+tried("ctypes", lambda: ctypes.WinDLL("kernel32").CreateProcessW)
+pathlib.Path(__file__).with_name("said").write_text("\n".join(said))
+""", encoding="utf-8")
+    for on, word in ((False, "ran"), (True, "refused")):
+        turn(on)
+        (folder / "said").unlink(missing_ok=True)
+        r = subprocess.run([sys.executable, "-c", fs.SERVICE_START, str(folder / "s.py"), str(ROOT)], input="0 none\n", capture_output=True,
+                           text=True, timeout=90, env={**os.environ, "FIXER_HOME": str(ROOT), "PYTHONPATH": str(CODE)}, cwd=str(folder))
+        got = (folder / "said").read_text().splitlines() if (folder / "said").exists() else [r.stderr[-400:]]
+        check(got == [f"{w} {word}" for w in ("subprocess", "system", "spawn", "startfile", "winapi", "ctypes")],
+              f"a service, the VPN {'on' if on else 'off'}: {got}")
+    seen: list = []
+
+    class Gone:
+        def __init__(self, args, **kw):
+            seen.append(kw.get("env") or {})
+            self.stdin = __import__("io").BytesIO()
+
+        def poll(self):
+            return 1
+
+        def kill(self):
+            pass
+
+    real, managed = subprocess.Popen, fu.managed
+    subprocess.Popen, fu.managed = Gone, lambda *a: ["x_service.py"]
+    try:
+        for on in (True, False):
+            turn(on)
+            fs.SERVICES._start({"name": "x", "script": "x_service.py", "port": 3456})
+    finally:
+        subprocess.Popen, fu.managed = real, managed
+        fs.SERVICES.procs.pop("x", None)
+        fs.SERVICES.said.pop("x", None)
+    check(len(seen) == 2 and all(seen[0].get(k) == fu.DEAD_PROXY for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"))
+          and seen[0].get("NO_PROXY") == "127.0.0.1,localhost", "on: a service gets the proxy that leads nowhere")
+    check(len(seen) == 2 and seen[1].get("HTTPS_PROXY") == os.environ.get("HTTPS_PROXY"), "and as before when off")
+
+
+def case_any_writer() -> None:
+    """The switch turned on by another writer of local.json: what is open is cut and what runs is stopped within 2 s."""
+    fake_tunnel()
+    fd.LOCAL_FILE.unlink(missing_ok=True)
+    turn(False)
+    did: list = []
+    cut, stop = ft.cut_direct, fd._vpn_stop_programs
+    ft.cut_direct = lambda **kw: did.append("cut") or 0
+    fd._vpn_stop_programs = lambda: did.append("stop") or 0
+    try:
+        done = fd._vpn_watch_start()
+        time.sleep(0.6)
+        check(not did, f"nothing to do while it stays off: {did}")
+        began = time.monotonic()
+        fd._change_local(lambda d: d.update(vpn=1))
+        while did != ["cut", "stop"] and time.monotonic() - began < 2:
+            time.sleep(0.05)
+        check(did == ["cut", "stop"], f"another writer turns it on: {did}")
+        time.sleep(1.2)
+        check(did == ["cut", "stop"], f"and it is done once: {did}")
+    finally:
+        fd._change_local(lambda d: d.update(vpn=0))
+        time.sleep(1.2)
+        done.set()
+        fd._VPN_WATCH.clear()
+        time.sleep(0.6)
+        ft.cut_direct, fd._vpn_stop_programs = cut, stop
+
+
+def case_read_error() -> None:
+    """A switch that can't be read for a moment counts as on, but cuts and ends nothing."""
+    fake_tunnel()
+    fd.LOCAL_FILE.unlink(missing_ok=True)
+    turn(False)
+    real, connect = sec.load_settings, ft._REAL["connect"]
+
+    def broken(path):
+        raise PermissionError(13, "in use")
+
+    def slow(sock, address):
+        sec.load_settings = broken                       # the read fails just after Windows has connected
+
+    try:
+        ft._REAL["connect"] = slow
+        with socket.socket() as s:
+            said = outcome(lambda: s.connect((fk.SITE, 80)))
+            check(not said and s.fileno() >= 0, f"a connection made while off is not dropped by one bad read: {said!r}")
+        check(sec.vpn_on(ROOT), "it still counts as on")
+        check(sec.vpn_settled(ROOT) is None, "and is not acted on")
+        check(not fd.SENTRY.on(), "no program is ended for it")
+        for was in (False, True):
+            fd._VPN_ACTED[0] = was
+            fd._vpn_follow()
+            check(fd._VPN_ACTED[0] is was, "the server does nothing about it")
+        wait, sec.UNREAD_S = sec.UNREAD_S, 0.2
+        try:
+            time.sleep(0.3)
+            check(sec.vpn_settled(ROOT) is True, "one that stays unreadable is on for this too")
+        finally:
+            sec.UNREAD_S = wait
+    finally:
+        sec.load_settings, ft._REAL["connect"] = real, connect
+        fd._VPN_ACTED[0] = False
+    check(sec.vpn_settled(ROOT) is False, "read again, it is off")
+
+
+def case_uv_running() -> None:
+    """A uv that was started while off is ended when the switch goes on, and run again shut in."""
+    fake_tunnel()
+    turn(False)
+    told = ROOT / "uv_told.txt"
+    told.unlink(missing_ok=True)
+    code = ("import os, sys, time; p = os.environ.get('HTTPS_PROXY') or 'none'; open(sys.argv[1], 'a').write(p + '\\n'); "
+            "time.sleep(0 if p.startswith('http://fixer:') else 30)")
+    was, os.environ["FIXER_UV"] = os.environ.get("FIXER_UV"), sys.executable
+    got: list = []
+    try:
+        t = threading.Thread(target=lambda: got.append(fu._uv(["-c", code, str(told)], 60)), daemon=True)
+        t.start()
+        end = time.monotonic() + 20
+        while not told.exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        time.sleep(0.2)
+        began = time.monotonic()
+        turn(True)
+        t.join(25)
+        said = told.read_text().splitlines()
+        check(not t.is_alive() and time.monotonic() - began < 15 and got and got[0][0] == 0, f"the running uv was ended and run again: {got}")
+        check(len(said) == 2 and said[1] == fd._gate().url(), f"through the server's door the second time: {len(said)} runs")
+    finally:
+        if was is None:
+            os.environ.pop("FIXER_UV", None)
+        else:
+            os.environ["FIXER_UV"] = was
+        turn(False)
+
+
+def case_chat_engine() -> None:
+    """At switch-on a chat engine that could reach out is stopped: one started while off, and one in Linux."""
+    fake_tunnel()
+    turn(False)
+    reap, wipe, mem = fd._reap_stray_basalt, fd._wipe_basalt_private, fd.MEMORY.proc
+    fd._reap_stray_basalt = fd._wipe_basalt_private = lambda: None
+    ended: list = []
+
+    def engine(shut: bool, linux: bool = False):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        fd.LLAMA.proc, fd.LLAMA.shut_in, fd.LLAMA.linux = p, shut, linux
+        return p
+
+    try:
+        for shut, linux, stays in ((False, False, False), (True, True, False), (True, False, True)):
+            p = engine(shut, linux)
+            fd.MEMORY.proc = type("Held", (), {"end": lambda self: ended.append("memory"), "poll": lambda self: None})()
+            fd._VPN_ACTED[0] = False
+            turn(True)
+            fd._vpn_follow()
+            check((p.poll() is None) is stays, f"chat engine, shut in {shut}, in Linux {linux}: {'kept' if p.poll() is None else 'stopped'}")
+            check(fd.MEMORY.proc is None and ended, "the model held in Linux is let go")
+            p.kill()
+            p.wait(10)
+            turn(False)
+            fd._vpn_follow()
+    finally:
+        fd.LLAMA.proc, fd.LLAMA.linux, fd.LLAMA.shut_in = None, False, False
+        fd._reap_stray_basalt, fd._wipe_basalt_private, fd.MEMORY.proc = reap, wipe, mem
+        turn(False)
+
+
+def case_model_lists() -> None:
+    """The list of a model's files is asked for by the same client that downloads it."""
+    import huggingface_hub
+    fake_tunnel()
+    turn(True)
+    fd._hf_through_python()
+    turn(False)
+    fd._hf_through_python()
+    turn(True)
+    seen: list = []
+
+    class Api:
+        def __init__(self, **kw):
+            pass
+
+        def model_info(self, repo, **kw):
+            seen.append(bool(fd._HF_WAS))
+            raise LookupError("far enough")
+
+    real, download = huggingface_hub.HfApi, huggingface_hub.snapshot_download
+    huggingface_hub.HfApi = Api
+    huggingface_hub.snapshot_download = lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError())
+    try:
+        outcome(lambda: fd.ensure_model("a/b", ["*"], lambda s: None))
+        outcome(lambda: fd.gguf_choice("a/b"))
+    finally:
+        huggingface_hub.HfApi, huggingface_hub.snapshot_download = real, download
+        turn(False)
+        fd._hf_through_python()
+    check(seen == [True, True], f"model_info goes through the carried client: {seen}")
+    check((CODE / "fixer_desktop.py").read_text(encoding="utf-8").count("HfApi(") == 1, "and there is one place that makes it")
+
+
+def case_search_key_file() -> None:
+    """set_vpn_search.py leaves the door's key readable by its owner only."""
+    if not (CODE / "searxng" / "set_vpn_search.py").is_file():
+        return                                           # (the install has no such folder)
+    sys.path.insert(0, str(CODE / "searxng"))
+    import set_vpn_search as sv
+    ran: list = []
+
+    def fake(args, input=None, **kw):
+        ran.append((args[-1], input))
+        return subprocess.CompletedProcess(args, 0, "outgoing:\n  request_timeout: 3\n" if args[-1].startswith("cat /") else "", "")
+
+    real, root, sv.ROOT = sv.subprocess.run, sv.ROOT, ROOT
+    os.environ.update(FIXER_NAS_SSH="someone@127.0.0.1", FIXER_SEARXNG_DIR="/nas/searxng")
+    sv.subprocess.run = fake
+    try:
+        with contextlib.redirect_stdout(__import__("io").StringIO()):
+            sv.main()
+    finally:
+        sv.subprocess.run, sv.ROOT = real, root
+        os.environ.pop("FIXER_NAS_SSH", None)
+        os.environ.pop("FIXER_SEARXNG_DIR", None)
+    key = ft.door_key(ROOT)
+    wrote = [c for c, data in ran if data and key in data]
+    check(len(wrote) == 1 and "umask 077" in wrote[0] and "chmod 600" in wrote[0], f"the file with the key is made 600: {wrote}")
+    check(not any(key in c for c, _ in ran), "and the key is in no command line")
+
+
+def case_old_versions() -> None:
+    """While on, no way back leads to a version without the VPN."""
+    import fixer_anchor as fa
+    fake_tunnel()
+    files = {"new": {"fixer_tunnel.py": "x", "fixer_desktop.py": "x"}, "old": {"fixer_desktop.py": "x"}}
+    back = type("Back", (), {"listed": lambda self: ["old", "new"], "read": lambda self, a: {"files": files[a]},
+                             "as_generation": lambda self, a: a})()
+    real = fu.manifest, fu.gen_ok, fu.owner_gen, fu._way_back, fa.whole, fa.read, fu.Lock, fu._stop_all
+    fu.manifest, fu.gen_ok, fu.owner_gen, fu._way_back = (lambda g: {"files": files[g]} if g in files else None,
+                                                          lambda g: g in files, lambda: "old", lambda: back)
+    stopped: list = []
+    try:
+        for on, chain, ways in ((True, ["new"], ["new"]), (False, ["new", "old"], ["old", "new"])):
+            turn(on)
+            check(fu._chain("new") == chain, f"an update that was cut short, VPN {'on' if on else 'off'}: {fu._chain('new')}")
+            check(list(fu._last_ways([])) == ways, f"the kept copies, VPN {'on' if on else 'off'}: {list(fu._last_ways([]))}")
+        turn(True)
+        fa.whole, fa.read = lambda ident: True, lambda ident: {"files": files["old"], "kernel": "k", "sums": {}}
+        fu.Lock = lambda *a: stopped.append("locked") or type("L", (), {"take": lambda self, **k: False, "release": lambda self: None})()
+        fu._stop_all = lambda: stopped.append("stopped") or False
+        said: list = []
+        check(fa.put_back("old", say=said.append) is False and not stopped and "no VPN" in " ".join(said), f"Put Fixer Back: {said} {stopped}")
+    finally:
+        fu.manifest, fu.gen_ok, fu.owner_gen, fu._way_back, fa.whole, fa.read, fu.Lock, fu._stop_all = real
+        turn(False)
+
+
 def main() -> int:
     for case in (case_off, case_states, case_no_carrier, case_refused_things, case_uv, case_children, case_service, case_browser_program,
                  case_search, case_lookups, case_media_files, case_voices_and_pictures, case_every_program_is_classed,
-                 case_switched_on_while_connecting, case_the_switch, case_job, case_phone_config, case_the_wall_alone):
+                 case_switched_on_while_connecting, case_the_switch, case_job, case_phone_config, case_names, case_service_programs,
+                 case_any_writer, case_read_error, case_uv_running, case_chat_engine, case_model_lists, case_search_key_file,
+                 case_old_versions, case_the_wall_alone):
         try:
             case()
         except Exception as e:                           # noqa: BLE001

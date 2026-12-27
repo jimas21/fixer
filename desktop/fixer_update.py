@@ -358,7 +358,7 @@ def _write(dst: Path, data: bytes) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".new")
     with open(tmp, "wb") as f:
-        if dst.name in ("keys.json", "local_key"):       # (fixer_secure.PROOF, wherever a copy of one is put)
+        if dst.name in ("keys.json", "local_key", "pia_account"):     # (fixer_secure.PROOF, wherever a copy of one is put)
             _shut(tmp)
         f.write(data)
         f.flush()
@@ -1062,6 +1062,17 @@ def _vpn_on() -> bool:
     return bool(on and on(ROOT))
 
 
+def _vpn_surely() -> bool:
+    """For ending a program: the switch says on; one bad read of it does not."""
+    said = getattr(_fx()._sec(), "vpn_settled", None)
+    return bool(said and said(ROOT) is True)
+
+
+def _without_vpn(gen) -> bool:
+    """While the VPN is on, no way back leads to a version that has none (12-27): it would go out direct."""
+    return _vpn_on() and "fixer_tunnel.py" not in ((manifest(gen) or {}).get("files") or {})
+
+
 def _norm(package: str) -> str:
     return re.sub(r"[-_.]+", "-", package.split("==")[0]).lower()
 
@@ -1081,12 +1092,34 @@ def _uv(args: list[str], limit: float = 300, index: bool = False) -> tuple[int, 
     # what it keeps (packages, the index, a Python should it ever want one) stays in the install; kept, so that what was fetched once
     # installs again without the network
     env = {**os.environ, "UV_CACHE_DIR": str(SELF / "uv" / "cache"), "UV_PYTHON_INSTALL_DIR": str(SELF / "uv" / "python"), "UV_TOOL_DIR": str(SELF / "uv" / "tools")}
-    if _vpn_on():                                        # 12-27: nothing of it goes out around the VPN
+    shut = _vpn_on()
+    if shut:                                             # 12-27: nothing of it goes out around the VPN
         way = VPN_PROXY[0]() if VPN_PROXY else DEAD_PROXY  # the server's door; anywhere else, a port that leads nowhere
         env.update(HTTPS_PROXY=way, HTTP_PROXY=way, ALL_PROXY=way, NO_PROXY="127.0.0.1,localhost", UV_NO_CONFIG="1")
-    r = subprocess.run([exe, *args, *more], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=limit, env=env,
-                       stdin=subprocess.DEVNULL, creationflags=NO_WINDOW if sys.platform == "win32" else 0)
-    return r.returncode, r.stdout + r.stderr
+    how = {"text": True, "encoding": "utf-8", "errors": "replace", "stdin": subprocess.DEVNULL,
+           "creationflags": NO_WINDOW if sys.platform == "win32" else 0}
+    if shut:
+        r = subprocess.run([exe, *args, *more], capture_output=True, timeout=limit, env=env, **how)
+        return r.returncode, r.stdout + r.stderr
+    # Started while off: it is watched, and ended should the switch go on meanwhile, then run again shut in (what it had fetched
+    # is in its cache). Whoever wrote the switch, and also in the updater's own process.
+    end = time.monotonic() + limit
+    with subprocess.Popen([exe, *args, *more], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, **how) as p:
+        try:
+            while True:
+                try:
+                    out, err = p.communicate(timeout=0.5)
+                    return p.returncode, out + err
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= end:
+                        raise
+                    if _vpn_surely():
+                        break
+        finally:
+            if p.poll() is None:
+                _fx().kill_tree(p.pid)
+                p.kill()
+    return _uv(args, max(1.0, end - time.monotonic()), index)
 
 
 def ask_packages(specs: list[str], slot: str = "") -> dict:
@@ -2418,7 +2451,7 @@ def _go(to: str, frm: str | None, was: dict, deep: bool) -> tuple[bool, str]:
 
 def _chain(prev: str | None) -> list[str]:
     """Where to go back to, in order: the generation before, then the last one the owner deployed. After those, _last_ways."""
-    return [g for g in dict.fromkeys([prev, owner_gen()]) if g and gen_ok(g)]
+    return [g for g in dict.fromkeys([prev, owner_gen()]) if g and gen_ok(g) and not _without_vpn(g)]
 
 
 def _last_ways(tried: list[str]):
@@ -2427,7 +2460,8 @@ def _last_ways(tried: list[str]):
     back, seen = _way_back(), [(manifest(g) or {}).get("files") for g in tried]
     for a in back.listed() if back else []:
         try:
-            if (back.read(a) or {}).get("files") not in seen:
+            files = (back.read(a) or {}).get("files")
+            if files not in seen and not (_vpn_on() and "fixer_tunnel.py" not in (files or {})):
                 yield back.as_generation(a)
         except Exception as e:                           # noqa: BLE001
             _log(f"the kept deploy {a} can't be used: {type(e).__name__}: {e}")
@@ -2641,7 +2675,7 @@ def back(target: str | None = None) -> dict:
         to = target or m.get("parent")
         if not to or not gen_ok(to):
             return {"result": "nothing", "why": "the version before is no longer kept"}
-        if _vpn_on() and "fixer_tunnel.py" not in ((manifest(to) or {}).get("files") or {}):
+        if _without_vpn(to):
             return {"result": "nothing", "why": "That version has no VPN. Turn the VPN off first."}
         was = _was()
         _note("staged", gen=to, prev=here, was=was)
@@ -2956,7 +2990,7 @@ def cmd_launch(args) -> int:
         if _start(None, args):
             return 0
         own = owner_gen()
-        if own and differs(own):
+        if own and differs(own) and not _without_vpn(own):
             _log("the tray did not start; putting the owner's last deploy back")
             _stop_all()
             put(own)

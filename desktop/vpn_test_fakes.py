@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ipaddress
 import json
 import os
 import select
@@ -30,6 +31,52 @@ REAL_CONNECT = socket.socket.connect    # before any recorder or hook
 
 
 # ---------------------------------------------------------------- the recorder
+# It judges by rules of its own, never by fixer_secure's: it notes what is really sent to Windows, so that it sees the next name
+# or number the code reads otherwise than Windows does.
+
+def sent(host) -> str:
+    """A host as Python's socket hands it to Windows: a text that is not plain goes in its idna form, bytes go as they are."""
+    if isinstance(host, (bytes, bytearray)):
+        return bytes(host).decode("latin-1")
+    text = str(host)
+    if not text.isascii():
+        try:
+            return text.encode("idna").decode("ascii")
+        except UnicodeError:
+            pass
+    return text
+
+
+def number(host):
+    """The address a sent text stands for without any lookup, or None. A "%" ends an IPv6 address only."""
+    head, percent, zone = sent(host).partition("%")
+    try:
+        ip = ipaddress.ip_address(head)
+    except ValueError:
+        if not head[:1].isdigit() or set(head.lower()) - set("0123456789abcdefx."):
+            return None
+        try:
+            ip = ipaddress.ip_address(socket.inet_aton(head))
+        except (OSError, ValueError):
+            return None
+    if percent and (ip.version != 6 or not zone.isalnum()):
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
+def home_number(ip) -> bool:
+    return ip.is_multicast or ip.is_reserved or not ip.is_global
+
+
+def one_label(host) -> bool:
+    """A name that stays in the home network: one label of plain letters, or this PC's own name."""
+    name = sent(host).lower().rstrip(".")
+    return name == socket.gethostname().lower() or bool(name) and all(c.isascii() and (c.isalnum() or c in "-_") for c in name)
+
+
+def this_pc(host) -> bool:
+    return sent(host).lower().rstrip(".") in ("localhost", socket.gethostname().lower())
+
 
 class Recorder:
     """Every connect to a public address and every lookup of an internet name that reached the bottom. `names` is what Windows
@@ -39,12 +86,14 @@ class Recorder:
         self.public: list = []          # (address, port): would have gone out direct
         self.asked: list = []           # internet names asked of Windows
         self.setup: list = []           # the same while the tunnel was being built (allowed)
+        self.home: list = []            # names of one label asked of Windows: they stay in the home network
         self.names = lambda name: [SITE]
 
     def clear(self) -> None:
         self.public.clear()
         self.asked.clear()
         self.setup.clear()
+        self.home.clear()
 
     @property
     def clean(self) -> bool:
@@ -52,17 +101,24 @@ class Recorder:
 
     @staticmethod
     def _out(sock, address) -> bool:
+        """Goes no further: a public address, or a name Windows would have to be asked for."""
         if sock.family not in (socket.AF_INET, socket.AF_INET6) or not isinstance(address, tuple):
             return False
-        inside = sec.address_inside(address[0])
-        return inside is False or inside is None and not sec.local_name(address[0])
+        host = address[0]
+        if sent(host) in ("", "<broadcast>"):
+            return False
+        ip = number(host)
+        return not this_pc(host) if ip is None else not home_number(ip)
 
     def install(self) -> "Recorder":
         connect, connect_ex, sendto = socket.socket.connect, socket.socket.connect_ex, socket.socket.sendto
         getaddrinfo, gethostbyname = socket.getaddrinfo, socket.gethostbyname
 
         def note(address):
-            (self.setup if getattr(sec._VPN, "setup", None) is not None else self.public).append((str(address[0]), address[1]))
+            if number(address[0]) is None and one_label(address[0]):
+                self.home.append(sent(address[0]))
+            else:
+                (self.setup if getattr(sec._VPN, "setup", None) is not None else self.public).append((str(address[0]), address[1]))
 
         def rec_connect(s, address):
             if self._out(s, address):
@@ -82,18 +138,25 @@ class Recorder:
                 raise OSError("recorded: would have left the PC")
             return sendto(s, *args)
 
+        def answer(host) -> list[str]:
+            """What "Windows" says for a name: noted when it is an internet name. A made-up name of one label is never really asked
+            (Windows would send it to the home router): it is noted apart and there is none."""
+            name = sent(host)
+            if one_label(host):
+                self.home.append(name)
+                raise socket.gaierror(socket.EAI_NONAME, "getaddrinfo failed")
+            self.asked.append(name)
+            return self.names(name)
+
         def rec_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-            name = host.decode() if isinstance(host, bytes) else host
-            if name and sec.literal_address(name) is None and not sec.local_name(name):
-                self.asked.append(name)
-                return [a for ip in self.names(name) for a in getaddrinfo(ip, port, family, type, proto, flags)]
-            return getaddrinfo(host, port, family, type, proto, flags)
+            if not host or number(host) is not None or this_pc(host):
+                return getaddrinfo(host, port, family, type, proto, flags)
+            return [a for ip in answer(host) for a in getaddrinfo(ip, port, family, type, proto, flags)]
 
         def rec_gethostbyname(name):
-            if sec.literal_address(name) is None and not sec.local_name(name):
-                self.asked.append(name)
-                return self.names(name)[0]
-            return gethostbyname(name)
+            if number(name) is not None or this_pc(name):
+                return gethostbyname(name)
+            return answer(name)[0]
 
         socket.socket.connect, socket.socket.connect_ex, socket.socket.sendto = rec_connect, rec_connect_ex, rec_sendto
         socket.getaddrinfo, socket.gethostbyname = rec_getaddrinfo, rec_gethostbyname

@@ -101,12 +101,17 @@ def on() -> bool:
     return bool(_ROOT) and sec.vpn_on(_ROOT[0])
 
 
+def _surely_on() -> bool:
+    """For closing a connection that was made while off: one bad read of the switch does not."""
+    return bool(_ROOT) and sec.vpn_settled(_ROOT[0]) is True
+
+
 def carry_with(carrier) -> None:
     _CARRIER[0] = carrier
 
 
 def home_name(name: str) -> None:
-    _HOME_NAME[0] = str(name or "").rstrip(".").lower()
+    _HOME_NAME[0] = sec.resolver_name(name or "")
 
 
 def install(root: str | os.PathLike | None = None) -> None:
@@ -123,12 +128,16 @@ def install(root: str | os.PathLike | None = None) -> None:
 
 
 def _target(sock, address):
-    """(the literal address or None for a name, the name or literal as text), or None: not an internet connection."""
+    """(the literal address or None for a name, the name or literal as text), or None: not an internet connection. Bytes that
+    are not plain stay bytes: they go to Windows as they are, and count as no name of this network."""
     if sock.family not in (socket.AF_INET, socket.AF_INET6) or not isinstance(address, tuple) or len(address) < 2:
         return None
     host = address[0]
-    host = bytes(host).decode("latin-1") if isinstance(host, (bytes, bytearray)) else str(host)
-    return sec.literal_address(host), host
+    if isinstance(host, (bytes, bytearray)):
+        if not host.isascii():
+            return None, bytes(host)
+        host = host.decode()
+    return sec.literal_address(host), str(host)
 
 
 def _public(ip) -> bool:
@@ -148,7 +157,7 @@ def _direct(sock, address, real):
     try:
         return real(sock, address)
     finally:
-        if on():
+        if _surely_on():
             with contextlib.suppress(OSError):
                 sock.close()
             raise down()
@@ -191,7 +200,7 @@ def _connect_ex(self, address):
     if not on():
         _note(self, address)
         result = _REAL["connect_ex"](self, address)
-        if on():
+        if _surely_on():
             with contextlib.suppress(OSError):
                 self.close()
             return errno.ENETDOWN
@@ -267,7 +276,10 @@ def _getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
         return real(name if "%" in name else str(ip), port, family, type, proto, flags)
     if sec.local_name(name):
         return real(host, port, family, type, proto, flags)
-    if name.rstrip(".").lower() == _HOME_NAME[0]:
+    clean = sec.resolver_name(host)
+    if not clean:                                        # no clean form: asked of nobody
+        raise socket.gaierror(socket.EAI_NONAME, "getaddrinfo failed")
+    if clean == _HOME_NAME[0]:
         with sec.home_lookup(name):
             got = real(host, port, family, type, proto, flags)
         if all(sec.address_inside(a[4][0]) for a in got):
@@ -277,7 +289,7 @@ def _getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
         raise socket.gaierror(socket.EAI_NONAME, "getaddrinfo failed")
     if _CARRIER[0] is None:
         raise down()
-    return [x for found in _CARRIER[0].look_up(name) for x in real(found, port, socket.AF_INET, type, proto, flags)]
+    return [x for found in _CARRIER[0].look_up(clean) for x in real(found, port, socket.AF_INET, type, proto, flags)]
 
 
 def _gethostbyname(name):

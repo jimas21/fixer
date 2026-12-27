@@ -35,12 +35,14 @@ import os
 import re
 import shutil
 import socket
+import stringprep
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 try:                                     # Windows: the cross-process lock; absent elsewhere
@@ -217,7 +219,6 @@ VPN_MARK = ("vpn", "on")                   # beside local.json's "vpn": either o
 # what is asked for, by these names and no others, while the tunnel itself is built (PIA's two, and GitHub for the program)
 SETUP_HOSTS = ("serverlist.piaservers.net", "www.privateinternetaccess.com", "github.com", "objects.githubusercontent.com",
                "release-assets.githubusercontent.com")
-_LOCAL_ENDS = (".localhost", ".local", ".lan", ".internal", ".home.arpa")
 _NET_EVENTS = frozenset(("socket.connect", "socket.sendto", "socket.sendmsg", "socket.getaddrinfo", "socket.gethostbyname",
                          "socket.gethostbyaddr"))
 _VPN = threading.local()                   # .setup: the marks of the thread that builds the tunnel; .home; .inside
@@ -235,34 +236,61 @@ class VpnDown(OSError):
         return self.said
 
 
+def vpn_switch(root: str | os.PathLike) -> bool | None:
+    """What the switch says: the mark, or "vpn" in local.json. None: it can't be read (tried a few times: a file that is being
+    written is soon whole). Only a missing file says nothing. No environment variable is asked."""
+    for again in (0.02, 0.05, None):
+        try:
+            try:
+                os.stat(os.path.join(root, *VPN_MARK))
+                return True
+            except FileNotFoundError:
+                pass
+            try:
+                v = load_settings(os.path.join(root, "local.json"))
+            except FileNotFoundError:
+                return False
+            if not isinstance(v, dict):
+                raise ValueError("not a settings file")
+            v = v.get("vpn")
+            return v not in (None, "") and float(v) >= 1
+        except Exception:                                  # noqa: BLE001
+            if again is None:
+                return None
+            time.sleep(again)
+
+
 def vpn_on(root: str | os.PathLike) -> bool:
-    """Is the VPN switched on? The mark, or "vpn" in local.json, says so. What can't be read counts as on; only a missing file says
-    nothing. No environment variable is asked."""
-    try:
-        os.stat(os.path.join(root, *VPN_MARK))
-        return True
-    except FileNotFoundError:
-        pass
-    except OSError:
-        return True
-    try:
-        v = load_settings(os.path.join(root, "local.json"))
-        if not isinstance(v, dict):
-            return True
-        v = v.get("vpn")
-        return v not in (None, "") and float(v) >= 1
-    except FileNotFoundError:
-        return False
-    except Exception:                                      # noqa: BLE001
-        return True
+    """Is the VPN switched on? What can't be read counts as on: nothing new goes out direct."""
+    return vpn_switch(root) is not False
+
+
+UNREAD_S = 5.0                              # a switch unreadable for this long is taken for on by vpn_settled too
+_UNREAD: list = [0.0]                       # since when it can't be read
+
+
+def vpn_settled(root: str | os.PathLike) -> bool | None:
+    """For what would cut a connection or end a program, which one bad read must not do. None: unreadable for the moment, so
+    leave what is there as it is."""
+    said = vpn_switch(root)
+    if said is not None:
+        _UNREAD[0] = 0.0
+        return said
+    _UNREAD[0] = _UNREAD[0] or time.monotonic()
+    return True if time.monotonic() - _UNREAD[0] >= UNREAD_S else None
 
 
 _NUMERIC = re.compile(r"(0x[0-9a-f]+|[0-9]+)([.](0x[0-9a-f]+|[0-9]+)){0,3}", re.I)   # 2130706433, 127.1, 0x8080808 are addresses too
 
 
+_ZONE = re.compile(r"[0-9A-Za-z_-]{1,32}")
+
+
 def literal_address(host: str):
     """The address a text stands for without any lookup, or None: it is a name."""
-    host = str(host).split("%")[0]
+    host, percent, zone = str(host).partition("%")
+    if percent and (":" not in host or not _ZONE.fullmatch(zone)):   # only IPv6 has a zone: Windows asks for "1.2.3.4%a.example"
+        return None
     try:
         return ipaddress.ip_address(host)
     except ValueError:
@@ -285,10 +313,35 @@ def address_inside(host: str) -> bool | None:
             or ip.is_unspecified or not ip.is_global)
 
 
-def local_name(host: str) -> bool:
-    """A name that Windows answers from this PC or the home network."""
-    h = str(host or "").strip().rstrip(".").lower()
-    return not h or "." not in h and ":" not in h or h == "localhost" or h.endswith(_LOCAL_ENDS) or h == socket.gethostname().lower()
+_LABELS = re.compile(r"[a-z0-9_-]+(?:[.][a-z0-9_-]+)*")
+
+
+def resolver_name(host) -> str:
+    """A name in the form the resolver is given it: what socket sends for a text (its idna form, in which the other full stops
+    are dots too), lower case, without the last dot. "": it has no clean form (a character that would be dropped or can't be
+    sent, or one no host name holds). Such a name counts as public: carried or refused, never asked of Windows."""
+    try:
+        if isinstance(host, (bytes, bytearray)):
+            text = bytes(host).decode("ascii")             # bytes go to Windows as they are
+        else:
+            text = str(host)
+            if not text.isascii():
+                if any(stringprep.in_table_b1(c) or unicodedata.category(c)[0] in "CZ" for c in text):
+                    return ""                              # soft hyphen, zero width and their like
+                text = text.encode("idna").decode("ascii")
+    except UnicodeError:
+        return ""
+    text = text.lower().removesuffix(".")
+    return text if _LABELS.fullmatch(text) else ""
+
+
+def local_name(host) -> bool:
+    """A name Windows answers from this PC or the home network: none at all, one without a dot, or this PC's own. No ending makes
+    a name one of this network: Windows may ask the outside for .lan, .internal and .local too."""
+    if not host:
+        return True
+    name = resolver_name(host)
+    return bool(name) and ("." not in name or name == resolver_name(socket.gethostname()))
 
 
 @contextlib.contextmanager
@@ -304,7 +357,7 @@ def building_tunnel(allow=()):
 
 
 def setup_name(host) -> bool:
-    return getattr(_VPN, "setup", None) is not None and str(host or "").rstrip(".").lower() in SETUP_HOSTS
+    return getattr(_VPN, "setup", None) is not None and resolver_name(host or "") in SETUP_HOSTS
 
 
 def setup_found(addresses, port: int = 443) -> None:
@@ -323,7 +376,7 @@ def setup_allows(host: str, port) -> bool:
 def home_lookup(name: str):
     """While open, this thread may ask Windows for this one name (the search server for the VPN, which is at home)."""
     was = getattr(_VPN, "home", None)
-    _VPN.home = str(name).rstrip(".").lower()
+    _VPN.home = resolver_name(name) or None
     try:
         yield
     finally:
@@ -333,19 +386,19 @@ def home_lookup(name: str):
 def _may_look_up(name) -> bool:
     if name is None:
         return True
-    name = name.decode("ascii", "replace") if isinstance(name, (bytes, bytearray)) else str(name)
-    return (address_inside(name) is not None or local_name(name) or setup_name(name)
-            or name.rstrip(".").lower() == getattr(_VPN, "home", None))
+    text = name.decode("ascii", "replace") if isinstance(name, (bytes, bytearray)) else str(name)
+    home = getattr(_VPN, "home", None)
+    return address_inside(text) is not None or local_name(name) or setup_name(name) or home is not None and resolver_name(name) == home
 
 
 def _may_reach(host, port) -> bool:
-    host = host.decode("ascii", "replace") if isinstance(host, (bytes, bytearray)) else str(host)
-    if host in ("", "<broadcast>"):
+    text = host.decode("ascii", "replace") if isinstance(host, (bytes, bytearray)) else str(host)
+    if text in ("", "<broadcast>"):
         return True
-    inside = address_inside(host)
+    inside = address_inside(text)
     if inside is None:
         return local_name(host)
-    return inside or setup_allows(host, port)
+    return inside or setup_allows(text, port)
 
 
 def _net_refuse() -> None:
@@ -401,6 +454,27 @@ def _wall_asyncio() -> None:
         return sendto(self, conn, buf, flags, addr)
     walled_connect._fixer_vpn = True
     proactor.connect, proactor.sendto = walled_connect, walled_sendto
+
+
+_PROGRAM_EVENTS = ("subprocess.Popen", "_winapi.CreateProcess", "os.system", "os.start", "os.spawn", "os.exec", "os.posix_spawn",
+                   "os.fork")                                             # (beginnings of audit events: a file opened by Windows too)
+_PROGRAM_CALLS = ("CreateProcess", "ShellExecute", "WinExec")            # the same asked of Windows through ctypes
+
+
+def no_programs(root: str | os.PathLike) -> None:
+    """For a service of Fixer's own: while the VPN is on it starts no other program, which would have its own way out. It can't
+    be taken off. It covers Python's ways and ctypes, not native code that starts one itself."""
+    root = os.fspath(root)
+
+    def guard(event: str, args) -> None:
+        if event.startswith("ctypes.dlsym"):
+            if not str(args[1]).startswith(_PROGRAM_CALLS):
+                return
+        elif not event.startswith(_PROGRAM_EVENTS):
+            return
+        if vpn_on(root):
+            raise VpnDown("The VPN is on, so a service starts no other program.", "Not Connected")
+    sys.addaudithook(guard)
 
 
 def net_wall(root: str | os.PathLike) -> None:
@@ -1139,7 +1213,8 @@ def read_text(path: str | os.PathLike) -> str | None:
 
 # 12-26: whoever can open one of these can speak to the server as his phone, or as this PC's own programs. DPAPI opens a file for
 # every program of the owner's, also for one behind the wall; so these can't be read from there at all (fixer_wall.close_file).
-PROOF = ("keys.json", "local_key")
+# 12-27: nor the VPN's sign-in, which is his PIA account.
+PROOF = ("keys.json", "local_key", "pia_account")
 
 
 def shut(path: str | os.PathLike) -> bool:

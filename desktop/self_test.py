@@ -1242,7 +1242,9 @@ def case_packages():
     shown = words(frames)
     a = a.get("request") or {}
     check((fu.SELF / "uv" / "cache").is_dir(), "the package tool keeps what it keeps inside Fixer's folder")
-    with mock.patch.object(fu.subprocess, "run", return_value=types.SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
+    ran = mock.MagicMock(returncode=0)                   # (12-27: watched while the VPN is off, so Popen and not run)
+    ran.__enter__.return_value, ran.communicate.return_value, ran.poll.return_value = ran, ("", ""), 0
+    with mock.patch.object(fu.subprocess, "Popen", return_value=ran) as run:
         fu._uv(["pip", "list"])
     env = run.call_args.kwargs["env"]
     check(all(Path(env[n]).is_relative_to(fu.SELF) for n in ("UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_TOOL_DIR")) and env.get("PATH") == os.environ.get("PATH"),

@@ -2089,10 +2089,11 @@ class Turn:
 
 
 # a service is code of Fixer's own too: the same guard, on before its first line runs
-# 12-27: and it connects only as the server does: the VPN's door comes on stdin ("<port> <key>"); without that line it ends
+# 12-27: and it connects only as the server does: the VPN's door comes on stdin ("<port> <key>"); without that line it ends.
+# While the VPN is on it also starts no other program, and what reads a proxy from the environment is given one that leads nowhere
 SERVICE_START = ("import runpy, sys; script, root = sys.argv[1:3]; sys.path.insert(0, root); import fixer_secure as s; "
                  "s.temp_inside(root); s.confine(root); port, key = sys.stdin.readline(4096).split(); import fixer_tunnel as t; "
-                 "t.child(int(port), key, root); sys.argv = [script]; runpy.run_path(script, run_name='__main__')")
+                 "t.child(int(port), key, root); s.no_programs(root); sys.argv = [script]; runpy.run_path(script, run_name='__main__')")
 GATE: list = []                  # set by the server: (port, key) of its VPN door
 
 
@@ -2141,9 +2142,10 @@ class Services:
             self.said[name] = "failed: not one of my scripts, or not a port of mine"
             return
         self.said[name] = "starting"
+        dead = dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"), fu.DEAD_PROXY) | {"NO_PROXY": "127.0.0.1,localhost"} if fu._vpn_on() else {}
         p = _Walled(s, port) if tool else subprocess.Popen([sys.executable, "-u", "-c", SERVICE_START, str(fu.ROOT / script), str(fu.ROOT)], cwd=str(fu.ROOT), stdin=subprocess.PIPE,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             env={**os.environ, "FIXER_SERVICE_PORT": str(port), "FIXER_SERVICE_HOST": "127.0.0.1"},
+                             env={**os.environ, "FIXER_SERVICE_PORT": str(port), "FIXER_SERVICE_HOST": "127.0.0.1", **dead},
                              creationflags=NO_WINDOW if sys.platform == "win32" else 0)
         if not tool:
             port_, key = GATE[0]() if GATE else (0, "none")

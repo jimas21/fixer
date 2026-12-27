@@ -80,6 +80,16 @@ struct Message: Identifiable, Codable, Equatable {
     var work: WorkCard? = nil           // a question or the report of work that goes on by itself
     var person: Bool? = nil             // a character of the chat says it, not Fixer
     var photo: String? = nil            // the id of a photo that character sent
+    var about: PhotoAbout? = nil        // 12-27: what drew a character's photo, read on a long press (never shown inline)
+}
+
+/// 12-27: the chat model and picture recipe behind a character's photo. Kept off the picture itself so the character
+/// still reads as a real person; the owner sees it only when he long-presses the photo.
+struct PhotoAbout: Codable, Equatable {
+    var model: String? = nil            // the chat model answering as the character
+    var picture: String? = nil          // the picture recipe's own name (e.g. "MOSS-Image")
+    var steps: Int? = nil               // how many steps it drew with
+    var explicit: Bool? = nil           // it drew an explicit photo
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -2391,8 +2401,13 @@ final class Chat: ObservableObject {
             case "image":
                 guard let cg = UIImage(data: data)?.cgImage, !Detector.blocks(cg, filter) else { continue }
                 if let photo = f["photo"] as? String {
+                    var about: PhotoAbout? = nil
+                    if let a = f["about"] as? [String: Any] {
+                        about = PhotoAbout(model: a["model"] as? String, picture: a["picture"] as? String,
+                                           steps: (a["steps"] as? NSNumber)?.intValue, explicit: a["explicit"] as? Bool)
+                    }
                     takePhoto(cg, photo, words: f["words"] as? String, seed: (f["seed"] as? NSNumber)?.intValue,
-                              recipe: f["recipe"] as? String, in: conv, mode: mine)
+                              recipe: f["recipe"] as? String, about: about, in: conv, mode: mine)
                     continue
                 }
                 let action = (kind == "edit" || kind == "change") ? "edit" : kind == "upscale" ? "upscale" : "make"
@@ -2919,8 +2934,8 @@ final class Chat: ObservableObject {
     }
 
     /// A character's photo into its chat. It never becomes the photo being worked on.
-    private func takePhoto(_ cg: CGImage, _ photo: String, words: String?, seed: Int?, recipe: String?, in conv: UUID,
-                           mode: String) {
+    private func takePhoto(_ cg: CGImage, _ photo: String, words: String?, seed: Int?, recipe: String?,
+                           about: PhotoAbout? = nil, in conv: UUID, mode: String) {
         guard exists(conv) else { return }
         let known = conv == conversation.id ? conversation.messages : History.peek(conv)?.messages ?? []
         guard !known.contains(where: { $0.photo == photo }) else { return }
@@ -2934,6 +2949,7 @@ final class Chat: ObservableObject {
         var m = Message(role: .fixer, text: "", image: History.store(ui, in: conv))
         m.person = true
         m.photo = photo
+        m.about = about
         m.enhanced = words
         m.fromPhoto = false
         m.did = "make"

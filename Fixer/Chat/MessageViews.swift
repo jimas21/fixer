@@ -25,6 +25,49 @@ struct EnhancedPromptNote: View {
     }
 }
 
+/// 12-27: what drew a character's photo, shown only when the owner long-presses it and taps "About This Photo", so the
+/// character still reads as a real person in the chat. The picture recipe by its own name, its step count, whether it
+/// drew explicit, and the chat model answering as the character.
+struct PhotoAboutSheet: View {
+    let about: PhotoAbout
+    @Environment(\.dismiss) private var dismiss
+
+    private var pictureLine: String {
+        var s = about.picture ?? "Auto"
+        if let steps = about.steps { s += " · \(steps) steps" }
+        if about.explicit == true { s += " · explicit" }
+        return s
+    }
+
+    var body: some View {
+        FxSheetStack {
+            VStack(alignment: .leading, spacing: 18) {
+                row("Picture", pictureLine, "photo")
+                if let model = about.model, !model.isEmpty { row("Chat model", model, "cpu") }
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                FxHeader("About This Photo", leading: .close, onLeading: { dismiss() }) { EmptyView() }
+            }
+            .background(Fx.canvas.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func row(_ title: String, _ value: String, _ icon: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                FxIcon(icon, .s)
+                Text(title).font(FxFont.small)
+            }
+            .foregroundStyle(Fx.text3)
+            Text(value).font(FxFont.body).foregroundStyle(Fx.text).textSelection(.enabled)
+        }
+    }
+}
+
 /// A video in the conversation. Its file is sealed, so the player gets a decrypted temporary copy; those copies are
 /// deleted when the app goes to the background. The copy is made when the row appears and made again when the app
 /// becomes active (or the file is gone), and a clip that can't be read right now shows a plain placeholder.
@@ -354,6 +397,7 @@ private struct ReadLine: View {
 
 struct MessageView: View {
     let message: Message
+    @State private var showingAbout = false     // 12-27: the model and recipe behind a character's photo, on a long press
     let conversation: UUID
     var worked = true                       // the first message of an answer carries its "Worked for" line
     var quiet: QuietInfo? = nil             // the last one carries the quiet line
@@ -386,6 +430,9 @@ struct MessageView: View {
             SpeakItem(message: message.id, words: shownText, speak: onSpeak)
         }
         ShareLink(item: words) { Label("Share", systemImage: "square.and.arrow.up") }
+        if message.about != nil {
+            Button { showingAbout = true } label: { Label("About This Photo", systemImage: "info.circle") }
+        }
     }
 
     var body: some View {
@@ -393,6 +440,7 @@ struct MessageView: View {
             if message.role == .me { mine } else { answer }
         }
         .sheet(isPresented: $selecting) { SelectTextSheet(text: words) }
+        .sheet(isPresented: $showingAbout) { if let about = message.about { PhotoAboutSheet(about: about) } }
     }
 
     // MARK: my message

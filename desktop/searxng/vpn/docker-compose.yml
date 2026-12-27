@@ -39,7 +39,7 @@ networks:
     internal: true
     ipam:
       config:
-        - subnet: 10.250.94.0/24
+        - subnet: 10.250.96.0/24
   outer:
     ipam:
       config:

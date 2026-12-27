@@ -94,6 +94,13 @@ try:
 
     # fix 9: 5B
     check("Wan Video 2.2 TI2V-5B" not in fd.LORA_CIVITAI_BASE["wan22"], "5B removed from search labels")
+    try:
+        fd._public_host("")
+        why = "nothing raised"
+    except fd.UserFacing as e:
+        why = fd._fault(e)
+    check(why == "UserFacing (no address)" and fd._fault(ValueError("https://a.example/secret")) == "ValueError",
+          f"a failed job's log line names the kind of refusal and nothing of the address ({why})")
     check(fd.LORA_CIVITAI_BASE["moss"] == ["MOSS Image"] and fd.LORA_CIVITAI_BASE["krea2"] == ["Krea 2"],
           "MOSS and Krea 2 add-ons are searched under the labels Civitai files them under, spelled exactly")
     check(all(fd._resolve_family(b, None)[0] == f for f in ("moss", "krea2", "wan22") for b in fd.LORA_CIVITAI_BASE[f]),

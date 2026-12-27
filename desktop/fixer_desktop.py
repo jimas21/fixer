@@ -315,6 +315,18 @@ class UserFacing(RuntimeError):
     """An error whose message is written for the person using the app."""
 
 
+def _why(e: Exception, why: str) -> Exception:
+    """The same refusal, with a fixed word for the log about which kind it was (never the address or what a site said)."""
+    e.why = why
+    return e
+
+
+def _fault(e: Exception) -> str:
+    """What a failed job is in the log: the kind of error, and the fixed word a refused link got."""
+    why = getattr(e, "why", "")
+    return e.__class__.__name__ + (f" ({why})" if isinstance(why, str) and why else "")
+
+
 # ---------------------------------------------------------------- keys and crypto
 
 class Keys:
@@ -15899,16 +15911,16 @@ def _public_host(host: str) -> None:
     import ipaddress
     import socket
     if not host:
-        raise UserFacing("That link has no address.")
+        raise _why(UserFacing("That link has no address."), "no address")
     try:
         infos = socket.getaddrinfo(host, None)
     except Exception as e:                               # noqa: BLE001
-        raise UserFacing("Couldn't resolve that address.") from e
+        raise _why(UserFacing("Couldn't resolve that address."), "name not found") from e
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
         if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
                 or ip.is_unspecified):
-            raise UserFacing("That link points inside a private network and was refused.")
+            raise _why(UserFacing("That link points inside a private network and was refused."), "inside address")
 
 
 def _civitai_said(body: bytes) -> str:
@@ -15951,7 +15963,7 @@ def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers
     while True:
         p = urllib.parse.urlsplit(url)
         if p.scheme != "https":
-            raise UserFacing("Only secure (https) links are allowed.")
+            raise _why(UserFacing("Only secure (https) links are allowed."), "not https")
         _public_host(p.hostname or "")
         own = {"User-Agent": LORA_UA} if method else _lora_headers(url)
         req = urllib.request.Request(url, data=data, headers={**(headers or {}), **own}, method=method or "GET")
@@ -15965,7 +15977,7 @@ def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers
                 if method:
                     raise UserFacing("That address sends on to another one, which a connection never follows.") from None
                 if not loc or seen >= max_redirects:
-                    raise UserFacing("That link redirected too many times.") from None
+                    raise _why(UserFacing("That link redirected too many times."), "sent on too often") from None
                 url = urllib.parse.urljoin(url, loc)
                 seen += 1
                 continue
@@ -15980,16 +15992,17 @@ def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers
             if civitai:
                 if _civitai_token():                     # 12-26: a key is saved and was sent: say what the site said, not "add one"
                     said = _civitai_said(body)
-                    raise UserFacing(f"Civitai refused this one with the saved key ({e.code})" + (f": {said}" if said else ".")) from None
-                raise UserFacing("A free Civitai key is needed for this one. Add one in Settings; it stays on your "
-                                 "computer.") from None
-            refused = UserFacing(f"That link returned an error ({e.code}).")
+                    raise _why(UserFacing(f"Civitai refused this one with the saved key ({e.code})" + (f": {said}" if said else ".")),
+                               f"civitai {e.code}, key sent") from None
+                raise _why(UserFacing("A free Civitai key is needed for this one. Add one in Settings; it stays on your "
+                                      "computer."), f"civitai {e.code}, no key") from None
+            refused = _why(UserFacing(f"That link returned an error ({e.code})."), f"site said {e.code}")
             refused.code, refused.body = e.code, body
             raise refused from None
         except (urllib.error.URLError, OSError) as e:
             if isinstance(e, _PrivatePeer) or isinstance(getattr(e, "reason", None), _PrivatePeer):
-                raise UserFacing("That link points inside a private network and was refused.") from None
-            raise UserFacing("Couldn't reach that link.") from e
+                raise _why(UserFacing("That link points inside a private network and was refused."), "inside address") from None
+            raise _why(UserFacing("Couldn't reach that link."), "not reached: " + (getattr(e, "reason", e)).__class__.__name__) from e
 
 
 def _api_json(url: str, timeout: float = 30):
@@ -17017,7 +17030,7 @@ def job_lora_thumb(p: dict, emit, cancel):
     from PIL import Image
     url = str(p.get("url") or "")
     if not url:
-        raise UserFacing("No preview to show.")
+        raise _why(UserFacing("No preview to show."), "no address given")
     try:
         mx = max(128, min(1600, int(p.get("max") or 256)))
     except (TypeError, ValueError):
@@ -17964,7 +17977,7 @@ async def _run_side(job: Job) -> None:
         await loop.run_in_executor(SIDE_POOL if chat else FETCH_POOL if job.op == "fetch" else WORK_POOL, does, job.payload,
                                    lambda obj: loop.call_soon_threadsafe(pieces.add, obj), job.cancel)
     except Exception as e:                               # noqa: BLE001
-        log.warning("%s job failed: %s", job.op, e.__class__.__name__)
+        log.warning("%s job failed: %s", job.op, _fault(e))
         err = e
     finally:
         CHATS_ACTIVE -= chat
@@ -18446,7 +18459,7 @@ async def queue_runner(app):
                     try:
                         await loop.run_in_executor(None, sec.marked(timed, getattr(job, "begun", None)), payload, job.emit, job.cancel)
                     except Exception as e:                   # noqa: BLE001
-                        log.warning("%s job failed: %s", job.op, e.__class__.__name__)   # never the content
+                        log.warning("%s job failed: %s", job.op, _fault(e))   # never the content
                         err = e
                     finally:
                         job.payload = payload = None         # the photo and prompt go now
@@ -19274,7 +19287,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
         raise
     except Exception as e:
         cancel.set()
-        log.warning("%s job failed: %s", op, e.__class__.__name__)
+        log.warning("%s job failed: %s", op, _fault(e))
         try:
             await send({"t": "error", "v": _plain(e)})
         except Exception:

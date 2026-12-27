@@ -797,10 +797,13 @@ def keep_delivered(name: str, data: bytes, wrote=(), originals=(), keep=None) ->
     import brain_files
     was = dict(originals)
     words, whole = brain_files.delivered_words(name, data, was)
-    theirs: set[str] = set()
-    for n, d in was.items():
-        theirs.update(brain_agent.Links.made_forms((), brain_files.delivered_words(n, d)[0]))
-    forms = [f for f in brain_agent.Links.made_forms([name, wrote], words) if f not in theirs]
+    forms, theirs = brain_agent.Links.made_forms([name, wrote], words), set()
+    if any("schemas.openxmlformats.org" in f for f in forms):
+        theirs.update(brain_agent.Links.made_forms((), brain_files.blank_words()))
+    room = [brain_files.UNPACK_MAX]                      # (for all of them: what finds no room counts as the model's)
+    for n, d in was.items() if forms else ():
+        theirs.update(brain_agent.Links.made_forms((), brain_files.delivered_words(n, d, room=room)[0]))
+    forms = [f for f in forms if f not in theirs]
     if not whole:
         forms.append(_MADE_LOST)
     if forms:

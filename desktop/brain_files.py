@@ -16,11 +16,16 @@ at once. Every web address goes through the server's guard against addresses ins
 from __future__ import annotations
 
 import base64
+import bz2
 import csv
+import functools
+import gzip
 import io
 import json
+import lzma
 import re
 import shutil
+import tarfile
 import threading
 import time
 import urllib.parse
@@ -1186,37 +1191,87 @@ class Desk:
         return f"Delivered: {name} ({len(data) // 1024 + 1} KB) is in the chat now." + "".join("\n" + x for x in notes)
 
 
-def delivered_words(name: str, data: bytes, same: dict | None = None) -> tuple[list[str], bool]:
-    """What a file gives when it comes back: its name, for a zip the name of each file in it, and the words of each, read in both ways
-    there are. With no zero byte at its start a file is taken as the text it is, whatever its name says, as a project reads it
-    (fixer_work._text); and it is read as a chat reads an attached one (Desk._contents). A file in the zip that is byte for byte the
-    one of that name in `same` is named only. False = one with a zero byte at its start can have words and could not be read here,
-    so it is not known what it holds."""
-    words, whole = [str(name)], True
+DEEP_MAX, UNPACK_MAX = 8, 400 * 1024 * 1024               # archives inside each other; bytes unpacked of one delivered file in all
+_PRESSED = ((b"\x1f\x8b\x08", gzip.open), (b"BZh", bz2.open), (b"\xfd7zXZ\0", lzma.open))
+_SHUT = (b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07", b"\x28\xb5\x2f\xfd", b"MSCF\0\0\0\0")       # 7z, rar, zstd, cab: not read here
 
-    def read(n: str, d: bytes) -> None:
+
+def _unpacked(data: bytes, room: list[int]):
+    """(name, bytes) of each file in an archive, told by what it is and not by a name: zip (a Word or Excel file is one), tar, gz, bz2 and
+    xz. Of a file that is none: nothing. Raises when it is one that can't be read, or when more comes out than `room`, [bytes], has left."""
+    def take(f) -> bytes:                                # never what the archive says about itself
+        got = f.read(max(0, room[0]) + 1)
+        room[0] -= len(got)
+        if room[0] < 0:
+            raise Trouble("more in it than is read here")
+        return got
+    if zipfile.is_zipfile(io.BytesIO(data)):
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            for i in z.infolist():
+                with z.open(i) as f:
+                    yield i.filename, take(f)
+    elif data.startswith(b"PK\3\4"):
+        raise Trouble("a zip that is not whole")
+    if data.startswith(_SHUT):
+        raise Trouble("an archive that can't be read here")
+    for magic, opened in _PRESSED:
+        if data.startswith(magic) and (magic != b"BZh" or data[4:10] in (b"1AY&SY", b"\x17rE8P\x90")):     # (a text may begin with "BZh")
+            with opened(io.BytesIO(data)) as f:
+                yield "", take(f)
+    if b"\0" in data[:512]:                              # (a tar's first block always holds one; its last file may be a zip, so both are asked)
+        try:
+            t = tarfile.open(fileobj=io.BytesIO(data), mode="r:")
+        except tarfile.TarError:
+            return
+        with t:
+            for i in t:
+                yield i.name + ("\n" + i.linkname if i.linkname else ""), take(t.extractfile(i)) if i.isreg() else b""
+
+
+def delivered_words(name: str, data: bytes, same: dict | None = None, room: list[int] | None = None) -> tuple[list[str], bool]:
+    """What a file gives when it comes back: its name, for an archive the name of each file in it, and the words of each, read in both
+    ways there are. With no zero byte at its start a file is taken as the text it is, whatever its name says, as a project reads it
+    (fixer_work._text); and it is read as a chat reads an attached one (Desk._contents). An archive inside an archive is read the same
+    way, as he can take it out and attach it by itself: DEEP_MAX of them, and `room`, [bytes], in all (UNPACK_MAX). A file in it that
+    is byte for byte the one of that name in `same` is named only. False = it is not known all that it holds: more than those limits,
+    an archive that can't be read, or a file with a zero byte at its start that can have words and could not be read here."""
+    words, whole = [str(name)], True
+    room = [UNPACK_MAX] if room is None else room
+
+    def read(n: str, d: bytes, fits: bool) -> None:
         nonlocal whole
         ext, plain = Path(n).suffix.lower(), b"\0" not in d[:4096]
         if plain:
             words.append(d.decode("utf-8", "replace"))
-        if ext in PICTURE_KINDS:                         # as a picture it has no words
+        if ext in PICTURE_KINDS or not fits:             # as a picture it has no words; a Word file that unpacks to too much is not opened
             return
         try:
             words.append(Desk._contents(n, d)[0])
         except Exception:                                # noqa: BLE001
             if not plain and ext in TEXT_KINDS | {".pdf", ".docx", ".xlsx", ".xlsm", ".zip"}:
                 whole = False
-    read(name, data)
-    if Path(name).suffix.lower() == ".zip" and zipfile.is_zipfile(io.BytesIO(data)):   # (what is none was judged above)
+
+    def go_in(n: str, d: bytes, deep: int) -> None:
+        nonlocal whole
+        fits = True
         try:
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
-                for i in z.infolist():
-                    words.append(i.filename)
-                    if not i.is_dir() and (d := z.read(i)) != (same or {}).get(i.filename):
-                        read(i.filename, d)
+            for inner, got in _unpacked(d, room):
+                if deep >= DEEP_MAX:
+                    raise Trouble("too many archives inside each other")
+                words.append(inner)
+                if got and (deep or got != (same or {}).get(inner)):
+                    go_in(inner, got, deep + 1)
         except Exception:                                # noqa: BLE001
-            whole = False
+            fits = whole = False
+        read(n, d, fits)
+    go_in(name, data, 0)
     return words, whole
+
+
+@functools.lru_cache(1)
+def blank_words() -> tuple[str, ...]:
+    """What stands in every Word and Excel file made here, whatever is written in it: the names of their formats are addresses."""
+    return tuple(w for n, d in (("a.docx", make_docx("", [])), ("a.xlsx", make_xlsx(""))) for w in delivered_words(n, d)[0])
 
 
 # ------------------------------------------------------------------------------------------------ making things

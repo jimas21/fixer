@@ -198,9 +198,15 @@ final class Desktop: ObservableObject {
         get { UserDefaults.standard.bool(forKey: "pc.casebook") }
         set { UserDefaults.standard.set(newValue, forKey: "pc.casebook") }
     }
+    /// The computer has a blind comparison to judge (info.config.compare).
+    nonisolated static var keepsCompare: Bool {
+        get { UserDefaults.standard.bool(forKey: "pc.compare") }
+        set { UserDefaults.standard.set(newValue, forKey: "pc.compare") }
+    }
     nonisolated static func noteModes(_ config: [String: Any]) {
         keepsRecords = (config["record"] as? NSNumber)?.intValue == 1
         keepsCasebook = (config["casebook"] as? NSNumber)?.intValue == 1
+        keepsCompare = (config["compare"] as? NSNumber)?.intValue == 1
         knowsModes = (config["modes"] as? NSNumber)?.intValue == 1
         takesModeUp = !knowsModes || (config["mode_up"] as? NSNumber)?.intValue == 1
     }
@@ -214,6 +220,7 @@ final class Desktop: ObservableObject {
         Voices.shared.heard(nil)
         Self.keepsRecords = false
         Self.keepsCasebook = false
+        Self.keepsCompare = false
         unreached = false
         Task {
             await Self.routeMemory.clear()             // the new addresses race fresh
@@ -227,6 +234,7 @@ final class Desktop: ObservableObject {
         Voices.shared.heard(nil)
         Self.keepsRecords = false
         Self.keepsCasebook = false
+        Self.keepsCompare = false
         try? FileManager.default.removeItem(at: Self.recipeFile)      // 11-19: that computer's recipe list
     }
 
@@ -1080,6 +1088,17 @@ final class Desktop: ObservableObject {
             if f["t"] as? String == "info" { return f }
         }
         throw PCError.bad
+    }
+
+    /// The blind comparison (`compare`): the frames of one action, as they come. A state first; for `next` and `back`
+    /// then a sheet's header and its pictures, one by one.
+    func compareOp(_ action: String, _ payload: [String: Any] = [:]) throws -> AsyncThrowingStream<[String: Any], Error> {
+        guard let link else { throw PCError.notPaired }
+        var p = payload
+        p["action"] = action
+        p["mode"] = Modes.shared.room
+        p["mode_level"] = Modes.shared.current.level
+        return call("compare", p, link: link)
     }
 
     /// One chat model's settings: "get", "set" (with `values`) or "reset" to the developer's.

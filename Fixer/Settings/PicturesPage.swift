@@ -4,6 +4,7 @@ import SwiftUI
 struct PicturesPage: View {
     @ObservedObject private var rules = Rules.shared
     @ObservedObject private var desktop = Desktop.shared
+    @State private var compare = false           // the computer has a blind comparison to judge
 
     /// Standard: what the chosen picture model (or this iPhone) starts with.
     private var quality: String {
@@ -26,6 +27,9 @@ struct PicturesPage: View {
                 FxLinkRow("Content Filter", value: filtered ? "On" : "Off") { FilterSettings() }
                 FxToggleRow("Auto-Fix Pictures", isOn: $rules.lookAtResults)
                 FxToggleRow("Exact Wording", isOn: $rules.useMyWords)
+                if desktop.isOn, compare {
+                    FxLinkRow("Compare") { ComparePage() }
+                }
             }
             if desktop.isOn {
                 FxGroup("Add-ons") {
@@ -35,6 +39,7 @@ struct PicturesPage: View {
                 }
             }
         }
+        .onAppear { compare = Desktop.keepsCompare }
     }
 }
 

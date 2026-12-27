@@ -47,6 +47,8 @@ struct MediaActions {
     var canUndo = false
     var cancel: (@MainActor () -> Void)?            // stops the work the host is busy with
     var closesAfterAction = false                    // the chat shows progress in the conversation, so the viewer closes
+    /// Compare's own controls under a picture. With it there is no row of chips: no Copy, no Save.
+    var judge: (@MainActor (MediaItem) -> AnyView)?
 }
 
 /// Opens pictures and videos for the pager, one at a time as they come on screen. Videos from the Library are
@@ -262,7 +264,11 @@ struct MediaViewer: View {
             if let enhanced = item?.enhanced, !enhanced.isEmpty, !painting { promptUsed(enhanced) }
             if busy != nil || (localNote ?? note) != nil { status }
             if painting { paintControls }
-            chips
+            if let judge = actions.judge {
+                if let item { judge(item) }
+            } else {
+                chips
+            }
         }
         .padding(.vertical, 12).padding(.horizontal, Space.page)
         .frame(maxWidth: .infinity)

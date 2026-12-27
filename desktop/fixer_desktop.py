@@ -8364,15 +8364,16 @@ def _forget_voices() -> bool:
 
 
 def _voice_leftovers() -> list[Path]:
-    """What is under voice/ besides the engines' own programs and models: the made voices with their recordings, the engines'
-    temporary files, homes and caches, and anything else that came to lie there."""
+    """What is under voice/ besides what the engines need: the made voices with their recordings, the engines' temporary files
+    and test recordings, and anything else that came to lie there."""
     out = []
     for p in VOICE_DIR.iterdir() if VOICE_DIR.is_dir() else ():
         if p.name == "env.ps1" or p.name.endswith("_run.py"):
             continue                                     # how the engines are run
         if (p / "venv").is_dir() or (p / "model").is_dir():          # an engine's folder
             if not (os.path.isjunction(p) or p.is_symlink()):
-                out += [x for x in p.iterdir() if x.name.lower() not in ("venv", "model")]
+                # (named one by one: the other folders hold models and caches an engine can't run without, offline)
+                out += [x for x in p.iterdir() if x.name.lower() in ("tmp", "out", "ref", "listening") or x.suffix.lower() in (".wav", ".log")]
         else:
             out.append(p)
     return out

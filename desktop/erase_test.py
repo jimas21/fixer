@@ -750,8 +750,8 @@ def case_no_plain_leftovers():
     far.mkdir(exist_ok=True)
     (far / "his.txt").write_text("x", encoding="utf-8")
     os.utime(far / "his.txt", (1000, 1000))
-    stays = put("voice/kokoro/venv/a", "voice/kokoro/model/voices/af.pt", "voice/voxcpm/model/w.bin", "voice/env.ps1", "voice/kokoro_run.py")
-    goes = put("voice/voices/1.voice", "voice/kokoro/tmp/said.wav", "voice/kokoro/home/AppData/a.log", "voice/kokoro/cache/c", "voice/kokoro/notes.txt",
+    stays = put("voice/kokoro/venv/a", "voice/kokoro/model/voices/af.pt", "voice/voxcpm/model/w.bin", "voice/kokoro/inno/model.safetensors", "voice/kokoro/cache/c", "voice/kokoro/home/AppData/a.log", "voice/kokoro/notes.txt", "voice/env.ps1", "voice/kokoro_run.py")
+    goes = put("voice/voices/1.voice", "voice/kokoro/tmp/said.wav", "voice/kokoro/out/b.wav", "voice/kokoro/run.log",
                "voice/voxcpm/tmp/t", "voice/trials/sample.wav", "voice/setup.log", "self/rooms/one/work/page.html", "self/undo/replaced")
     cache = put(str((fd.STORE.cache / "catalogue.json").relative_to(ROOT)))
     _winapi.CreateJunction(str(far), str(ROOT / "self/rooms/one/away"))

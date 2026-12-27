@@ -194,26 +194,16 @@ def case_no_carrier() -> None:
 
 
 def case_refused_things() -> None:
+    fd.LOCAL_FILE.unlink(missing_ok=True)
     fake_tunnel()
     turn(True)
     REC.clear()
     frames: list = []
     said = outcome(lambda: fd.job_search({"query": "cats"}, frames.append, threading.Event()))
-    check(ft.NO_SEARCH in said, f"search: {said}")
+    check(ft.NO_SEARCH in said, f"search without a server for the VPN: {said}")
     for call in (lambda: fd._web_results("cats", 3), lambda: fd._image_results("cats", True)):
         check(ft.NO_SEARCH in outcome(call), "web and picture search say why")
-    with contextlib.suppress(Exception):
-        fd.BROWSER._ok = True
-    check("VPN" in outcome(fd.BROWSER.ensure) and not fd.BROWSER.running(), "the browser is not started")
     check("VPN" in outcome(lambda: fd._InUbuntu(["true"])), "no engine in Linux")
-    was = fs.Services.__new__(fs.Services)
-    was.procs, was.said = {}, {}
-    managed, fu.managed = fu.managed, lambda *a, **k: {"fixer_desktop.py"}
-    try:
-        was._start({"name": "x", "script": "fixer_desktop.py", "port": 3001})
-    finally:
-        fu.managed = managed
-    check(was.said.get("x") == "failed: " + fs.PROGRAMS_OFF and not was.procs, f"own services wait: {was.said}")
     check(ft_tools.open_installer(Path("setup.exe"), {}) == ft.INSTALLERS, "no installer")
     with (fixer_wall_home := contextlib.nullcontext()):
         fixer_wall.HOME, home = ROOT, fixer_wall.HOME
@@ -239,6 +229,9 @@ def case_refused_things() -> None:
 
 
 def case_uv() -> None:
+    import urllib.error
+    import urllib.request
+    fake_tunnel()
     seen: list = []
     real = fu.subprocess.run
     fu.subprocess.run = lambda args, **kw: seen.append(kw.get("env") or {}) or subprocess.CompletedProcess(args, 0, "", "")
@@ -246,14 +239,34 @@ def case_uv() -> None:
         turn(True)
         with contextlib.suppress(Exception):
             fu._uv(["--version"], 30)
+        was, fu.VPN_PROXY[:] = fu.VPN_PROXY[:], []
+        with contextlib.suppress(Exception):
+            fu._uv(["--version"], 30)
+        fu.VPN_PROXY[:] = was
         turn(False)
         with contextlib.suppress(Exception):
             fu._uv(["--version"], 30)
     finally:
         fu.subprocess.run = real
-    check(len(seen) == 2 and seen[0].get("HTTPS_PROXY") == fu.DEAD_PROXY == seen[0].get("ALL_PROXY") and seen[0].get("UV_NO_CONFIG") == "1",
-          f"uv gets a proxy that leads nowhere: {[(e.get('HTTPS_PROXY'), e.get('UV_NO_CONFIG')) for e in seen]}")
-    check(len(seen) == 2 and seen[1].get("HTTPS_PROXY") == os.environ.get("HTTPS_PROXY"), "and nothing when off")
+    gate = fd._gate()
+    check(len(seen) == 3 and seen[0].get("HTTPS_PROXY") == gate.url() == seen[0].get("ALL_PROXY") and seen[0].get("UV_NO_CONFIG") == "1",
+          "uv goes through the server's door")
+    check(len(seen) == 3 and seen[1].get("HTTPS_PROXY") == fu.DEAD_PROXY, "and outside the server through a port that leads nowhere")
+    check(len(seen) == 3 and seen[2].get("HTTPS_PROXY") == os.environ.get("HTTPS_PROXY"), "and as before when off")
+    turn(True)
+    REC.clear()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": gate.url()}))
+    with opener.open(f"http://{NAME}/", timeout=20) as r:
+        check(b"Carried" in r.read() and REC.clean, "what uses that proxy is carried")
+    for what, url, way, code in (("a wrong key", f"http://{NAME}/", f"http://fixer:wrong@127.0.0.1:{gate.port}", 407),
+                                 ("this network", "http://192.168.1.1/", gate.url(), 403), ("this PC", "http://localhost/", gate.url(), 403),
+                                 ("a numbered home address", "http://3232235777/", gate.url(), 403)):
+        try:
+            urllib.request.build_opener(urllib.request.ProxyHandler({"http": way})).open(url, timeout=20)
+            check(False, f"the door refuses {what}")
+        except urllib.error.HTTPError as e:
+            check(e.code == code, f"the door refuses {what}: {e.code}")
+    turn(False)
 
 
 def case_the_wall_alone() -> None:
@@ -371,9 +384,10 @@ def case_job() -> None:
 
     keys = {"on", "offer", "signed_in", "state", "why", "region", "regions", "search", "stopped"}
     got = ask(action="state")
-    check(set(got) == keys and got["on"] is False and got["offer"] is False and got["state"] == "off" and got["search"] == "none", f"{got}")
+    check(set(got) == keys and got["on"] is False and got["offer"] is True and got["state"] == "off" and got["search"] == "none", f"{got}")
+    ft.Account(ROOT).sign_out()
     got = ask(action="set", on=True)
-    check(not got["on"] and not sec.vpn_on(ROOT), "not offered yet: it can't be switched on")
+    check(not got["on"] and got["why"] == "Sign In Needed" and not sec.vpn_on(ROOT), f"no sign-in: it stays off: {got}")
     p = {"action": "sign_in", "user": "p7654321", "password": "another-secret-77"}
     frames.clear()
     fd.job_vpn(p, frames.append, threading.Event())
@@ -383,10 +397,11 @@ def case_job() -> None:
     check("another-secret-77" not in json.dumps(frames), "and is never answered back")
     check([r["id"] for r in ask(action="state")["regions"]] == ["ca_toronto", "us_east"], "the regions, by name")
     check(ask(action="check")["why"] == "", "check")
-    turn(True)
+    got = ask(action="set", on=True)
+    check(got["on"] and sec.vpn_on(ROOT) and got["why"] == "", f"on: {got}")
     check(ask(action="sign_out")["why"] == "Turn Off VPN First" and ask(action="state")["signed_in"], "no sign-out while on")
     got = ask(action="set", on=False)
-    check(not got["on"] and not sec.vpn_on(ROOT), "off")
+    check(not got["on"] and not sec.vpn_on(ROOT) and not fd._DOOR, "off")
     check(not ask(action="sign_out")["signed_in"], "sign out")
     for bad in ({}, {"action": "set"}, {"action": "set", "on": "yes"}, {"action": "erase"}, {"action": "sign_in", "user": "x"}):
         check("can't be read" in outcome(lambda: fd.job_vpn(dict(bad), frames.append, threading.Event())), f"damaged: {bad}")
@@ -401,6 +416,242 @@ def case_phone_config() -> None:
     turn(False)
     cfg = fd._phone_config_for_send()
     check(cfg["vpn"] == "off" and cfg.get("search_url") == fd.SEARCH_URL, "and when off")
+
+
+CHILD = r'''
+import json, os, sys, urllib.request
+sys.path[:0] = [sys.argv[1]]
+import vpn_test_fakes as fk
+REC = fk.Recorder().install()
+import fixer_tunnel as ft
+ft.child(int(sys.argv[2]), sys.argv[3], sys.argv[4])
+try:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open("http://www.example.com/", timeout=20) as r:
+        said = "carried" if b"Carried" in r.read() else "other"
+except Exception as e:
+    said = ft.why(e) or type(e).__name__
+print(json.dumps([said, REC.public, REC.asked]))
+'''
+
+
+def case_children() -> None:
+    """Fixer's own programs: they go out through the server's door, and without it not at all."""
+    fake_tunnel()
+    gate = fd._gate()
+    turn(True)
+
+    def run(port, key) -> list:
+        r = subprocess.run([sys.executable, "-c", CHILD, str(CODE), str(port), key, str(ROOT)], capture_output=True, text=True, timeout=90)
+        return json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else [r.stderr[-300:], [], []]
+
+    got = run(gate.port, gate.key)
+    check(got == ["carried", [], []], f"a child is carried by the door: {got}")
+    free = socket.socket()
+    free.bind(("127.0.0.1", 0))
+    dead = free.getsockname()[1]
+    free.close()
+    for what, port, key in (("no door", 0, "none"), ("a wrong key", gate.port, "wrong"), ("a dead door", dead, gate.key)):
+        got = run(port, key)
+        check(got[0] != "carried" and got[1:] == [[], []], f"a child with {what} is refused: {got}")
+    turn(False)
+
+
+def case_service() -> None:
+    """A service script of Fixer's own: the door comes on stdin before its first line runs; without it, it ends."""
+    fake_tunnel()
+    gate = fd._gate()
+    turn(True)
+    folder = Path(tempfile.mkdtemp(dir=ROOT))
+    (folder / "sitecustomize.py").write_text(f"import sys\nsys.path.insert(0, {str(CODE)!r})\nimport vpn_test_fakes as fk\nfk.Recorder().install()\n",
+                                             encoding="utf-8")
+    (folder / "s.py").write_text("import urllib.request, pathlib\nwith urllib.request.build_opener(urllib.request.ProxyHandler({})).open("
+                                 f"'http://{NAME}/', timeout=20) as r:\n    pathlib.Path(__file__).with_name('said').write_bytes(r.read())\n",
+                                 encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(folder), "FIXER_HOME": str(ROOT)}
+    for line, ran in ((f"{gate.port} {gate.key}\n", True), ("", False)):
+        (folder / "said").unlink(missing_ok=True)
+        r = subprocess.run([sys.executable, "-c", fs.SERVICE_START, str(folder / "s.py"), str(ROOT)], input=line, capture_output=True,
+                           text=True, timeout=90, env=env, cwd=str(folder))
+        got = (folder / "said").read_bytes() if (folder / "said").exists() else b""
+        check((b"Carried" in got and not r.returncode) if ran else (not got and r.returncode), f"service with line {bool(line)}: {r.returncode} {r.stderr[-300:]}")
+    turn(False)
+
+
+def case_browser_program() -> None:
+    import browser_service as bs
+    r = subprocess.run([sys.executable, str(CODE / "browser_service.py")], input="k" * 64 + "\n", capture_output=True, text=True, timeout=60)
+    check(r.returncode == 2, "the browser program doesn't start on a key alone")
+    turn(True)
+    check(any(a.startswith("--host-resolver-rules") for a in bs._launch(1)["args"]), "Chromium looks up nothing by itself while on")
+    turn(False)
+    check(not any(a.startswith("--host-resolver-rules") for a in bs._launch(1)["args"]), "and is started as before when off")
+
+
+def case_search() -> None:
+    """The search server for the VPN is the only one asked while on, and its door lets only it out, to web ports."""
+    fake_tunnel()
+    page = fk.web_server(json.dumps({"results": [{"title": "t", "url": "https://a.example/", "content": "c"}]}).encode())
+    lan, fs._lan = fs._lan, lambda: "127.0.0.1"          # (no listener on the home network in a test)
+    port = fd._free_port()
+    fd.LOCAL_FILE.unlink(missing_ok=True)
+    fd._change_local(lambda d: d.update(search_url_vpn=f"http://127.0.0.1:{page.server_address[1]}", search_door_port=port))
+    try:
+        turn(True)
+        REC.clear()
+        check(fd._web_results("cats", 3)[0]["title"] == "t" and REC.clean, "search goes to the VPN's server")
+        door = fd._DOOR[0]
+        check(door.port == port and door.only_from == {"127.0.0.1"} and door.ports == {443, 80} and door.key != fd._gate().key, "its door")
+        check(door.key == ft.door_key(ROOT) and sec.is_sealed(ROOT / "vpn" / "door"), "with its own key, sealed")
+        check("403" in _connect_line(port, door.key, f"{NAME}:22"), "no other port")
+        check("403" in _connect_line(port, door.key, "192.168.1.1:80"), "nothing at home")
+        check("407" in _connect_line(port, "wrong", f"{NAME}:443"), "not without its key")
+        check(" 200 " in _connect_line(port, door.key, f"{NAME}:80"), "the search server's way out goes through the tunnel")
+        fd._DOOR[0].only_from = {"10.9.9.9"}
+        check(_connect_line(port, door.key, f"{NAME}:80").startswith(("", "HTTP/1.1 403")) and " 200 " not in _connect_line(port, door.key, f"{NAME}:80"),
+              "nobody but the search server")
+        fd._change_local(lambda d: d.update(search_url_vpn=f"http://{fk.SITE}:80"))
+        said = outcome(lambda: fd._web_results("cats", 3))
+        check(ft.NO_SEARCH in said, f"a search server out on the internet is not used: {said}")
+        fd._vpn_set(False)
+        check(not fd._DOOR, "the door closes with the switch")
+    finally:
+        fs._lan = lan
+        fd._search_door_shut()
+        fd.LOCAL_FILE.unlink(missing_ok=True)
+        page.shutdown()
+        turn(False)
+
+
+def _connect_line(port: int, key: str, target: str) -> str:
+    import base64
+    with socket.create_connection(("127.0.0.1", port), 10) as s:
+        s.sendall(f"CONNECT {target} HTTP/1.1\r\nProxy-Authorization: Basic {base64.b64encode(f'fixer:{key}'.encode()).decode()}\r\n\r\n".encode())
+        try:
+            return s.recv(200).decode("ascii", "replace").split("\r\n")[0] + " "
+        except OSError:
+            return ""
+
+
+def case_lookups() -> None:
+    fake_tunnel()
+    turn(True)
+    frames: list = []
+    for bad in ({}, {"what": "other", "query": []}, {"what": "artists", "query": [["a"]]}, {"what": "artists", "query": [["a", 1]]},
+                {"what": "artists", "query": [["a", "b"]] * 31}, {"what": "artists", "query": [["a", "x" * 301]]}):
+        check("can't be read" in outcome(lambda: fd.job_web_lookup(bad, frames.append, threading.Event())), f"refused: {str(bad)[:60]}")
+    REC.clear()
+    said = outcome(lambda: fd.job_web_lookup({"what": "models", "query": [["search", "x y"]]}, frames.append, threading.Event()))
+    check(said and REC.clean and f"{fk.SITE}:443" in fd.TUNNEL.program.lines(), f"it goes through the tunnel: {said}")
+    real = fd._open_checked
+    asked: list = []
+    fd._open_checked = lambda url, **kw: asked.append(url) or __import__("io").BytesIO(b'{"artists": []}')
+    try:
+        fd.job_web_lookup({"what": "artists", "query": [["query", "a&b c"], ["fmt", "json"]]}, frames.append, threading.Event())
+    finally:
+        fd._open_checked = real
+    check(frames == [{"t": "info", "json": {"artists": []}}] and asked == ["https://musicbrainz.org/ws/2/artist?query=a%26b+c&fmt=json"], f"{asked}")
+    check(fd.JOBS["web_lookup"] is fd.job_web_lookup and "web_lookup" in fd.IMMEDIATE, "it never waits")
+    turn(False)
+
+
+def case_media_files() -> None:
+    """A downloaded file that names web addresses inside: the readers built into the server open none of them."""
+    import av
+    import cv2
+
+    seen: list = []
+    page = fk.web_server(seen=seen)
+    at = f"http://127.0.0.1:{page.server_address[1]}"
+    lists = {"m3u8": f"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\n{at}/a.ts\n#EXT-X-ENDLIST\n",
+             "ffconcat": f"ffconcat version 1.0\nfile '{at}/a.mp4'\n"}
+    for name, body in lists.items():
+        for ext in (name, "mp4"):
+            path = ROOT / f"list.{ext}"
+            path.write_text(body)
+            with contextlib.suppress(Exception):
+                with av.open(str(path), timeout=5) as c:
+                    next(iter(c.decode(video=0)), None)
+            with contextlib.suppress(Exception):
+                cap = cv2.VideoCapture(str(path))
+                cap.read()
+                cap.release()
+            with contextlib.suppress(Exception):
+                with av.open(__import__("io").BytesIO(body.encode()), timeout=5) as c:
+                    next(iter(c.decode(video=0)), None)
+            path.unlink()
+    time.sleep(0.5)
+    check(not seen, f"no address inside a media file is opened: {seen[:2]}")
+    page.shutdown()
+
+
+# every place the code starts a program, by how that program reaches the internet (B: our own Python, through the door; C: uv,
+# by its proxy; D: others, refused while on; E: needs none; H: the tunnel itself). A new one fails here until it is classed.
+STARTS = {
+    "B": "fixer_desktop.py:Browser.ensure fixer_desktop.py:_closed_helper fixer_self.py:Services._start",
+    "C": "fixer_update.py:_uv",
+    "D": "fixer_wall.py:_launch fixer_tools.py:_start_it",
+    "E": "capabilities.py:_pwrecover fixer_box.py:_icacls fixer_box.py:_launch fixer_box.py:close_to fixer_desktop.py:Comfy.ensure "
+         "fixer_desktop.py:LlamaBrain._start_once fixer_desktop.py:LlamaBrain._stop fixer_desktop.py:_VoiceProgram.__init__ "
+         "fixer_desktop.py:_ensure_lora_store._run fixer_desktop.py:_gpu_info fixer_desktop.py:_run_text fixer_desktop.py:_schedule_uninstall "
+         "fixer_drill.py:_inside.run fixer_place.py:_courier fixer_secure.py:_icacls fixer_self.py:_kernel fixer_update.py:_by_itself "
+         "fixer_update.py:_convert_to fixer_update.py:_lay_kernel fixer_update.py:_merge3 fixer_update.py:_mirror fixer_update.py:_probe "
+         "fixer_update.py:_reads fixer_update.py:_spawn fixer_wall.py:_mark_tree fixerctl.py:_deploy_files fixerctl.py:_ps fixerctl.py:_visible "
+         "fixerctl.py:cmd_undo fixerctl.py:kill_tree fixerctl.py:launch_detached fixerctl.py:local_headers tray.py:Tray._window "
+         "tray.py:Tray.open_folder tray.py:Tray.open_skills tray.py:Tray.toggle_startup tray.py:start_in_job",
+    "H": "fixer_tunnel.py:Tunnel._start",
+}
+
+
+def starts(folder: Path) -> set[str]:
+    import ast
+    out: set[str] = set()
+    for p in sorted(folder.glob("*.py")):
+        if p.name.endswith("_test.py") or p.name.startswith("test_") or p.name in ("vpn_test_fakes.py", "run_tests.py"):
+            continue
+
+        def walk(n, where):
+            for c in ast.iter_child_nodes(n):
+                w = where
+                if isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    w = f"{where}.{c.name}" if where else c.name
+                if isinstance(c, ast.Call):
+                    f = c.func
+                    name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
+                    base = getattr(f.value, "id", getattr(f.value, "attr", "")) if isinstance(f, ast.Attribute) else ""
+                    if (name in ("Popen", "startfile", "CreateProcessAsUserW", "CreateProcessW", "create_subprocess_exec", "create_subprocess_shell")
+                            or base == "subprocess" and name in ("run", "check_output", "check_call", "call")
+                            or base == "os" and (name == "system" or name.startswith(("spawn", "exec")))):
+                        out.add(f"{p.name}:{where}")
+                walk(c, w)
+        walk(ast.parse(p.read_bytes()), "")
+    return out
+
+
+def case_every_program_is_classed() -> None:
+    classed = {x for group in STARTS.values() for x in group.split()}
+    found = starts(CODE)
+    check(not found - classed, f"a program is started that has no class yet: {sorted(found - classed)}")
+    check(not classed - found, f"classed and no longer there: {sorted(classed - found)}")
+
+
+def case_voices_and_pictures() -> None:
+    import io
+
+    import comfy_guard
+    comfy_guard.NET[:] = []
+    key, more = comfy_guard.handed_over(io.StringIO(json.dumps({"key": "k" * 40, "args": ["--x"], "net": str(ROOT)}) + "\n"))
+    check(key == "k" * 40 and more == ["--x"] and comfy_guard.NET == [str(ROOT)], "the picture engine is told where the switch is")
+    env = fd._voice_env("kokoro") if fd.VOICE_DIR else {}
+    check(env.get("FIXER_NET_ROOT") == str(ROOT) and "HTTPS_PROXY" not in {k.upper() for k in env} - set(k.upper() for k in os.environ), "off: no proxy")
+    turn(True)
+    env = fd._voice_env("kokoro")
+    check(env["HTTPS_PROXY"] == fu.DEAD_PROXY and env["NO_PROXY"] == "127.0.0.1,localhost", "on: a proxy that leads nowhere")
+    head = fd.VOICE_HEAD.replace('OUT = os.fdopen(os.dup(1), "wb")', "").replace("os.dup2(2, 1)", "")
+    r = subprocess.run([sys.executable, "-c", head + "\nimport socket\ns = socket.socket()\ns.bind(('127.0.0.1', 0))\ntry:\n"
+                        "    s.connect(('93.184.216.34', 9))\nexcept OSError as e:\n    print('refused' if 'VPN' in str(e) else str(e))\n"],
+                       capture_output=True, text=True, timeout=60, env={**os.environ, **env, "FIXER_HOME": str(ROOT)})
+    check(r.stdout.strip() == "refused", f"a voice program can't go out: {r.stdout} {r.stderr[-300:]}")
+    turn(False)
 
 
 def case_off() -> None:
@@ -423,8 +674,9 @@ def case_off() -> None:
 
 
 def main() -> int:
-    for case in (case_off, case_states, case_no_carrier, case_refused_things, case_uv, case_switched_on_while_connecting, case_the_switch,
-                 case_job, case_phone_config, case_the_wall_alone):
+    for case in (case_off, case_states, case_no_carrier, case_refused_things, case_uv, case_children, case_service, case_browser_program,
+                 case_search, case_lookups, case_media_files, case_voices_and_pictures, case_every_program_is_classed,
+                 case_switched_on_while_connecting, case_the_switch, case_job, case_phone_config, case_the_wall_alone):
         try:
             case()
         except Exception as e:                           # noqa: BLE001

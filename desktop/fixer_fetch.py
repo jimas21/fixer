@@ -29,6 +29,7 @@ from pathlib import Path
 import brain_agent
 import brain_files
 import fixer_secure as sec
+import fixer_tunnel
 import fixer_update as fu
 import fixer_yes
 
@@ -225,6 +226,8 @@ def moved(chat: str, mode: str) -> None:
 def _say(e: Exception, link: str) -> Trouble:
     """The site's or the line's own refusal, in plain words."""
     code, host = getattr(e, "code", None), urllib.parse.urlsplit(link).hostname or "The site"
+    if said := fixer_tunnel.why(e):                      # 12-27: the VPN's own reason
+        return Trouble(said.rstrip("."))
     if code in (401, 403):
         return Trouble(f"{host} refused it ({code}): it wants a key, an account, or its terms accepted on its own page")
     if code == 429:
@@ -459,7 +462,7 @@ def download(card: dict, env, cancel, tell=lambda have, size: None) -> None:
                 sha = hashlib.sha256()
                 card.update(etag="", changed="", size=0)
                 continue
-            if (quiet or before) and re.search(r"could not be reached|Couldn't re(?:ach|solve)|\(50\d\)", str(e)) and quiet < env.tune("fetch_tries", 30):
+            if (quiet or before) and re.search(r"could not be reached|Couldn't re(?:ach|solve)|\(50\d\)|VPN did not connect", str(e)) and quiet < env.tune("fetch_tries", 30):
                 quiet += 1
                 _wait(cancel, min(60, 2 ** min(quiet, 6)) * env.tune("fetch_wait", 1))
                 continue

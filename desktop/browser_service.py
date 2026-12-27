@@ -223,11 +223,17 @@ def _open_door() -> _DoorServer:
     return door
 
 
+def _vpn_args() -> list[str]:
+    """12-27: with the VPN on Chromium may look up no name by itself (its one way out, the door, does that)."""
+    fixer_tunnel = sys.modules.get("fixer_tunnel")
+    return ["--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"] if fixer_tunnel and fixer_tunnel.on() else []
+
+
 def _launch(port: int) -> dict:
     """How Chromium is started. "<-loopback>": it otherwise goes straight to 127.0.0.1, past the proxy. WebRTC would go round a
     proxy too, so it is off (also in _new_context)."""
     return {"headless": True, "chromium_sandbox": True, "proxy": {"server": f"http://127.0.0.1:{port}", "bypass": "<-loopback>"},
-            "args": ["--disable-gpu", "--mute-audio", "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", *QUIET]}
+            "args": ["--disable-gpu", "--mute-audio", "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", *_vpn_args(), *QUIET]}
 
 
 # ---------------------------------------------------------------- the browser, driven on one worker thread
@@ -1587,11 +1593,14 @@ class _Server(ThreadingHTTPServer):
 
 def serve() -> int:
     global KEY
-    KEY = sys.stdin.readline(4096).strip()
-    if len(KEY) < 32:
+    line = sys.stdin.readline(4096).split()            # its key, then the VPN's door: port and key
+    KEY = line[0] if line else ""
+    if len(line) != 3 or len(KEY) < 32 or not line[1].isdigit():
         KEY = ""
         print("no key on stdin; not starting", file=sys.stderr)
         return 2
+    import fixer_tunnel                                # 12-27: with the VPN on, this program goes out through the server's door only
+    fixer_tunnel.child(int(line[1]), line[2])
     BROWSER.start()
     srv = _Server((HOST, PORT), _Handler)
     try:
@@ -1603,6 +1612,10 @@ def serve() -> int:
 
 def selftest() -> int:
     """Render a few public pages and print the result. Exit 0 only if every one came back with HTML."""
+    import fixer_secure
+    if fixer_secure.vpn_on(os.environ.get("FIXER_HOME", r"D:\FixerDesktop")):   # run by hand it has no door: nothing is loaded
+        print("FAIL: the VPN is on; turn it off to run this")
+        return 1
     BROWSER.start()
     if BROWSER.error:
         print("FAIL:", BROWSER.error)

@@ -40,6 +40,7 @@ from pathlib import Path
 
 import brain_skills as bs
 import fixer_secure as sec
+import fixer_tunnel
 import fixer_update as fu
 import fixer_yes
 
@@ -765,8 +766,8 @@ class Store:
                     when = time.strftime("%H:%M", time.localtime(int(reset))) if reset.isdecimal() else "an hour from now"
                     raise Limited(f"GitHub has had enough requests from this computer for now. Try again after {when}.") from None
                 raise Refused("It isn't there any more." if e.code == 404 else f"That couldn't be fetched (error {e.code}).") from None
-            except (urllib.error.URLError, OSError, http.client.HTTPException):
-                raise Refused("Couldn't reach that just now.") from None
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                raise Refused(fixer_tunnel.why(e) or "Couldn't reach that just now.") from None
         raise Refused("That link redirected too many times.")
 
     def _get_json(self, url: str, limit: int, until: float):

@@ -1,0 +1,46 @@
+# The second search server, used while Fixer's VPN is on: every search it makes goes through the computer's VPN.
+# searxng-vpn has no route out at all. Only the relay has one, and it knows two fixed pairs. Nothing is logged.
+# Put on the NAS by ../set_vpn_search.py. Two subnets are named here because the NAS has none left to give out by itself.
+services:
+  searxng-vpn:
+    image: searxng/searxng:2026.11.14-a7128d5d1
+    container_name: searxng-vpn
+    restart: unless-stopped
+    networks: [inner]
+    dns: [127.0.0.1]          # no name of the outside is ever asked here: the computer's VPN looks them up
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID]
+    labels:
+      - com.centurylinklabs.watchtower.enable=false
+    logging:
+      driver: "none"
+  relay:
+    image: searxng/searxng:2026.11.14-a7128d5d1
+    container_name: searxng-vpn-relay
+    restart: unless-stopped
+    init: true
+    entrypoint: ["python3", "-u", "/relay.py"]
+    environment:
+      - DOOR=${DOOR:?the computer's address and port, written by set_vpn_search.py}
+    volumes:
+      - ./relay.py:/relay.py:ro
+    ports:
+      - "8889:8080"           # the computer asks here; 3128, the way out, is not published
+    networks: [inner, outer]
+    cap_drop: [ALL]
+    labels:
+      - com.centurylinklabs.watchtower.enable=false
+    logging:
+      driver: "none"
+networks:
+  inner:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.250.94.0/24
+  outer:
+    ipam:
+      config:
+        - subnet: 10.250.95.0/24

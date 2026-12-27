@@ -361,19 +361,17 @@ def _net_guard(event: str, args) -> None:
     if event not in _NET_EVENTS or getattr(_VPN, "inside", False):
         return
     _VPN.inside = True
-    try:
-        if not _net_on():
-            return
+    try:                                                  # (the switch is read only for what would be refused: this runs often)
         if event in ("socket.connect", "socket.sendto", "socket.sendmsg"):
             sock, address = args[0], args[1]
-            if address is None or sock.family not in (socket.AF_INET, socket.AF_INET6):
+            if address is None or sock.family not in (socket.AF_INET, socket.AF_INET6) or _may_reach(address[0], address[1]):
                 return
-            if not _may_reach(address[0], address[1]):
-                _net_refuse()
         elif event == "socket.gethostbyaddr":              # a reverse lookup of a public address is a question to the outside too
-            if not (address_inside(args[0]) if address_inside(args[0]) is not None else _may_look_up(args[0])):
-                _net_refuse()
-        elif not _may_look_up(args[0]):
+            if address_inside(args[0]) if address_inside(args[0]) is not None else _may_look_up(args[0]):
+                return
+        elif _may_look_up(args[0]):
+            return
+        if _net_on():
             _net_refuse()
     finally:
         _VPN.inside = False

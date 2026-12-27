@@ -2089,17 +2089,11 @@ class Turn:
 
 
 # a service is code of Fixer's own too: the same guard, on before its first line runs
+# 12-27: and it connects only as the server does: the VPN's door comes on stdin ("<port> <key>"); without that line it ends
 SERVICE_START = ("import runpy, sys; script, root = sys.argv[1:3]; sys.path.insert(0, root); import fixer_secure as s; "
-                 "s.temp_inside(root); s.confine(root); sys.argv = [script]; runpy.run_path(script, run_name='__main__')")
-
-
-PROGRAMS_OFF = "programs are off while the VPN is on"
-
-
-def _vpn_on() -> bool:
-    """Is Fixer's VPN switched on (12-27)? A frozen kernel's copy of fixer_secure from before it knows none."""
-    on = getattr(fu._fx()._sec(), "vpn_on", None)
-    return bool(on and on(fu.ROOT))
+                 "s.temp_inside(root); s.confine(root); port, key = sys.stdin.readline(4096).split(); import fixer_tunnel as t; "
+                 "t.child(int(port), key, root); sys.argv = [script]; runpy.run_path(script, run_name='__main__')")
+GATE: list = []                  # set by the server: (port, key) of its VPN door
 
 
 class _Walled:
@@ -2146,14 +2140,18 @@ class Services:
         if not (tool or script in fu.managed()) or not 3001 <= port <= 3999:
             self.said[name] = "failed: not one of my scripts, or not a port of mine"
             return
-        if not tool and _vpn_on():                       # 12-27: its own connections can't be carried yet
-            self.said[name] = "failed: " + PROGRAMS_OFF
-            return
         self.said[name] = "starting"
-        p = _Walled(s, port) if tool else subprocess.Popen([sys.executable, "-u", "-c", SERVICE_START, str(fu.ROOT / script), str(fu.ROOT)], cwd=str(fu.ROOT), stdin=subprocess.DEVNULL,
+        p = _Walled(s, port) if tool else subprocess.Popen([sys.executable, "-u", "-c", SERVICE_START, str(fu.ROOT / script), str(fu.ROOT)], cwd=str(fu.ROOT), stdin=subprocess.PIPE,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env={**os.environ, "FIXER_SERVICE_PORT": str(port), "FIXER_SERVICE_HOST": "127.0.0.1"},
                              creationflags=NO_WINDOW if sys.platform == "win32" else 0)
+        if not tool:
+            port_, key = GATE[0]() if GATE else (0, "none")
+            try:
+                p.stdin.write(f"{port_} {key}\n".encode())
+                p.stdin.close()
+            except OSError:
+                pass                                     # it ended already: seen below
         with self.lock:
             self.procs[name] = p
         end = time.monotonic() + 30

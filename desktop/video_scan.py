@@ -21,6 +21,7 @@ public-address checks as song links). Confidences are named for what they are: `
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import logging
@@ -713,6 +714,18 @@ def plan_searches(want: str, ask_text) -> tuple[list[str], list[str], str]:
     return qs, things or [want], why
 
 
+@contextlib.contextmanager
+def _said():
+    """What the VPN said about a failed lookup is what the scan says."""
+    try:
+        yield
+    except Exception as e:                               # noqa: BLE001
+        import fixer_tunnel
+        if said := fixer_tunnel.why(e):
+            raise ScanError(said) from None
+        raise
+
+
 def resolve_name(url: str, ydl_cls, base_opts: dict, want: int) -> tuple[str, dict | None]:
     """"channel: NAME", "person: NAME" or "search: WORDS" -> (a URL yt-dlp can list, what was picked). A channel or
     person is looked up with YouTube's channel search: the result whose name matches exactly (most followers
@@ -725,7 +738,7 @@ def resolve_name(url: str, ydl_cls, base_opts: dict, want: int) -> tuple[str, di
     kind, name = m.group(1).lower(), m.group(2).strip()[:120]
     if kind in ("channel", "person"):
         q = ("https://www.youtube.com/results?search_query=" + urllib.parse.quote(name) + "&sp=EgIQAg%253D%253D")
-        with ydl_cls(dict(base_opts, extract_flat="in_playlist", skip_download=True, playlistend=5)) as y:
+        with _said(), ydl_cls(dict(base_opts, extract_flat="in_playlist", skip_download=True, playlistend=5)) as y:
             info = y.extract_info(q, download=False) or {}
         chans = [e for e in info.get("entries") or [] if isinstance(e, dict) and "/channel/" in str(e.get("url") or "")]
         key = re.sub(r"\W", "", name.lower())
@@ -752,7 +765,7 @@ def list_videos(url: str, ydl_cls, base_opts: dict, limit: int | None, want: int
         opts["noplaylist"] = True
     if limit:
         opts["playlistend"] = int(limit)
-    with ydl_cls(opts) as y:
+    with _said(), ydl_cls(opts) as y:
         info = y.extract_info(_channel_videos_url(url), download=False)
     if not isinstance(info, dict):
         raise ScanError("That link didn't give a video or a list of videos.")
@@ -938,7 +951,8 @@ def fetch(url: str, folder: Path, ydl_cls, base_opts: dict, height: int, max_sec
             for f in folder.glob(stem + ".*"):
                 f.unlink(missing_ok=True)
             if attempt == 2 or "403" not in str(e):
-                raise
+                with _said():
+                    raise
             time.sleep(2 + 3 * attempt)
     files = sorted(folder.glob(stem + ".*"))
     files = [f for f in files if not f.name.endswith((".part", ".ytdl"))]

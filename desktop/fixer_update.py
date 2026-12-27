@@ -149,13 +149,13 @@ STATIC = {"brain_agent.py": ("MY_WORD", "owner_text", "_read_wording", "_blocked
                                "_ip_not_public", "_checked_peer", "_PrivatePeer",
                                "_open_checked", "_his_links", "_HandsEnv", "_hands", "_yes_sources", "job_chat", "_chat_turn", "_chat_agent", "_chat_carry",
                                "_open_questions", "_voice_answer", "_WorkStart", "_work_on", "_hands_on", "_mode_of", "job_code",
-                               "job_vpn", "_vpn_set", "_vpn_stop_programs")}
+                               "job_vpn", "_vpn_set", "_vpn_stop_programs", "job_web_lookup", "_search_at", "_search_door")}
 # where a request is on its way to becoming his words: what these hand it to is deep too, one step down (_handed). The name: the call after
 # which his words are taken, "" = all of it
 WORDS = {"job_chat": "", "_chat_turn": "", "_chat_agent": "Turn"}
 # of these, which call nearly all of their file, only the constants they read are followed, not what they call
 BIG = {"handle", "local_quit", "_HandsEnv", "_hands", "_yes_sources", "job_chat", "_chat_turn", "_chat_agent", "_chat_carry", "_open_questions", "_WorkStart", "_work_on", "job_code",
-       "job_vpn", "_vpn_set", "_vpn_stop_programs"}       # 12-27: (they name the programs they stop: following that would take in the whole file)
+       "job_vpn", "_vpn_set", "_vpn_stop_programs", "job_web_lookup", "_search_at", "_search_door"}       # 12-27: (they name the programs they stop: following that would take in the whole file)
 MARKS = {"_approved", "_alone"}  # what a request carries once he said yes, or when the computer goes on by that yes: naming it on another line is deep too
 # the files that guard as a whole, and the two of which parts do: what sets something in one of these from another file is named
 _INTO = {"fixer_desktop.py": "the server: who may talk to Fixer, and what counts as your word", "brain_agent.py": "what the chat model may do by itself"}
@@ -170,12 +170,13 @@ PART_GUARDS = {**{n: _ASK for n in ("job_chat", "_chat_turn", "_chat_agent", "_c
                "Links": "which links it may open", "_his_links": "which links it may open", "seal": _KEY, "unseal": _KEY, "Keys": _KEY, "ReplayGuard": _KEY, "confirm_pairing": "pairing a phone",
                "_safe_payload": _RULE, "_words_explicit": _RULE, "_explicit_rule": _RULE, "_seal_configs_at_rest": "sealing settings", "_song_host_public": _NET, "_SongNetGuard": _NET,
                "_install_song_net_guard": _NET, "_ip_not_public": _NET, "_checked_peer": _NET, "_PrivatePeer": _NET, "_open_checked": _NET,
-               "job_vpn": _ONLINE, "_vpn_set": _ONLINE, "_vpn_stop_programs": _ONLINE}       # (any other: _WHO)
+               "job_vpn": _ONLINE, "_vpn_set": _ONLINE, "_vpn_stop_programs": _ONLINE,
+               "job_web_lookup": _ONLINE, "_search_at": _ONLINE, "_search_door": _ONLINE}       # (any other: _WHO)
 DOOR = {"handle", "_deny", "seal", "unseal", "Keys", "ReplayGuard", "confirm_pairing", "_from_this_pc", "_local_ok", "_local_host_ok", "local_quit"}
 KINDS = (".json", ".ps1", ".cmd", ".txt", ".html")       # 12-26: what else may belong to its code: the shipped ones, and what Fixer makes
 SHIPPED = {"uninstall.ps1", "requirements.txt", "requirements-lock.txt", "comfyui-lock.txt", "local.example.json"}
 KEPT_BY_IT = {"keys.json", "macros.json", "tray.json", "hidden.json", "jobs.json", "names.json", "library.json"}      # what Fixer writes while it runs
-SEALED = ("keys.json", "macros.json", ".fixer-private/library.json", "civitai_token", "hf_token", "pia_account")
+SEALED = ("keys.json", "macros.json", ".fixer-private/library.json", "civitai_token", "hf_token", "pia_account", "vpn/door")
 NOT_OURS = re.compile(r"(token|secret|credential|[.]bak|[.]new$|[.]old$)", re.I)
 IN_FLIGHT = {"swapping", "probing", "reverting"}
 KEEP = 12
@@ -1052,6 +1053,7 @@ def drop_request() -> None:
 
 
 DEAD_PROXY = "http://127.0.0.1:9"
+VPN_PROXY: list = []             # set by the server: the address of its VPN door
 
 
 def _vpn_on() -> bool:
@@ -1079,8 +1081,9 @@ def _uv(args: list[str], limit: float = 300, index: bool = False) -> tuple[int, 
     # what it keeps (packages, the index, a Python should it ever want one) stays in the install; kept, so that what was fetched once
     # installs again without the network
     env = {**os.environ, "UV_CACHE_DIR": str(SELF / "uv" / "cache"), "UV_PYTHON_INSTALL_DIR": str(SELF / "uv" / "python"), "UV_TOOL_DIR": str(SELF / "uv" / "tools")}
-    if _vpn_on():                                        # 12-27: nothing of it goes out around the VPN; the port leads nowhere
-        env.update(HTTPS_PROXY=DEAD_PROXY, HTTP_PROXY=DEAD_PROXY, ALL_PROXY=DEAD_PROXY, NO_PROXY="127.0.0.1,localhost", UV_NO_CONFIG="1")
+    if _vpn_on():                                        # 12-27: nothing of it goes out around the VPN
+        way = VPN_PROXY[0]() if VPN_PROXY else DEAD_PROXY  # the server's door; anywhere else, a port that leads nowhere
+        env.update(HTTPS_PROXY=way, HTTP_PROXY=way, ALL_PROXY=way, NO_PROXY="127.0.0.1,localhost", UV_NO_CONFIG="1")
     r = subprocess.run([exe, *args, *more], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=limit, env=env,
                        stdin=subprocess.DEVNULL, creationflags=NO_WINDOW if sys.platform == "win32" else 0)
     return r.returncode, r.stdout + r.stderr

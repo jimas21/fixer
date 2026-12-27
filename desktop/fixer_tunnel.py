@@ -51,7 +51,7 @@ import fixer_secure as sec
 
 Down = sec.VpnDown
 
-OFFER = False                  # may the switch be turned on in this version? (slice 1: no; sign-in and Check work)
+OFFER = True                  # may the switch be turned on in this version? (slice 1: no; sign-in and Check work)
 
 # ---------------------------------------------------------------- what is said
 
@@ -1209,6 +1209,17 @@ def _listening(pid: int) -> set[int]:
 
 
 # ---------------------------------------------------------------- the switch
+
+def door_key(root: str | os.PathLike) -> str:
+    """The key of the VPN search server's door: made once, kept sealed; set_vpn_search.py gives it to that server."""
+    p = Path(root) / "vpn" / "door"
+    if said := (sec.read_text(p) or "").strip():
+        return said
+    p.parent.mkdir(parents=True, exist_ok=True)
+    key = secrets.token_urlsafe(32)
+    sec.write_text(p, key)
+    return key
+
 
 def write_switch(root: str | os.PathLike, turn_on: bool, change_local) -> None:
     """The mark and local.json's "vpn"; `change_local(how)` changes local.json. On: the mark first, so it holds from then on. Off:

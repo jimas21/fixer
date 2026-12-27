@@ -1478,7 +1478,9 @@ class Work:
         minutes = args.get("minutes") if isinstance(args.get("minutes"), (int, float)) else self.minutes
         import fixer_term
         shut = self.isolated()
-        real = not shut and bool(self.hands or (self.free and self.free()))
+        # 12-27: with the VPN on a real run could connect past it: the shut-in copy, which has no network at all
+        offline = not shut and sec.vpn_on(fu.ROOT)
+        real = not shut and not offline and bool(self.hands or (self.free and self.free()))
         if real and self.hands and fixer_term.asks({"do": "terminal", "path": t.pid, "kind": "code", "args": {k: v for k, v in args.items() if k[0] != "_"}}, self.hands):
             return fixer_term.WAITS
         self.emit({"t": "status", "v": f"Running {'the tests of ' + t.name if what == 'tests' else label}"})
@@ -1533,7 +1535,7 @@ class Work:
                 lock["files"] = lambda: len(files(t.pid))
                 self.did = {**(self.did or {}), "pid": t.pid, "a": a_, "b": snapshot(t.pid, f"after {label}"), "n": len(made)}
         elif not real and not shut:
-            head += " It ran shut in, on a copy: what it wrote is not kept."
+            head += (" The VPN is on, so it" if offline else " It") + " ran shut in, on a copy: what it wrote is not kept."
         return head + (f"\nIt wrote: {', '.join(made[:20])}" + (f" and {len(made) - 20} more" if len(made) > 20 else "") + "." if made else "") \
             + ("\n\n" + said.strip() if said.strip() else "\n\n(It printed nothing.)")
 

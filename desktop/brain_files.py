@@ -35,6 +35,8 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from html.parser import HTMLParser
 from pathlib import Path
 
+import fixer_tunnel
+
 POOL = 36                       # candidates looked at per search
 SEND_MAX = 30                   # files per call
 FILE_MAX = 25 * 1024 * 1024     # one download, or one file made here
@@ -512,6 +514,8 @@ class Desk:
             raise
         except Exception as e:                           # noqa: BLE001
             code = getattr(e, "code", None)
+            if said := fixer_tunnel.why(e):
+                raise Trouble(said.rstrip("."))
             raise Trouble(f"the site answered with error {code}" if code else "the site didn't answer")
 
     def _each(self, work: list, do, limit_s: float) -> list:

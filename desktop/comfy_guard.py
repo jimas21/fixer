@@ -50,11 +50,16 @@ _ORDERS = []                                           # (card, leave_free bytes
 _ORDERS_LOCK = threading.Lock()
 
 
+NET: list = []          # Fixer's folder, when the line says it: the VPN's wall goes on before ComfyUI's first line
+
+
 def handed_over(stream):
     """(key, extra flags) from the one line on stdin; (None, []) when there is no usable key."""
     try:
         d = json.loads(stream.readline(65536))
         key, args = d["key"], d.get("args") or []
+        if isinstance(d.get("net"), str):
+            NET[:] = [d["net"]]
         if isinstance(key, str) and len(key) >= 32 and key.isascii() and all(isinstance(a, str) for a in args):
             return key, list(args)
     except Exception:                                  # noqa: BLE001
@@ -239,6 +244,14 @@ def main():
     nothing = os.open(os.devnull, os.O_RDONLY)         # nothing after this can read what came in there
     os.dup2(nothing, 0)
     os.close(nothing)
+    if NET:                                            # 12-27: with the VPN on nothing here goes out to the internet
+        try:
+            sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+            import fixer_secure
+            fixer_secure.net_wall(NET[0])
+        except Exception:                              # noqa: BLE001
+            sys.stderr.write("comfy_guard: the VPN's wall could not be put up; not starting ComfyUI\n")
+            return EXIT_NOT_PATCHED
     try:
         from aiohttp import web
     except Exception:                                  # noqa: BLE001

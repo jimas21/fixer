@@ -364,7 +364,7 @@ def service(line: str):
     port = fd._free_port()
     pr = subprocess.Popen([sys.executable, str(HERE / "browser_service.py")], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, env={**os.environ, "FIXER_BROWSER_PORT": str(port), "PYTHONPATH": str(fake.parent)})
-    fd._hand_over(pr, line)
+    fd._hand_over(pr, f"{line} 0 none")      # the key, then the VPN's door (none here)
     return pr, port
 
 
@@ -434,7 +434,7 @@ try:
     check(st == 200 and json.loads(body)["ok"] is False, "and still refuses a link into this network")
     two = subprocess.Popen([sys.executable, str(HERE / "browser_service.py")], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, env={**os.environ, "FIXER_BROWSER_PORT": str(port), "PYTHONPATH": str(fake.parent)})
-    fd._hand_over(two, KEY)
+    fd._hand_over(two, f"{KEY} 0 none")
     try:
         check(two.wait(20) != 0, "a second program can't share its port")
     except subprocess.TimeoutExpired:

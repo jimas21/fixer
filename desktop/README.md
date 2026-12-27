@@ -274,6 +274,27 @@ deploy or install changes it after that.
 Settings files are sealed. Edit one with `fixerctl.py settings <name> --export FILE`, then `--import FILE`, then delete
 the copy. A plain file put in its place also works.
 
+## VPN
+
+Fixer has its own VPN: PIA over WireGuard, run as a program inside `D:\FixerDesktop` (`wireproxy`, one pinned release,
+checked before every start). No adapter, no admin right, nothing of Windows is changed, and the rest of the computer keeps
+using the home line. The sign-in is typed once in the app and kept sealed. The switch is **Use VPN**; a chat can turn it
+on, never off (`fixerctl.py vpn` says how it stands, `vpn --off` turns it off).
+
+While it is on, nothing of Fixer's goes to the internet but through the tunnel. If the tunnel is starting, resting,
+reconnecting or broken, a connection waits for it or fails and says why; there is no way round.
+
+- **Through the tunnel:** pages, downloads, searches, videos, songs, skills, models, the browser, Fixer's own helper and
+  service programs, `uv`, and the phone's own lookups (the computer makes them).
+- **Searches** need a second search server that has no route of its own: `python searxng/set_vpn_search.py` puts it on
+  the NAS (it changes the NAS); then set **VPN Search Server**. It reaches the tunnel through the computer, which should
+  keep one home address. Without it, search is refused while the VPN is on.
+- **Refused while on:** the terminal and other programs behind the wall (so also tools that run as programs, local
+  connections and changes to Fixer's own code), installers, the engine in Linux. Code of a project runs shut in, on a copy.
+- **Direct, by choice:** the phone's link to the computer (sealed, at home or through the away address), this PC and the
+  home network, and what builds the tunnel: PIA's sign-in and server list, and once the download of `wireproxy` from
+  GitHub. `install.ps1` and `uv` run by hand are direct, and a link you tap opens in your own browser.
+
 ## Security
 
 - **Phones:** each has its own 256-bit key (`pair.py`; in `keys.json` and the phone's keychain). Requests and reply

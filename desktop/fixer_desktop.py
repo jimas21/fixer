@@ -579,17 +579,38 @@ _HF_WAS: list = []
 
 
 def _hf_through_python() -> None:
-    """12-27: with the VPN on, downloads go over Python's sockets: hf-xet has network code of its own."""
+    """12-27: with the VPN on, downloads go over Python's sockets: hf-xet has network code of its own, and the certificate
+    library may let Windows fetch certificates by itself."""
     on = _vpn_on()
     if not on and not _HF_WAS:
         return
+    import huggingface_hub
     from huggingface_hub import constants
 
-    if on:
-        _HF_WAS[:] = _HF_WAS or [constants.HF_HUB_DISABLE_XET]
+    if on and not _HF_WAS:
+        _HF_WAS.append(constants.HF_HUB_DISABLE_XET)
         constants.HF_HUB_DISABLE_XET = True
-    elif _HF_WAS:
+        if hasattr(huggingface_hub, "set_client_factory"):
+            huggingface_hub.set_client_factory(_hf_plain_client)
+    elif not on:
         constants.HF_HUB_DISABLE_XET = _HF_WAS.pop()
+        if hasattr(huggingface_hub, "set_client_factory"):
+            from huggingface_hub.utils._http import default_client_factory
+            huggingface_hub.set_client_factory(default_client_factory)
+
+
+def _hf_plain_client():
+    """huggingface_hub's own client, with Python's certificate check instead of Windows's and no proxy of the system's."""
+    import ssl
+
+    import certifi
+    from huggingface_hub.utils._http import default_client_factory
+
+    was = default_client_factory()
+    made = was.__class__(event_hooks=was.event_hooks, follow_redirects=was.follow_redirects, timeout=was.timeout,
+                         verify=ssl.create_default_context(cafile=certifi.where()), trust_env=False)
+    was.close()
+    return made
 
 
 # ---------------------------------------------------------------- which chat model answers (names from the llama.cpp days)
@@ -784,11 +805,15 @@ def _vpn_set(turn_on: bool) -> tuple[str, int]:
         return "Not Saved", 0
     if turn_on:
         fixer_tunnel.cut_direct(restart=_restart_self)
+    had_services = bool(fixer_self.SERVICES.procs)
     stopped = _vpn_stop_programs()
     if turn_on:
         TUNNEL.wake()
     else:
+        _search_door_shut()
         TUNNEL.stop()
+    if had_services:                                     # they start again, told the switch's new position
+        threading.Thread(target=lambda: _quietly(fixer_self.SERVICES.start), daemon=True, name="services").start()
     return "", stopped
 
 
@@ -825,7 +850,44 @@ def job_vpn(p: dict, emit, cancel):
     else:
         raise UserFacing("That request can't be read.")
     said = TUNNEL.status()
-    emit({"t": "info", "vpn": {**said, "why": failed or said["why"], "search": "none", "stopped": stopped}})
+    emit({"t": "info", "vpn": {**said, "why": failed or said["why"],
+                               "search": "ready" if _tune_text("search_url_vpn", "") else "none", "stopped": stopped}})
+
+
+_GATE: list = []
+_GATE_LOCK = threading.Lock()
+
+
+def _gate():
+    """The VPN's door for Fixer's own children: on 127.0.0.1 only, its key new at every start of the server."""
+    with _GATE_LOCK:
+        if not _GATE:
+            _GATE.append(fixer_tunnel.Gate())
+        return _GATE[0]
+
+
+fixer_update.VPN_PROXY[:] = [lambda: _gate().url()]        # uv
+fixer_self.GATE[:] = [lambda: (_gate().port, _gate().key)]  # my own service scripts
+
+LOOKUPS = {"artists": "https://musicbrainz.org/ws/2/artist", "models": "https://huggingface.co/api/models"}
+
+
+def job_web_lookup(p: dict, emit, cancel):
+    """The phone's own lookups, made by the computer so that with the VPN on they go through it."""
+    import urllib.parse
+    base, query = LOOKUPS.get(str(p.get("what"))), p.get("query")
+    if not base or not isinstance(query, list) or len(query) > 30 or not all(
+            isinstance(x, list) and len(x) == 2 and all(isinstance(y, str) and len(y) <= 300 for y in x) for x in query):
+        raise UserFacing("That request can't be read.")
+    with _open_checked(base + "?" + urllib.parse.urlencode([tuple(x) for x in query]), timeout=30) as r:
+        data = r.read(4 * 1024 * 1024 + 1)
+    if len(data) > 4 * 1024 * 1024:
+        raise UserFacing("That answer is too large.")
+    try:
+        got = json.loads(data)
+    except ValueError:
+        raise UserFacing("That answer couldn't be read.") from None
+    emit({"t": "info", "json": got})
 
 
 SENTRY = fixer_tunnel.Sentry(_vpn_on, skip=lambda: {TUNNEL.link.proc.pid} if TUNNEL.link else set(),
@@ -1903,6 +1965,9 @@ def _helper_env(who: str, home: Path, kept: Path | None = None, cache: Path | No
         for k in ("APPDATA", "LOCALAPPDATA") if who == "chat engine" else ("APPDATA", "LOCALAPPDATA", *fixer_wall.home_at(home)):
             del env[k]
     env.update(own)
+    if _vpn_on():                                        # 12-27: it needs no internet: a proxy that leads nowhere
+        env.update(HTTP_PROXY=fixer_update.DEAD_PROXY, HTTPS_PROXY=fixer_update.DEAD_PROXY, ALL_PROXY=fixer_update.DEAD_PROXY,
+                   NO_PROXY="127.0.0.1,localhost")
     taken, home = {k.upper() for k in env}, home.relative_to(ROOT) if home.is_relative_to(ROOT) else home
     log.info("the %s starts; its home: %s", who, "the real user folders" if real else "inside, wiped with run" if home.parts[0] == "run" else f"inside, {home.as_posix()}")
     return {**{k: v for k, v in os.environ.items() if k.upper() not in taken and k.upper() not in SIGN_INS and not (without and k.upper().startswith(without))}, **env}
@@ -4029,6 +4094,8 @@ def _worker_main(inbox, outbox, env: dict | None = None):
             cancel.set()
         elif msg[0] == "ack":
             acks.put(True)
+        elif msg[0] == "vpn":                            # with the VPN on it goes out through the server's door only
+            fixer_tunnel.child(msg[1], msg[2], ROOT)
         elif msg[0] == "sign-in":                        # it downloads from Hugging Face too (ensure_files)
             _HF_SIGN_IN[:] = [msg[1]]
 
@@ -4083,6 +4150,7 @@ class Worker:
         send_out.close()
         self.to_worker, self.from_worker = send_in, recv_out
         self.loaded = None
+        send_in.send(("vpn", _gate().port, _gate().key))     # 12-27: first: it connects only as the server does
         if token := _hf_token():
             send_in.send(("sign-in", token))
 
@@ -7648,6 +7716,10 @@ def _read_page(url: str, cancel=None) -> str:
         except urllib.error.HTTPError as e:
             e.close()
             raise UserFacing(f"the site answered with error {e.code}") from None
+        except OSError as e:
+            if said := fixer_tunnel.why(e):
+                raise UserFacing(said) from None
+            raise
         with r:
             kind = (r.headers.get_content_type() or "").lower()
             if kind.startswith("image/"):                # the chat looks at it (brain_agent.run); anything else is told what it is
@@ -7725,8 +7797,6 @@ class Browser:
         with self.lock:
             if sec.before_erase():                         # an answer from before an erase, still stopping: it neither starts nor uses it
                 raise UserFacing("The browser on your computer was stopped.")
-            if _vpn_on():                                # 12-27: its own connections can't be carried yet
-                raise UserFacing("The browser is off while the VPN is on.")
             if self.running():
                 return
             if not self.available():
@@ -7741,7 +7811,7 @@ class Browser:
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             _JOB.add(self.proc)                            # dies with this server, however it exits
-            _hand_over(self.proc, self.key)
+            _hand_over(self.proc, f"{self.key} {_gate().port} {_gate().key}")     # its key, and the VPN's door
             nonce = secrets.token_hex(16)
             deadline = time.time() + 90                    # the first run may unpack Chromium
             while time.time() < deadline:
@@ -7803,6 +7873,11 @@ class Browser:
 
     def post(self, path: str, body: dict, timeout: float = 40) -> dict:
         """One JSON call to the service (starting it first). Raises UserFacing in plain words on any transport error."""
+        if _vpn_on():                                    # 12-27: the tunnel first: the call's own time is for the page
+            try:
+                TUNNEL.need()
+            except fixer_tunnel.Down as e:
+                raise UserFacing(fixer_tunnel.why(e)) from None
         self.ensure()
         import urllib.request
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=json.dumps(body).encode(),
@@ -7883,6 +7958,15 @@ import base64, io, json, os, sys
 OUT = os.fdopen(os.dup(1), "wb")
 os.dup2(2, 1)                            # what a library prints never mixes with the answers
 R = os.environ["FIXER_VOICE"]
+if os.environ.get("FIXER_NET_CODE"):      # with the VPN on nothing here goes out to the internet (Fixer's own wall)
+    try:
+        sys.path.append(os.environ["FIXER_NET_CODE"])
+        import fixer_secure
+        fixer_secure.net_wall(os.environ["FIXER_NET_ROOT"])
+        sys.path.remove(os.environ["FIXER_NET_CODE"])
+    except Exception:
+        if os.environ.get("HTTPS_PROXY", "").endswith(":9"):     # the VPN was on at this start: not without the wall
+            raise
 
 
 def say(**d):
@@ -7987,7 +8071,7 @@ def _voice_env(tool: str) -> dict:
     r = VOICE_DIR / tool
     more = {"BLIS_NUM_THREADS": "1"} if tool == "kokoro" else {}     # numpy's own threads, beside the speaker's: they only get in its way
     return _helper_env("voice", r / "home", kept=r / "cache", cache=r / "cache", temp=r / "tmp", without=("PYTHONPATH", "PYTHONHOME"),
-                       FIXER_VOICE=str(r), HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", FIXER_VOICE_THREADS=str(int(_tune("voice_threads", 8))), **more)
+                       FIXER_NET_CODE=str(Path(__file__).resolve().parent), FIXER_NET_ROOT=str(ROOT), FIXER_VOICE=str(r), HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", FIXER_VOICE_THREADS=str(int(_tune("voice_threads", 8))), **more)
 
 
 def _voice_command(tool: str, script: Path) -> list[str]:
@@ -9655,17 +9739,72 @@ def _takes_list(pipe) -> bool:
     return pipe.__class__.__name__.startswith("Flux2")
 
 
+_DOOR: list = []          # [Gate]: the VPN search server's way out, on this PC's home address, while the VPN is on
+
+
+def _search_door_shut() -> None:
+    with _GATE_LOCK:
+        while _DOOR:
+            _DOOR.pop().stop()
+
+
+def _search_door(host: str) -> None:
+    """Opens the door for the search server at `host`: its address only, its own key, to public web ports only."""
+    import socket
+    fixer_tunnel.home_name(host)
+    found = {a[4][0] for a in socket.getaddrinfo(host, None, socket.AF_INET)}
+    home, port = fixer_self._lan(), int(_tune("search_door_port", 8767))
+    if not home or not found or not all(sec.address_inside(ip) for ip in found):
+        raise fixer_tunnel.down(said=fixer_tunnel.NO_SEARCH)
+    with _GATE_LOCK:
+        if _DOOR and (_DOOR[0].port, _DOOR[0].only_from) == (port, found):
+            return
+        while _DOOR:
+            _DOOR.pop().stop()
+        _DOOR.append(fixer_tunnel.Gate(home, port, fixer_tunnel.door_key(ROOT), only_from=found, ports={443, 80}))
+
+
+def _search_at() -> str:
+    """Where searches go. With the VPN on only to the search server that goes out through it, never to the other one."""
+    import urllib.parse
+    if not _vpn_on():
+        return SEARCH_URL
+    url = _tune_text("search_url_vpn", "")
+    host = (urllib.parse.urlsplit(url).hostname or "") if url else ""
+    if not host:
+        raise fixer_tunnel.down(said=fixer_tunnel.NO_SEARCH)
+    TUNNEL.need()
+    try:
+        _search_door(host)
+    except fixer_tunnel.Down:
+        raise
+    except (OSError, ValueError) as e:
+        log.warning("the VPN search server has no way out: %s", e.__class__.__name__)
+        raise fixer_tunnel.down(said=fixer_tunnel.NO_SEARCH) from None
+    return url
+
+
+def _search_open(req, base: str):
+    """urlopen to the search server; for the VPN's, past any proxy Windows is set to."""
+    import urllib.request
+    if base == SEARCH_URL:
+        return urllib.request.urlopen(req, timeout=20)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=20)
+
+
 def _image_results(q: str, safe: bool, page: int = 1) -> list[dict]:
     """Picture search through SearXNG, engines taking turns so that no single one's order decides. Nothing is kept."""
     import urllib.parse
     import urllib.request
-    if _vpn_on():                                        # 12-27: the search server goes out over the home line
-        raise brain_files.Trouble(fixer_tunnel.NO_SEARCH)
+    try:
+        base = _search_at()
+    except fixer_tunnel.Down as e:
+        raise brain_files.Trouble(fixer_tunnel.why(e)) from None
     engines = _tune_text("image_engines", "bing images,yandex images,pinterest,flickr,openverse,wikicommons.images,naver images,brave.images")
     ask = {"q": q, "format": "json", "categories": "images", "engines": engines, "safesearch": 2 if safe else 0, "pageno": page}
     try:
-        with urllib.request.urlopen(urllib.request.Request(SEARCH_URL.rstrip("/") + "/search?" + urllib.parse.urlencode(ask),
-                                                           headers={"User-Agent": "FixerDesktop/1"}), timeout=20) as r:
+        with _search_open(urllib.request.Request(base.rstrip("/") + "/search?" + urllib.parse.urlencode(ask),
+                                                           headers={"User-Agent": "FixerDesktop/1"}), base) as r:
             data = json.loads(r.read())
     except Exception as e:                               # noqa: BLE001
         raise brain_files.Trouble("picture search isn't available right now") from e
@@ -9688,17 +9827,18 @@ def _web_results(q: str, n: int, page: int = 1) -> list[dict]:
     import urllib.request
     if not q:
         raise UserFacing("Nothing to search for.")
-    if _vpn_on():                                        # 12-27: the search server goes out over the home line
-        raise UserFacing(fixer_tunnel.NO_SEARCH)
+    try:
+        base = _search_at()
+    except fixer_tunnel.Down as e:
+        raise UserFacing(fixer_tunnel.why(e)) from None
     # 12-23: from the NAS, Bing matches one word of the question ("best shoe" gave Best Buy) and drowned the good
     # results; these two answer the whole question. Every engine only when both have nothing.
     data: dict = {}
     for engines in (_tune_text("search_engines", "google cse,yahoo,yandex"), ""):
         ask = {"q": q, "format": "json", **({"pageno": page} if page > 1 else {}), **({"engines": engines} if engines else {})}
-        url = SEARCH_URL.rstrip("/") + "/search?" + urllib.parse.urlencode(ask)
+        url = base.rstrip("/") + "/search?" + urllib.parse.urlencode(ask)
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "FixerDesktop/1"}),
-                                        timeout=20) as r:
+            with _search_open(urllib.request.Request(url, headers={"User-Agent": "FixerDesktop/1"}), base) as r:
                 data = json.loads(r.read())
         except Exception as e:                           # noqa: BLE001
             if not engines:
@@ -11569,7 +11709,7 @@ class Comfy:
             self.proc = subprocess.Popen(args, cwd=str(COMFY_DIR), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.DEVNULL, creationflags=flags, env=env)
             _JOB.add(self.proc)                        # dies with this server, however it exits
-            _hand_over(self.proc, json.dumps({"key": self.key, "args": folders}))
+            _hand_over(self.proc, json.dumps({"key": self.key, "args": folders, "net": str(ROOT)}))
             nonce = secrets.token_hex(16)
             deadline = time.time() + 180
             while time.time() < deadline:
@@ -13666,8 +13806,8 @@ def _checked_ydl_cls():
 
     class _CheckedDL(yt_dlp.YoutubeDL):
         def __init__(self, params=None, *a, **kw):
-            if _vpn_on():                              # 12-27: node runs the site's script and could connect by itself
-                params = {**(params or {}), "js_runtimes": {}}
+            if _vpn_on():          # 12-27: node runs the site's script and could connect by itself; a proxy Windows is set to would go round
+                params = {**(params or {}), "js_runtimes": {}, "proxy": ""}
             super().__init__({"logger": _Silent(), **(params or {})}, *a, **kw)
 
         def urlopen(self, req):                        # every request yt-dlp itself makes: its host must be public
@@ -13745,6 +13885,8 @@ def _song_reference_url(url: str, p: dict, followed: str | None = None) -> tuple
         for f in folder.glob(stem + ".*"):
             f.unlink(missing_ok=True)
         log.info("song link failed: %s", e.__class__.__name__)
+        if said := fixer_tunnel.why(e):
+            raise UserFacing(said) from None
         raise UserFacing("Couldn't get the audio from that link. Check it opens, is public or unlisted, and is "
                          "under 15 minutes.")
     files = sorted(folder.glob(stem + ".*"))
@@ -13928,6 +14070,8 @@ def _song_follow(url: str, max_redirects: int = 5) -> str:
         except Exception as e:                         # noqa: BLE001
             if isinstance(e, _PrivatePeer) or isinstance(getattr(e, "reason", None), _PrivatePeer):
                 raise UserFacing("That link points inside your own network.")   # it resolved inward after the check
+            if said := fixer_tunnel.why(e):
+                raise UserFacing(said) from None
             return url
     raise UserFacing("That link redirected too many times.")
 
@@ -16170,7 +16314,7 @@ def _public_host(host: str) -> None:
     try:
         infos = socket.getaddrinfo(host, None)
     except Exception as e:                               # noqa: BLE001
-        raise _why(UserFacing("Couldn't resolve that address."), "name not found") from e
+        raise _why(UserFacing(fixer_tunnel.why(e) or "Couldn't resolve that address."), "name not found") from e
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
         if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
@@ -16257,7 +16401,7 @@ def _open_checked(url: str, timeout: float = 60, max_redirects: int = 6, headers
         except (urllib.error.URLError, OSError) as e:
             if isinstance(e, _PrivatePeer) or isinstance(getattr(e, "reason", None), _PrivatePeer):
                 raise _why(UserFacing("That link points inside a private network and was refused."), "inside address") from None
-            raise _why(UserFacing("Couldn't reach that link."), "not reached: " + (getattr(e, "reason", e)).__class__.__name__) from e
+            raise _why(UserFacing(fixer_tunnel.why(e) or "Couldn't reach that link."), "not reached: " + (getattr(e, "reason", e)).__class__.__name__) from e
 
 
 def _api_json(url: str, timeout: float = 30):
@@ -17737,6 +17881,7 @@ def job_compare(p: dict, emit, cancel):
 
 JOBS["compare"] = job_compare
 JOBS["vpn"] = job_vpn
+JOBS["web_lookup"] = job_web_lookup
 
 
 async def blind_runner(app):
@@ -17751,7 +17896,7 @@ IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_reci
              "song_write", "uninstall", "macros_get", "voices", "casebook", "code",
              "lora_search", "lora_thumb", "lora_inspect",   # 11-21: read-only lookups, never queue behind a job
              "compare",                                     # 12-26: the blind test's sheets and picks
-             "vpn",                                         # 12-27: the switch and the sign-in never wait
+             "vpn", "web_lookup",                           # 12-27: the switch, the sign-in and the phone's lookups never wait
              "describe_photo", "analyze_macro", "recommend_macros"}   # brain prompt slot, like chat
 ASYNC_OPS = {"queue", "stop_all", "free_memory", "leave", "forget_chat", "speak"}
 
@@ -19569,6 +19714,8 @@ def _plain(e: Exception) -> str:
     text = str(e).strip()
     if isinstance(e, UserFacing):
         return text
+    if said := fixer_tunnel.why(e):                      # 12-27: the VPN's own reason, however deep it lies
+        return said
     if name == "OutOfMemoryError" or "out of memory" in text.lower():
         return "Not enough graphics memory. Try a smaller size or another model."
     if name == "GatedRepoError":
@@ -19904,6 +20051,7 @@ def main():
     sec.confine(ROOT)                                  # nothing this server's code writes lands outside its folder
     sec.net_wall(ROOT)                                 # 12-27: nor, with the VPN on, goes out around it
     fixer_tunnel.carry_with(TUNNEL)
+    _gate()
     SENTRY.start()
     fixer_self.begin()
     threading.Thread(target=lambda: _quietly(fixer_update.drop_asks), daemon=True, name="old-requests").start()

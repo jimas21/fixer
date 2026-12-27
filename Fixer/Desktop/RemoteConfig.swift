@@ -19,6 +19,16 @@ enum RemoteConfig {
         return l
     }
 
+    /// The VPN switch as the computer last said it. While on, this iPhone looks nothing up on the web by itself.
+    nonisolated static var vpnOn: Bool { string("vpn") == "on" }
+
+    /// One value a reply carried between two fetches of the whole config.
+    nonisolated static func put(_ name: String, _ value: String) {
+        var kept = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        kept[name] = value
+        UserDefaults.standard.set(kept, forKey: key)
+    }
+
     /// Keeps only strings and string lists (all UserDefaults can store safely).
     nonisolated static func save(_ config: [String: Any]) {
         var clean: [String: Any] = [:]

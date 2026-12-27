@@ -16,6 +16,8 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
 
     /// Downloads `url` to `destination` (overwriting), reporting 0...1.
     static func fetch(_ url: URL, to destination: URL, progress: @escaping (Double) -> Void) async throws {
+        // Also between the files of one model: the switch may have gone on since the first.
+        if RemoteConfig.vpnOn { throw PCError.server("Not Available with VPN") }
         let d = Downloader()
         _ = try await d.run(url, to: destination, progress: progress)
     }

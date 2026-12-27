@@ -58,6 +58,39 @@ struct PCLink: Codable, Equatable {
     }
 }
 
+/// The computer's VPN, as the one frame of a `vpn` request says it.
+struct VPNState: Sendable {
+    struct Region: Sendable {
+        let id: String
+        let name: String
+    }
+    let on: Bool
+    let offer: Bool
+    let signedIn: Bool
+    let state: String
+    let why: String
+    let region: String
+    let regions: [Region]
+    let searchReady: Bool
+    let stopped: Int
+
+    init?(_ frame: [String: Any]) {
+        guard let v = frame["vpn"] as? [String: Any], let isOn = v["on"] as? Bool else { return nil }
+        on = isOn
+        offer = v["offer"] as? Bool ?? false
+        signedIn = v["signed_in"] as? Bool ?? false
+        state = v["state"] as? String ?? ""
+        why = v["why"] as? String ?? ""
+        region = v["region"] as? String ?? "auto"
+        regions = (v["regions"] as? [[String: Any]] ?? []).compactMap { r -> Region? in
+            guard let id = r["id"] as? String else { return nil }
+            return Region(id: id, name: r["name"] as? String ?? id)
+        }
+        searchReady = (v["search"] as? String) == "ready"
+        stopped = (v["stopped"] as? NSNumber)?.intValue ?? 0
+    }
+}
+
 enum PCError: LocalizedError {
     case notPaired, unreachable(String), refused, server(String), bad
     case dropped                 // 11-17: the connection ended mid-reply (phone backgrounded, network change)
@@ -1613,6 +1646,39 @@ final class Desktop: ObservableObject {
         throw PCError.bad
     }
 
+    // MARK: VPN (the computer's own: the phone shows what it says and sends the taps)
+
+    func vpnState() async throws -> VPNState { try await vpn(["action": "state"]) }
+    func vpnSet(on: Bool) async throws -> VPNState { try await vpn(["action": "set", "on": on]) }
+    func vpnSet(region: String) async throws -> VPNState { try await vpn(["action": "set", "region": region]) }
+    func vpnSignIn(user: String, password: String) async throws -> VPNState {
+        try await vpn(["action": "sign_in", "user": user, "password": password])
+    }
+    func vpnSignOut() async throws -> VPNState { try await vpn(["action": "sign_out"]) }
+    func vpnCheck() async throws -> VPNState { try await vpn(["action": "check"]) }
+
+    /// Every answer also updates the kept switch, so the phone knows it while the computer is off.
+    private func vpn(_ payload: [String: Any]) async throws -> VPNState {
+        guard let link else { throw PCError.notPaired }
+        for try await f in call("vpn", payload, link: link) where f["t"] as? String == "info" {
+            guard let now = VPNState(f) else { break }
+            RemoteConfig.put("vpn", now.on ? "on" : "off")
+            return now
+        }
+        throw PCError.bad
+    }
+
+    /// One of the two public lists ("artists" or "models"), fetched by the computer: the site's JSON as it came.
+    func webLookup(what: String, query: [URLQueryItem]) async throws -> Data {
+        guard let link else { throw PCError.notPaired }
+        let pairs: [[String]] = query.map { [$0.name, $0.value ?? ""] }
+        for try await f in call("web_lookup", ["what": what, "query": pairs], link: link) where f["t"] as? String == "info" {
+            guard let json = f["json"], JSONSerialization.isValidJSONObject(json) else { break }
+            return try JSONSerialization.data(withJSONObject: json)
+        }
+        throw PCError.bad
+    }
+
     /// The style recipes and quick picks for Make (the computer re-reads its file on every call, so
     /// edits there show up the next time Make opens). Held in memory only.
     func makeRecipes() async throws -> MakeCatalog {
@@ -2078,6 +2144,8 @@ enum WebSearch {
     }
 
     private static func direct(_ query: String, count: Int) async throws -> [[String: Any]] {
+        // Also with a search server typed in: with the VPN on, nothing is searched from this iPhone.
+        if RemoteConfig.vpnOn { throw PCError.server("Web search needs your computer while the VPN is on.") }
         let typed = Rules.shared.searchURL.trimmingCharacters(in: .whitespacesAndNewlines)
         var c = URLComponents(string: typed.isEmpty ? (RemoteConfig.string("search_url") ?? "") : typed)
         c?.path = "/search"

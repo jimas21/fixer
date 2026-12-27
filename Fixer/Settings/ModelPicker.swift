@@ -176,11 +176,17 @@ enum HubCatalog {
         for f in ["downloads", "likes", "safetensors", "gguf"] { q.append(URLQueryItem(name: "expand[]", value: f)) }
         if !search.isEmpty { q.append(URLQueryItem(name: "search", value: search)) }
         c.queryItems = q
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 20
-        let (data, response) = try await URLSession(configuration: config).data(from: c.url!)
-        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-            throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "Hugging Face said HTTP \(http.statusCode)."])
+        let data: Data
+        if RemoteConfig.vpnOn {             // the computer asks, through the VPN
+            data = try await Desktop.shared.webLookup(what: "models", query: q)
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 20
+            let (got, response) = try await URLSession(configuration: config).data(from: c.url!)
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "Hugging Face said HTTP \(http.statusCode)."])
+            }
+            data = got
         }
         let raw = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] ?? []
         return raw.compactMap { m in

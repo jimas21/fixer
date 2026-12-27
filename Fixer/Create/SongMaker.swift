@@ -146,11 +146,17 @@ enum MusicBrainz {
         c.queryItems = [URLQueryItem(name: "query", value: escaped), URLQueryItem(name: "fmt", value: "json"),
                         URLQueryItem(name: "limit", value: "8")]
         guard let url = c.url else { return [] }
-        var r = URLRequest(url: url)
-        r.timeoutInterval = 8
-        r.setValue("Fixer/1.0 (private iPhone app)", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: r)
-        if let http = response as? HTTPURLResponse, http.statusCode != 200 { throw URLError(.badServerResponse) }
+        let data: Data
+        if RemoteConfig.vpnOn {             // the computer asks, through the VPN
+            data = try await Desktop.shared.webLookup(what: "artists", query: c.queryItems ?? [])
+        } else {
+            var r = URLRequest(url: url)
+            r.timeoutInterval = 8
+            r.setValue("Fixer/1.0 (private iPhone app)", forHTTPHeaderField: "User-Agent")
+            let (got, response) = try await URLSession.shared.data(for: r)
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 { throw URLError(.badServerResponse) }
+            data = got
+        }
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = obj["artists"] as? [[String: Any]] else { return [] }
         return list.compactMap { a in

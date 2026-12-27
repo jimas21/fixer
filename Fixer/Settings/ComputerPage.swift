@@ -16,6 +16,7 @@ struct ComputerPage: View {
     @State private var queued: Int?
     @State private var models: Int?
     @State private var hasKey: Bool?            // nil on an older computer that has no add-on library
+    @State private var vpn: VPNState?           // nil on an older computer that has no VPN
 
     private var minutes: Binding<Int> {
         Binding(get: { freeAfter }, set: { freeAfter = $0; Desktop.shared.sendFreeAfter() })
@@ -71,8 +72,16 @@ struct ComputerPage: View {
         FxGroup("Connection") {
             FxButtonRow("Check Connection", working: checking) { check() }
             if let connection { FxRow(connection, tint: Fx.text2) }
+            if desktop.isOn, let vpn {
+                FxLinkRow("VPN", value: vpnWord(vpn)) { VPNPage() }
+            }
             FxButtonRow("Disconnect", tint: Fx.danger) { disconnecting = true }
         }
+    }
+
+    private func vpnWord(_ now: VPNState) -> String {
+        if !now.on { return "Off" }
+        return now.state == "failed" ? "Not Connected" : "On"
     }
 
     @ViewBuilder private var pairing: some View {
@@ -122,6 +131,7 @@ struct ComputerPage: View {
         }
         if let found = try? await desktop.installedInventory() { models = found.count }
         if let library = try? await desktop.loraList() { hasKey = library.hasKey }
+        vpn = try? await desktop.vpnState()
     }
 }
 
@@ -167,6 +177,151 @@ private struct CivitaiKeyPage: View {
                 notice = error.localizedDescription
             }
             working = false
+        }
+    }
+}
+
+/// Fixer's own VPN, on the computer. The sign-in is held here only until it is sent, and is never shown again.
+private struct VPNPage: View {
+    @ObservedObject private var desktop = Desktop.shared
+    @ObservedObject private var lock = AppLock.shared
+    @Environment(\.scenePhase) private var phase
+    @State private var vpn: VPNState?
+    @State private var reached = true           // the last time it was asked, the computer answered
+    @State private var user = ""
+    @State private var password = ""
+    @State private var signing = false
+    @State private var checking = false
+    @State private var turn = 0                 // moves with each tap and its answer: a state asked before is old
+    @State private var notice: String?
+
+    private var name: String { user.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        FxPage("VPN") {
+            if let vpn {
+                switches(vpn)
+                account(vpn)
+            } else if reached {
+                FxLoading().padding(.top, Space.gap)
+            } else {
+                FxGroup { FxRow("Status", value: "Not Connected") }
+            }
+        }
+        .task { await watch() }
+        .onDisappear { clearLogin() }
+        .onChange(of: phase) { _, now in if now == .background { clearLogin() } }
+        .onChange(of: lock.sessionHidden) { _, hidden in if hidden { clearLogin() } }
+        .alert("Fixer", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(notice ?? "") }
+    }
+
+    private func switches(_ now: VPNState) -> some View {
+        FxGroup {
+            FxToggleRow("Use VPN", isOn: use(now))
+                .disabled(!now.offer || !now.signedIn)
+            if !now.regions.isEmpty {
+                FxChoiceRow("Region", options: places(now), selection: region(now))
+            }
+            FxRow("Status", value: status(now))
+            FxRow("Search", value: now.searchReady ? "Ready" : "Not Set Up")
+        }
+    }
+
+    private func account(_ now: VPNState) -> some View {
+        FxGroup {
+            FxRow("Account", value: now.signedIn ? "Signed In" : "None")
+            if !now.signedIn {
+                FxFieldRow("Username", text: $user)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                FxFieldRow("Password", text: $password, secure: true)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                FxButtonRow("Sign In", working: signing) { signIn() }
+                    .disabled(name.isEmpty || password.isEmpty)
+            } else {
+                FxButtonRow("Sign Out", tint: Fx.danger) { send({ try await desktop.vpnSignOut() }) }
+            }
+            FxButtonRow("Check", working: checking) { check() }
+        }
+    }
+
+    private func use(_ now: VPNState) -> Binding<Bool> {
+        Binding(get: { now.on }, set: { on in send({ try await desktop.vpnSet(on: on) }) })
+    }
+
+    private func region(_ now: VPNState) -> Binding<String> {
+        Binding(get: { now.region }, set: { place in send({ try await desktop.vpnSet(region: place) }) })
+    }
+
+    private func places(_ now: VPNState) -> [FxOption<String>] {
+        [FxOption("auto", "Automatic")] + now.regions.map { FxOption($0.id, $0.name) }
+    }
+
+    private func status(_ now: VPNState) -> String {
+        if !reached { return "Not Connected" }
+        if !now.why.isEmpty { return now.why }
+        switch now.state {
+        case "off": return "Off"
+        case "resting": return "Resting"
+        case "connecting": return "Connecting"
+        case "up": return "Connected"
+        default: return "Not Connected"
+        }
+    }
+
+    private func clearLogin() {
+        user = ""
+        password = ""
+    }
+
+    private func signIn() {
+        let typedName = name, typedPassword = password
+        clearLogin()
+        signing = true
+        send({ try await desktop.vpnSignIn(user: typedName, password: typedPassword) }, done: { signing = false })
+    }
+
+    private func check() {
+        checking = true
+        send({ try await desktop.vpnCheck() }, done: { checking = false })
+    }
+
+    /// One tap to the computer. Its answer is what the page then shows.
+    private func send(_ tap: @escaping @MainActor () async throws -> VPNState,
+                      done: @escaping @MainActor () -> Void = {}) {
+        turn += 1
+        Task {
+            do {
+                let now = try await tap()
+                turn += 1
+                vpn = now
+                reached = true
+                if now.stopped > 0 {
+                    notice = now.stopped == 1 ? "1 program was stopped." : "\(now.stopped) programs were stopped."
+                } else if !now.why.isEmpty {
+                    notice = now.why
+                }
+            } catch {
+                notice = error.localizedDescription
+            }
+            done()
+        }
+    }
+
+    /// Asks for the state every 2 s while the page is open.
+    private func watch() async {
+        while !Task.isCancelled {
+            let asked = turn
+            do {
+                let now = try await desktop.vpnState()
+                if asked == turn { vpn = now; reached = true }
+            } catch {
+                if asked == turn, !Task.isCancelled { reached = false }
+            }
+            try? await Task.sleep(for: .seconds(2))
         }
     }
 }

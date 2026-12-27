@@ -23,6 +23,7 @@ REASONS = {                                              # label for the list, s
     "unreadable": ("Not Readable", "That workflow file can't be read."),
     "format": ("Wrong Format", "That workflow was saved in the wrong format. Export it with Export (API)."),
     "shape": ("Not a Workflow", "That file isn't a workflow."),
+    "value": ("Unsupported Value", "That workflow holds a value Fixer doesn't take."),
     "large": ("Too Large", "That workflow is too large."),
     "nothing": ("No Picture", "That workflow makes no picture or video."),
     "output": ("Unknown Output", "That workflow saves something Fixer can't show."),
@@ -186,7 +187,8 @@ def _reach(graph: dict, roots) -> set:
 
 
 def load(data: bytes) -> dict:
-    """The graph in a file, or Unusable."""
+    """The graph in a file, or Unusable. Every input of every node of it is a plain string, number or boolean, or a link
+    [node of the file, slot]: nothing else gets past here."""
     if len(data) > MOST_BYTES:
         raise Unusable("unreadable")
     try:
@@ -205,10 +207,16 @@ def load(data: bytes) -> dict:
     if not isinstance(graph, dict) or not graph or not all(isinstance(n, dict) and isinstance(n.get("class_type"), str) and n["class_type"]
                                                            and isinstance(n.get("inputs"), dict) for n in graph.values()):
         raise Unusable("shape")
+    plain = (str, int, float)                            # (a boolean is an int)
     for n in graph.values():
-        for v in n["inputs"].values():
-            if isinstance(v, list) and not (len(v) == 2 and isinstance(v[0], str) and v[0] in graph and type(v[1]) is int and v[1] >= 0):
-                raise Unusable("shape")
+        for name, v in n["inputs"].items():
+            if isinstance(v, list):
+                if not (len(v) == 2 and isinstance(v[0], str) and v[0] in graph and type(v[1]) is int and v[1] >= 0):
+                    raise Unusable("shape")
+            elif isinstance(v, dict) and set(v) == {"__value__"} and isinstance(v["__value__"], plain):
+                n["inputs"][name] = v["__value__"]       # the engine unwraps it too, and would follow a list in it as a link
+            elif not isinstance(v, plain):
+                raise Unusable("value")
     done, open_ = set(), set()
     for start in graph:                                  # no circle
         todo = [(start, False)]
@@ -231,12 +239,10 @@ def load(data: bytes) -> dict:
 # ---------------------------------------------------------------- what would run
 
 def _source(graph: dict, nid: str, key: str):
-    """((node, input) holding the value, the value). Links are followed through primitives, however many, and a value in the
-    engine's {"__value__": ...} wrapper counts as what it holds; any other link has no holder."""
+    """((node, input) holding the value, the value). Links are followed through primitives, however many; any other link has
+    no holder."""
     while True:
         v = graph[nid]["inputs"].get(key)
-        while isinstance(v, dict) and set(v) == {"__value__"} and not isinstance(v["__value__"], list):
-            v = v["__value__"]
         if not isinstance(v, list):
             return (nid, key), v
         if graph[v[0]]["class_type"] not in PRIMITIVES or v[1] != 0:
@@ -287,19 +293,6 @@ def outputs(graph: dict, nodes: dict | None):
     whole = {**graph, **new}
     kept = _reach(whole, new)
     return {k: n for k, n in whole.items() if k in kept}, bool(videos), float(videos[0][1]) if videos else 0.0, list(new)
-
-
-def _strings(v):
-    if isinstance(v, str):
-        yield v
-    elif isinstance(v, (dict, list)):
-        for x in (v.values() if isinstance(v, dict) else v):
-            yield from _strings(x)
-
-
-def _literals(graph: dict):
-    """(node, its class, input, value) of everything written in the graph itself (no link)."""
-    return ((k, n["class_type"], name, v) for k, n in graph.items() for name, v in n["inputs"].items() if not isinstance(v, list))
 
 
 def _text_slot(cls: str, key: str) -> bool:
@@ -361,9 +354,7 @@ def _texts(graph: dict) -> dict:
     def part(v):
         if isinstance(v, list):
             return out.get(v[0], "")
-        while isinstance(v, dict) and "__value__" in v:
-            v = v["__value__"]
-        return v if isinstance(v, str) else ""
+        return "" if v is None else str(v)               # (the engine makes text of a number or a yes too; None = not there)
     todo = list(makers)
     while todo:                                          # (no circle: load() saw to that)
         k = todo[-1]
@@ -407,7 +398,7 @@ def _file_rule(run: dict, roots: list, nodes: dict | None) -> None:
             if isinstance(v, list):
                 if v[0] in built and not (cls in STRING_MAKERS or _text_slot(cls, name)):
                     raise Unusable("files")
-            elif k not in words and not _text_slot(cls, name) and any(map(_path_like, _strings(v))):
+            elif k not in words and not _text_slot(cls, name) and isinstance(v, str) and _path_like(v):
                 raise Unusable("files")
 
 
@@ -437,7 +428,7 @@ def resolve(graph: dict, files):
         cls = n["class_type"]
         known = cls in PRIMITIVES and bool(readers.get(k)) and all(_text_slot(*r) or r in LOADERS for r in readers[k])
         for name, v in n["inputs"].items():
-            if not isinstance(v, list) and any("embedding:" in s.casefold() for s in _strings(v)):
+            if isinstance(v, str) and "embedding:" in v.casefold():
                 addon = adult = True                     # (no folder of those is set up)
             kind = LOADERS.get((cls, name))
             if kind:
@@ -451,8 +442,8 @@ def resolve(graph: dict, files):
                     adult, model, addon = True, model or kind != "loras", addon or kind == "loras"
                 else:
                     names[(k, name)], adult = got[0], adult or got[1]
-            elif not isinstance(v, list) and not known and k not in words and not _text_slot(cls, name) and any(
-                    s.strip().lower().endswith(MODEL_ENDS) for s in _strings(v)):
+            elif (isinstance(v, str) and not known and k not in words and not _text_slot(cls, name)
+                  and v.strip().lower().endswith(MODEL_ENDS)):
                 model = adult = True
     return names, model, addon, adult
 

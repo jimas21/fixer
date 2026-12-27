@@ -163,6 +163,7 @@ def save(**files) -> None:
     """The workflow folder holds exactly these: name (without .json) -> graph, or bytes as they are."""
     shutil.rmtree(folder(), ignore_errors=True)
     folder().mkdir(parents=True)
+    ff._READ.clear()                                    # (two made-up files can have one size and one time)
     for name, g in files.items():
         (folder() / f"{name}.json").write_bytes(g if isinstance(g, bytes) else json.dumps(g).encode())
 
@@ -380,7 +381,7 @@ def case_refusals():
         (with_(base(), "8", note=r"C:\Users\x"), "Uses Other Files"), (with_(base(), "8", note=r"\\nas\share"), "Uses Other Files"),
         (with_(base(), "8", note="/etc/passwd"), "Uses Other Files"), (with_(base(), "8", note="~/x"), "Uses Other Files"),
         (with_(base(), "8", note="a/../../b"), "Uses Other Files"), (with_(base(), "8", note="https://example.com/x"), "Uses Other Files"),
-        (with_(base(), "8", note="FILE:x"), "Uses Other Files"), (with_(base(), "8", note={"__value__": ["D:/x"]}), "Uses Other Files"),
+        (with_(base(), "8", note="FILE:x"), "Uses Other Files"), (with_(base(), "8", note={"__value__": "D:/x"}), "Uses Other Files"),
         (adds(photo_flow(), n22=node("LoadImage", image="other.png"), n8=node("VAEDecode", samples=["7", 0], vae=["22", 0])), "Several Photos"),
         (with_(photo_flow(), "8", mask=["20", 1]), "Needs a Mask"),
         (with_(base(), "1", unet_name="gone.safetensors"), "Missing Model"), (with_(base(), "1", unet_name="old.ckpt"), "Missing Model"),
@@ -974,7 +975,7 @@ def case_small():
                     ("a wrapped value in a primitive", wide(["42", 0], n42=node("PrimitiveInt", value={"__value__": 20000}))),
                     ("400 digits", wide(10 ** 400)), ("400 digits in a primitive", wide(["42", 0], n42=node("PrimitiveInt", value=10 ** 400))),
                     ("below nothing by 400 digits, a batch", with_(base(), "6", batch_size=-10 ** 400)),
-                    ("worked out by another node", wide(["1", 0])), ("a list in a wrapper", wide({"__value__": [1]})),
+                    ("worked out by another node", wide(["1", 0])),
                     ("words for a number", wide("wide")), ("a yes", wide(True)), ("half a batch", with_(base(), "6", batch_size=1.5)),
                     ("no batch", with_(base(), "6", batch_size=0)),
                     ("a scale", adds(base(), n8=node("VAEDecode", samples=["7", 0], vae=["3", 0]), n9=node("SaveImage", images=["43", 0]),
@@ -995,11 +996,54 @@ def case_small():
     check(fd._flow_words("EMBembedding:EDDİNG:x embembedding:edding:y") == "x y", fd._flow_words("EMBembedding:EDDİNG:x embembedding:edding:y"))
 
 
+def case_values():
+    """An input is a plain string, number or boolean, or a link to a node of the file: no check sees less than the engine."""
+    switch(True)
+
+    def joined(a, b, delimiter="") -> dict:
+        return node("StringConcatenate", string_a=a, string_b=b, delimiter=delimiter)
+    four = adds(with_(base(), "8", x=["60", 0]), n60=node("EmptyLatentImage", width=64, height=64, batch_size=4))
+    check(said(with_(four, "7", latent_image={"__value__": ["w9", 0]})) == "Unsupported Value", "a batch of 4 behind a wrapped link")
+    pathed = with_(base(), "4", text=["40", 0]) | {"40": node("PrimitiveString", value="C:/x")}
+    check(said(with_(pathed, "7", sampler_name={"__value__": ["40", 0]})) == "Unsupported Value", "a path behind a wrapped link")
+    for v in (None, {}, {"a": 1}, {"__value__": 1, "z": 1}, {"__value__": {"__value__": 1}}, {"__value__": None}, {"__value__": []},
+              {"__value__": [1]}, {"__value__": ["6", 0]}, {"__value__": {" embedding:x ": 1}}):
+        check(said(with_(base(), "7", sampler_name=v)) == "Unsupported Value", f"{v!r}: {said(with_(base(), '7', sampler_name=v))}")
+        check(said(adds(base(), n60=node("Nowhere", x=v))) == "Unsupported Value", f"{v!r} in a node nothing reaches")
+    for v in ([], ["6"], ["6", 0, 0], [["6", 0], 0], ["6", "0"], ["6", True], [None, 0], ["99", 0], [{"__value__": "6"}, 0]):
+        check(said(with_(base(), "7", sampler_name=v)) == "Not a Workflow", f"{v!r}: {said(with_(base(), '7', sampler_name=v))}")
+    wrapped = with_(with_(base(), "6", width={"__value__": 512}), "4", text={"__value__": "a heron"})
+    got = ff.load(json.dumps(wrapped).encode())
+    check(got["6"]["inputs"]["width"] == 512 and got["4"]["inputs"]["text"] == "a heron", "a wrapped plain value is unwrapped at load")
+    check(all(isinstance(v, (str, int, float)) or (isinstance(v, list) and v[0] in got) for n in got.values() for v in n["inputs"].values()),
+          "nothing else is left")
+    check(ff.fill(one(wrapped))["w6"]["inputs"]["width"] == 512 and one(wrapped).fields["words"], "and runs as the plain value")
+    check(said(with_(base(), "5", text={"__value__": "embedding:x"})) == "Missing Add-on", "wrapped words are looked at")
+
+    # A joiner makes text of a number or a yes, as the engine does
+    check(said(with_(base(), "4", text=["40", 0]) | {"40": joined(True, "mbedding:x")}) == "Missing Add-on", "a yes and the rest of the word")
+    grow = {f"{i}": joined([f"{i - 1}", 0], [f"{i - 1}", 0]) for i in range(101, 140)}
+    grow["100"] = joined(1234567890, 1234567890)
+    check(said(with_(base(), "4", text=["139", 0]) | grow) == "Too Large", "a number that doubles 39 times")
+
+    # The chat's words go into an encoder's own input, never through a joiner: what is joined is what was looked at
+    behind = with_(base(), "4", text=["40", 0]) | {"40": node("PrimitiveString", value="cat"), "41": joined("embed", ["40", 0])}
+    behind["5"] = node("CLIPTextEncode", text=["41", 0], clip=["2", 0])
+    grown = with_(base(), "4", text=["100", 0]) | {"100": node("PrimitiveString", value="")}
+    grown.update({f"{i}": joined([f"{i - 1}", 0], [f"{i - 1}", 0]) for i in range(101, 140)})
+    grown["5"] = node("CLIPTextEncode", text=["139", 0], clip=["2", 0])
+    for what, g, words, text in (("words that would end an 'embed'", behind, "ding:x", "embedcat"), ("the longest words", grown, "w" * 4000, "")):
+        f = one(g)
+        built = list(ff._texts(ff.fill(f, words, 1)).values())
+        check(f.reason == "" and f.places["words"] == [("4", "text")] and text in built and max(map(len, built)) == len(text),
+              f"{what}: {f.reason} {sorted(set(built))[:3]}")
+
+
 def main() -> int:
     install()
     for case in (case_off_changes_nothing, case_tool_words, case_refusals, case_fields, case_fill_and_outputs, case_folder, case_names,
                  case_18, case_action, case_echo, case_job, case_server,
-                 case_counts, case_paths, case_small):
+                 case_counts, case_paths, case_small, case_values):
         try:
             case()
         except Exception:                                # noqa: BLE001

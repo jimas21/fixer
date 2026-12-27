@@ -113,7 +113,7 @@ PROTECTED = {"fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_self.py"
              "comfy_guard.py", "uninstall.ps1", "run_tests.py", "skill_store.py", "fixer_box.py", "fixer_work.py",
              "fixer_yes.py", "fixer_hands.py", "fixer_fetch.py", "fixer_place.py", "fixer_courier.py",
              "fixer_wall.py", "tray.py", "fixer_tools.py", "fixer_engines.py", "fixer_knobs.py", "fixer_term.py", "fixer_code.py", "fixer_learn.py", "fixer_links.py", "fixer_anchor.py", "fixer_drill.py",
-             "brain_memory.py", "seal_back.py", "fixer_tunnel.py"}          # 12-25: his yes, and what it lets out
+             "brain_memory.py", "seal_back.py", "fixer_tunnel.py", "fixer_role.py"}          # 12-25: his yes, and what it lets out
 KERNEL_FILES = ("fixer_update.py", "fixerctl.py", "fixer_probe.py", "fixer_secure.py", "pair.py", "fixer_anchor.py", "fixer_drill.py",
                 "fixer_wall.py")
 GUARDS = {"fixer_update.py": "installing changes and going back", "fixerctl.py": "starting, stopping and deploying", "fixer_probe.py": "the test message after an install",
@@ -126,7 +126,7 @@ GUARDS = {"fixer_update.py": "installing changes and going back", "fixerctl.py":
           "fixer_learn.py": "which skills are kept", "fixer_engines.py": "how the chat engine is started",
           "fixer_links.py": "connections, and their keys", "fixer_code.py": "the page for coding", "fixer_anchor.py": "Put Fixer Back", "fixer_drill.py": "the trial of new recovery code",
           "brain_memory.py": "how chats and memories are kept and sealed", "seal_back.py": "turning sealed records back",
-          "fixer_tunnel.py": "how Fixer goes online"}
+          "fixer_tunnel.py": "how Fixer goes online", "fixer_role.py": "the characters: 18 or over, and how they are kept"}
 NEEDED = {"fixer_desktop.py", "tray.py", "fixer_self.py", *KERNEL_FILES}      # without one of these nothing starts, or nothing goes back
 # suites that guard: the safety behaviour and the going-back itself. The frozen kernel's copies run on every change, also on one that
 # changes them; what no longer holds is listed in the question
@@ -162,7 +162,7 @@ _INTO = {"fixer_desktop.py": "the server: who may talk to Fixer, and what counts
 # files that define how something is kept on disk: a change to one is tried on records first (fixer_drill.sealing)
 STORES = {"fixer_secure.py", "brain_memory.py", "seal_back.py", "fixer_work.py", "fixer_yes.py", "fixer_self.py", "fixer_fetch.py", "fixer_place.py",
           "fixer_links.py", "fixer_learn.py", "fixer_term.py", "fixer_knobs.py", "skill_store.py", "fixer_desktop.py", "fixerctl.py", "pair.py",
-          "brain_skills.py", "fixer_tools.py"}
+          "brain_skills.py", "fixer_tools.py", "fixer_role.py"}
 _ONLINE = "how Fixer goes online"
 _WHO, _KEY, _RULE, _NET, _ASK = ("who may talk to Fixer", "the lock between the phone and Fixer", "the rule about explicit content", "what on your network it may reach", "what counts as your word or your yes")
 PART_GUARDS = {**{n: _ASK for n in ("job_chat", "_chat_turn", "_chat_agent", "_chat_carry", "_open_questions", "_voice_answer", "_WorkStart", "_work_on", "_hands_on", "_mode_of",

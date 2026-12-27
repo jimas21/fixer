@@ -253,6 +253,7 @@ import fixer_links  # noqa: E402
 import fixer_term  # noqa: E402
 import fixer_code  # noqa: E402
 import fixer_flows  # noqa: E402
+import fixer_role  # noqa: E402
 import fixer_place  # noqa: E402
 brain_memory.RECORDS.disk = brain_memory.Disk(ROOT / "self" / "memory")   # 12-25: chats, sealed under the phone's key
 fixer_self.BOOKS = brain_memory.RECORDS
@@ -1141,6 +1142,7 @@ FAMILIES = {
 DATED = {"museglimmer"}
 NO_DATE: set = set()                                     # ...whose installed pack turned out not to say it
 DATE_SEEN: set = set()                                   # engine starts whose written-out prompt has been looked at
+ROLEPLAY = {"temperature": 0.75, "top_p": 0.95, "top_k": 40, "min_p": 0.05, "presence_penalty": 0.0}      # where a role chat starts, any family
 RANGES = {"temperature": (0, 2, float), "top_p": (0.01, 1, float), "top_k": (0, 200, int), "min_p": (0, 1, float),
           "presence_penalty": (-2, 2, float), "frequency_penalty": (-2, 2, float), "repetition_penalty": (0.5, 2, float),
           "penalty_last_n": (0, 4096, int), "context": (16384, 131072, int)}
@@ -1223,7 +1225,7 @@ def _developer(pack: Path | None) -> dict:
     family = said if isinstance(said, str) and said in FAMILIES and not _gguf(pack) else _family(pack) if pack else ""
     base = _gguf_base(pack) if _gguf(pack) else FAMILIES[family]
     cfg = {"family": family, "maker": base["maker"], "efforts": list(base["efforts"]), "effort": base["effort"],
-           "thinking": dict(base.get("thinking", {})), "not_thinking": dict(base.get("not_thinking", {})),
+           "thinking": dict(base.get("thinking", {})), "not_thinking": dict(base.get("not_thinking", {})), "roleplay": dict(ROLEPLAY),
            "start": dict(base["start"]), "recommended": dict(base.get("recommended", {})),
            "stock": side["stock"] if type(side.get("stock")) is bool else None}   # only ever said by a file beside it
     if _gguf(pack):
@@ -1238,7 +1240,7 @@ def _developer(pack: Path | None) -> dict:
         cfg["effort"] = side["effort"]
     elif cfg["effort"] not in cfg["efforts"]:
         cfg["effort"] = cfg["efforts"][-1]
-    for block in ("thinking", "not_thinking"):
+    for block in ("thinking", "not_thinking", "roleplay"):
         if isinstance(side.get(block), dict):
             cfg[block].update({k: v for k, v in side[block].items() if k in SAMPLING and type(v) in (int, float)})
     for block in ("start", "recommended"):
@@ -1466,7 +1468,7 @@ def _owner(pack: Path, developer: dict) -> dict:
     out: dict = {}
     if said.get("effort") in developer["efforts"]:
         out["effort"] = said["effort"]
-    for block in ("thinking", "not_thinking", "start"):
+    for block in ("thinking", "not_thinking", "roleplay", "start"):
         allowed = ("context",) if block == "start" else SAMPLING
         if not isinstance(said.get(block), dict) or (block == "not_thinking" and "off" not in developer["efforts"]):
             continue
@@ -1483,7 +1485,7 @@ def _model_settings(repo: str | None = None, pack: Path | None = None) -> dict:
     cfg = _developer(pack)
     mine = _owner(pack, cfg) if pack else {}
     cfg["effort"] = mine.get("effort", cfg["effort"])
-    for block in ("thinking", "not_thinking", "start"):
+    for block in ("thinking", "not_thinking", "roleplay", "start"):
         cfg[block].update(mine.get(block, {}))
     cfg["owner"] = mine
     return cfg
@@ -1562,7 +1564,7 @@ def _settings_entry(model_id: str, packs: dict[str, Path]) -> dict:
     developer, current = _developer(pack), _model_settings(pack=pack)
 
     def view(cfg):
-        out = {"effort": cfg["effort"], "thinking": cfg["thinking"], "start": {"context": cfg["start"]["context"]}}
+        out = {"effort": cfg["effort"], "thinking": cfg["thinking"], "roleplay": cfg["roleplay"], "start": {"context": cfg["start"]["context"]}}
         return {**out, "not_thinking": cfg["not_thinking"]} if "off" in cfg["efforts"] else out
 
     changed = [name for block, v in current["owner"].items()
@@ -1594,7 +1596,7 @@ def _change_settings(pack: Path, values: dict | None) -> None:
                 else:
                     raise UserFacing(f"This model's effort levels are {', '.join(developer['efforts'])}.")
                 continue
-            if name not in ("thinking", "not_thinking", "start"):
+            if name not in ("thinking", "not_thinking", "roleplay", "start"):
                 raise UserFacing(f"There is no setting called {name}.")
             if name == "not_thinking" and "off" not in developer["efforts"]:
                 raise UserFacing("This model always thinks, so it has no settings for not thinking.")
@@ -3581,17 +3583,19 @@ def _chat_body(p: dict, port: int, cancel=None) -> tuple[dict, dict, bool, bool]
     cfg = _model_settings()                          # the model's own settings (developer's, then the owner's)
     asks = _turn_asks(p)
     level = _effort(asks, cfg)
+    if role := p.get("_role") is True:                   # a character: its own block, the lowest level above off, never shown
+        level = next((e for e in cfg["efforts"] if e != "off"), cfg["efforts"][0])
     off = level == "off"
     # a level already written at the start of this long chat; not when the answer has to come without thinking
-    stays = None if p.get("_no_thinking") else _level_read(p, cfg, level)
+    stays = None if p.get("_no_thinking") or role else _level_read(p, cfg, level)
     # Whether the phone is shown the thinking: only when it asked for some. A model that always thinks still does so at
     # its lowest level, unseen.
-    show = not off and bool(asks.get("think") or asks.get("effort") in cfg["efforts"][1:])
+    show = not off and not role and bool(asks.get("think") or asks.get("effort") in cfg["efforts"][1:])
     # Thinking is off unless the phone asks for it: a thinking model otherwise spends seconds to tens of seconds reasoning
     # invisibly before every reply, and the reasoning counts against max_tokens (it could cut the picture JSON short),
     # so it gets its own token room.
-    body = {"messages": msgs, "stream": True, "max_tokens": int(p.get("max_tokens", 1500)) + (0 if off else 8000),
-            "cache_prompt": True, **cfg["not_thinking" if off else "thinking"]}
+    body = {"messages": msgs, "stream": True, "max_tokens": int(p.get("max_tokens", 1500)) + (0 if off else 2000 if role else 8000),
+            "cache_prompt": True, **cfg["roleplay" if role else "not_thinking" if off else "thinking"]}
     if off and p.get("_slot") == PROMPT_SLOT:        # a writer's own numbers win
         body.update({k: p[k] for k in ("temperature", "top_p", "top_k", "presence_penalty") if k in p})
     elif off and "temperature" in p and "temperature" not in cfg["owner"].get("not_thinking", {}):
@@ -5368,6 +5372,316 @@ def job_casebook(p: dict, emit, cancel):
     emit({"t": "info", "casebook": out})
 
 
+# ---- characters he texts with (12-27, fixer_role.py): what they need of the server
+PEOPLE = fixer_role.People(brain_memory.RECORDS)
+ROLE_LATE: dict[str, bool] = {}                          # an engine start -> its template writes a system message where it stands
+
+
+def _chat_mode(chat) -> str:
+    """The mode a chat is in, "" when it isn't known here."""
+    with ROOM_LOCK:
+        return (_room_of("chat:" + str(chat).casefold().removeprefix("chat:")) or {}).get("mode") or ""
+
+
+def _role_ask(port: int, cancel):
+    """ask(system, text) -> the chat model's words, in a conversation of their own."""
+    def ask(system: str, text: str) -> str:
+        said, _ = _chat_llama_once({"instructions": system, "messages": [{"role": "user", "text": text}], "think": False, "temperature": 0.3,
+                                    "presence_penalty": 0.0, "max_tokens": 4000, "_slot": PROMPT_SLOT}, lambda f: None, cancel, port)
+        return "" if cancel.is_set() else said
+    return ask
+
+
+def _role_model(p: dict, cancel) -> tuple[str, int]:
+    """The chat model for a character, loaded without a word to the phone. (its id, the engine's port)"""
+    repo = _chat_model(p.get("model"))
+    choice = gguf_choice(repo)
+    if choice is None:
+        raise UserFacing(NO_CHAT_MODEL)
+    if LLAMA.paused_for:
+        raise UserFacing(PAUSED_TEXT)
+    quiet = lambda s: None  # noqa: E731
+    _wait_for_the_card(repo, quiet, cancel)
+    if cancel.is_set():
+        return repo, 0
+    if ENGINE.brain_repo:
+        ENGINE.unload_brain()
+    return repo, LLAMA.ensure(repo, choice, quiet)
+
+
+class _Over:
+    """A cancel that an Erase Everything sets too: nothing is kept after one."""
+
+    def __init__(self, cancel):
+        self.cancel = cancel
+
+    def is_set(self) -> bool:
+        return self.cancel.is_set() or sec.before_erase()
+
+
+def job_characters(p: dict, emit, cancel):
+    """The characters of the mode the phone is in (lab-role contract, section 3). Only that mode's key is used, and nothing is logged."""
+    keys, mode = _take_keys(p), _room_named(p["mode"]) if _says_mode(p) else brain_memory.DEFAULT
+    over = _Over(cancel)
+
+    def model():
+        named = next(("slot:" + s["name"] for s in _slots()["slots"] if s.get("kind") != fixer_code.KIND
+                      and _mode_of({"model": "slot:" + s["name"]}) == mode), "")
+        _, port = _role_model({"model": p.get("model") or named}, over)
+        if over.is_set():
+            raise fixer_role.No(fixer_role.NOT_DONE)
+        return _role_ask(port, over)
+    try:
+        PEOPLE.follow(keys, _chat_mode)
+        out = fixer_role.requests(p, PEOPLE, keys.get(mode), mode, _chat_mode, model, lambda s: emit({"t": "status", "v": s}), over)
+    except fixer_role.No as e:
+        if cancel.is_set():
+            return
+        raise UserFacing(str(e))
+    except UserFacing:
+        raise
+    except (OSError, ValueError, RuntimeError):
+        raise UserFacing(fixer_role.NOT_OPENED)
+    if out is not None:
+        emit({"t": "info", "characters": out})
+
+
+def _role_of(p: dict, emit) -> tuple | None:
+    """(the chat's record, its character) when this chat is a role chat. When the phone believes it is one and that can't be read, an
+    error: the assistant never answers in the character's place."""
+    slot = str(p.get("slot") or "")
+    if p.get("_alone") or not slot.startswith("chat:") or slot.count(":") != 1 or _tune("chat_record", 1) < 1:
+        return None
+    chat, said = slot.casefold(), isinstance(p.get("role"), str) and bool(p["role"])
+    rec = brain_memory.RECORDS.chats.get(chat)
+    if not (rec and rec.key and p.get("_opened")):
+        if said or (rec and rec.role and not rec.role.get("over")):
+            raise UserFacing(fixer_role.NO_KEY)
+        return None
+    on = bool(rec.role and not rec.role.get("over"))
+    try:
+        card = PEOPLE.of_chat(rec.key, chat)
+    except (OSError, ValueError, RuntimeError):
+        if said or on:
+            raise UserFacing(fixer_role.NO_KEY)
+        return None
+    if card:
+        return rec, card
+    if on and rec.moved and rec.role.get("room") != rec.room:            # it went up, and the character is still in the mode below: that key is needed once
+        raise UserFacing(fixer_role.NO_KEY)
+    if on:
+        rec.role["over"] = True
+    if said or on:
+        emit(fixer_role.frame(None))
+    return None
+
+
+def _role_late(port: int, cancel) -> bool:
+    """Whether this model's template takes a system message after the newest one, and leaves it there. Asked once for each engine start."""
+    key = str(getattr(LLAMA, "key", None))
+    if key not in ROLE_LATE:
+        written: list[str] = []
+        _prompt_tokens(port, {"messages": [{"role": "system", "content": "first mark"}, {"role": "user", "content": "second mark"},
+                                           {"role": "system", "content": "third mark"}]}, cancel, written)
+        if not written and cancel.is_set():
+            return False
+        text = written[0] if written else ""
+        ROLE_LATE.clear()
+        ROLE_LATE[key] = -1 < text.find("first mark") < text.find("second mark") < text.find("third mark")
+    return ROLE_LATE[key]
+
+
+def _role_turn_of(p: dict, cancel, port: int, thought: list, end: dict):
+    """turn() for fixer_role.answer: one request with the Roleplay settings; nothing of it is shown."""
+    import datetime
+    def turn(messages, tools, closed, brief):
+        for again in (True, False):
+            try:
+                return _chat_llama_once({"slot": p.get("slot"), "_role": True, "_raw": messages, "_tools": tools, "_closed": closed, "_slot": CHAT_SLOT,
+                                         "_day": datetime.date.today().isoformat(), "_thought": thought, "_end": end, "max_tokens": 1500},
+                                        lambda f: None, cancel, port)
+            except _EngineGaveUp:
+                if not again or cancel.is_set():
+                    raise
+                _pause(2, cancel)
+    return turn
+
+
+def _role_plan(p: dict, rec, card: dict, st: dict, n: int, got, repo) -> dict:
+    """The frame that carries an answer's words and photos. The turn is parked: a photo that doesn't go through is told to the character."""
+    slot, actions = str(p.get("slot") or "chat"), fixer_role.keep_photos(st, n, card, got)
+    asked = _asked(next((m.get("text") for m in reversed(p.get("messages") or []) if m.get("role") != "assistant"), ""))
+    for a in actions:
+        MADE.append({"slot": slot, "asked": asked, "tool": "make_image", "prompt": a["prompt"], "args": {"prompt": a["prompt"]}, "exact": True,
+                     "at": time.time(), "area": "", "photo": a["photo"]})
+    v = {"say": got.say, "actions": actions}
+    if {"carry", "role"} & set(p.get("caps") or []):
+        v["back"] = _carry_park(slot, {"ctx": {"record": brain_memory.Answer(brain_memory.RECORDS, rec, n)}, "repo": repo, "phone": str(p.get("_phone") or ""),
+                                       "role": {"id": card["id"], "n": n, "got": got, "photos": [(c, a["photo"]) for (c, _), a in zip(got.photos, actions)]}})
+    return {"t": "plan", "v": v}
+
+
+def _role_chat(p: dict, rec, card: dict, emit, cancel) -> str:
+    """The character's answer to his newest message. Returns "" when it is given, else how he stepped out: answer, change or end."""
+    import datetime
+    shown = p.get("_shown")
+    if shown:
+        shown.over = True                                # stopped: nothing is added under it
+    _carry_drop(str(p.get("slot") or "chat"))
+    emit(fixer_role.frame(card))
+    emit({"t": "agent"})
+    rows = [dict(m) for m in p.get("messages") or [] if isinstance(m, dict) and (m.get("text") or m.get("image"))]
+    if not rows:
+        return ""
+    if isinstance(p.get("agent_text"), str) and p["agent_text"]:
+        rows[-1]["text"] = p["agent_text"]
+    chat = rec.chat
+    numbers = brain_memory.RECORDS.sync(rec, rows)
+    n = numbers[-1]
+    brain_memory.RECORDS.retry(rec, n)
+    rec.files = False
+    st = fixer_role.state_of(rec, card, n)
+    st["room"] = rec.room
+    repo, port = _role_model(p, cancel)
+    if cancel.is_set():
+        return ""
+    _served(p.get("slot"))
+    EFFORT_READ.pop(chat, None)
+    now, making = time.time(), {(j.payload or {}).get("photo") for j in QUEUE.all() if _chat_of(j.slot).casefold() == chat
+                                and j.state in ("waiting", "running", "ready") and isinstance(j.payload, dict)}
+    waits = lambda i, e: i in making or now - e["at"] < 20  # noqa: E731  (the phone lines it up a moment after the answer)
+    part = lambda x: {"type": "image_url", "image_url": {"url": _data_uri(x)}}  # noqa: E731
+
+    def show(m):
+        if m is not rows[-1] or not LLAMA.vision or p.get("attached") is False:
+            return []
+        return [part(x) for x in (m.get("image"), *(m.get("images") or [])[:9]) if isinstance(x, str) and x]
+    past = fixer_role.history(rows, numbers, st, waits, show)
+    tools = [fixer_role.PHOTO_TOOL, fixer_role.STEP_TOOL]
+    room = max(12_000, (_chat_ctx(repo) - 6000) * 3)     # characters, carefully: the oldest exchanges go, a quarter of them at a time
+    while len(past) > 3 and _text_size(past, tools) > room:
+        at = next((i for i in range(len(past) // 4 + 1, len(past)) if past[i]["role"] == "user"), len(past) - 1)
+        past = past[at:]
+    today, late = datetime.date.today(), _role_late(port, cancel)
+    note = fixer_role.reminder(card, past, now - st["heard"] if st["heard"] else 0)
+    st["heard"] = now
+    msgs = fixer_role.build(card, past, note, _day_line(_model_settings(repo).get("family"), today.isoformat()), late)
+    thought, end = [], {}
+    got = fixer_role.answer(card, msgs, tools, _role_turn_of(p, cancel, port, thought, end), cancel.is_set, again=False, late=late)
+    EFFORT_READ.pop(chat, None)                          # (its level is not the assistant's)
+    if got is None or cancel.is_set() or rec.dead:
+        return ""
+    log.info("role turn: photos=%d rounds=%d out=%s", len(got.photos), got.rounds, got.out["why"] if got.out else "no")
+    if got.out:
+        return _role_out(p, rec, card, st, n, got.out, port, emit, cancel)
+    if got.photos:
+        emit(_role_plan(p, rec, card, st, n, got, repo))
+    elif got.say:
+        emit({"t": "text", "v": got.say})
+    else:
+        raise UserFacing("No answer came. Try again.")
+    return ""
+
+
+def _role_out(p: dict, rec, card: dict, st: dict, n: int, args: dict, port: int, emit, cancel) -> str:
+    """He stepped out of the story: for one answer, to change the character, or for good."""
+    why = args["why"]
+    if why == "end":
+        PEOPLE.unbind(rec.key, [rec.chat])
+        st["over"] = True
+        emit(fixer_role.frame(None))
+        return why
+    st["aside"].append(n)
+    if why == "answer":
+        emit(fixer_role.frame(card, aside=True))
+        return why
+    try:
+        new = fixer_role.clean({k: v for k, v in args.items() if k in ("name", "age", *fixer_role.TEXTS) and v not in (None, "")})
+        new = {k: v for k, v in new.items() if v != card.get(k)}
+        if new:
+            fixer_role.judge({**card, **new}, _role_ask(port, cancel))
+            if cancel.is_set() or sec.before_erase():
+                return ""
+            if "look" in new:
+                new["face"] = ""
+
+            def put(rows):
+                x = next((x for x in rows if x["id"] == card["id"]), None)
+                if x is None:
+                    raise fixer_role.No(fixer_role.NOT_HERE)
+                x.update(new)
+                return dict(x)
+            card = PEOPLE.change(rec.key, put)
+            st["name"] = card["name"]
+        line = "Changed." if new else "Nothing was changed."
+    except fixer_role.No as e:
+        line = str(e)
+    if cancel.is_set():
+        return ""
+    emit(fixer_role.frame(card, aside=True))
+    emit({"t": "text", "v": line})
+    return ""
+
+
+def _role_carry(p: dict, entry: dict, emit, cancel) -> None:
+    """A photo that did not go through: the character is told, and says so. One that was shown needs no answer."""
+    slot, got, role = str(p.get("slot") or "chat"), p["carry"], entry["role"]
+    rec = entry["ctx"]["record"].record
+    gone = lambda: emit({"t": "info", "carry": "gone"})  # noqa: E731
+    card = None
+    if not rec.dead and rec.key and got.get("outcome") != "shown":
+        try:
+            card = PEOPLE.of_chat(rec.key, rec.chat)
+        except (OSError, ValueError, RuntimeError):
+            pass
+    if not _carry_drop(slot, entry) or not card or card["id"] != role["id"]:
+        return gone()
+    ids = [i for _, i in role["photos"]]
+    failed = {i for i in got["photos"] if i in ids} if isinstance(got.get("photos"), list) else set(ids)
+    if not failed:
+        return gone()
+    words = {(rec.role or {}).get("photos", {}).get(i, {}).get("prompt") for i in failed}
+    for e in [e for e in list(MADE) if e["slot"] == slot and e.get("photo") in failed and e["prompt"] in words]:
+        MADE.remove(e)
+    emit(fixer_role.frame(card))
+    emit({"t": "agent"})
+    _, port = _role_model(p, cancel)
+    if cancel.is_set():
+        return
+    said = fixer_role.answer(card, fixer_role.went_wrong(role["got"].msgs, role["photos"], failed), [fixer_role.PHOTO_TOOL, fixer_role.STEP_TOOL],
+                             _role_turn_of(p, cancel, port, [], {}), cancel.is_set, closed=True, again=False)
+    EFFORT_READ.pop(rec.chat, None)
+    if said and said.say and not cancel.is_set():
+        emit({"t": "text", "v": said.say})
+
+
+def _role_offered(p: dict, rec) -> bool:
+    """Whether the assistant can become a person in this chat: with its record open, not in Code, and when it isn't one already."""
+    return bool(rec and rec.key and not (rec.role and not rec.role.get("over")) and not _in_code(p) and _tune("roleplay", 1) >= 1)
+
+
+def _role_begin(p: dict, rec, n: int, args: dict, port: int, cancel) -> str:
+    """be_someone. "" when the role is on, else why it isn't, for the model."""
+    if _open_questions(p):
+        return "Not done: a question of yours is still waiting for my yes or no. Ask me to answer that first."
+    try:
+        fields = {k: v for k, v in args.items() if k in ("name", "age", *fixer_role.TEXTS) and v is not None}
+        card = fixer_role.complete(fields, _role_ask(port, cancel))
+        if cancel.is_set() or sec.before_erase() or rec.dead or not rec.key:
+            return "Stopped."
+        card = PEOPLE.add(rec.key, card, chat=rec.chat.removeprefix("chat:"))
+    except fixer_role.No as e:
+        return f"Not done: {e}"
+    except (OSError, ValueError, RuntimeError):
+        return f"Not done: {fixer_role.NOT_OPENED}"
+    fixer_role.begin(rec, card, n, str(args.get("said_to_them") or "").strip())
+    rec.role["room"] = rec.room
+    for k in [k for k in list(THOUGHTS) if k.startswith(str(p.get("slot")) + ":")]:
+        THOUGHTS.pop(k, None)
+    rec.frozen.clear()
+    return ""
+
+
 def _from_record(p: dict, chat: str, keys: dict, emit) -> bool:
     """Opens the chat's record with the phone's key, and puts back the messages a short request left out. False: the record
     can't stand for them, and the phone is asked for the whole chat."""
@@ -5414,6 +5728,8 @@ class _Shown:
             self.words, self.planned = str(f["v"].get("say") or ""), True
         elif f.get("t") == "text" and not self.planned:
             self.words += str(f.get("v") or "")
+        elif f.get("t") == "role":                       # what this answer has shown so far goes
+            self.words, self.closing, self.planned = "", "", False
         self.emit(f)
 
 
@@ -5469,6 +5785,10 @@ def job_chat(p: dict, emit, cancel):
         _enter_room(p, keys)                         # 12-25: before anything reads the chat
         if keys:                                     # what chats that are gone, or went up, left in a sealed mode's casebook
             brain_memory.RECORDS.settle(keys)
+            try:
+                PEOPLE.follow(keys, _chat_mode)          # a character goes up with its chat
+            except (OSError, ValueError, RuntimeError) as e:
+                log.warning("a character did not go along: %s", e.__class__.__name__)
         chat = _chat_of(p.get("slot")).casefold()
         if not chat.startswith("chat:"):
             return _chat_turn(p, emit, cancel)
@@ -5510,6 +5830,16 @@ def _chat_turn(p: dict, emit, cancel):
     if isinstance(p.get("carry"), dict):
         return _chat_carry(p, emit, cancel)
     alone = p.get("_alone")                              # the computer began it (_begin_try): there is no message of his in it
+    stepped = ""                                         # he spoke past a character, to the assistant
+    if found := _role_of(p, emit):                       # before his words are looked at: a yes to a character is no approval
+        stepped = _role_chat(p, *found, emit, cancel)
+        if not stepped or cancel.is_set():
+            return None
+        if shown := p.get("_shown"):
+            shown.over = False
+    p["_stepped"] = stepped
+    if "agent" in (p.get("caps") or []):      # as it came, for the turn of a character that begins in it
+        p["_as_came"] = {k: v for k, v in p.items() if k != "_as_came"}
     if not alone:
         _carry_drop(str(p.get("slot") or "chat"))        # my new message wins over going on with the last one
     began = time.monotonic()                             # for the speed readings
@@ -5531,14 +5861,14 @@ def _chat_turn(p: dict, emit, cancel):
         log.info("his answer: %s to %s", word, about)
         emit({"t": "status", "v": "Working…"})
     try:
-        said = False if alone else fixer_yes.owner_said(mine, emit, asked_by, lambda _: bool(fixer_self.undo_now(emit)))
+        said = False if alone or stepped else fixer_yes.owner_said(mine, emit, asked_by, lambda _: bool(fixer_self.undo_now(emit)))
     finally:
         if answering:
             log.info("his answer: %s to %s done in %.1f s", word, about, time.monotonic() - answering)
     if said is True:
         _ask_frame(as_sent, emit, cancel, 0)             # another one may be open still
         return
-    if not alone and not said and not fixer_yes.answers(mine) and voice_last:      # the name of one of several voices, or a longer yes
+    if not alone and not stepped and not said and not fixer_yes.answers(mine) and voice_last:      # the name of one of several voices, or a longer yes
         _voice_answer(mine, as_sent.get("slot"))
     if isinstance(said, str):                            # his yes, and the answer carries on as one he approved
         msgs = [dict(m) if isinstance(m, dict) else m for m in as_sent.get("messages") or []]
@@ -5553,6 +5883,7 @@ def _chat_turn(p: dict, emit, cancel):
     if not isinstance(voice, str) and isinstance(as_sent.get("instructions"), str):
         voice = _ABOUT_BLOCK.sub("", as_sent["instructions"])
     as_sent = {**as_sent, "_voice": _personality(voice)[1], "_began": began}
+    p0 = as_sent.pop("_as_came", None) or as_sent
     p = _without_meta(as_sent)
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
     named = p.get("model")
@@ -5597,7 +5928,9 @@ def _chat_turn(p: dict, emit, cancel):
                 if told := _engine_news() + _unseen(own, repo):
                     emit({"t": "text", "v": told})
                 _served(own.get("slot"))
-                return _chat_agent(own, emit, cancel, port)
+                if _chat_agent(own, emit, cancel, port) == "role" and (found := _role_of(p0, emit)) and not cancel.is_set():
+                    _role_chat(p0, *found, emit, cancel)     # a character begins: the same message once more, to them
+                return None
             except BaseException:                        # it never reached the model's loop: still the latest answer
                 if not own.get("_timed"):
                     _speed_add(own, failed=not cancel.is_set(), stopped=cancel.is_set())
@@ -5637,6 +5970,8 @@ def _chat_carry(p: dict, emit, cancel) -> None:
     held = entry["ctx"].get("record") if entry else None
     if entry is None or _tune("chat_agent", 1) < 1 or (held and held.record.dead):   # (a deleted chat takes nothing)
         return gone()                                    # before any model is loaded for it
+    if entry.get("role"):
+        return _role_carry(p, entry, emit, cancel)
     # The picture arrives while its job is still ending, and a video's pause is lifted only after the phone has the clip:
     # wait for both, and only then take the turn out.
     busy = lambda: bool(LLAMA.paused_for) or (_dense(repo) and not _shares_card(repo) and QUEUE.busy())  # noqa: E731
@@ -5915,6 +6250,8 @@ def _say_how(job, emit):
             photo = p.get("image") or (p.get("values") or {}).get("image")
             f = {**f, "origin": f.get("origin") or ORIGINS.get(how) or ("edited" if photo else "made"),
                  "tool": f.get("tool") or _ran()}
+            if p.get("photo"):                           # a character's: no maker's name
+                f = {k: v for k, v in f.items() if k != "tool"} | {"photo": p["photo"], "origin": "made"}
             if how in ORIGINS and (e := _call_behind(job.slot, job.words, "another_take" if how == "more" else "")):
                 e["became"] = DRAWN_ANEW[ORIGINS[how]]
         emit(f)
@@ -6181,7 +6518,7 @@ def _fit_chat(p: dict, port: int, cancel, window: int, msgs: list, marks: list, 
     return got, k, n
 
 
-def _chat_agent(p: dict, emit, cancel, port: int) -> None:
+def _chat_agent(p: dict, emit, cancel, port: int) -> str | None:
     """12-23: a chat turn where the model has real tools and decides for itself (brain_agent.py). Phones that can take
     a "plan" frame say "agent" in their caps and send the personality alone; the rest of the prompt is written here."""
     import datetime
@@ -6210,7 +6547,9 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     # 12-25: what it read of its own code in this chat, and its notes: last, at the very end of my newest message (and
     # before `foreign` below, so a chat its notes mark as outside counts as outside in this same answer)
     reading = fixer_self.reading_note(p.get("slot"))
-    note = "\n\n".join(x for x in (note, reading) if x)
+    fiction = bool(chatrec and chatrec.role) and fixer_role.mark(chatrec, numbers[-1])
+    note = "\n\n".join(x for x in (note, fixer_role.note(chatrec, bool(p.get("_stepped"))) if fiction else "", reading) if x)
+    plays = _role_offered(p, chatrec)
     today = datetime.date.today()
     # 12-23: a phone that can show pictures, clips and files in the chat says "files" in its caps
     hands = "files" in (p.get("caps") or [])
@@ -6250,7 +6589,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         settings = brain_memory.print_of(p.get("instructions"), memory is not None, bool(memory and memory.get("locked")),
                                          bool(memory and memory.get("auto")), p.get("exact_words") is True, listed,
                                          [t["function"]["name"] for t in skills.tools()], _effort(_turn_asks(p), cfg),
-                                         _mode_of(p), hands, "carry" in (p.get("caps") or []), "original" in (p.get("caps") or []), book is not None, *(["code"] if in_code else []),
+                                         _mode_of(p), hands, "carry" in (p.get("caps") or []), "original" in (p.get("caps") or []), book is not None, *(["code"] if in_code else []), *(["role"] if plays else []),
                                          *([flows[0]["function"]["description"]] if flows else []))
         why = ("new" if not front else "engine" if front.get("engine") != engine
                else "new" if front.get("settings") != settings else "")
@@ -6291,7 +6630,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
 
     def system_with(left: int, earlier: str = "") -> str:
         """The system text; `left`: how many of the oldest messages are not sent; `earlier`: their lines."""
-        return "\n\n".join([(p.get("instructions") or "").strip(), brain_agent.GUIDE, *([brain_files.HOW] if hands else []),
+        return "\n\n".join([(p.get("instructions") or "").strip(), brain_agent.GUIDE, *([fixer_role.GUIDE] if plays else []), *([brain_files.HOW] if hands else []),
                             *([fixer_code.GUIDE] if in_code else []),
                             *([listed] if listed else []), *([notes.prompt()] if notes.on else []),
                             *([book.prompt(front["index"])] if book else []),
@@ -6533,6 +6872,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
         + brain_agent._with_back(flows, back)
     if in_code:
         tools = fixer_code.tools(tools)
+    if plays:
+        tools = tools + [fixer_role.START_TOOL]
 
     now = _asked(turn_.get("text"))
 
@@ -6592,6 +6933,7 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
            "left_line": left_line, "start": start, "window": _chat_ctx(repo), "book": book,
            "work_on": (work := _work_on(p, me, emit, cancel)), "hands": _hands(p, me, emit, cancel, work)}
     _agent_run(ctx, emit, cancel, port)
+    return "role" if ctx.get("became") and not cancel.is_set() else None
 
 
 def _with_reading(base: list, note: str, had: bool) -> list:
@@ -6706,6 +7048,8 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
     to_phone, asked_title = emit, _asked_title()
 
     def emit(frame):
+        if ctx.get("became"):                                    # a character answers: nothing more of this one is shown
+            return
         if frame.get("t") == "text" and str(frame.get("v") or "").strip():
             first[0] = first[0] or time.monotonic()
         if frame.get("t") == "text":
@@ -6854,6 +7198,8 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
 
     def turn(messages, offered, closed, quiet=False):
         """One round of the answer. A request that fails is sent once more, and what the room for a reply cut off goes on."""
+        if ctx.get("became"):
+            return "", [], ""
         if broke[0]:
             return "" if quiet else broke[0], [], ""
         ran[0] = len(used_tools)
@@ -6954,6 +7300,10 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
     def able(name, args):
         if name == "voices":
             return sec.marked(_voices_tool, begun)(args, p, emit)
+        if name == fixer_role.START:
+            no = sec.marked(_role_begin, begun)(p, kept_with.record, kept_with.n, args, port, cancel)
+            ctx["became"] = not no
+            return no or "Done."
         got = sec.marked(capabilities.handle, begun)(name, args, BROWSER if name != "use_page" else capabilities.Chat(
             BROWSER, page_key, p.get("slot"), cancel, ctx.get("hands") if page_key.startswith("chat:") else None, lambda: _his_sites(p),
             (_tune("page_idle_min", 15), int(_tune("page_open_most", 3)), _tune("page_step_s", 15)), lambda: _his_words(p)))
@@ -6975,10 +7325,10 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                    lambda what: LOOKED + lookup_facts(_lookup_topics(what), p), told, cancel, room,
                                    open_photo, sec.marked(me.tool, begun), several, desk,
                                    caps=able,
-                                   cap_names=frozenset(capabilities.tool_names(cap_on) | {"voices"}),
+                                   cap_names=frozenset(capabilities.tool_names(cap_on) | {"voices", fixer_role.START}),
                                    cap_web=frozenset(capabilities.web_names(cap_on)),
                                    # (making a voice brings no words in; a project from outside marks the chat itself)
-                                   used=lambda name: None if name == "voices" or name in fixer_work.NAMES or name in fixer_hands.NAMES else me.used(name),
+                                   used=lambda name: None if name in ("voices", fixer_role.START) or name in fixer_work.NAMES or name in fixer_hands.NAMES else me.used(name),
                                    notes=notes, skills=skills,
                                    keep=keep, resume=resume, job=me, record=answer, rest=rest, hidden=ctx.get("hidden", ""),
                                    book=book,
@@ -6987,7 +7337,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                    work_on=ctx.get("work_on"), steps=steps, hands=ctx.get("hands"), his=_his_links(p),
                                    made=made_before, kept_made=fixer_self.mark_made,
                                    plans={"run_workflow": lambda args: _flow_action(args, p, ctx)})
-            if not more or cancel.is_set() or broke[0]:
+            if not more or cancel.is_set() or broke[0] or ctx.get("became"):
                 break
             note = me.next_part()
             log.info("own code: %s", me.sizes())             # numbers only
@@ -7002,7 +7352,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             emit({"t": "text", "v": "\n\n" + line})
         if not cancel.is_set():
             _ask_frame(p, emit, cancel, asked_from)
-        ended = (stopped() if cancel.is_set() else "failed" if broke[0] else "done" if planned[0] else
+        ended = (stopped() if cancel.is_set() else "failed" if broke[0] else "done" if planned[0] or ctx.get("became") else
                  "length" if end.get("finish") == "length" else "empty" if not "".join(replies).strip() else
                  "limit" if steps.limit else "done")
         _log_turn({**p, "_thought": thought, "_end": end}, "".join(replies), used_tools, rounds[0], skills.opened, ended, refused, steps.failed)
@@ -11525,7 +11875,7 @@ def _carry_drop(slot: str, entry: dict | None = None) -> bool:
 def _enhance_inputs(op: str, payload: dict | None):
     """(prompt, is_edit, photo) when this request asks to be enhanced, else None. Paint (a spot's own words) is never, nor a
     prompt the chat wrote in the owner's own words."""
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or payload.get("photo"):
         return None
     got = None
     if op == "image":
@@ -14796,6 +15146,8 @@ def _phone_config_for_send() -> dict:
     if _tune("chat_record", 1) >= 1:
         cfg["record"] = 1                                # 12-25: takes the phone's keys and the short request
         cfg["casebook"] = 1                              # and shows a mode's casebook ("casebook" 0 stops only the chats' use of it)
+        if _tune("roleplay", 1) >= 1:
+            cfg["role"] = 1                              # 12-27: characters he texts with
     if _tune("code_projects", 1) >= 1:
         cfg["code"] = 1                                  # 12-26: knows a slot of kind code, and the page's op "code"
     cfg["compare"] = BLIND.there()                       # 12-26: a blind test exists: the Compare row shows
@@ -16383,7 +16735,7 @@ def _erase_said(now: dict, done: dict) -> dict:
     held, marks = "hand-over files and request text of changes to Fixer's code", "the list of chats that read outside things, and an open approval request"
     helper, engine = done.get("picture helper") and not _worker_alive(), done.get("picture engine") and not COMFY.running()
     told(done.get("chat model") and not LLAMA.alive(), "the chat model's memory of your conversations", still="the chat model is still running")
-    told(done.get("records"), "the computer's record of your chats", "the casebook")
+    told(done.get("records"), "the computer's record of your chats", "the casebook", "your characters")
     told(done.get("scans") and not SCAN_MEMORY.exists(), "what video scans learned from your corrections")
     told(done.get("memory"), "pictures, frames and files the chat was holding for you")
     if helper and engine:
@@ -18006,7 +18358,7 @@ JOBS = {"status": job_status, "chat": job_chat, "image": job_image, "video": job
         "macros_get": job_macros_get, "macros_set": job_macros_set, "describe_photo": job_describe_photo,
         "analyze_macro": job_analyze_macro, "recommend_macros": job_recommend_macros, "song": job_song,
         "song_write": job_song_write, "album": job_album, "artwork": job_artwork, "video_scan": job_video_scan,
-        "voices": job_voices, "voice": job_voice, "speak": _no_job, "casebook": job_casebook, "code": job_code,
+        "voices": job_voices, "voice": job_voice, "speak": _no_job, "casebook": job_casebook, "characters": job_characters, "code": job_code,
         "stop_all": _no_job, "queue": _no_job, "free_memory": _no_job, "forget_chat": _no_job,   # these answer on the event loop
         "storage": _no_job,
         "leave": _no_job, "uninstall": job_uninstall}
@@ -18554,7 +18906,7 @@ async def blind_runner(app):
 # left Make on "Asking your computer..." for minutes.)
 IMMEDIATE = {"status", "search", "forget", "config", "comfy_recipes", "make_recipes", "chat", "installed", "model_settings", "chat_slots", "skills",
              "skills_search", "skills_inspect", "skills_get", "skills_update", "skills_options",
-             "song_write", "uninstall", "macros_get", "voices", "casebook", "code",
+             "song_write", "uninstall", "macros_get", "voices", "casebook", "characters", "code",
              "workflows",                                   # 12-27: the switch and the list
              "lora_search", "lora_thumb", "lora_inspect",   # 11-21: read-only lookups, never queue behind a job
              "compare",                                     # 12-26: the blind test's sheets and picks
@@ -18593,7 +18945,7 @@ LAST_SEEN = time.monotonic()          # 11-17: the last request of any kind from
 LEFT_AT: float | None = None          # 11-18: when a phone said "leave" (app went to the background); None = someone is here
 KEPT_OPS = {"work": fixer_work, "fetch": fixer_fetch}      # they go on by themselves; what the phone has not collected is on disk
 SIDE_OPS = {"chat", "hunt", *KEPT_OPS}   # 12-23: run beside the line (they need the chat model, not the card), phone there or not
-CHAT_TYPES = {"text", "thought", "step", "ask", "agent", "plan", "started", "info", "memory", "read"}      # a reply's frames, all kept until it is collected
+CHAT_TYPES = {"text", "thought", "step", "ask", "agent", "plan", "started", "info", "memory", "read", "role", "later"}      # a reply's frames, all kept until it is collected
 HIDDEN_OPS = {"warm"}                 # make warm-ups: never listed, never noted, never wait
 QUEUED_OPS = {"image", "video", "cutout", "upscale", "comfy_run", "remove_model", "warm", "song", "album", "artwork",
               "video_scan", "voice", "workflow"}   # warm: for "make" only
@@ -18653,6 +19005,11 @@ class Job:
     def __init__(self, op, payload, phone):
         self.id = secrets.token_hex(3)                       # 6 hex; re-rolled on a clash in submit
         self.op, self.payload, self.phone = op, payload, phone
+        if op == "image":                                    # 12-27: a character's photo: upright, its words as they are
+            photo = payload.get("photo") if isinstance(payload.get("photo"), str) else (_call_behind(payload.get("slot"), payload.get("prompt")) or {}).get("photo")
+            payload.pop("photo", None)
+            if photo and not payload.get("image"):
+                payload.update(photo=photo[:20], enhance=False, width=880, height=1168)
         self.vpn_was = _vpn_on() if op == "chat" else None   # 12-27: the VPN's switch as this answer began
         self.slot = payload.get("slot") or (None if op in ("warm", "remove_model") else f"legacy:{phone}")
         # the room it was asked for in, or its chat's (a chat message's own _enter_room decides, and can refuse)
@@ -19130,6 +19487,7 @@ def instruction_sections() -> list[dict]:
         S("Chat", "Casebook", "Sent with its index when the phone's key is there.",
           brain_memory.HOW_CASEBOOK + brain_memory.AUTO_CASEBOOK + "\n\nWith \"Save by itself\" off, instead:" + brain_memory.ASKED_CASEBOOK
           + "\n\n" + "\n\n".join((brain_memory.BOOK_ADDED.format(rows="(the entries)"), brain_memory.BOOK_ASKS, brain_memory.BOOK_LEFT))),
+        S("Chat", "Roleplay", "What a character reads in a role chat, around its own page.", fixer_role.PAGE()),
         S("Chat", "Filing in the casebook", "Used while a chat is quiet, when \"Save Automatically\" is on.", brain_memory.FILING_SYSTEM),
         S("Chat", "Your skills", "Sent when a skill is switched on, followed by their names.", brain_skills.HOW),
         S("Chat", "What Fixer is made of", "Given when it looks itself up.", _about(_slots()["active"])),
@@ -19975,6 +20333,11 @@ def _forget_chats(chats: dict[str, str], keys: dict | None = None, went: list | 
             left.setdefault(i, []).append("skills it saved")
     for k in brain_memory.RECORDS.disk.forget(set(chats)):
         left.setdefault(chats[k], []).append("the computer's record of it")
+    for key in (keys or {}).values():                    # its character stays, without a chat
+        try:
+            PEOPLE.unbind(key, chats)
+        except (OSError, ValueError, RuntimeError):
+            log.warning("a deleted chat still stands with its character")
     lines, well = brain_memory.RECORDS.settle(keys or {})
     if went is not None:
         went.append(lines)
@@ -20575,7 +20938,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 payload.pop("_slot", None)
                 payload.pop("_loop", None)
                 payload.pop("_alone", None)
-            if op in ("code", "compare") and isinstance(payload, dict):
+            if op in ("code", "compare", "characters") and isinstance(payload, dict):
                 payload = {**{k: v for k, v in payload.items() if not k.startswith("_")}, "_phone": phone}
             if op == "warm" and isinstance(payload, dict):
                 payload["_phone"] = phone              # 11-19: whose held results to count (never from the phone)

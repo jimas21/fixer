@@ -827,6 +827,8 @@ class ChatRecord:
         self.moved = False                  # it came from another mode: numbers shown before mean nothing here
         self.asked: tuple | None = None     # (my message's number, prints of the calls I was asked about in its answer)
         self.told_book = self.say_book = False
+        self.role: dict | None = None       # the character this chat is with, or was (fixer_role.state_of)
+        self.fiction: set[int] = set()      # messages said in a role: nothing of them is ever filed
         self.files = False                  # its last answer had the casebook, my memories and "save by itself": more may go in
 
     def leave(self) -> None:
@@ -843,7 +845,7 @@ class ChatRecord:
         """What goes to disk. Not the copies of earlier exchanges (made again) nor the front (the engine has let go of it)."""
         return {"v": 1, **{k: getattr(self, k) for k in _PACKED}, "work": {str(n): w for n, w in self.work.items()},
                 "part": {str(n): x for n, x in self.part.items()}, "filed": sorted(self.filed), "steps": self.steps, "next_c": self.next_c, "said": self.front.get("said", 0),
-                "moved": self.moved, "id": Disk.room(self.key) if self.key else ""}
+                "role": self.role, "fiction": sorted(self.fiction), "moved": self.moved, "id": Disk.room(self.key) if self.key else ""}
 
     def unpack(self, d: dict) -> None:
         if d.get("v") != 1:
@@ -854,6 +856,7 @@ class ChatRecord:
         self.part = {int(n): x for n, x in d["part"].items()}
         self.filed = set(d["filed"])
         self.moved = d.get("moved") is True
+        self.role, self.fiction = d.get("role"), set(d.get("fiction") or [])      # (a record of before 12-27 has none)
         self.steps, self.next_c = d.get("steps") or [], d.get("next_c") or 1      # (a record of before 12-26 has none)
         self.front = {"said": d["said"], "engine": ""}   # known, and no engine has it: a long one may be cut now
 
@@ -991,7 +994,7 @@ class Records:
                     m = {"n": rec.next_n, "role": role}
                     rec.next_n += 1
                 out.append({"n": m["n"], "role": role, "text": text, "sent": True,
-                            **{k: sent[i][k] for k in ("id", "rev", "did", "change", "origin") if isinstance(sent[i].get(k), str)}})
+                            **{k: sent[i][k] for k in ("id", "rev", "did", "change", "origin", "photo") if isinstance(sent[i].get(k), str)}})
                 numbers.append(m["n"])
             rec.msgs = kept_before + out
             have = {m["n"] for m in rec.msgs}
@@ -1023,7 +1026,7 @@ class Records:
             before = rec.msgs[:n] if type(n) is int and n > 0 and self._ours(rec) else []
             if not before or len(before) != n or not all(m.get("id") for m in before) or check_of(before) != check.get("hash"):
                 return None
-            return [{k: m[k] for k in ("role", "text", "id", "rev", "did", "change", "origin") if k in m} for m in before] + sent
+            return [{k: m[k] for k in ("role", "text", "id", "rev", "did", "change", "origin", "photo") if k in m} for m in before] + sent
 
     def _unline(self, rec: ChatRecord, went: set) -> None:
         """Messages the phone no longer has: their lines go, and what those had replaced stands again."""
@@ -1240,6 +1243,8 @@ class Records:
         """A chat this start of the engine has read, with lines to write: enough words for a piece, or quiet long enough."""
         with self.lock:
             for rec in reversed(list(self.chats.values())):
+                if rec.role and not rec.role.get("over"):        # a character's chat: no notes in the assistant's words
+                    continue
                 if engine and rec.front.get("engine") == engine and rec.tired != rec.next_n:
                     due, still = self.due(rec), time.time() - rec.at >= quiet_s
                     if (still and (due or self.unweighed(rec))) or sum(len(m["text"]) for m in due) >= chars:
@@ -1251,7 +1256,7 @@ class Records:
         request, a question, a plan or a step under way, nor what only the assistant or a look-up said."""
         with self.lock:
             i = next((i for i, m in enumerate(rec.msgs) if m["n"] == x["n"]), None)
-            if i is None or x["old"] or x["short"] or x["out"] or x["kind"] in ("asked", "open", "plan") or x["text"].rstrip('")').endswith("?"):
+            if i is None or x["n"] in rec.fiction or x["old"] or x["short"] or x["out"] or x["kind"] in ("asked", "open", "plan") or x["text"].rstrip('")').endswith("?"):
                 return False
             if x["me"]:
                 if _rests(x["text"], _key("user", rec.msgs[i]["text"])[1]):

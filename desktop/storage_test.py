@@ -116,6 +116,7 @@ def a_chat(n: int, mode: str) -> str:
     rec = bm.RECORDS.enter(chat, mode, "p1", mode != "default", {mode: KEYS[mode]})
     rec.msgs = [{"n": 1, "role": "user", "text": "x", "sent": None}]
     rec.lines = [{"l": 1, "n": 1, "kind": "fact", "text": "x", "me": True, "out": False, "old": 0, "short": False}]
+    rec.work = {1: [{"r": 1, "tool": bm.BOOK, "args": json.dumps({"text": "OLD WORDS"}), "result": "OLD WORDS", "out": False}]}
     rec.front = {"index": {"text": "old index", "gone": 0, "next": 1}}
     bm.RECORDS.save(rec)
     fd.ROOMS[chat] = {"phone": "p1", "mode": mode, "at": time.time()}
@@ -238,6 +239,8 @@ check(count("private")["chats"] == chats_before, "the chats are not one of these
 rec = bm.RECORDS.chats[loaded]
 check(rec.lines[0]["book"] is False and "index" not in rec.front, f"the open chat: {rec.lines} {rec.front}")
 check(bm.RECORDS.disk._open(unloaded, KEYS["private"])["lines"][0]["book"] is False, "the one on disk")
+check("OLD WORDS" not in json.dumps([rec.work, bm.RECORDS.disk._open(loaded, KEYS["private"]), bm.RECORDS.disk._open(unloaded, KEYS["private"])]),
+      "what the casebook's calls said and got is shown to no later turn")
 
 # ---- Default stands whole, and its own Delete All reaches nothing else
 check(json.dumps(count("default")) == before and keep_default.read_bytes() == b"12345", f"Default: {count('default')}")

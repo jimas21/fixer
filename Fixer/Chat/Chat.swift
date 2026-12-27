@@ -1020,9 +1020,10 @@ final class Chat: ObservableObject {
     /// saving), so the next New chat or send can't write the deleted chat back.
     func deleteConversation(_ id: UUID) { deleteConversations([id]) }
 
-    func deleteConversations(_ ids: [UUID]) {
+    /// `known`: their mode, for chats that are only on the computer and can't say it here.
+    func deleteConversations(_ ids: [UUID], in known: String? = nil) {
         guard !ids.isEmpty else { return }
-        let owed = ids.map { (id: $0, rooms: roomsBefore($0) + [roomOf($0)]) }      // read before they go
+        let owed = ids.map { (id: $0, rooms: roomsBefore($0) + [known ?? roomOf($0)]) }      // read before they go
         let gone = Set(ids)
         if let id = scanLive?.conversation, gone.contains(id) { stopScan() }   // 12-20: its scan has nowhere to put what it finds
         waiting.removeAll { gone.contains($0.conversation) }

@@ -1146,6 +1146,12 @@ class Records:
                 x["book"] = False
             return bool(todo)
 
+        def unsay(work: dict) -> bool:                   # what its calls said and got, which later turns are shown again
+            calls = [e for w in work.values() for e in w if e["tool"] == BOOK and (e["result"], e["args"]) != (BOOK_GONE, "{}")]
+            for e in calls:
+                e["args"], e["result"] = "{}", BOOK_GONE
+            return bool(calls)
+
         with self.lock:
             disk, room, chats, loaded, well = self.disk, Disk.room(key), set(), set(), True
             if disk.folder and not all([disk._erase(disk.folder / room / name) for name in Disk.BOOKS]):
@@ -1160,6 +1166,8 @@ class Records:
                     rec.front.pop("index", None)
                     self.strip_thinking(rec)
                     unfile(rec.lines)
+                    unsay(rec.work)
+                    rec.frozen.clear()
                     loaded.add(chat)
                     chats.add(chat)
                     try:
@@ -1176,6 +1184,7 @@ class Records:
                 try:
                     data = disk._open(chat, key)
                     changed = unfile(data["lines"])
+                    changed = unsay(data["work"]) or changed
                 except Exception:                        # noqa: BLE001 - one that can't be opened files nothing either
                     continue
                 chats.add(chat)
@@ -1729,6 +1738,7 @@ BOOK_SHUT = "Your casebook is not open in this answer."
 BOOK_ASKS = ("Not done yet: this chat has seen things from outside, so I am asked first. The question is shown under your answer. End "
              "your answer now; if my next message says yes, send the same call again.")
 BOOK_LEFT = "(Done in the mode this chat was in then. That casebook can't be reached from here, and its numbers mean nothing here.)"
+BOOK_GONE = "(That casebook was deleted since.)"
 BOOK_LOCKED = "**Locked:** the casebook."
 
 

@@ -221,7 +221,7 @@ struct StorageContent: View {
                 && !computerBusy.contains(id.uuidString.lowercased())
                 && !FileManager.default.fileExists(atPath: History.folder(id).path)
         }
-        let free = here.filter { !chat.isWorking($0) }
+        let free = here.filter { !chat.isWorking($0) && !computerBusy.contains($0.uuidString.lowercased()) }
         chats = free + theirs
         chatsWorking = here.count - free.count
         chatsRead = true
@@ -282,7 +282,7 @@ struct StorageContent: View {
                 await readChats(room)                     // as they stand now
                 guard room == modes.room, unlocked else { return }
                 let ids = chats, working = chatsWorking
-                chat.deleteConversations(ids)
+                chat.deleteConversations(ids, in: room)
                 let gone = Set(ids)
                 computerChats.removeAll { UUID(uuidString: $0).map { gone.contains($0) } ?? false }
                 words = Self.done(ids.count, kind, working: working, left: 0)

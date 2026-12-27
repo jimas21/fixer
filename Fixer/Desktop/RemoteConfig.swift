@@ -19,14 +19,36 @@ enum RemoteConfig {
         return l
     }
 
-    /// The VPN switch as the computer last said it. While on, this iPhone looks nothing up on the web by itself.
-    nonisolated static var vpnOn: Bool { string("vpn") == "on" }
+    /// This start of the app. The VPN switch counts as known once the computer has said it since this start and since
+    /// pairing.
+    private static let started = UUID().uuidString
+    private static let heard = "remote.vpnHeard"
 
-    /// One value a reply carried between two fetches of the whole config.
-    nonisolated static func put(_ name: String, _ value: String) {
+    /// The VPN switch as the computer last said it. While on, this iPhone looks nothing up on the web by itself. A paired
+    /// computer that has not said yet counts as on.
+    nonisolated static var vpnOn: Bool { string("vpn") == "on" || (!vpnKnown && PCLink.load() != nil) }
+
+    nonisolated static var vpnKnown: Bool { UserDefaults.standard.string(forKey: heard) == started }
+
+    /// A new pairing: this computer has not said yet.
+    nonisolated static func forgetVPN() { UserDefaults.standard.removeObject(forKey: heard) }
+
+    /// What any reply says of the VPN is kept at once: a config, the switch's own answer, or a "vpn" beside them.
+    nonisolated static func hear(_ frame: [String: Any]) {
+        let on: Bool
+        if let config = frame["config"] as? [String: Any] {
+            on = (config["vpn"] as? String) == "on"         // a computer without a VPN says nothing of it
+        } else if let v = frame["vpn"] as? [String: Any], let said = v["on"] as? Bool {
+            on = said
+        } else if let said = frame["vpn"] as? String {
+            on = said == "on"
+        } else {
+            return
+        }
         var kept = UserDefaults.standard.dictionary(forKey: key) ?? [:]
-        kept[name] = value
+        kept["vpn"] = on ? "on" : "off"
         UserDefaults.standard.set(kept, forKey: key)
+        UserDefaults.standard.set(started, forKey: heard)
     }
 
     /// Keeps only strings and string lists (all UserDefaults can store safely).

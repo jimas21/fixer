@@ -532,6 +532,9 @@ struct ComparePage: View {
                 FxButtonRow("Unlock", icon: "lock") { Task { await lock.unlock() } }
             }
         } else {
+            if modes.settingsShowAdult, let state = model.state, state.exists, !state.revealed {
+                subjects(state.needs)
+            }
             failure
             if let sheet = model.sheet {
                 pictures(sheet)
@@ -540,9 +543,6 @@ struct ComparePage: View {
                 waiting(state)
             } else if model.failed == nil {
                 FxLoading().padding(.top, Space.compact)
-            }
-            if modes.settingsShowAdult, let state = model.state, state.exists, !state.revealed {
-                subjects(state.needs)
             }
         }
     }

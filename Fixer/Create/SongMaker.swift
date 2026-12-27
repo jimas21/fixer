@@ -147,6 +147,7 @@ enum MusicBrainz {
                         URLQueryItem(name: "limit", value: "8")]
         guard let url = c.url else { return [] }
         let data: Data
+        await Desktop.shared.askVPN()
         if RemoteConfig.vpnOn {             // the computer asks, through the VPN
             data = try await Desktop.shared.webLookup(what: "artists", query: c.queryItems ?? [])
         } else {

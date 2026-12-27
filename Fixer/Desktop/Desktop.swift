@@ -260,6 +260,7 @@ final class Desktop: ObservableObject {
     /// request is what confirms it (the computer then keeps the pairing for good).
     func pair(_ l: PCLink) {
         l.save(); link = l; Rules.shared.usePC = true
+        RemoteConfig.forgetVPN()
         Self.knowsModes = false                                     // until this computer says so
         Self.takesModeUp = false
         Voices.shared.heard(nil)
@@ -427,6 +428,7 @@ final class Desktop: ObservableObject {
             seq += 1
             guard let obj = try JSONSerialization.jsonObject(with: plain) as? [String: Any],
                   let t = obj["t"] as? String else { throw PCError.bad }
+            RemoteConfig.hear(obj)
             if t == "done" { return }
             if t == "info" {
                 if let why = obj["stopped"] as? String { stopped = why }
@@ -1669,13 +1671,17 @@ final class Desktop: ObservableObject {
     func vpnSignOut() async throws -> VPNState { try await vpn(["action": "sign_out"]) }
     func vpnCheck() async throws -> VPNState { try await vpn(["action": "check"]) }
 
-    /// Every answer also updates the kept switch, so the phone knows it while the computer is off.
+    /// Before this iPhone looks something up or downloads by itself: a computer that has not said how its VPN stands is
+    /// asked first. With no answer it counts as on.
+    func askVPN() async {
+        if !RemoteConfig.vpnKnown { await refreshConfig() }
+    }
+
     private func vpn(_ payload: [String: Any]) async throws -> VPNState {
         guard let link else { throw PCError.notPaired }
         for try await f in call("vpn", payload, link: link) where f["t"] as? String == "info" {
             guard let now = VPNState(f) else { break }
-            RemoteConfig.put("vpn", now.on ? "on" : "off")
-            return now
+            return now                                  // the switch itself is kept as the frame arrives
         }
         throw PCError.bad
     }
@@ -1752,8 +1758,13 @@ final class Desktop: ObservableObject {
             payload["image"] = packed
         }
         try Task.checkCancellation()
+        let wordsOnly = start == nil
+        let noted: @Sendable (String) -> Void = { id in
+            if wordsOnly { WordsJobs.add(id) }
+            queued(id)
+        }
         var came = false
-        for try await f in jobStream("workflow", payload, slot: slot, link: link, queued: queued) {
+        for try await f in jobStream("workflow", payload, slot: slot, link: link, queued: noted) {
             var got = PCWorkflowResult(seed: (f["seed"] as? NSNumber)?.intValue, words: f["words"] as? String,
                                        origin: f["origin"] as? String, tool: f["tool"] as? String,
                                        caption: f["caption"] as? String ?? "")
@@ -2220,6 +2231,7 @@ enum WebSearch {
 
     private static func direct(_ query: String, count: Int) async throws -> [[String: Any]] {
         // Also with a search server typed in: with the VPN on, nothing is searched from this iPhone.
+        await Desktop.shared.askVPN()
         if RemoteConfig.vpnOn { throw PCError.server("Web search needs your computer while the VPN is on.") }
         let typed = Rules.shared.searchURL.trimmingCharacters(in: .whitespacesAndNewlines)
         var c = URLComponents(string: typed.isEmpty ? (RemoteConfig.string("search_url") ?? "") : typed)

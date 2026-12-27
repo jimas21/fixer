@@ -177,6 +177,7 @@ enum HubCatalog {
         if !search.isEmpty { q.append(URLQueryItem(name: "search", value: search)) }
         c.queryItems = q
         let data: Data
+        await Desktop.shared.askVPN()
         if RemoteConfig.vpnOn {             // the computer asks, through the VPN
             data = try await Desktop.shared.webLookup(what: "models", query: q)
         } else {

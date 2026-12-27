@@ -739,8 +739,8 @@ final class Chat: ObservableObject {
         room = Modes.shared.room
         conversation.mode = room
         roomWatch = Modes.shared.moved.sink { [weak self] next in self?.enter(next) }
-        JobInbox.shared.toChat = { [weak self] conv, kind, words, said, frames in
-            Task { await self?.adopt(conv, kind: kind, words: words, said: said, frames: frames) }
+        JobInbox.shared.toChat = { [weak self] conv, job, kind, words, said, frames in
+            Task { await self?.adopt(conv, job: job, kind: kind, words: words, said: said, frames: frames) }
         }
         JobInbox.shared.follow = { [weak self] conv, kind, id, label, said in
             if kind != "chat" { self?.followHunt(id, kind: kind, label: label, in: conv, said: said) }
@@ -2304,7 +2304,7 @@ final class Chat: ObservableObject {
     }
 
     /// Finished work the computer held while Fixer was closed, filed into the chat that asked for it (11-17).
-    func adopt(_ conv: UUID, kind: String, words: String, said: String?, frames: [[String: Any]]) async {
+    func adopt(_ conv: UUID, job: String, kind: String, words: String, said: String?, frames: [[String: Any]]) async {
         if kind == "video_scan" { await adoptScan(conv, frames: frames); return }      // 12-20
         let mine = roomOf(conv, said: said)
         let rules = Rules.shared
@@ -2328,7 +2328,9 @@ final class Chat: ObservableObject {
                 }
                 commit(cg, caption: f["caption"] as? String ?? "", made: made, into: conv, mode: mine)
             case "video":
-                if await ContentGate.blocksVideo(data, filter) { continue }
+                // a workflow's clip may have come from a photo: then it is checked as an edit of that photo
+                let ofPhoto = f["did"] as? String == "workflow" && !WordsJobs.has(job)
+                if await ContentGate.blocksVideo(data, ofPhoto ? rules.editFilter : filter) { continue }
                 var clip = Made(action: "video", words: note)
                 clip.did = f["did"] as? String
                 clip.origin = f["origin"] as? String

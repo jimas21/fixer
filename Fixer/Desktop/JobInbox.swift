@@ -7,7 +7,8 @@ import Foundation
 final class JobInbox {
     static let shared = JobInbox()
     /// Set by Chat and CreateStore at start-up.
-    var toChat: ((_ conversation: UUID, _ kind: String, _ words: String, _ said: String?, _ frames: [[String: Any]]) -> Void)?
+    var toChat: ((_ conversation: UUID, _ job: String, _ kind: String, _ words: String, _ said: String?,
+                  _ frames: [[String: Any]]) -> Void)?
     var toMake: ((_ kind: String, _ words: String, _ said: String?, _ frames: [[String: Any]]) -> Void)?
     /// 12-23: a chat reply or a picture hunt that runs, or finished, with nobody on this phone following it.
     var follow: ((_ conversation: UUID, _ kind: String, _ id: String, _ label: String, _ said: String?) -> Void)?
@@ -91,7 +92,7 @@ final class JobInbox {
             await Desktop.live.markCollected(job.id)
             Desktop.shared.ack(job.id, link: link)
             if slot.hasPrefix("chat:"), let conv = UUID(uuidString: String(slot.dropFirst(5).prefix(36))) {
-                toChat?(conv, job.kind, words, said, frames)
+                toChat?(conv, job.id, job.kind, words, said, frames)
             } else if slot.hasPrefix("make:") {
                 toMake?(job.kind, words, said, frames)
             }
@@ -115,6 +116,20 @@ enum StoppedReplies {
     static func keep(_ listed: Set<String>) {
         lock.withLock { () -> Void in UserDefaults.standard.set(ids.filter { listed.contains($0) }, forKey: key) }
     }
+}
+
+/// Workflow jobs sent without a photo, by id. A workflow's clip collected later doesn't say whether a photo went in: one
+/// not listed here is checked as an edit of a photo. Ids only.
+enum WordsJobs {
+    private static let key = "jobs.words"
+    private static let lock = NSLock()
+    static func add(_ id: String) {
+        lock.withLock { () -> Void in
+            let old = (UserDefaults.standard.stringArray(forKey: key) ?? []).filter { $0 != id }
+            UserDefaults.standard.set(Array((old + [id]).suffix(80)), forKey: key)
+        }
+    }
+    static func has(_ id: String) -> Bool { (UserDefaults.standard.stringArray(forKey: key) ?? []).contains(id) }
 }
 
 /// Which mode a job on the computer belongs to, by its id, for a computer that doesn't say. Ids and keys only.

@@ -73,6 +73,7 @@ final class ModelStore: ObservableObject {
     /// Downloads and prepares a model if it isn't there yet. Safe to call repeatedly.
     func ensure(_ m: CoreModel) async throws {
         if isInstalled(m) { return }
+        await Desktop.shared.askVPN()
         if RemoteConfig.vpnOn { throw PCError.server("Not Available with VPN") }     // before anything is asked or removed
         if progress[m] != nil {           // another caller is already installing it: wait for that
             while progress[m] != nil { try await Task.sleep(nanoseconds: 300_000_000) }

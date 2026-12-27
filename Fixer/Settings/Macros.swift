@@ -165,6 +165,7 @@ struct MacroEditor: View {
     @State private var analyzing = false
     @State private var suggestions: [Desktop.MacroSuggestion] = []
     @State private var showReview = false
+    @State private var recipes: [CreateRecipe] = []      // the computer's picture models, as the chat lists them
 
     private var unsavable: Bool { saving || macro.name.trimmingCharacters(in: .whitespaces).isEmpty }
 
@@ -179,6 +180,7 @@ struct MacroEditor: View {
             endRows
             if let notice { FxErrorRow(notice) }
         }
+        .task { recipes = await desktop.imageRecipes() }
         .sheet(isPresented: $showReview) {
             MacroReview(suggestions: suggestions) { picked in
                 for s in picked { if let a = s.apply { macro.merge(a) } }
@@ -238,13 +240,16 @@ struct MacroEditor: View {
         }
     }
 
+    /// A sheet is Make's own and follows its 18+; Settings goes by the mode.
+    private var adultAllowed: Bool { inSheet ? Rules.shared.explicitNow : Modes.shared.settingsShowAdult }
+
     /// Installed add-ons that can be added (18+ ones only while 18+ is on).
     private var choices: [LoraEntry] {
-        library.filter { !$0.explicit || (inSheet ? Rules.shared.explicitNow : Modes.shared.settingsShowAdult) }
+        library.filter { !$0.explicit || adultAllowed }
     }
 
     private var modelChoices: [(id: String, label: String)] {
-        var list = Rules.pcImagePresets.map { (id: $0.id, label: $0.label) }
+        var list = recipes.filter { adultAllowed || !$0.adult }.map { (id: $0.id, label: $0.name) }
         if let m = macro.model, !list.contains(where: { $0.id == m }) { list.append((id: m, label: ModelEntry.displayName(m))) }
         return list
     }

@@ -23,7 +23,12 @@ to also show it pictures. `ctx` is supplied by the server and offers:
 """
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
+import threading
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable
 
 
@@ -104,8 +109,123 @@ def _browser(name: str, args: dict, ctx) -> object:
 BROWSER = Capability(name="browser", specs=_BROWSER_SPECS, handler=_browser,
                      web={"render_page", "page_screenshot", "page_dom"})
 
+# ---------------------------------------------------------------- the pwrecover capability
+# Recovers the OWNER'S OWN forgotten passwords from files/archives/vaults/hashes already on this PC, on the GPU
+# (hashcat), through the pwrecover tool placed under ROOT/tools/pwrecover/<version>/. Hard, owner-only scope: offline,
+# on data the owner already holds; NEVER a live-service login (for a forgotten website password, point at that site's
+# own reset flow and decline). Runs on Fixer's own venv Python, one job at a time, and wipes the tool's work/ after each
+# result so no plaintext is left behind; the recovered password goes back to the model only, never into a server log.
+_PW_LOCK = threading.Lock()                              # one crack at a time: shared GPU + one hashcat session
+_PW_DEFAULT_RUNTIME = 300                                # seconds per stage, so a slow KDF can't hang the turn
+
+_PWRECOVER_SPECS = [
+    _fn("recover_password_file",
+        "Recover the owner's OWN forgotten password for an encrypted file they already have on this PC "
+        "(zip, 7z, rar, pdf, Word/Excel/PowerPoint, KeePass). Use it for 'open my locked <file>', "
+        "'I forgot the password on this archive/vault'. Reads the file, works the password out on the GPU, "
+        "and hands it back. Only for files the owner holds; never for a live website or service login.",
+        {"path": _s("full path to the encrypted file on this PC"),
+         "level": {"type": "string", "enum": ["fast", "simple", "thorough"],
+                   "description": "how hard to try: fast (short simple), simple (default), thorough (slower, adds capitals)"},
+         "max_len": {"type": "integer", "description": "longest password length to try (default 8)"},
+         "mask": _s("optional hashcat mask when the owner knows the shape, e.g. ?l?l?l?l?d?d; runs alone"),
+         "wordlist": _s("optional path to a wordlist to try instead; runs alone")},
+        ["path"]),
+    _fn("recover_hash",
+        "Recover the plaintext behind a raw hash the owner already holds (for example their own row from a "
+        "database dump of a site they run, or an .htpasswd line from their own server). Use it for 'crack this "
+        "hash'. Only hashes the owner legitimately holds; never to break into a service.",
+        {"hash": _s("the hash string, or a full path to a file of hashes"),
+         "mode": {"type": "integer", "description": "hashcat -m type if known (0=MD5, 1000=NTLM, 3200=bcrypt, 1600=htpasswd); omit to autodetect"},
+         "level": {"type": "string", "enum": ["fast", "simple", "thorough"], "description": "how hard to try (default simple)"},
+         "max_len": {"type": "integer", "description": "longest length to try (default 8)"},
+         "mask": _s("optional hashcat mask; runs alone"),
+         "wordlist": _s("optional wordlist path; runs alone")},
+        ["hash"]),
+    _fn("identify_encrypted_file",
+        "Say what kind of encrypted file this is and which hashcat modes fit it, without cracking anything. "
+        "Use it to check a file before a recover, or when a recover came back unsure of the type.",
+        {"path": _s("full path to the file on this PC")}, ["path"]),
+    _fn("password_recovery_gpu",
+        "Show which GPU the password recovery will run on. Use it only if the owner asks whether the card is being used.",
+        {}, []),
+]
+
+
+def _pwrecover(name: str, args: dict, ctx) -> object:
+    import fixer_desktop as fd                            # ROOT and the venv live here
+    try:
+        import fixer_tools as ft
+        found = next((t for t in ft.in_use() if t["name"] == "pwrecover"), None)
+        tool = Path(found["dir"]) if found else (fd.ROOT / "tools" / "pwrecover" / "1.0.0")
+    except Exception:                                     # noqa: BLE001
+        tool = fd.ROOT / "tools" / "pwrecover" / "1.0.0"
+    script = tool / "pwrecover.py"
+    py = fd.ROOT / "venv" / "Scripts" / "python.exe"
+    if not script.is_file():
+        return "Password recovery isn't installed on this computer."
+
+    cmd = {"recover_password_file": "recover", "recover_hash": "crack-hash",
+           "identify_encrypted_file": "identify", "password_recovery_gpu": "devices"}[name]
+    argv = [str(py), "-I", str(script), cmd, "--json"]
+    if name in ("recover_password_file", "identify_encrypted_file"):
+        p = str(args.get("path") or "").strip()
+        if not p:
+            return "Tell me which file to open."
+        argv += ["--file", p]
+    if name == "recover_hash":
+        h = str(args.get("hash") or "").strip()
+        if not h:
+            return "Give me the hash to recover."
+        argv += ["--hash", h]
+    if name in ("recover_password_file", "recover_hash"):
+        if args.get("level") in ("fast", "simple", "thorough"):
+            argv += ["--level", str(args["level"])]
+        if isinstance(args.get("max_len"), int):
+            argv += ["--max-len", str(args["max_len"])]
+        if str(args.get("mask") or "").strip():
+            argv += ["--mask", str(args["mask"]).strip()]
+        if str(args.get("wordlist") or "").strip():
+            argv += ["--wordlist", str(args["wordlist"]).strip()]
+        if name == "recover_hash" and isinstance(args.get("mode"), int):
+            argv += ["--mode", str(args["mode"])]
+        argv += ["--runtime", str(_PW_DEFAULT_RUNTIME)]  # bound each stage so the turn can't hang
+
+    with _PW_LOCK:                                        # one crack at a time
+        try:
+            r = subprocess.run(argv, cwd=str(tool), capture_output=True, text=True, timeout=36 * 3600)
+        except subprocess.TimeoutExpired:
+            return "Password recovery ran out of time. Try a shorter length, a mask you know, or let it run longer."
+        except OSError as e:                              # noqa: BLE001
+            return f"Couldn't start password recovery ({type(e).__name__})."
+        finally:
+            shutil.rmtree(tool / "work", ignore_errors=True)   # no plain leftovers: clear pot/current.hash/found.txt
+    try:
+        out = json.loads((r.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return "Password recovery didn't return a readable result."
+
+    status = out.get("status")
+    if status == "cracked":
+        extra = f" (took {round(out.get('elapsed_sec', 0))}s)" if out.get("elapsed_sec") else ""
+        return f"Recovered the password: {out.get('password')}{extra}"
+    if status == "not_found":
+        return (f"Couldn't find the password within what was tried ({round(out.get('elapsed_sec', 0))}s). "
+                "A longer length, 'thorough', or a mask/wordlist you know would widen the search.")
+    if status == "ok" and name == "password_recovery_gpu":
+        d = out.get("devices") or []
+        return "Password recovery runs on: " + (", ".join(f"{g.get('name')} {g.get('memory', '')}".strip() for g in d) or "no GPU found")
+    if status == "ok":                                   # identify
+        return f"That looks like hashcat mode {out.get('best_mode')} (candidates {out.get('candidates')})."
+    cands = out.get("candidates")
+    return "Couldn't recover that" + (f"; the type is unclear (candidate modes {cands}) -- tell me which if you know." if cands else f": {out.get('error') or 'unknown error'}.")
+
+
+PWRECOVER = Capability(name="pwrecover", specs=_PWRECOVER_SPECS, handler=_pwrecover, web=set())
+
+
 # The registry. Order is the order the tools are offered in.
-REGISTRY: list[Capability] = [BROWSER]
+REGISTRY: list[Capability] = [BROWSER, PWRECOVER]
 
 
 # ---------------------------------------------------------------- what the brain asks this module

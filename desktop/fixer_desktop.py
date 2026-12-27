@@ -6177,6 +6177,9 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> None:
     if chatrec:
         tools = tools + brain_agent.RECORD + (brain_memory.CASEBOOK if book else [])
     cap_on = {"browser"} if BROWSER.available() else set()      # extra capabilities (capabilities.py); browser when installed
+    _pw = ROOT / "tools" / "pwrecover"                          # offline, owner-only GPU password recovery, when it is placed
+    if _pw.is_dir() and any((d / "pwrecover.py").is_file() for d in _pw.iterdir() if d.is_dir()):
+        cap_on = cap_on | {"pwrecover"}
     tools = tools + capabilities.extra_tools(cap_on) + ([VOICE_TOOL] if _voices_on(p) else []) + _project_tools() \
         + (fixer_hands.tools(str(turn_.get("text") or ""), p.get("slot")) if _hands_on(p) else []) + notes.tools() + skills.tools()
     if in_code:

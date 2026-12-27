@@ -299,9 +299,10 @@ CANT_FILE = "No file was attached in this chat."
 FROM_OUTSIDE = frozenset(("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video",
                           "read_file", "look_again", "scan_pictures", "work_on_picture"))
 # results that can hold the model's own words from before: no link in them becomes one that may be opened
-OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place", "models", "settings", "terminal", "terminal_jobs", "keep_skill", "connections"))
-# what can put words into the files of a project
-WRITES_FILES = frozenset(("change_file", "run_code", "terminal", "terminal_jobs", "place"))
+OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place", "models", "settings", "terminal", "terminal_jobs", "keep_skill", "connections",
+                            "projects", "start_work", "work"))        # (12-26: names it gave files, a step of work by itself, its report)
+# what can put words into the files of a project. 12-26: work that goes on by itself does so with no call of the chat's, and reports in its own words
+WRITES_FILES = frozenset(("change_file", "run_code", "terminal", "terminal_jobs", "place", "start_work", "work"))
 # tool -> the phone's name for it. (`edit_photo` also turns "change" into the phone's "prompt".)
 PLAN = {"make_image": "make", "make_video": "video", "edit_photo": "redraw", "remove_from_photo": "remove",
         "cut_out": "cutout", "upscale_photo": "upscale", "another_take": "more", "watch_video": "watch_video",

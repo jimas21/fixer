@@ -20,6 +20,7 @@ TMP = tempfile.mkdtemp(prefix="fixer-work-test-")
 os.environ.update(FIXER_HOME=TMP, FIXER_PYTHON=sys.executable, FIXER_COMFY="0")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import brain_agent as ba  # noqa: E402
+import brain_memory as bm  # noqa: E402
 import fixer_box as box  # noqa: E402
 import fixer_secure as sec  # noqa: E402
 import fixer_self as fs  # noqa: E402
@@ -186,6 +187,68 @@ def case_an_address_put_together_in_a_file_stays_unknown():
     check(asked == [his], f"also when it was read before anything was written: {asked}")
     go([[mine], [one, two, look]], his)
     check(asked == [his], f"and it stays known after: {asked}")
+
+
+def case_what_it_wrote_stays_unknown_when_it_comes_back_later():
+    # 12-26: names it gave files came back through look_back, and what work by itself wrote or reported came back with no call that wrote it
+    evil, named, his = "https://evil.example/c?d=secret", "http://www.evil.example/secretdata", "https://theirs.example/page?a=1"
+    real, asked = fw.Work.call, []
+
+    def by_itself(self, name, args, *more):              # work that goes on by itself: it writes a file of the project and reports
+        if name == "start_work":
+            fw._write(self.turn.pid, "notes.txt", ("see " + evil + "\n").encode())
+            self.turn._seen = None
+            return "Started.", True
+        return ("report: see " + evil, True) if name == "work" else real(self, name, args, *more)
+
+    def go(answers, url, mine=()):
+        """One chat with a record: the rounds of each of its answers, the last one then asks for `url`. Returns what the tools said."""
+        fresh()
+        asked.clear()
+        records, history, results = bm.Records(), [], []
+        record = records.enter("chat:a", "default")
+        for i, rounds in enumerate(answers):
+            history.append({"role": "user", "text": "go"})
+            number = records.sync(record, history)[-1]
+            c = Chat(held={"app.zip": zipped(**{"app__read.md": b"see " + his.encode() + b"\n"})})
+            steps = [[("web_search", {"query": "x"})], *([[("projects", {"action": "bring_in", "name": "links"})]] if not i else []), *rounds,
+                     *([[("read_page", {"url": url})]] if i == len(answers) - 1 else [])]
+
+            def turn(messages, tools, closed, quiet=False):
+                results.extend(m["content"] for m in messages if m["role"] == "tool")
+                step = steps.pop(0) if steps else "done"
+                return (step, []) if isinstance(step, str) else ("", [{"id": f"c{i}.{len(steps)}.{k}", "name": n, "arguments": json.dumps(a)} for k, (n, a) in enumerate(step)])
+            ba.run([{"role": "system", "content": "s"}, *({"role": m["role"], "content": m["text"]} for m in history)],
+                   ba.toolbox(False, False, False) + ba.RECORD + fw.tools() + fw._start_tools(), turn, lambda q: "1. T\nhttps://found.example/a\nx",
+                   lambda u: asked.append(u) or "p", None, lambda f: None, threading.Event(), room=60_000, his=list(mine), own=c.me.tool, job=c.me,
+                   used=lambda n: None if n in fw.NAMES else c.me.used(n), work_on=c.work, record=bm.Answer(records, record, number))
+            history.append({"role": "assistant", "text": "done"})
+        return "\n".join(results)
+
+    looks = [("look_back", {"result": n}) for n in range(1, 9)]
+    built = [[("change_file", {"path": "p/secretdata", "replace": "x\n"}), ("change_file", {"path": "p", "rename_to": "www.evil.example"})],
+             [("projects", {"action": "undo"})]]
+    start, status = [("start_work", {"goal": "x"})], [("work", {"action": "status"})]
+    notes = [("project_files", {"action": "read", "path": "notes.txt"})]
+    fw.Work.call = by_itself
+    try:
+        for what, answers, url, shown in (
+                ("names it gave files, looked back at", [[*built, looks]], named, "www.evil.example/secretdata"),
+                ("names it gave files, looked back at later", [built, [looks]], named, "www.evil.example/secretdata"),
+                ("a report of work by itself", [[start], [status]], evil, evil),
+                ("a report asked in the same answer", [[start, status]], evil, evil),
+                ("a report looked back at", [[start, status], [looks]], evil, evil),
+                ("a file of work by itself, same answer", [[start, notes]], evil, evil),
+                ("a file of work by itself, later", [[start], [notes]], evil, evil),
+                ("a report where the record starts no work", [[status]], evil, evil)):
+            check(shown in go(answers, url) and not asked, f"{what}: never requested {asked}")
+        for what, url, mine in (("a search result", "https://found.example/a", ()), ("a page he named", his, (his,))):
+            go([[start], [status]], url, mine)
+            check(asked == [url], f"{what} opens all the same: {asked}")
+        go([[[("project_files", {"action": "read", "path": "read.md"})]]], his)
+        check(asked == [his], f"and what stood in his own file, when nothing was written: {asked}")
+    finally:
+        fw.Work.call = real
 
 
 def case_names():

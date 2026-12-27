@@ -977,6 +977,11 @@ def _writes(parts: list[dict], things: list[str]) -> tuple[str, list, str, str]:
     return head, where, after, soft
 
 
+def _code_does(code: str) -> list[str]:
+    """_does, for Python."""
+    return _does(code) + (["starts programs"] if re.search(r"\bsubprocess\b|\bos\.(?:system|startfile|popen)\b", code) else [])
+
+
 def _python(part: dict, ctx) -> tuple[str, str]:
     """(what it is called in a first line, its line) for a run of the project's Python (run_code)."""
     a = part["args"]
@@ -984,8 +989,7 @@ def _python(part: dict, ctx) -> tuple[str, str]:
     if kind == "words":
         code = str(a.get("text") or "")
         lines = sum(bool(x.strip()) for x in code.splitlines())
-        does = _does(code) + (["starts programs"] if re.search(r"\bsubprocess\b|\bos\.(?:system|startfile|popen)\b", code) else [])
-        return "a Python script", fixer_ask.warned(f"Python code of {lines} line{'' if lines == 1 else 's'}", does)
+        return "a Python script", fixer_ask.warned(f"Python code of {lines} line{'' if lines == 1 else 's'}", _code_does(code))
     if kind == "file":
         return "a Python script", f"the project's file {fixer_ask.code(path, 60)}"
     return "the project's tests", "the project's tests" + (f" in {fixer_ask.code(path, 60)}" if path else "")
@@ -1012,6 +1016,7 @@ def summed(parts: list[dict], ctx) -> "fixer_ask.Sum":
         if p.get("kind") == "code":
             thing, line = _python(p, ctx)
             line, whole = fixer_ask.warned(line, more), False
+            does += _code_does(str(a.get("text") or "")) if a.get("what") == "words" else []
         elif p.get("kind") == "packages":
             thing, line = "a command", fixer_ask.warned("installs " + ", ".join(fixer_ask.clean(x, 40) for x in a.get("packages") or []), more)
         else:
@@ -1024,7 +1029,7 @@ def summed(parts: list[dict], ctx) -> "fixer_ask.Sum":
         things.append(thing)
         what.append(line)
     if len(parts) > 3:
-        what = [fixer_ask.warned(fixer_ask.warned(f"{len(parts)} commands and scripts", [x for x, _ in _DOES if x in does]), also)]
+        what = [fixer_ask.warned(fixer_ask.warned(f"{len(parts)} commands and scripts", list(dict.fromkeys(does))), also)]
         whole = False
     thing = things[0] if len(parts) == 1 else f"{len(parts)} commands"
     if not folders:
@@ -1033,7 +1038,7 @@ def summed(parts: list[dict], ctx) -> "fixer_ask.Sum":
     else:
         head, where, after, soft = _writes(parts, things)
     return fixer_ask.Sum(head, what=what, where=where, after=after, why=fixer_ask.why(read, words=words, soft=soft, tail="Programs can read your files and go online"
-                         if read is not None else ""), must=bool(folders or does), more=not whole, line=("Run", what[0] if len(what) == 1 else f"{len(parts)} commands"))
+                         if read is not None else ""), must=bool(folders or does), more=not whole, line=("Run", what[0] if len(what) == 1 else fixer_ask.warned(f"{len(parts)} commands", also)))
 
 
 def describe(part: dict, ctx) -> list[str]:

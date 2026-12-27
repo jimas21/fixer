@@ -89,6 +89,7 @@ _TABLE = {
     ),
     "Long Chats": (
         Row("chat_record", "Keep the Whole Chat", 1, S, what="this computer keeps each chat, so nothing the app leaves out is lost"),
+        Row("roleplay", "Roleplay", 1, S, what="a chat can be with a character"),
         Row("chat_lines", "Summaries of Long Chats", 1, S, what="old parts of a long chat are kept as short lines"),
         Row("keep_long_chats_whole", "Never Shorten Early", 0, S, what="a long chat is only shortened when it is full"),
         Row("record_days", "Days Chats Are Kept", 30, N, 1, 3650, "a chat not used that long loses its record on this computer", deep="shorter erases records for good"),
@@ -329,8 +330,8 @@ def _of_model(env, ident: str = "") -> list[Row]:
         return []
     out = [Row("effort", "Effort", None, "choice", dict(m["efforts"]), what="the model's usual level; the app sends its own with each message"),
            Row("start.context", "Conversation Memory", None, I, *m["ranges"]["context"][:2], "tokens", "model")]
-    for block, tail in (("thinking", ""), ("not_thinking", ", Not Thinking")):
-        if block == "thinking" or m["not_thinking"]:
+    for block, tail in (("thinking", ""), ("not_thinking", ", Not Thinking"), ("roleplay", ", Roleplay")):
+        if block != "not_thinking" or m["not_thinking"]:
             for k, label in m["sampling"].items():
                 lo, hi, kind = m["ranges"][k]
                 out.append(Row(f"{block}.{k}", label + tail, None, I if kind is int else N, lo, hi))

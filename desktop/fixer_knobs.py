@@ -654,6 +654,12 @@ def _line(r: Row, env) -> str:
     return f"- {r.label}: {_shown(r, now)}" + (" (changed)" if own is not None and (r.default is None or now != r.default) else "")
 
 
+def _writer(key: str) -> str:
+    """"comfy in c:\\users\\sam\\documents\\comfy", for a kept "who|folder"."""
+    who, _, folder = key.partition("|")
+    return f"{'a project' if who.startswith('project:') else 'a chat' if ':' in who else who} in {folder}"
+
+
 def _questions(mode: str) -> list[str]:
     s = fixer_yes.switches()
     out = [f"- {fixer_yes.AFTER_WEB}: {'On' if s['after_web'] else 'Off'}"]
@@ -663,6 +669,11 @@ def _questions(mode: str) -> list[str]:
         more = len(s[kind]) - len(mine)
         if s[kind]:
             out.append(f"- {label}: " + ", ".join(mine[:20] + ([f"{more} said yes to in another place"] if more else [])))
+    if mine := [w for w, m in s["writes"].items() if m in (DEFAULT, mode)]:            # "who|folder"
+        more = len(s["writes"]) - len(mine)
+        out.append("- Never Asks to Write in: " + ", ".join([_writer(w) for w in mine[:20]] + ([f"{more} said yes to in another place"] if more else [])))
+    elif s["writes"]:
+        out.append(f"- Never Asks to Write in: {len(s['writes'])} said yes to in another place")
     if mine := [w.partition("@")[0] for w, m in s["link"].items() if m == mode]:       # it counts only where it was said
         out.append("- Never Asks for Connections: " + ", ".join(mine[:20]))
     return out

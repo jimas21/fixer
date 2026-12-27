@@ -417,7 +417,7 @@ def case_starting():
     cancel = threading.Event()
 
     class Grant:
-        def __init__(self, d, stop=None):
+        def __init__(self, d, stop=None, run=None):
             opened.append((d, stop, free(term._LOCK)))
 
         def end(self):

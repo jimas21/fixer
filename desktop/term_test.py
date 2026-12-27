@@ -279,13 +279,12 @@ def case_background():
 
 
 def case_home():
-    """12-26: its home is inside, unless the command is about his folders."""
+    """12-27: a program's home is inside, always; the names of his folders in a command still mean his."""
     fresh()
     c = project("homes")
     inside = str(ROOT / "tools" / "cache" / "home")
     got = c.sh(f"{PY} -c \"import pathlib; p = pathlib.Path.home(); (p / 'left.txt').write_text('x'); print(p)\"")
     check(inside in got and (Path(inside) / "left.txt").is_file(), f"a program finds a home it can write in: {got}")
-    his = os.environ["USERPROFILE"]
     seen, real = [], term.environment
     term.environment = lambda *a, **k: seen.append(real(*a, **k)) or seen[-1]
     try:
@@ -294,10 +293,22 @@ def case_home():
         c.yes()
     finally:
         term.environment = real
-    check([e["USERPROFILE"] for e in seen] == [inside, his], f"with a folder of his in the job, the names of his folders lead to his: {[e['USERPROFILE'] for e in seen]}")
-    for cmd, want in (("dir %USERPROFILE%\\x", True), ("ls $env:userprofile", True), ("ls ~/x", True), ("ls ~", True), ("cd $HOME", True), ("cat '~/a'", True), ("echo ${HOME}/a", True),
-                      ("npm run build", False), ("git diff HEAD~1", False), ("pip install a~=1.0", False), ("echo $homepage", False), ("ls C:\\PROGRA~1\\x", False)):
-        check(term.names_home(cmd) is want, f"names his home: {cmd}: {want}")
+    check([e["USERPROFILE"] for e in seen] == [inside, inside] and all(e[k].startswith(str(ROOT)) for e in seen for k in ("HOME", "APPDATA", "LOCALAPPDATA", "TEMP")),
+          f"also with a folder of his in the job: {[e['USERPROFILE'] for e in seen]}")
+    for shell, said, want in (("cmd", "dir %USERPROFILE%\\x %HOMEDRIVE%%HOMEPATH%", "dir %FIXER_HIS_HOME%\\x %FIXER_HIS_HOME%"),
+                              ("powershell", "ls $env:userprofile; ${env:HOME}", "ls $env:FIXER_HIS_HOME; ${env:FIXER_HIS_HOME}"),
+                              ("bash", "ls ~/x ~; cd $HOME; echo ${HOME}/a", "ls $FIXER_HIS_HOME/x $FIXER_HIS_HOME; cd $FIXER_HIS_HOME; echo ${FIXER_HIS_HOME}/a"),
+                              ("bash", "git diff HEAD~1; echo $homepage; pip install a~=1.0 '~/q'", "git diff HEAD~1; echo $homepage; pip install a~=1.0 '~/q'")):
+        check(term.for_shell(said, shell) == want, f"{shell}: {term.for_shell(said, shell)}")
+    home = os.environ["USERPROFILE"]
+    for said in ("[Environment]::GetFolderPath('MyDocuments')", "explorer shell:Personal", "[Environment]::GetFolderPath([Environment+SpecialFolder]::Personal)"):
+        check(str(HIS / "documents") in term._spelled(said, Env.known_folder), f"{said}: {term._spelled(said, Env.known_folder)}")
+    check(term._spelled("type $env:APPDATA\\x %TEMP%\\y") == "type $env:APPDATA\\x %TEMP%\\y" and term._spelled("cd ~") == f"cd {home}",
+          "what leads a program inside is not read as his")
+    got = term.his_named("--in=$env:USERPROFILE\\x;%USERPROFILE%;~/y;a~b")
+    check(got == f"--in={home}\\x;{home};{home}/y;a~b", f"in a connection's arguments too: {got}")
+    check(term.his_named("~/y") == f"{home}/y", term.his_named("~/y"))
+    his = home
     env = term.environment(c.top)
     for k, name in (("GIT_CONFIG_GLOBAL", ".gitconfig"), ("RUSTUP_HOME", ".rustup")):
         check(env.get(k) == (os.path.join(his, name) if os.path.exists(os.path.join(his, name)) else None), f"{k}: what git and cargo knew of him they still do")
@@ -311,7 +322,9 @@ def case_places():
     got = c.sh(f"Set-Content '{HIS}\\code\\a.txt' changed")
     check(got == term.WAITS and (HIS / "code" / "a.txt").read_text() == "his", f"a folder of his asks: {got}")
     text, back = c.yes()
-    check("**Run this?**" in text and f"`{HIS}\\code`" in text and "can't be undone" in text and "Set-Content" in text and "**always**" in text, f"the question: {text}")
+    check(text.startswith("**Let a command write in ") and "**What:** runs `Set-Content " in text and f"**Where:** `{HIS}\\code` (everything in it)" in text
+          and "with no undo" in text and "\n**Why:** the command names it\n" in text and "Reply **yes**, **always** or **no**. Always: this project in this folder." in text,
+          f"the question: {text}")
     check("Exit code 0" in back and (HIS / "code" / "a.txt").read_text().strip() == "changed", f"his yes runs it: {back}")
     check("Exit code 0" in c.sh(f"Add-Content '{HIS}\\code\\a.txt' more") and not c.hands.needs, "the same folder is not asked again in this job")
     check(c.sh("ls", where=str(HIS / "desktop")) == term.WAITS, "another one is")
@@ -319,7 +332,8 @@ def case_places():
     c = Chat()
     c.sh("ls", where=str(HIS / "desktop"))
     text, back = c.yes(always=True)
-    check(fixer_yes.always("run_folder", str(HIS / "desktop")) and "Exit code 0" in back, f"always: {back}")
+    kept = list(fixer_yes.switches()["writes"])
+    check([k for k in kept if k.startswith("project:") and k.endswith(f"|{HIS}\\desktop".lower())] and "Exit code 0" in back, f"always: {kept} {back}")
     # not named, but tried: the wall holds
     got = c.sh("$p = '..'; $q = Join-Path (Join-Path (Join-Path $PWD $p) $p) 'code2'; New-Item -ItemType Directory $q")
     check(not (ROOT / "code2").exists(), f"a write beside the project fails: {got}")
@@ -338,6 +352,82 @@ def case_places():
     text, back = c.yes()
     check("Run these?" in text and "Runs: `echo hi`" in text and "read your files and use the internet" in text and "Exit code 0" in back, f"{text} {back}")
     check("Exit code 0" in Chat().sh("echo hi"), "once a job")
+
+
+@contextlib.contextmanager
+def his_pc():
+    """A made-up user folder for one case, and the courier that reaches it (it lies under AppData, which the real one refuses)."""
+    was, mine = os.environ["USERPROFILE"], HIS / "profile"
+    for d in ("Documents", "Desktop", "code"):
+        (mine / d).mkdir(parents=True, exist_ok=True)
+    fp = fh.OF["place"]
+    real, wrapper = fp.COURIER, HIS / "courier.py"
+    wrapper.write_text(f"import sys\nsys.path.insert(0, {str(HERE)!r})\nimport fixer_courier as c\nc.PRIVATE.discard('appdata')\nsys.exit(c.main())\n")
+    fp.COURIER, os.environ["USERPROFILE"] = wrapper, str(mine)
+    try:
+        yield mine
+    finally:
+        fp.COURIER, os.environ["USERPROFILE"] = real, was
+
+
+def case_his_names():
+    fresh()
+    with his_pc() as mine:
+        c = project("names", {"who.py": "import os, pathlib\nfor k in ('USERPROFILE', 'HOME', 'APPDATA', 'TEMP'):\n    print(os.environ[k])\nprint(pathlib.Path.home())\n"
+                                        "(pathlib.Path.home() / 'Documents' / 'own.txt').write_text('x')\nprint(pathlib.Path.home() / 'Documents' / 'own.txt')\n"})
+        got = c.sh(f"{PY} who.py")
+        check(str(mine) not in got and not list((mine / "Documents").iterdir()), f"Path.home() is not his: {got}")
+        check("This Documents is Fixer's own, in " in got, f"and a look-alike is said to be one: {got}")
+        got = c.sh("Set-Content ~\\code\\one.txt 1; Set-Content $HOME\\code\\two.txt 2; Set-Content \"$env:USERPROFILE\\code\\three.txt\" 3")
+        check(got == term.WAITS, f"his folder, by its short names, is asked about: {got}")
+        text, back = c.yes()
+        check(f"`{mine}\\code` (everything in it)" in text and sorted(p.name for p in (mine / "code").iterdir()) == ["one.txt", "three.txt", "two.txt"],
+              f"and reached: {back} {list((mine / 'code').iterdir())}")
+        check("Exit code 0" in c.sh("echo 4> %USERPROFILE%\\code\\four.txt", shell="cmd") and (mine / "code" / "four.txt").is_file(), "from cmd too")
+        check("Exit code 0" in c.sh(f"Set-Content ~\\code\\five.txt 5; {PY} who.py") and str(mine) + "\\AppData" not in c.sh(f"{PY} who.py"),
+              "with the folder granted, a program's home stays inside")
+        # a folder that is not there is asked about by its own name, made for the run, and goes if it stays empty
+        new = mine / "Documents" / "comfy" / "models"
+        check(c.sh(f"echo '{new}'") == term.WAITS, "a folder that is not there yet")
+        text, back = c.yes()
+        check(f"`{new}` (new folder)" in text and "Exit code 0" in back and not new.exists() and not new.parent.exists() and new.parent.parent.is_dir(), f"gone again: {text} {back}")
+        check("Exit code 0" in c.sh(f"Set-Content '{new}\\kept.txt' 1") or c.yes()[1], "what it wrote stays")
+        check((new / "kept.txt").is_file(), "in the folder made for it")
+
+
+def case_his_yes():
+    fresh()
+    with his_pc() as mine:
+        docs = mine / "Documents"
+        c = project("yes")
+        check(c.sh(f"comfy --workspace '{docs}'") == term.WAITS, "a program by its name")
+        text, _ = c.yes(always=True)
+        check("**Let comfy write in Documents?**" in text and "Always: comfy in this folder." in text and fixer_yes.always("writes", f"comfy|{docs}"), f"its question: {text}")
+        check(c.sh(f"comfy again '{docs}'") != term.WAITS, "not asked again")
+        check(c.sh(f"Set-Content '{docs}\\x' 1") == term.WAITS, "another one is")
+        c.hands.needs.clear()
+        check(Chat(slot="chat:a").sh(f"comfy '{docs}\\sub\\deeper'") == term.WAITS, "nor a folder below it")
+        fixer_yes.owner_said(f"Ask again for {docs}", lambda f: None, [], lambda t: None)
+        check(not fixer_yes.always("writes", f"comfy|{docs}"), "and it can be taken back")
+        fixer_yes.switch("run_folder", str(docs), "default")
+        check(Chat().sh(f"Set-Content '{docs}\\x.txt' 1") != term.WAITS, "an answer kept from before counts for the folder it names")
+        fixer_yes.forget(None)
+        # what starts or signs in by itself is never opened, and not asked about
+        startup = mine / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+        startup.mkdir(parents=True)
+        c = Chat()
+        got = c.sh(f"Set-Content '{startup}\\go.cmd' 1")
+        check(got != term.WAITS and not (startup / "go.cmd").exists() and "Programs can only read in" in got and "starts by itself" in got, f"Startup: {got}")
+        check("never opened to programs" in c.sh("ls", where=str(startup)), "nor to run in")
+        check(c.sh("ls", where=str(HIS / "desktop")) == term.WAITS, "an ordinary one is asked")
+        c.yes()
+        # one run at a time
+        job = c.sh("Start-Sleep 30", where=str(HIS / "desktop"), background=True)
+        ident = next(iter(term.re.findall(r"Job (\w+)", job)), "")
+        got = c.sh("echo hi")
+        check(wall.HELD_BY_ONE in got, f"while a program writes in his folder, no other starts: {got}")
+        c.do("terminal_jobs", "stop", id=ident)
+        check("Exit code 0" in c.sh("echo hi"), "after it is stopped, they do")
 
 
 def case_no_project():

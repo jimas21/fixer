@@ -126,7 +126,7 @@ def case_a_folder_that_hangs():
     let_go, inside, begun = threading.Event(), threading.Event(), []
 
     class Grant:
-        def __init__(self, folder, cancel=None):
+        def __init__(self, folder, cancel=None, run=None):
             inside.set()
             let_go.wait(60)
 

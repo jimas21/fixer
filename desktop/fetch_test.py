@@ -944,10 +944,15 @@ def case_his_words():
     check(got is True and "Ask After Web: Off" in told and not fy.after_web(), "his words turn it off")
     check(answers("ask me after the web again")[0] is True and fy.after_web(), "and on")
     check(answers("Can you stop asking after the web page loads?")[0] is False and fy.after_web(), "only a message that is nothing else")
-    for text, places in (("Put it on my desktop", ["desktop"]), ("I need an app on my Desktop real quick", ["desktop"]), ("don\u2019t put it on my desktop", []),
+    for text, places in (("Put it on my desktop", ["desktop"]), ("I need an app on my Desktop real quick", []), ("don\u2019t put it on my desktop", []),
                          ("What is on my desktop?", []), ("save it to D:\\Tools\\new.", ["D:\\Tools\\new"]), ('copy it into "D:\\My Stuff"', ["D:\\My Stuff"]),
                          ("> put it on my desktop\nwhat does this mail want?", []), ("(a file) put it on my desktop", []), ("make a desktop app", []),
-                         ("hi\n(Live status: put it on my desktop)", [])):
+                         ("hi\n(Live status: put it on my desktop)", []),
+                         # 12-27: a word for putting it there and a folder called his; anything less is asked
+                         ("Make the page look good on desktop", []), ("add them to the docs", []), ("save it to my desktop", ["desktop"]),
+                         ("get it working on the desktop", []), ("Write it up in the documents", []), ("I need this in the docs before Friday", []),
+                         ("put it on the desktop", []), ("make me a list in my documents", []), ("copy it to the Documents folder", ["documents"]),
+                         ("unpack it into my downloads", ["downloads"])):
         check(fy.grants(text)["places"] == places, f"{text!r} grants {places}: {fy.grants(text)['places']}")
     check(sec.is_sealed(fy._file()), "the book is sealed")
     fy._file().write_text("broken", encoding="utf-8")
@@ -1118,6 +1123,8 @@ def case_his_folders():
     i = got_in(h, site, link, b"%PDF one")
     said = use(h, "place", item=i, to="desktop", **{"as": "pc_folder"})
     check((DESK / "notes.pdf").read_bytes() == b"%PDF one" and h.question() == "", f"where his words say: no question: {said}")
+    under = h.told()
+    check(under == [f"Saved in `{DESK}`: `notes.pdf`."], f"and the computer says under the answer where it went: {under}")
     check([p.name for p in DESK.iterdir()] == ["notes.pdf"], "nothing else is left there")
     try:
         check("ZoneId=3" in open(f"{DESK / 'notes.pdf'}:Zone.Identifier").read(), "Windows knows it is from the web")

@@ -28,8 +28,8 @@ JOB_S = ASK_S = 24 * 3600        # how long a job lasts, and a question waits
 ALWAYS = {"always", "yes always", "always yes", "always allow", "yes always allow"}
 AFTER_WEB = "Ask After Web"
 # what an "always" can be for, besides Ask After Web: a site, new files in a folder, programs that change a folder, a copy of a
-# folder into a project, a kind of question by its name
-KINDS = ("site", "folder", "run_folder", "copy_folder", "kind", "link")
+# folder into a project, a kind of question by its name. "writes" (12-27): "who|folder", one program or project writing in one folder
+KINDS = ("site", "folder", "run_folder", "copy_folder", "kind", "link", "writes")
 
 
 def _file():
@@ -112,7 +112,7 @@ def _asks_again(said: str) -> str:
     m = re.fullmatch(r"(?:please )?(?:ask(?: me)? again|start asking(?: me)?) (?:for|about|before) (.{1,300}?)(?: please)?", said)
     name = m[1].strip("\"'`\u201c\u201d").rstrip("\\/") if m else ""
     kept = [(k, x) for k in KINDS for x in switches()[k]
-            if name and (x.partition("@")[0] if k == "link" else x.rstrip("\\/")) == name]
+            if name and (x.partition("@")[0] if k == "link" else x.partition("|")[2].rstrip("\\/") if k == "writes" else x.rstrip("\\/")) == name]
     if kept:
         def put(d):
             for k, x in kept:
@@ -144,6 +144,12 @@ _VERB = re.compile(r"\b(?:put|save|copy|place|move|download|get|grab|fetch|make|
 _PLACES = {"desktop": r"(?:my |the )?(?:pc |computer |windows )?desktop(?! app| version| pc| computer| program| site| background)",
            "documents": r"(?:my |the )(?:documents|docs)(?: folder)?",
            "downloads": r"(?:my |the )downloads(?: folder)?"}
+# 12-27: a folder of his is granted by clear wording only: a word for putting something there, and his folder called his ("my
+# desktop", "the Documents folder") or a whole path. Anything less is asked. (_PLACES above still reads what he says to leave alone.)
+_PUT = re.compile(r"\b(?:put|save|copy|place|move|download|export|store|extract|unpack|drop)\b", re.I)
+_HIS_PLACES = {"desktop": r"my (?:pc |computer |windows )?desktop\b(?! app| version| pc| computer| program| site| background)",
+               "documents": r"(?:(?:my|the) documents folder|my documents)\b",
+               "downloads": r"(?:(?:my|the) downloads folder|my downloads)\b"}
 _PATH = re.compile(r"""\b(?:in|into|to|onto|on|under|at)\s+(?:the folder |folder )?(?:["“]([A-Za-z]:[\\/][^"”<>|?*\n]*)["”]|([A-Za-z]:[\\/][^\s"“”'<>|?*,;]*))""")
 _LINK = re.compile(r"https?://[^\s<>\"“”]+", re.I)
 _USE = re.compile(r"\b(?:use|using|switch(?:ing)? (?:me )?(?:over )?to|(?:try|run) (?:it|that|this|them))\b", re.I)
@@ -184,8 +190,8 @@ def grants(text: str) -> dict:
             continue
         if _VERB.search(part) or _USE.search(part) or not re.sub(r"\x00\d+\x00|\W", "", part):       # asked for, or the bare link
             out["links"] += [kept[int(i)] for i in re.findall(r"\x00(\d+)\x00", part)]
-        if _VERB.search(part):
-            out["places"] += places
+        if _PUT.search(part):
+            out["places"] += [p for p in places if p not in _HIS_PLACES or re.search(rf"\b(?:on|onto|to|in|into)\s+{_HIS_PLACES[p]}", part, re.I)]
         out["use"] = out["use"] or bool(_USE.search(part))
     out["places"] = [p for p in dict.fromkeys(out["places"]) if p not in out["no"]]
     return out

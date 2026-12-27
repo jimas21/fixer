@@ -2100,6 +2100,18 @@ SERVICE_START = ("import runpy, sys; script, root = sys.argv[1:3]; sys.path.inse
 GATE: list = []                  # set by the server: (port, key) of its VPN door
 
 
+def _own_folders(name: str) -> dict[str, str]:
+    """A service of Fixer's own has its user's folder, and its programs' things, inside, as the helpers do (12-27)."""
+    from pathlib import Path
+    import fixer_wall as wall
+    home = fu.ROOT / "helpers" / "services" / re.sub(r"[^\w-]", "-", name)
+    hf = os.environ.get("HF_HOME")                       # (where the models are)
+    env = wall.inside(home, home / "cache", hf=Path(hf) if hf else None)
+    wall.made_home(home)
+    os.makedirs(env["TEMP"], exist_ok=True)
+    return env
+
+
 class _Walled:
     """A program under tools/ that runs behind the wall, with what Services asks of a process."""
 
@@ -2111,7 +2123,8 @@ class _Walled:
         args = [str(x).replace("{port}", str(port)) for x in s.get("args") or []]
         wall.open_places()
         self.run = wall.start([*([sys.executable, "-u"] if exe.suffix.lower() == ".py" else []), str(exe), *args], exe.parent,
-                              wall.environment(PORT=str(port), HOST="127.0.0.1", FIXER_SERVICE_PORT=str(port), FIXER_SERVICE_HOST="127.0.0.1"))
+                              wall.environment(PORT=str(port), HOST="127.0.0.1", FIXER_SERVICE_PORT=str(port), FIXER_SERVICE_HOST="127.0.0.1"),
+                              run=wall.BESIDE_SERVER)     # (it runs as long as Fixer does: a folder of his does not wait for it)
         self.kill = self.run.stop
 
     def poll(self):
@@ -2149,7 +2162,7 @@ class Services:
         dead = dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"), fu.DEAD_PROXY) | {"NO_PROXY": "127.0.0.1,localhost"} if fu._vpn_on() else {}
         p = _Walled(s, port) if tool else subprocess.Popen([sys.executable, "-u", "-c", SERVICE_START, str(fu.ROOT / script), str(fu.ROOT)], cwd=str(fu.ROOT), stdin=subprocess.PIPE,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             env={**os.environ, "FIXER_SERVICE_PORT": str(port), "FIXER_SERVICE_HOST": "127.0.0.1", **dead},
+                             env={**os.environ, **_own_folders(name), "FIXER_SERVICE_PORT": str(port), "FIXER_SERVICE_HOST": "127.0.0.1", **dead},
                              creationflags=NO_WINDOW | 0x4 if sys.platform == "win32" else 0)      # 0x4: suspended
         job = None
         if not tool and sys.platform == "win32":         # (a tool's tree is the wall's own job)

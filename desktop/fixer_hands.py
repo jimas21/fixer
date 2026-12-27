@@ -210,7 +210,12 @@ class Hands:
         for x in (x for n in needs for x in n["saves"]) if not (whys & {"replace", "program", "deep"} or self._deep(parts)) else ():
             saves += [x] if x not in saves else []
         tail = "\n\nReply **yes** or **no**."
-        if saves:
+        if writes := [w.partition("|")[0] for k, w in saves if k == "writes"]:           # a folder of his for a program
+            who = writes[0] if len(set(writes)) == 1 else "these programs"
+            who = "this project" if who.startswith("project:") else "this chat" if ":" in who else who
+            tail = f"\n\nReply **yes**, **always** or **no**. Always: {who} in {'this folder' if len(writes) == 1 else 'these folders'}."
+            tail += " Also turns Ask After Web off." if any(k == "after_web" for k, _ in saves) else ""
+        elif saves:
             off = ["turns Ask After Web off" if k == "after_web" else f"stops these questions for {w.partition('@')[0] if k == 'link' else w}" for k, w in saves]
             tail = f"\n\nReply **yes**, **always** or **no**. Always {' and '.join(off)}."
         head = self._head(parts)
@@ -229,7 +234,7 @@ class Hands:
             return "Updating itself is off. Turn it on and " + ("install?" if [p.get("kind") for p in mine] == ["install"] else "go on?")
         does, runs = {p["do"] for p in parts}, sum(p["do"] == "terminal" for p in parts)
         if runs:
-            return "Go ahead with these?" if len(does) > 1 else "Run this?" if runs == 1 else "Run these?"
+            return "Go ahead with these?" if len(does) > 1 else _hand("terminal").head(parts) or ("Run this?" if runs == 1 else "Run these?")
         own = [_hand(p["do"]) for p in parts]            # (a hand may have a heading of its own)
         if any(hasattr(m, "head") for m in own):
             return own[0].head(parts) if all(m is own[0] for m in own) else "Do these?"

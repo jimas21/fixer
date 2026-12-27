@@ -64,7 +64,7 @@ RUNS: dict = {}                                          # command -> (exit code
 WINDOW = [60_000]
 
 
-def start(argv, label, *, slot, mode, pid, cwd, env, minutes, feed=None, background=False, folders=(), leave=(), ident="", cancel=None, window=False):
+def start(argv, label, *, slot, mode, pid, cwd, env, minutes, feed=None, background=False, folders=(), leave=(), ident="", cancel=None, window=False, make=()):
     code, out, does = RUNS.get(label, (0, "", None))
     job = term.Job(label, slot, mode, pid, cwd, background, ident)
     job.run, job.ear = types.SimpleNamespace(code=code, stop=lambda: None), types.SimpleNamespace(join=lambda t: None)
@@ -82,7 +82,7 @@ def start(argv, label, *, slot, mode, pid, cwd, env, minutes, feed=None, backgro
 
 
 term.start, wall.ready, wall.open_places, wall.close_reading = start, lambda: "", lambda: None, lambda d: None
-wall.Grant = lambda d, cancel=None: types.SimpleNamespace(end=lambda: None)
+wall.Grant = lambda d, cancel=None, run=None: types.SimpleNamespace(end=lambda: None)
 fd._chat_packs = lambda: PACKS
 fd._chat_ctx = lambda repo=None: WINDOW[0]
 fd._prompt_tokens = lambda port, body, cancel=None, written=None: (len(json.dumps([body["messages"], body.get("tools")])) // 4, True)
@@ -381,11 +381,11 @@ def case_a_question():
     c = on("asking")
     his = ROOT.parent / (ROOT.name + "-his")
     his.mkdir(exist_ok=True)
-    real, term.places = term.places, lambda command, top, cwd, given=(): [str(his)]
+    real, term.places = term.places, lambda command, top, cwd, given=(), known=None, files=None: [str(his)]
     try:
         c.say("look there", [[("terminal", {"command": "Get-ChildItem"})], "It waits for you."])
         ask = [f["v"] for f in c.frames if f["t"] == "ask"]
-        check(len(ask) == 1 and ask[0]["answers"] == ["yes", "always", "no"] and ask[0]["title"] == "Run this?" and str(his) in ask[0]["text"], f"the question: {ask}")
+        check(len(ask) == 1 and ask[0]["answers"] == ["yes", "always", "no"] and ask[0]["title"].startswith("Let a command write in ") and str(his) in ask[0]["text"], f"the question: {ask}")
         check(ask[0]["text"] in c.answer and c.frames[-1]["t"] != "step", "it stands under the answer as before")
         s = c.ended()[-1]
         check((s["kind"], s["state"], s["title"]) == ("ask", "waiting", "Waits for Your Yes"), f"and the step says so: {s}")

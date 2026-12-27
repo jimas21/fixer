@@ -82,6 +82,15 @@ def py(code: str, *args: str, **k) -> tuple[int | None, str]:
     return run([sys.executable, "-B", str(PROJECT / "x.py"), *args], **k)
 
 
+def busy(f, words: str) -> bool:
+    try:
+        got = f()
+    except wall.Busy as e:
+        return str(e) == words
+    got.stop() if hasattr(got, "stop") else got.end()
+    return False
+
+
 def could(*folders, deep: int = 0) -> list[list[str]]:
     for d in folders:
         (Path(d) / "a.txt").write_text("x", encoding="utf-8")
@@ -129,13 +138,17 @@ def case_nothing_without_it():
 
 
 def case_home():
-    """12-26: a program behind the wall has a home in the open folders, and the owner's own when his folder is part of the job."""
-    env, his = wall.environment(), wall.environment(his_home=True)
+    """12-27: a program behind the wall has its home in the open folders, never the owner's own."""
+    env = wall.environment()
     home = str(HOME / "tools" / "cache" / "home")
     check(env["USERPROFILE"] == env["HOME"] == env["HOMEDRIVE"] + env["HOMEPATH"] == home and os.path.isdir(home), f"its home: {env['USERPROFILE']}")
     check(all(env[k].startswith(str(HOME / "tools")) and os.path.isdir(env[k]) for k in ("APPDATA", "LOCALAPPDATA")), "and its settings")
-    check(all(his.get(k) == os.environ.get(k) for k in ("USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA")) and "HOME" not in his, "his real one, as it was")
-    check(all(e.get(k) == v for e in (env, his) for k, v in wall.QUIET.items()) and {"DO_NOT_TRACK", "HF_HUB_DISABLE_TELEMETRY", "npm_config_audit"} <= set(wall.QUIET), "no usage reports")
+    check(all(os.path.isdir(os.path.join(home, x)) for x in ("Documents", "Desktop", "Downloads", "Pictures"))
+          and all(env[k].startswith(str(HOME)) for k in ("TEMP", "TMP")), "empty folders that a program expects, and its temporary files are inside")
+    own = wall.environment(home=HOME / "tools" / "sealed")
+    check(all(own[k].startswith(str(HOME / "tools" / "sealed")) and os.path.isdir(own[k]) for k in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP")),
+          f"a home of its own takes its settings and temporary files along: {own['TEMP']}")
+    check(all(env.get(k) == v for k, v in wall.QUIET.items()) and {"DO_NOT_TRACK", "HF_HUB_DISABLE_TELEMETRY", "npm_config_audit"} <= set(wall.QUIET), "no usage reports")
     check(env["SystemRoot"] == os.environ["SystemRoot"] and env["ProgramData"] == os.environ["ProgramData"], "Windows' own places stay")
     code, out = py("import os, pathlib\np = pathlib.Path.home() / 'AppData' / 'LocalLow' / 'x'\np.mkdir(parents=True)\n(p / 'a').write_text('1')\nprint(p)")
     check(code == 0 and home in out and (Path(home) / "AppData" / "LocalLow" / "x" / "a").is_file(), f"it writes there: {code} {out}")
@@ -263,6 +276,71 @@ def case_grant():
         check(bare(HOME / "code"), "a link in an open folder opens nothing")
     os.rmdir(BESIDE / "way")
     check(not (HOME / "wall" / "open.json").exists(), "the list is empty")
+
+
+def case_his_folders():
+    """12-27: a folder of his is open to one run at a time, and what starts or signs in by itself in it is never open."""
+    two = Path(TMP) / "beside-two"
+    two.mkdir()
+    wait = "import time\ntime.sleep(30)"
+    (PROJECT / "wait.py").write_text(wait, encoding="utf-8")
+    start = lambda **k: wall.start([sys.executable, "wait.py"], PROJECT, **k)  # noqa: E731
+    with wall.Grant(BESIDE, run="one"):
+        check(busy(lambda: start(run="two"), wall.HELD_BY_ONE), "another run starts nothing while a folder of his is open")
+        check(busy(start, wall.HELD_BY_ONE), "nor does the server's own")
+        check(busy(lambda: start(rank=wall.ABOVE), wall.HELD_BY_ONE), "nor a connection's program")
+        check(busy(lambda: wall.Grant(two, run="two"), wall.HELD_BY_ONE), "nor is another folder opened for another run")
+        with wall.Grant(two, run="one"):
+            check(True, "the run that holds one may hold two")
+        with start(run="one") as p:
+            check(p.going(), "and its program goes")
+        with wall.Grant(PROJECT, run="two"):
+            check(True, "Fixer's own folders are nobody's")
+    with start(run="two"):
+        check(busy(lambda: wall.Grant(BESIDE, run="one"), wall.STILL_RUNS), "not opened beside another run's program")
+        with wall.Grant(HOME / "work" / "abc", run="one"):
+            check(True, "a folder of Fixer's own is")
+    with start(run=wall.BESIDE_SERVER), wall.Grant(BESIDE, run="one"):
+        check(True, "a tool that runs beside the server is not waited for")
+    waiting = start(rank=wall.ABOVE)
+    wall.END_IDLE.append(waiting.stop)
+    try:
+        with wall.Grant(BESIDE, run="one"):
+            check(not waiting.going(), "what only waits is ended first")
+    finally:
+        wall.END_IDLE.remove(waiting.stop)
+        waiting.stop()
+    # ---- never opened
+    docs = Path(TMP) / "him" / "Documents"
+    apart = {"keys": docs / ".ssh", "PowerShell": docs / "PowerShell", "startup": docs / "Start Menu" / "Programs" / "Startup"}
+    for d in apart.values():
+        d.mkdir(parents=True)
+        (d / "a.txt").write_text("his", encoding="utf-8")
+    never = [*apart.values(), Path(TMP) / "him" / "AppData" / "LocalLow" / "x", Path(TMP) / "him" / ".aws"]
+    for d in never:
+        d.mkdir(parents=True, exist_ok=True)
+        check(off(lambda d=d: wall.Grant(d)) and wall.why_not(d), f"never opened: {d.parent.name}/{d.name}")
+    check(all(wall.why_not(os.path.join(os.environ.get(k, r"C:\Program Files"), "x")) for k in ("ProgramFiles", "ProgramData")), "nor the whole PC's")
+    check(wall.another_computer(r"\\server\share\x") and wall.why_not(r"\\server\share\x") and off(lambda: wall.Grant(r"\\127.0.0.1\C$")), "nor another computer's")
+    check(wall.why_not(docs / "new" / "one") == "" and wall.why_not(docs / ".ssh" / "new"), "a folder that is not there yet is judged by where it would be")
+    with wall.Grant(docs, run=str(os.getpid())) as g:
+        got = could(docs, *apart.values())
+        check(got[0] == ALL and got[1:] == [["read"]] * 3, f"inside a folder he said yes to they stay shut: {got}")
+        code, out = py("import os, sys\nfor d in sys.argv[1:]:\n    for f in (lambda: os.rename(d, d + '-aside'), lambda: os.rmdir(d)):\n"
+                       "        try: f(); print('moved', d)\n        except OSError: pass", *map(str, apart.values()), str(docs / "Start Menu"))
+        check("moved" not in out and all(d.is_dir() for d in apart.values()), f"and can't be moved aside: {out}")
+        check((docs / ".ssh" / "a.txt").write_text("still his") > 0, "he writes there as ever")
+        py("import os, sys\nos.makedirs(sys.argv[1])", str(docs / ".gnupg"))
+    check(g.appeared == [os.path.normcase(docs / ".gnupg")], f"one that was not there before is named: {g.appeared}")
+    check(all(bare(d) for d in (docs, *apart.values())) and not (HOME / "wall" / "open.json").exists(), "all as it was afterwards")
+    for first, last in ((docs, docs.parent), (docs.parent, docs)):      # two yeses that both cover them
+        a, b = wall.Grant(first), wall.Grant(last)
+        a.end()
+        check(could(docs / ".ssh") == [["read"]], f"still shut with one of two yeses left ({last.name})")
+        b.end()
+        check(all(bare(d) for d in apart.values()), f"and no mark stays ({last.name})")
+    (docs / ".ssh").rename(docs / ".ssh2")
+    check((docs / ".ssh2").is_dir(), "and nothing is held any more")
 
 
 def case_cut_off():
@@ -449,7 +527,7 @@ def main() -> int:
         for d in (PROJECT, *SHUT.values()):
             d.mkdir(parents=True)
         wall.open_places()
-        for case in (case_nothing_without_it, case_home, case_only_ours, case_it_holds, case_writes, case_grant, case_cut_off, case_real_work, case_launcher, case_reading, case_proof,
+        for case in (case_nothing_without_it, case_home, case_only_ours, case_it_holds, case_writes, case_grant, case_his_folders, case_cut_off, case_real_work, case_launcher, case_reading, case_proof,
                      case_moved, case_guard, case_above):
             t = time.monotonic()
             case()

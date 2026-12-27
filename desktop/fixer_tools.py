@@ -343,7 +343,7 @@ def unpack(src: Path, to: Path, free: int, skip: str = "") -> Path:
                 shutil.rmtree(to)
                 to.mkdir()
                 _other(src, to, out)
-        elif head == b"7z\xbc\xaf\x27\x1c" or head[:2] == b"MZ":
+        elif head == b"7z\xbc\xaf\x27\x1c" or head[:2] == b"MZ" or head == b"\xd0\xcf\x11\xe0\xa1\xb1":      # (the last: an .msi)
             _other(src, to, out)
         else:
             _tar(src, out)
@@ -451,17 +451,19 @@ def _rust(root: Path) -> None:
 
 # ---------------------------------------------------------------- trying it
 
-def behind(argv: list[str], cwd: Path, path=(), grant: Path | None = None, seconds: float = ANSWER_S, look=None, **env: str) -> tuple[int | None, str]:
+def behind(argv: list[str], cwd: Path, path=(), grant: Path | None = None, seconds: float = ANSWER_S, look=None, shown: bool = False,
+           **env: str) -> tuple[int | None, str]:
     """Runs a program behind the wall and waits: (its exit code, None = it did not end; the first of its words). `grant`: the one
-    folder more it may write in. `look` is called every second and may raise."""
+    folder more it may write in. `look` is called every second and may raise. `shown`: its windows open on his screen."""
     base = wall.environment()
     full = {**base, "PATH": os.pathsep.join([*path, base["PATH"]]), **env}
     said, held, r = bytearray(), None, None
     try:
-        held = wall.Grant(grant) if grant else None
+        who = "tool:" + os.urandom(4).hex()              # (a folder of his is open to one run at a time)
+        held = wall.Grant(grant, run=who) if grant else None
         r, w = os.pipe()
         try:
-            run = wall.start(argv, cwd, full, stdout=w)
+            run = wall.start(argv, cwd, full, stdout=w, shown=shown, run=who if held else None)
         finally:
             os.close(w)
 
@@ -562,14 +564,15 @@ def _away(d: Path) -> None:
             _move(d, room / "gone")
 
 
-def install(src: Path, part: dict, card: dict, free: int) -> tuple[str, dict]:
-    """A fetched tool: unpacked, tried, put beside its other versions and in use. (what to say, how it is taken back)"""
+def install(src: Path, part: dict, card: dict, free: int, packed: bool = False) -> tuple[str, dict]:
+    """A fetched tool: unpacked, tried, put beside its other versions and in use. (what to say, how it is taken back)
+    `packed`: it is an installer, so it is only unpacked, never copied as the program itself."""
     known = goes_ahead(card)
     s = tool_starters.STARTERS.get(known) or {}
     name = known or tool_name(part.get("tool") or "", card["name"])
     with _room() as room:
         (room / "in").mkdir()
-        if is_program(card):
+        if is_program(card) and not packed:
             if card["name"].lower().endswith(".msi"):
                 raise Trouble("that is an installer")
             root = room / "in"
@@ -629,10 +632,42 @@ def wants_admin(src: Path) -> bool:
 
 
 def installer(card: dict, src: Path) -> bool:
-    """Must a click at the PC be expected? Before it is here, only its name tells."""
+    """Is it one that installs, not one that is used as it is: an .msi, one called so, or one that asks for administrator rights."""
     if not is_program(card):
         return False
-    return card["name"].lower().endswith(".msi") or (wants_admin(src) if src.is_file() else bool(re.search(r"setup|install", card["name"], re.I)))
+    return bool(card["name"].lower().endswith(".msi") or re.search(r"setup|install", card["name"], re.I)) or (src.is_file() and wants_admin(src))
+
+
+def needs_admin(card: dict, src: Path) -> bool:
+    """Is it known that it needs administrator rights: it says so itself, or it was found out when it was tried inside."""
+    return bool(card.get("admin")) or (is_program(card) and src.is_file() and wants_admin(src))
+
+
+INSIDE_FAILED = "The installer could not finish inside Fixer's folder. Nothing outside was changed."
+
+
+def run_installer(src: Path, card: dict, name: str, folder: Path | None = None) -> str:
+    """After his yes: an installer without administrator rights, run behind the wall with its windows on his screen. It writes in
+    the tools under `name` (its user's folders are there) and in `folder` if he said yes to one; anywhere else it is refused."""
+    top = _top() / name / "installed"
+    for d in (top.parent.parent, top.parent, top):
+        d.mkdir(parents=True, exist_ok=True)
+        sec.encrypt(d)
+    program = top / ff.clean_name(card["name"])
+    shutil.copyfile(src, program)
+    env = wall.environment(home=top)
+    made = lambda d: {os.path.join(x, n) for x, _, names in os.walk(d) for n in names}  # noqa: E731
+    before = made(top) | (made(folder) if folder else set())
+    try:
+        code, _ = behind([str(program)], top, grant=folder, seconds=1800, shown=True, **env)
+        after = made(top) | (made(folder) if folder else set())
+    finally:
+        program.unlink(missing_ok=True)
+    wrote = {x for x in after - before if not x.startswith(str(top / "tmp"))}
+    if code != 0 or not wrote:
+        raise Trouble(INSIDE_FAILED)
+    where = f"`{top}`" + (f" and `{folder}`" if folder and after - before - made(top) else "")
+    return f"The installer ran inside Fixer's folder. What it wrote is in {where}."
 
 
 def portable_words(card: dict) -> str:
@@ -643,7 +678,8 @@ def portable_words(card: dict) -> str:
 
 
 def open_installer(src: Path, card: dict) -> str:
-    """After his yes: starts it as a double click would. Windows' own question comes on the PC's screen, and only he can answer it."""
+    """Only for one that needs administrator rights, after a yes to a question that says it can change anything on this PC: starts it
+    as a double click would, held to no folder. Windows' own question comes on the PC's screen, and only he can answer it."""
     if sec.vpn_on(fu.ROOT):                              # 12-27: Windows starts it: nothing holds it to the VPN
         return fixer_tunnel.INSTALLERS
     to = src.with_name(ff.clean_name(card["name"]))

@@ -35,6 +35,7 @@ import fixer_fetch as ff
 import fixer_secure as sec
 import fixer_tools as ft
 import fixer_update as fu
+import fixer_wall as wall
 import fixer_work
 import fixer_yes
 
@@ -524,19 +525,50 @@ def _unpacking(part: dict, env) -> None:
         emit({"t": "status", "v": f"Unpacking {part['from']['name'][:40]}"})
 
 
+def _needs_admin(card: dict) -> Trouble:
+    return Trouble("it turned out to be an installer that needs administrator rights: place it again, then the question says so. " + ft.portable_words(card))
+
+
 def _tool(src: Path, part: dict, env) -> tuple[str, dict]:
     card = part["from"]
-    if ft.installer(card, src):
-        if not part.get("installer"):                    # the question did not say so: its name did not show it before it was here
-            raise Trouble("it turned out to be an installer that needs administrator rights: place it again, then the question says so. " + ft.portable_words(card))
+    setup = bool(part.get("installer")) or (not ft.goes_ahead(card) and ft.installer(card, src))
+    if part.get("admin"):                                # the question said that it can change anything on this PC
         return ft.open_installer(src, card), {}
+    if ft.needs_admin(card, src):
+        raise _needs_admin(card)
     _unpacking(part, env)
-    top = ft._top() / ft.tool_name(part.get("tool") or "", card["name"])
+    name = ft.tool_name(part.get("tool") or "", card["name"])
+    top = ft._top() / name
     for d in (top.parent, top):                          # (it can be older than the mark of the folder it is in)
         sec.encrypt(d)
-    said, back = ft.install(src, part, card, env.free())
+    try:
+        said, back = ft.install(src, part, card, env.free(), packed=setup)     # an installer is first only unpacked
+    except ft.Trouble:
+        if not setup:
+            raise
+        said, back = _run_installer(src, part, card, name, env), {}
     src.unlink(missing_ok=True)
     return said, back
+
+
+def _run_installer(src: Path, part: dict, card: dict, name: str, env) -> str:
+    """It could not be unpacked into a tool: run inside; an .msi needs Windows' own installer, so that is asked about."""
+    if card["name"].lower().endswith(".msi"):
+        ff.change(card["id"], admin=True)
+        raise _needs_admin(card)
+    folder, made = Path(part["to"]) if part.get("to") else None, []
+    if folder and not folder.is_dir():
+        made = _courier({"do": "mkdir", "folder": str(folder)})
+    try:
+        return ft.run_installer(src, card, name, folder)
+    except ft.Trouble as e:
+        if "administrator rights" in str(e):
+            ff.change(card["id"], admin=True)
+            raise _needs_admin(card) from None
+        raise Trouble(str(e)) from None
+    finally:
+        if made:
+            _courier({"do": "unmkdir", "made": made})
 
 
 def _engine(src: Path, part: dict, env) -> tuple[str, dict]:
@@ -562,7 +594,7 @@ def _kept() -> Path:
 
 def _courier(job: dict) -> list:
     job = {"root": str(fu.ROOT), "undo": str(_kept()), **job}
-    big = sum(os.path.getsize(f[0]) for f in job["files"] if os.path.isfile(f[0]))
+    big = sum(os.path.getsize(f[0]) for f in job.get("files") or [] if os.path.isfile(f[0]))
     try:
         r = subprocess.run([sys.executable, "-I", "-B", str(COURIER)], input=json.dumps(job).encode(), capture_output=True,
                            timeout=120 + big / 5e6, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), cwd=str(fu.ROOT))
@@ -794,7 +826,14 @@ def _place(args: dict, ctx, copies: list) -> tuple[str, bool]:
         part["tool"] = str(args.get("name") or "")
         if kind == "tool" and not known:
             ft.tool_name(part["tool"], card["name"])     # (a name that can't be used is said now, not after his yes)
-            part["installer"] = ft.installer(card, ff.held_file(card))
+            here = ff.held_file(card)
+            part["admin"] = bool(card.get("admin")) or (ft.installer(card, here) and ft.needs_admin(card, here))
+            part["installer"] = part["admin"] or ft.installer(card, here)
+            part["to"] = ""
+            if part["installer"] and not part["admin"] and to:          # a folder of his it may install into
+                part["to"] = str(_folder(to, ctx.env))
+                if why := wall.why_not(part["to"]):
+                    raise Trouble(why)
         ran = f"program:{kind}:{card['url'] or card['link']}"
         if not known and (part.get("installer") or not fixer_yes.agreed(ctx.slot, ran, ctx.pid)):
             ctx.need(part, "program", ok=[ran])
@@ -868,8 +907,14 @@ def _what_runs(part: dict, card: dict) -> list[str]:
     if part["as"] == "engine":
         second = ft.is_engine(ft.official(card.get("url")))
         return ["To: the chat engines. It runs with all your rights on this PC. " + ("Only for models that need it; the others stay with Basalt." if second else "The engine before it stays.")]
+    if part.get("admin"):
+        return ["An installer that needs administrator rights. It can change anything on this PC and is not held to any folder.",
+                "Windows asks on the PC's screen, and only you can answer there. " + ft.portable_words(card)]
     if part.get("installer"):
-        return ["An installer: it may need administrator rights, so it takes a click at the PC, and it can change this PC. " + ft.portable_words(card)]
+        name = ft.tool_name(part.get("tool") or "", card.get("name") or "")
+        also = f" and in `{part['to']}` (everything in it)" if part.get("to") else ""
+        return [f"An installer. It runs inside Fixer's folder, with its window on the PC's screen. It writes in the tools as `{name}`{also}, "
+                "and nowhere else."]
     out = [f"To: the tools, as `{ft.tool_name(part.get('tool') or '', card.get('name') or '')}`. A program: it can read your files and use the network, "
            "and write only in Fixer's projects and tools."]
     like = ft.starter_name(ft.tool_name(part.get("tool") or "", card.get("name") or ""))
@@ -928,6 +973,7 @@ def _do(part: dict, card, taken, ctx) -> str:
                 "chat goes on meanwhile. Tell me in a sentence, and stop.")
     if card:
         said = put(card, part, ctx.env, ctx.work)
+        _saved(part, [part["name"]], ctx)
         if part["as"] == "chat_model" and (at := said.find(" It can't ")) > 0 and hasattr(ctx, "lines"):
             ctx.lines.append(f"{part['name']}:" + said[at:].split(" It leaves the graphics card")[0])     # said by the computer itself, whatever the model says
         return said
@@ -935,7 +981,15 @@ def _do(part: dict, card, taken, ctx) -> str:
         taken = [(part["name"], taken[0][1])]
     said, back = _pc_folder(taken, {**part, "pid": ctx.work.turn.pid}, ctx.env)
     _note(ctx.slot, "", part["name"], back, ctx.env)
+    _saved(part, [n for n, _ in taken], ctx)
     return said
+
+
+def _saved(part: dict, names: list[str], ctx) -> None:
+    """Where it went, said by the computer under the answer, whatever the model says."""
+    if part["as"] == "pc_folder" and hasattr(ctx, "lines"):
+        more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+        ctx.lines.append(f"Saved in `{part['to']}`: " + ", ".join(f"`{n[:80]}`" for n in names[:5]) + more + ".")
 
 
 def put(card: dict, part: dict, env, work=None) -> str:

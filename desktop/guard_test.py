@@ -847,6 +847,30 @@ def case_sign_in():
         ours.unlink(missing_ok=True)
 
 
+def case_own_programs_stay_inside():
+    """12-27: a service of Fixer's own and password recovery have their user's folder inside."""
+    import capabilities
+    import fixer_desktop as fd
+    import fixer_self as fs
+    import fixer_update as fu
+    got = fs._own_folders("echo")
+    check(all(got[k].startswith(str(fu.ROOT)) for k in ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "TEMP")) and os.path.isdir(os.path.join(got["USERPROFILE"], "Documents")),
+          f"a service: {got['USERPROFILE']}")
+    tool = fd.ROOT / "tools" / "pwrecover" / "1.0.0"
+    tool.mkdir(parents=True, exist_ok=True)
+    (tool / "pwrecover.py").write_text("", encoding="utf-8")
+    seen, real = [], capabilities.subprocess.run
+    capabilities.subprocess.run = lambda argv, **k: seen.append((argv, k)) or types.SimpleNamespace(stdout='{"status": "not_found"}', returncode=0)
+    try:
+        capabilities._pwrecover("recover_password_file", {"path": "~/a.zip"}, None)
+    finally:
+        capabilities.subprocess.run = real
+        shutil.rmtree(tool.parent, ignore_errors=True)
+    env = seen[0][1].get("env") or {}
+    check(all(str(env.get(k, "")).startswith(str(tool)) for k in ("USERPROFILE", "HOME", "APPDATA", "TEMP")), f"password recovery: {env.get('USERPROFILE')}")
+    check(os.path.expanduser("~/a.zip") in seen[0][0], f"and ~ in the file's name is still his folder: {seen[0][0]}")
+
+
 def main():
     for name, case in list(globals().items()):
         if name.startswith("case_"):

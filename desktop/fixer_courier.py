@@ -7,8 +7,11 @@ input (JSON):
   {"do": "put", "root": install, "folder": his folder, "undo": where a replaced file is kept, "mark": from the web?,
    "files": [[source inside root, name below folder, may it take the place of one that is there?], ...]}
   {"do": "back", "root": install, "undo": folder, "files": [[file, its size, its time, the one that was there before or ""], ...]}
+  {"do": "mkdir", "root": install, "folder": his folder}        (12-27: a program was given one that is not there yet)
+  {"do": "unmkdir", "root": install, "made": [folder, ...]}     (after it: those of them that stayed empty go again)
 
-It answers with one line of JSON: {"done": [[file, size, time, the old one or ""], ...], "why": "" or what went wrong}.
+It answers with one line of JSON: {"done": [[file, size, time, the old one or ""], ...], "why": "" or what went wrong}; for the last two
+"done" is the folders made, or taken away.
 It checks the job again itself: sources and undo inside the install, names below the folder, never a private or a Windows
 folder, nothing through a link, no file written over unless the job says so. A file has its real name only once it is whole.
 
@@ -32,6 +35,13 @@ def real(p) -> Path:
     return Path(os.path.realpath(p))
 
 
+def runs_by_itself(p: Path) -> bool:
+    """Is it, or is it in, a folder whose content starts by itself? Nothing goes there (as fixer_wall._never for these two)."""
+    parts = [x.lower() for x in p.parts]
+    has = lambda *names: any(tuple(parts[i:i + len(names)]) == names for i in range(len(parts)))  # noqa: E731
+    return has("start menu", "programs", "startup") or any(has(d, x) for d in ("documents", "my documents") for x in ("powershell", "windowspowershell"))
+
+
 def allowed(folder, root) -> Path:
     """A folder of his that files may go to, as it really is on the disk."""
     said, root = str(folder), real(root)
@@ -43,6 +53,8 @@ def allowed(folder, root) -> Path:
         raise No("name a folder on this computer, not a whole drive or a network place")
     if any(x.lower() in PRIVATE for x in p.parts) or p == root or root in p.parents or p in root.parents or p == real(Path.home()):
         raise No("that folder is Windows' own, private, or the server's")
+    if runs_by_itself(p):
+        raise No("what lies in that folder starts by itself")
     return p
 
 
@@ -58,7 +70,8 @@ def put(job: dict) -> list:
     todo = []
     for src, name, over in job["files"]:                 # everything is checked before anything is written
         src, to = inside(src, root), folder / name
-        if not src.is_file() or ":" in name or ".." in Path(name).parts or Path(name).is_absolute() or real(to) != Path(os.path.abspath(to)) or folder not in real(to).parents:
+        if not src.is_file() or ":" in name or ".." in Path(name).parts or Path(name).is_absolute() or real(to) != Path(os.path.abspath(to)) or folder not in real(to).parents \
+                or runs_by_itself(to):
             raise No(f"{name[:80]} can't go there")
         if os.path.lexists(to) and not (over and to.is_file()):
             raise No(f"there is a {name[:80]} already")
@@ -127,11 +140,42 @@ def back(job: dict) -> list:
     return done
 
 
+def mkdir(job: dict) -> list:
+    """Makes the levels of a folder that are not there, one by one, none through a link. Says which it made."""
+    folder, todo, done = allowed(job["folder"], job["root"]), [], []
+    p = folder
+    while not os.path.lexists(p) and p.parent != p:
+        todo.append(p)
+        p = p.parent
+    for d in reversed(todo):
+        if real(d.parent) != Path(os.path.abspath(d.parent)):
+            raise No("a folder on the way is a link to another place")
+        os.mkdir(d)
+        done.append(str(d))
+    if not folder.is_dir():
+        raise No(f"{folder.name[:80]} is not a folder")
+    return done
+
+
+def unmkdir(job: dict) -> list:
+    done = []
+    for name in reversed(job["made"]):
+        p = Path(name)
+        if allowed(p, job["root"]) != Path(os.path.abspath(p)):
+            continue                                     # it is a link now: left alone
+        try:
+            os.rmdir(p)                                  # only an empty one
+            done.append(name)
+        except OSError:
+            pass
+    return done
+
+
 def main() -> int:
     why, done = "", []
     try:
         job = json.loads(sys.stdin.buffer.read())
-        done = {"put": put, "back": back}[job["do"]](job)
+        done = {"put": put, "back": back, "mkdir": mkdir, "unmkdir": unmkdir}[job["do"]](job)
     except No as e:
         why = str(e)
     except OSError as e:

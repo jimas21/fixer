@@ -328,16 +328,18 @@ def _site_env(data):
 
 
 def case_an_installer():
+    """12-27: one that needs administrator rights is asked about plainly; no other starts outside."""
     site, env = fresh()
     started, real = [], ft._start_it
-    ft._start_it = started.append
+    ft._start_it = started.append                        # (nothing that could raise Windows' own question is ever started)
     try:
         link = "https://t.example/node-setup.exe"
         h = chat(f"get {link} and install it", env=env)
         i = t.got_in(h, site, link, b"MZ" + b"\0" * 2 ** 20 + b'<requestedExecutionLevel level="requireAdministrator"/>')
         place(h, i)
         q = h.question()
-        check("a click at the PC" in q and "ask for node by its name" in q and not started, f"it says so, and names the portable one: {q}")
+        check("It can change anything on this PC and is not held to any folder." in q and "ask for node by its name" in q and "**always**" not in q and not started,
+              f"it says so, and names the portable one: {q}")
         got, _ = yes(env)
         time.sleep(0.2)
         check("Windows asks on the PC's screen" in got and len(started) == 1 and started[0].endswith("node-setup.exe") and not ft.in_use(), f"his yes starts it once: {got}")
@@ -353,6 +355,74 @@ def case_an_installer():
         check("administrator rights" in str(_trouble(lambda: fp.put(c, {"as": "tool", "name": "thing.exe", "tool": ""}, env))) and len(started) == 1, "never without that sentence")
     finally:
         ft._start_it = real
+    check(sum(p.read_text(encoding="utf-8").count("os.startfile(") for p in Path(ft.__file__).parent.glob("fixer_*.py") if not p.name.endswith("_test.py")) == 1,
+          "one place starts a program as a double click does: the one for administrator rights")
+
+
+def case_an_installer_without_administrator_rights():
+    """12-27: it is unpacked, or runs behind the wall inside Fixer's folder; no double click."""
+    site, env = fresh()
+    ran, real, real_start, started = [], ft.behind, ft._start_it, []
+    ft._start_it = started.append
+
+    def behind(argv, cwd, path=(), grant=None, seconds=0, look=None, shown=False, **own):
+        if not shown:
+            return real(argv, cwd, path, grant=grant, seconds=seconds or 60, look=look, **own)
+        ran.append({"argv": argv, "cwd": cwd, "grant": grant, "env": own})
+        if "bad" in Path(argv[0]).name:
+            return 1, ""
+        (Path(own["LOCALAPPDATA"]) / "app.txt").write_text("installed", encoding="utf-8")
+        return 0, ""
+    ft.behind = behind
+    try:
+        link = "https://t.example/paint-setup.exe"
+        h = chat(f"get {link} and install it", env=env)
+        i = t.got_in(h, site, link, b"MZ" + b"\0" * 4096)
+        place(h, i)
+        q = h.question()
+        check("It runs inside Fixer's folder" in q and "as `paint`, and nowhere else." in q and "anything on this PC" not in q and not ran, f"the question: {q}")
+        got, _ = yes(env)
+        inside = TOOLS / "paint" / "installed"
+        check(len(ran) == 1 and not started and ran[0]["grant"] is None and ran[0]["env"]["USERPROFILE"] == str(inside)
+              and ran[0]["env"]["TEMP"].startswith(str(inside)) and "inside Fixer's folder" in got and (inside / "AppData" / "Local" / "app.txt").is_file(),
+              f"his yes runs it with its user's folders inside: {got} {ran}")
+        link = "https://t.example/bad-setup.exe"
+        h = chat(f"get {link} and install it", env=env)
+        i = t.got_in(h, site, link, b"MZ" + b"\1" * 4096)
+        place(h, i)
+        h.question()
+        got, _ = yes(env)
+        check("The installer could not finish inside Fixer's folder. Nothing outside was changed." in got and not started, f"one that stops: {got}")
+        # a folder of his it may install into: named in the question, and the one folder it is given
+        mine = t.HIS / "apps"
+        mine.mkdir(parents=True, exist_ok=True)
+        fp.fixer_courier.PRIVATE.discard("appdata")      # (his made-up folders lie under AppData, which the courier refuses)
+        try:
+            link = "https://t.example/draw-setup.exe"
+            h = chat(f"get {link} and install it", env=env)
+            i = t.got_in(h, site, link, b"MZ" + b"\2" * 4096)
+            place(h, i, to=str(mine))
+            q = h.question()
+            yes(env)
+        finally:
+            fp.fixer_courier.PRIVATE.add("appdata")
+        check(f"and in `{mine}` (everything in it)" in q and os.path.normcase(str(ran[-1]["grant"])) == os.path.normcase(str(mine)), f"to: {q} {ran[-1]['grant']}")
+        # an .msi that can't be unpacked needs Windows' installer: asked about as such, the next time
+        link = "https://t.example/thing.msi"
+        h = chat(f"get {link} and install it", env=env)
+        i = t.got_in(h, site, link, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 4096)
+        place(h, i)
+        check("It runs inside Fixer's folder" in h.question(), "first as any installer")
+        got, _ = yes(env)
+        check("administrator rights" in got and not started and len(ran) == 3, f"not started: {got}")
+        h = chat("install it then", env=env)
+        place(h, i)
+        check("It can change anything on this PC" in h.question() and not started, "and asked about plainly")
+        yes(env)
+        time.sleep(0.2)
+        check(len(started) == 1 and started[0].endswith("thing.msi"), f"his yes starts it: {started}")
+    finally:
+        ft.behind, ft._start_it = real, real_start
 
 
 # ---------------------------------------------------------------- engines

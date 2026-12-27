@@ -9,6 +9,12 @@ cannot get its rank back, nor can what it starts. So it writes only in the folde
   Projects, tools, tmp       in Fixer's own folder: always (open_places)
   a folder he said yes to    for as long as a Grant is held; the mark is taken off when the last one ends
 
+A folder of his is open to one run at a time (12-27): while a Grant for one is held no other run starts a program, and it is not
+given while another run's program is still there. Ranks can't tell two runs apart: a program takes the rank of the file it lies
+in when that is lower, so one from tools or a project could not be given a higher one. Folders in it whose content starts or signs
+in by itself (Startup, PowerShell profiles, keys, browser profiles) keep the ordinary rank and are held, so they can't be moved
+aside either (APART).
+
 Tried on 12-25, all without administrator rights:
   - A "write restricted" token (the first plan) does NOT hold: Windows checks it for writing but not for deleting, so a
     program could delete and rename Fixer's code. It also breaks named pipes (node, multiprocessing) and pip.
@@ -86,6 +92,13 @@ _SHUT = f"S:(ML;OICI;NWNRNX;;;{_ME})"                    # the rank of this prog
 
 
 PROGRAMS_OFF = "programs are off while the VPN is on"
+HELD_BY_ONE = "another program is writing in a folder of yours: stop it, or wait"
+STILL_RUNS = "another program is still running, and a folder of yours opens to one program at a time: stop it, or wait"
+END_IDLE: list = []                                      # [f()] ends programs that only wait for more to do (fixer_links.py)
+_APART = threading.RLock()                               # between "is anything else there" and what follows from it
+# a tool that runs beside the server (fixer_self.Services) is not waited for: it runs as long as Fixer does, so waiting would be for ever
+BESIDE_SERVER = "service"
+HOME_FOLDERS = ("Documents", "Desktop", "Downloads", "Pictures")      # empty ones in the home of a program, so that one that expects them works
 
 
 class Off(Exception):
@@ -318,15 +331,45 @@ def _under(p: str, top: str) -> bool:
     return p == top or p.startswith(top.rstrip("\\") + "\\")
 
 
-def _allowed(folder: str | Path) -> str:
-    """The folder as it can be granted, or Off: why it can't."""
-    p, home = os.path.normcase(os.path.abspath(folder)), _real(HOME)
-    if p.startswith("\\\\"):
-        raise Off("a folder on another computer can't be opened or shut from here")
-    if not os.path.isdir(p):
-        raise Off(f"{folder} is not a folder here")
-    if _real(p) != p:
-        raise Off(f"{folder} is a link to {os.path.realpath(p)}: name that folder")
+def _never(p: str) -> str:
+    """Why this folder is never opened to programs, "" = it may be. `p`: a whole path, lower case."""
+    parts = p.split("\\")
+    has = lambda *names: any(tuple(parts[i:i + len(names)]) == names for i in range(len(parts)))  # noqa: E731
+    if {".ssh", ".gnupg", ".aws", ".azure", ".kube"} & set(parts):
+        return "your keys and sign-ins are kept there"
+    if has("start menu", "programs", "startup"):
+        return "what lies there starts by itself"
+    if any(has(d, x) for d in ("documents", "my documents") for x in ("powershell", "windowspowershell")):
+        return "what lies there runs when PowerShell starts"
+    if any(has(*x) for x in (("google", "chrome", "user data"), ("google", "chrome beta", "user data"), ("google", "chrome sxs", "user data"),
+                             ("microsoft", "edge", "user data"), ("bravesoftware",), ("chromium", "user data"), ("vivaldi", "user data"),
+                             ("opera software",), ("mozilla", "firefox"))):
+        return "a browser keeps your sign-ins there"
+    if has("appdata", "locallow"):
+        return "Windows keeps it open to programs by itself"
+    for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"):
+        if os.environ.get(k) and _under(p, os.path.normcase(os.environ[k])):
+            return "it belongs to the whole PC"
+    return ""
+
+
+def _disk(p: str) -> tuple[int, int]:
+    """(what kind of drive Windows says it is, what its file system can do; 0 = not told). Asked by the letter, nothing on it is opened."""
+    root, flags = p[:2] + "\\", D()
+    kind = _k.GetDriveTypeW(ctypes.c_wchar_p(root))
+    if kind == 4 or not _k.GetVolumeInformationW(ctypes.c_wchar_p(root), None, 0, None, None, ctypes.byref(flags), None, 0):
+        return kind, 0
+    return kind, flags.value
+
+
+def another_computer(folder: str | Path) -> bool:
+    p = os.path.normcase(os.path.abspath(folder))
+    return p.startswith("\\\\") or _disk(p)[0] == 4
+
+
+def _rules(p: str, folder) -> None:
+    """What a folder must be for his yes to open it, whether it is there yet or not. Off: why not."""
+    home = _real(HOME)
     if _under(home, p):
         raise Off("Fixer's own folder is in it")
     if _under(p, home) and not any(_under(p, os.path.join(home, x.lower())) for x in OPEN) \
@@ -336,7 +379,101 @@ def _allowed(folder: str | Path) -> str:
     wide = {os.path.join(user, "appdata"), *(os.path.join(user, "appdata", x) for x in ("local", "locallow", "roaming"))}   # every program's data
     if len(p) <= 3 or _under(user, p) or p in wide or _under(p, _real(os.environ.get("SystemRoot", r"C:\Windows"))):
         raise Off(f"{folder} is too much to open at once: name a folder in it")
+    if not _under(p, home):
+        if why := _never(p):
+            raise Off(f"{folder} is never opened to programs: {why}")
+        kind, can = _disk(p)
+        if can and not can & 0x8:                        # FILE_PERSISTENT_ACLS: FAT and exFAT keep no rights
+            raise Off(f"{folder} is on a disk that can't hold a program to one folder")
+
+
+def _allowed(folder: str | Path) -> str:
+    """The folder as it can be granted, or Off: why it can't."""
+    p = os.path.normcase(os.path.abspath(folder))
+    if another_computer(p):
+        raise Off("a folder on another computer can't be opened or shut from here")
+    if not os.path.isdir(p):
+        raise Off(f"{folder} is not a folder here")
+    if _real(p) != p:
+        raise Off(f"{folder} is a link to {os.path.realpath(p)}: name that folder")
+    _rules(p, folder)
     return p
+
+
+def why_not(folder: str | Path) -> str:
+    """Why his yes could not open this folder, made first if it is not there yet; "" = it could."""
+    p = os.path.normcase(os.path.abspath(folder))
+    try:
+        if another_computer(p):
+            raise Off("a folder on another computer can't be opened or shut from here")
+        there = p
+        while not os.path.lexists(there) and os.path.dirname(there) != there:
+            there = os.path.dirname(there)
+        if not os.path.isdir(there):
+            raise Off(f"{there} is not a folder here")
+        if _real(there) != there:
+            raise Off(f"{there} is a link to {os.path.realpath(there)}: name that folder")
+        _rules(p, folder)
+    except Off as e:
+        return str(e)
+    return ""
+
+
+def _apart(p: str) -> list[str]:
+    """The folders in `p` that are never opened (_never), the outermost of each."""
+    got = []
+    for d, dirs, _files in os.walk(p):
+        for x in list(dirs):
+            full = os.path.normcase(os.path.join(d, x))
+            if os.path.isjunction(full):
+                dirs.remove(x)
+            elif _never(full):
+                got.append(full)
+                dirs.remove(x)
+    return got
+
+
+def _set_apart(folders: list[str], book: dict) -> list[list[str]]:
+    """Gives each the ordinary rank, which is not handed down from the folder above. [[folder, the mark it had of its own or ""], ...]"""
+    before = {a: own for e in book.values() for a, own in e.get("apart") or ()}       # (what another yes set apart already)
+    got = []
+    for a in folders:
+        was = _marked(a)
+        own = before[a] if a in before else was if was and "ID" not in was.partition("(ML;")[2].partition(";")[0] else ""
+        got.append([a, own])
+        if not (was and not _low(was) and "ID" not in was.partition("(ML;")[2].partition(";")[0]) and not _mark(a, f"S:(ML;OICI;NW;;;{_ME})"):
+            raise Off(f"Windows did not keep {a} shut")
+    return got
+
+
+def _together(p: str, book: dict) -> None:
+    """The folders that were set apart for `p` are as they were; one that another yes has set apart too stays."""
+    others = {a for q, e in book.items() if q != p and e["by"] for a, _ in e.get("apart") or ()}
+    for a, own in book[p].get("apart") or ():
+        if a not in others and os.path.isdir(a):
+            _mark(a, own or "S:")
+
+
+def _keep(folder: str) -> int:
+    """Holds a folder open, so that nobody can rename or delete it meanwhile. (Reading and writing in it go on as ever.)"""
+    h = _k.CreateFileW(ctypes.c_wchar_p(folder), 0x1, 0x3, None, 3, 0x02200000, None)
+    if h in (None, _BAD):
+        raise Off(f"{folder} is in use by another program")
+    return h
+
+
+def _others(who: str) -> bool:
+    """Is a program there that another run started, and that could write in a folder that is opened now?"""
+    return any(r.who not in (None, who, BESIDE_SERVER) and r.rank >= RANK and r.going() for r in list(_LIVE))
+
+
+def _held_by_another(who: str) -> bool:
+    """Is a folder of his open for another run? (The list is replaced whole, so it is read without its lock.)"""
+    try:
+        book = json.loads((HOME / "wall" / "open.json").read_text(encoding="utf-8"))
+        return any(e.get("run") not in (None, who) and any(_born(x[0]) == x[1] for x in e["by"]) for e in book.values())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 # ---- a yes for a folder: counted across processes, so that the mark goes with the last one
@@ -472,11 +609,15 @@ def _shut(p: str, book: dict, stop=None) -> bool:
     if not same and not _mark_tree(p, was or "S:", stop):
         return False
     if any(_under(p, q) for q in held):
+        _together(p, book)
         return True
     try:
         if _known(book[p], p) and not all(_mark(x, "S:") for x in _left(p, book[p], held, None, stop)):
             return False
-        return not _low(_marked(p))
+        if _low(_marked(p)):
+            return False
+        _together(p, book)
+        return True
     except Off:
         if stop is None or not stop.is_set():
             raise
@@ -485,23 +626,38 @@ def _shut(p: str, book: dict, stop=None) -> bool:
 
 class Grant:
     """His yes for one folder, held while the job runs: `with Grant(folder): ...`, or end() when the job is over. End the job first:
-    a file that a program still has open stays open to it. While it is held, every program behind the wall can write there.
-    `cancel`: an event that ends the wait for the list, and the marking."""
+    a file that a program still has open stays open to it. A folder of his is open to one `run` at a time (as given to start()):
+    Busy while another run has one, or has a program going. `cancel`: an event that ends the wait for the list, and the marking.
+    `appeared`: after end(), folders of the kind that is never opened that were not there before and are now."""
 
-    def __init__(self, folder: str | Path, cancel=None):
+    def __init__(self, folder: str | Path, cancel=None, run: str | None = None):
         self.path = p = _allowed(folder)
         self.me = [os.getpid(), _born(os.getpid()), os.urandom(8).hex()]
         self.held = False
+        self.out, self.run = not _under(p, _real(HOME)), run or str(os.getpid())
+        self.kept, self.apart, self.appeared = [], [], []
         # nobody can swap the folder for a link between the look and the mark: it is held open meanwhile
         h = _k.CreateFileW(ctypes.c_wchar_p(p), 0x1, 1, None, 3, 0x02200000, None)
         if h in (None, _BAD):
             raise Off(f"{folder} is in use by another program")
         stop = _Either(cancel, ERASING)
+        apart_held = False
         try:
             with _book(stop) as (book, save):
                 fresh = p not in book
             low = _before(p) if fresh else []            # (looked through without the list: nobody waits for it meanwhile)
+            apart = _apart(p) if self.out else []
+            if self.out and _others(self.run):
+                for end in END_IDLE:
+                    end()
+            _APART.acquire()
+            apart_held = True
             with _book(stop) as (book, save):
+                if self.out:
+                    if _others(self.run):
+                        raise Busy(STILL_RUNS)
+                    if any(e["by"] and e.get("run") not in (None, self.run) for e in book.values()):
+                        raise Busy(HELD_BY_ONE)
                 _stop(stop)
                 _allowed(p)
                 mark, inside = _marked(p), any(_under(p, q) for q in book if q != p)
@@ -511,21 +667,51 @@ class Grant:
                 already = bool(e["by"]) and not e.get("ending") and _low(mark)       # somebody holds it open: all of it is marked
                 e["by"].append(self.me)
                 e.pop("ending", None)
+                if self.out:
+                    e["run"] = self.run
                 save()                                   # first the list: a mark that is not on it would stay for ever
+                try:
+                    _APART.release()                     # whose it is stands in the list now: start() reads it there
+                    apart_held = False
+                    if apart:                            # before the folder is opened: they never are
+                        had = {a for a, _ in e.get("apart") or ()}
+                        e["apart"] = [*(e.get("apart") or ()), *_set_apart([a for a in apart if a not in had], book)]
+                        save()
+                    self.apart = [a for a, _ in e.get("apart") or ()]
+                    self.kept = [_keep(a) for a in self.apart]
+                except Off:
+                    e["by"].remove(self.me)
+                    save()
+                    self._let_go()
+                    raise
                 if not already and not _mark_tree(p, _LOW, stop):
                     e["by"].remove(self.me)
                     save()                               # (what was marked before it failed is shut at the next look)
+                    self._let_go()
                     if stop.is_set():                    # and that look is now, beside whoever was stopped
                         threading.Thread(target=_look_again, daemon=True).start()
                     _stop(stop)
                     raise Off(f"Windows did not open {folder} to programs")
                 self.held = True
         finally:
+            if apart_held:
+                _APART.release()
             _k.CloseHandle(P(h))
 
     def end(self) -> None:
-        while self.held and not self._shut_once():       # (somebody was given it meanwhile, and is done with it already)
-            pass
+        was = self.held
+        try:
+            while self.held and not self._shut_once():   # (somebody was given it meanwhile, and is done with it already)
+                pass
+        finally:
+            self._let_go()
+        if was and self.out and not ERASING.is_set() and os.path.isdir(self.path):
+            self.appeared = [a for a in _apart(self.path) if a not in self.apart]
+
+    def _let_go(self) -> None:
+        kept, self.kept = self.kept, []
+        for h in kept:
+            _k.CloseHandle(P(h))
 
     def _shut_once(self) -> bool:
         """In three steps, so that nobody waits for the list while a big folder is looked through: the mark comes off; what was marked by
@@ -562,6 +748,8 @@ class Grant:
                 own = [x for x in own if not any(_under(os.path.normcase(x), q) for q in held) and os.path.lexists(x)]
                 if not all(_mark(x, "S:") or not os.path.lexists(x) for x in own) or _low(_marked(p)):
                     self._not_shut(e, save)
+            self._let_go()
+            _together(p, book)
             del book[p]
             self.held = False
         return True
@@ -661,28 +849,32 @@ def inside(home: Path, cache: Path, kept: Path | None = None, temp: Path | None 
     return {**home_at(home), **{k: str(v) for k, v in paths.items()}}
 
 
-def environment(path: str | None = None, his_home: bool = False, **more: str) -> dict[str, str]:
+def made_home(home: str | Path) -> None:
+    """The folders a program expects of a user's folder, empty."""
+    for d in (*HOME_FOLDERS, "AppData/Roaming", "AppData/Local"):
+        os.makedirs(os.path.join(home, d), exist_ok=True)
+
+
+def environment(path: str | None = None, home: str | Path | None = None, **more: str) -> dict[str, str]:
     """Built from nothing: what Windows' own programs need, and temporary files, the package tools' stores and the user's folder in
-    Fixer's open folders. No key of the owner's is in it, unless it is named in `more`. `his_home`: the user's folder is the owner's real
-    one, for a job that names something in it or was given a folder of his: the names it uses for them must lead there."""
+    Fixer's open folders. No key of the owner's is in it, unless it is named in `more`. The user's folder is never the owner's real one,
+    also with a folder of his granted. `home`: a user's folder of its own, with its settings and temporary files (a sealed project's)."""
     names = ("SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData",
-             "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "USERPROFILE", "USERNAME", "USERDOMAIN", "COMPUTERNAME",
-             "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PUBLIC", "ALLUSERSPROFILE", "OS", "NUMBER_OF_PROCESSORS",
-             "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER")
+             "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "USERNAME", "USERDOMAIN", "COMPUTERNAME",
+             "PUBLIC", "ALLUSERSPROFILE", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER")
     c, win = HOME / "tools" / "cache", os.environ.get("SystemRoot", r"C:\Windows")
-    # 12-26: they can't write in his real one, and what looks up its home failed there or went to a place Windows leaves open in it
-    own = {} if his_home else {**home_at(c / "home"), "APPDATA": str(c / "appdata" / "Roaming"), "LOCALAPPDATA": str(c / "appdata" / "Local")}
-    for k in ("HOME", "APPDATA", "LOCALAPPDATA"):
-        if k in own:
-            os.makedirs(own[k], exist_ok=True)
+    mine = Path(home) if home else c / "home"
+    appdata, temp = (mine / "AppData", mine / "tmp") if home else (c / "appdata", HOME / "tmp")
+    own = {**home_at(mine), "APPDATA": str(appdata / "Roaming"), "LOCALAPPDATA": str(appdata / "Local"), "TEMP": str(temp), "TMP": str(temp)}
+    for d in (mine, *(mine / x for x in HOME_FOLDERS), appdata / "Roaming", appdata / "Local", *([temp] if home else ())):
+        os.makedirs(d, exist_ok=True)
     return {**{n: os.environ[n] for n in names if n in os.environ}, **own, **QUIET,
             # (a stray quote in PATH, as this PC has, stops Microsoft's compiler script)
             "PATH": (path or os.pathsep.join([f"{win}\\System32", win, f"{win}\\System32\\WindowsPowerShell\\v1.0"])).replace('"', ""),
-            "TEMP": str(HOME / "tmp"), "TMP": str(HOME / "tmp"), "PIP_CACHE_DIR": str(c / "pip"), "UV_CACHE_DIR": str(c / "uv"),
+            "PIP_CACHE_DIR": str(c / "pip"), "UV_CACHE_DIR": str(c / "uv"),
             "npm_config_cache": str(c / "npm"), "CARGO_HOME": str(c / "cargo"), "NUGET_PACKAGES": str(c / "nuget"), **more}
 
 
-# 12-26, for programs nobody sees: what would open his browser does nothing, or says that it can't, and a plot is not waited for
 HEADLESS = {"BROWSER": '"' + Path(sys.base_prefix, "python.exe").as_posix() + '" -I -S -c pass %s', "MPLBACKEND": "Agg", "STREAMLIT_SERVER_HEADLESS": "true",
             "DOTNET_WATCH_SUPPRESS_LAUNCH_BROWSER": "1"}
 _DESK: list = []                                         # the desktop's name and its handle: held, so it goes with this program
@@ -719,6 +911,13 @@ class Running:
     def __init__(self, job, proc: _Proc):
         self._job, self._proc, self.pid, self.code = job, proc, proc.pid, None
         self._lock = threading.Lock()
+        self.who, self.rank = None, 0                    # which run it belongs to (start()); a proof has none
+
+    def going(self) -> bool:
+        """Is anything of it still there, also what its first program started?"""
+        with self._lock:
+            count = (D * 12)()
+            return self._job is not None and bool(not _k.QueryInformationJobObject(P(self._job), 1, count, 48, None) or count[10])
 
     def wait(self, seconds: float | None = None) -> int | None:
         """Its exit code, or None: still running."""
@@ -832,16 +1031,23 @@ def _launch(argv: list[str] | str, cwd: str | Path, env: dict[str, str], stdio: 
 
 
 def start(argv: list[str] | str, cwd: str | Path, env: dict[str, str] | None = None, *, stdin: int | None = None, stdout: int | None = None,
-          stderr: int | None = None, flags: int = 0x08000000 | 0x4000, rank: int = RANK, shown: bool = False) -> Running:
+          stderr: int | None = None, flags: int = 0x08000000 | 0x4000, rank: int = RANK, shown: bool = False, run: str | None = None) -> Running:
     """Starts it behind the wall, or raises Off; there is no way round. stdin, stdout, stderr are open files (their numbers); None
     is nothing. `rank`: RANK, or ABOVE for one that holds a key. Without other flags it has no console window and runs below normal. `shown`: its
-    windows open on the owner's screen, for the one run he wants to see; otherwise nobody sees them (_unseen). Folders are opened with Grant."""
+    windows open on the owner's screen, for the one run he wants to see; otherwise nobody sees them (_unseen). Folders are opened with Grant;
+    `run`: the name under which they were, None = this process's own."""
     if why := ready():
         raise Off(why)
+    who = run or str(os.getpid())
     nul = os.open(os.devnull, os.O_RDWR)
     try:
-        return _launch(argv, cwd, environment() if env is None else env,
-                       (nul if stdin is None else stdin, nul if stdout is None else stdout, (nul if stdout is None else stdout) if stderr is None else stderr), flags, rank, shown)
+        with _APART:
+            if rank >= RANK and who != BESIDE_SERVER and _held_by_another(who):
+                raise Busy(HELD_BY_ONE)
+            got = _launch(argv, cwd, environment() if env is None else env,
+                          (nul if stdin is None else stdin, nul if stdout is None else stdout, (nul if stdout is None else stdout) if stderr is None else stderr), flags, rank, shown)
+            got.who, got.rank = who, rank
+            return got
     finally:
         os.close(nul)
 
@@ -1053,11 +1259,13 @@ def main(args: list[str]) -> int:
             raise Off(why)
         for d in allow:
             grants.append(Grant(d))
-        env = environment(os.environ.get("PATH"), his_home=bool(allow))
+        env = environment(os.environ.get("PATH"))
         try:
             stdio = None if window else tuple(f.fileno() for f in (sys.stdin, sys.stdout, sys.stderr))
         except (AttributeError, OSError, ValueError):    # (started without a console, by pythonw)
             stdio = None
+        if _held_by_another(str(os.getpid())):
+            raise Busy(HELD_BY_ONE)
         with _launch(args[1:], cwd, env, stdio, 0x10 if window else 0, shown=window) as run:
             while run.wait(0.2) is None:                 # (short waits: Ctrl+C is heard)
                 pass

@@ -804,21 +804,20 @@ class _Local(_Session):
             raise Trouble(why)
         pipes = [os.pipe() for _ in range(3)]            # its input, its output, its errors
         ours = [pipes[0][1], pipes[1][0], pipes[2][0]]
-        named = term.names_home(" ".join(map(str, c["argv"][1:])))
-        env, own = term.environment(top, his_home=named), {k: self.room / k for k in ("work", "data", "tmp", "cache")}
+        argv = [exe, *(term.his_named(str(a)) for a in c["argv"][1:])]     # (no shell reads them: the names of his folders are written out)
+        env, own = term.environment(top), {k: self.room / k for k in ("work", "data", "tmp", "cache")}
         shared = os.path.normcase(str(top / "cache")) + os.sep       # what the chat's programs share there is for each server its own
         env = {k: str(own["cache"] / v[len(shared):]) if os.path.normcase(v).startswith(shared) else v for k, v in env.items()}
         (own["cache"] / "global").mkdir(exist_ok=True)   # (npx fails without it)
-        if not named:                                    # 12-26: a home of its own, for each mode
-            (own["data"] / "home").mkdir(exist_ok=True)
-            env.update(wall.home_at(own["data"] / "home"))
+        wall.made_home(own["data"] / "home")             # 12-26: a home of its own, for each mode
+        env.update(wall.home_at(own["data"] / "home"))
         env.update(npm_config_prefix=str(own["cache"] / "global"), PYTHONUSERBASE=str(own["cache"] / "python"), UV_PROJECT_ENVIRONMENT=str(own["cache"] / "venv"),
                    UV_PYTHON_INSTALL_DIR=str(own["cache"] / "uvpython"), APPDATA=str(own["data"] / "Roaming"), LOCALAPPDATA=str(own["data"] / "Local"), TEMP=str(own["tmp"]), TMP=str(own["tmp"]),
                    UV_TOOL_DIR=str(own["cache"] / "uvtools"), DENO_DIR=str(own["cache"] / "deno"), BUN_INSTALL_CACHE_DIR=str(own["cache"] / "bun"))
-        for k, v in {"PATH": path, **c["env"], **keys}.items():      # (Windows takes Path and PATH for one name)
+        for k, v in {"PATH": path, **{k: term.his_named(str(v)) for k, v in c["env"].items()}, **keys}.items():     # (Windows takes Path and PATH for one name)
             env = {**{x: y for x, y in env.items() if x.casefold() != k.casefold()}, k: v}
         try:
-            self.run = wall.start([exe, *c["argv"][1:]], own["work"], env, stdin=pipes[0][0], stdout=pipes[1][1], stderr=pipes[2][1], rank=wall.ABOVE)
+            self.run = wall.start(argv, own["work"], env, stdin=pipes[0][0], stdout=pipes[1][1], stderr=pipes[2][1], rank=wall.ABOVE)
         except BaseException as e:
             for f in ours:
                 os.close(f)
@@ -1094,6 +1093,22 @@ def _stop(ident: str = "", idle: bool = False) -> None:
         rows = [_LIVE.pop(k) for k in gone]
     for s in rows:
         s.stop()
+
+
+def _end_waiting() -> None:
+    """A folder of his is about to be opened (fixer_wall.Grant): the programs of connections that only wait for more to do end."""
+    for k, s in list(_LIVE.items()):
+        if isinstance(s, _Local) and s.lock.acquire(blocking=False):
+            try:
+                with _LOCK:
+                    if _LIVE.get(k) is s:
+                        del _LIVE[k]
+                s.stop()
+            finally:
+                s.lock.release()
+
+
+wall.END_IDLE.append(_end_waiting)
 
 
 def _hold(lock, ctx) -> None:

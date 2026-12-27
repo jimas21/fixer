@@ -1472,6 +1472,26 @@ no("neighbour", lambda: open(str(root) + "2.txt", "w"))
 no("long name", lambda: open("\\\\?\\" + str(out / "new.txt"), "w"))
 no("device name", lambda: open("\\\\.\\" + str(out / "new.txt"), "w"))
 no("uninstaller elsewhere", lambda: open(out / "fxu-00112233.ps1", "w"))
+import _winapi, sqlite3
+no("copy2", lambda: shutil.copy2(root / "b.txt", out / "new.txt"))
+no("CopyFile2", lambda: _winapi.CopyFile2(str(root / "b.txt"), str(out / "new.txt"), 0))
+no("CreateFile", lambda: _winapi.CloseHandle(_winapi.CreateFile(str(out / "new.txt"), _winapi.GENERIC_WRITE, 0, 0, 2, 0, 0)))
+no("junction out", lambda: _winapi.CreateJunction(str(out), str(root / "way")))
+no("junction outside", lambda: _winapi.CreateJunction(str(root), str(out / "way")))
+no("database", lambda: sqlite3.connect(out / "new.db"))
+no("database by address", lambda: sqlite3.connect((out / "new.db").as_uri() + "?mode=rwc", uri=True))
+def yes_(what, f):
+    try:
+        f()
+        print("allowed", what)
+    except PermissionError:
+        print("LET THROUGH not", what)
+    except sqlite3.OperationalError:
+        print("allowed", what)
+yes_("database inside", lambda: sqlite3.connect(root / "own.db").close())
+yes_("database in memory", lambda: sqlite3.connect(":memory:").close())
+yes_("database to read", lambda: sqlite3.connect((out / "no.db").as_uri() + "?mode=ro", uri=True).close())
+yes_("open to read", lambda: _winapi.CloseHandle(_winapi.CreateFile(str(out / "there.txt"), _winapi.GENERIC_READ, 1, 0, 3, 0, 0)))
 print("uninstaller", sec._may_write(wtemp / "fxu-00112233.ps1"), sec._may_write(wtemp / "fxu-0011.ps1.txt"))
 """
 
@@ -1485,9 +1505,10 @@ def case_stays_inside():
     r = subprocess.run([sys.executable, "-c", STAY, str(a), str(b)], capture_output=True, text=True, cwd=HERE)
     got = r.stdout.splitlines()
     check(got[:4] == ["temp True True", "before False", "after True", "inside ok"], f"temp and its own files work: {got[:4]} {r.stderr[-300:]}")
-    check(len([x for x in got if x.startswith("refused")]) == 19 and "LET THROUGH" not in r.stdout, f"every way out is refused: {got[4:]}")
+    check(len([x for x in got if x.startswith("refused")]) == 26 and "LET THROUGH" not in r.stdout, f"every way out is refused: {got[4:]}")
     check("still there True" in got and "inside deletes ok True" in got,
           f"nothing outside was deleted, emptied or moved away, and its own files can still be deleted: {got[4:]}")
+    check(len([x for x in got if x.startswith("allowed")]) == 4, f"its own databases, and reading, still work: {got[-5:]}")
     check(got[-1:] == ["uninstaller True False"], "only the uninstaller may sit in the Windows Temp folder")
     check(sorted(p.name for p in b.iterdir()) == ["empty", "there.txt"] and not (a.parent / "home2.txt").exists(), "nothing landed outside")
     env = fu._scratch_env(str(a))

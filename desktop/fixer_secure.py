@@ -169,6 +169,28 @@ def _holds_none(path) -> bool:
     return isinstance(path, int) or not any(_within(k, _norm(path)) and os.path.lexists(k) for k in (os.path.join(_INSIDE, os.path.normcase(x)) for x in _KEPT))
 
 
+# Rights and ways of opening by which _winapi.CreateFile changes something: any right to write, delete or re-mark (also "all I may"),
+# or making, emptying or deleting-on-close.
+_WIN_WRITES = 0x40000000 | 0x10000000 | 0x02000000 | 0x10000 | 0x40000 | 0x80000 | 0x2 | 0x4 | 0x10 | 0x40 | 0x100
+_WIN_MAKES, _DELETE_ON_CLOSE = (1, 2, 4, 5), 0x04000000
+
+
+def _database(name) -> str | None:
+    """The file sqlite3.connect may write, or None: in memory, or opened for reading only."""
+    name = os.fsdecode(name)
+    if name in ("", ":memory:"):
+        return None
+    if not name.startswith("file:"):
+        return name
+    path, _, query = name[5:].partition("#")[0].partition("?")
+    if re.search(r"(?:^|&)(?:mode=(?:ro|memory)|immutable=1)(?:&|$)", query):
+        return None
+    if path.startswith("//"):                            # file://authority/path
+        path = "/" + path[2:].partition("/")[2]
+    path = re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m[1], 16)), path)
+    return None if path == ":memory:" else path.lstrip("/") if path[2:3] == ":" else path
+
+
 def _guard(event: str, args) -> None:
     if event == "open":
         path, mode, flags = args
@@ -178,6 +200,19 @@ def _guard(event: str, args) -> None:
         path = args[1]
         if event == "os.rename" and not (_may_write(args[0]) and _holds_none(args[0])):     # moved away is deleted where it was
             raise PermissionError(13, "Fixer only changes files inside its own folder", os.fsdecode(args[0]))
+    elif event == "_winapi.CopyFile2":                    # (shutil.copy2) from, to
+        path = args[1]
+    elif event == "_winapi.CreateFile":
+        path, access, _, disposition, flags = args[:5]
+        if not (access & _WIN_WRITES or disposition in _WIN_MAKES or flags & _DELETE_ON_CLOSE):
+            return
+    elif event == "_winapi.CreateJunction":               # what it leads to, where it lies: both inside, or one writes through it
+        path = args[1]
+        if not _may_write(args[0]):
+            raise PermissionError(13, "Fixer only writes inside its own folder", os.fsdecode(args[0]))
+    elif event == "sqlite3.connect":
+        if (path := _database(args[0])) is None:
+            return
     elif event in ("os.mkdir", "os.remove", "os.rmdir", "os.truncate", "os.chmod", "os.chown", "os.utime", "shutil.rmtree"):
         # 12-25: deleting, emptying and re-marking count as writing. Before, only making and opening were stopped, so
         # code here could delete or empty a file anywhere on the computer. (os.unlink raises os.remove; a file that is

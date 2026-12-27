@@ -150,6 +150,8 @@ def files(pid: str, git: bool = False) -> dict[str, os.stat_result]:
             if st.st_file_attributes & 0x400:
                 continue
             if stat.S_ISDIR(st.st_mode):
+                if e.path == os.path.join(top, ".home"):
+                    continue                             # a sealed project's programs have their user folder there: not its files
                 if e.name.lower() not in LEFT_OUT or (git and e.path == os.path.join(top, ".git")):
                     todo.append(e.path)
             elif _plain_name(e.path[len(top) + 1:]):

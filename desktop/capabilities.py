@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import os
 import shutil
 import subprocess
 import threading
@@ -546,7 +547,7 @@ def _pwrecover(name: str, args: dict, ctx) -> object:
            "identify_encrypted_file": "identify", "password_recovery_gpu": "devices"}[name]
     argv = [str(py), "-I", str(script), cmd, "--json"]
     if name in ("recover_password_file", "identify_encrypted_file"):
-        p = str(args.get("path") or "").strip()
+        p = os.path.expanduser(str(args.get("path") or "").strip())   # (~ is his folder: the program's own is inside)
         if not p:
             return "Tell me which file to open."
         argv += ["--file", p]
@@ -569,8 +570,13 @@ def _pwrecover(name: str, args: dict, ctx) -> object:
         argv += ["--runtime", str(_PW_DEFAULT_RUNTIME)]  # bound each stage so the turn can't hang
 
     with _PW_LOCK:                                        # one crack at a time
+        import fixer_wall                                 # its user's folder is inside, in work, which goes afterwards
+        home = tool / "work" / "home"
+        own = fixer_wall.inside(home, home / "cache", fd.ROOT / "helpers" / "pwrecover")
+        for k in ("APPDATA", "LOCALAPPDATA", "TEMP", "CUDA_CACHE_PATH"):
+            os.makedirs(own[k], exist_ok=True)
         try:
-            r = subprocess.run(argv, cwd=str(tool), capture_output=True, text=True, timeout=36 * 3600)
+            r = subprocess.run(argv, cwd=str(tool), capture_output=True, text=True, timeout=36 * 3600, env={**os.environ, **own})
         except subprocess.TimeoutExpired:
             return "Password recovery ran out of time. Try a shorter length, a mask you know, or let it run longer."
         except OSError as e:                              # noqa: BLE001

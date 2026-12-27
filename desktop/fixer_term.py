@@ -9,7 +9,8 @@ A run is a `Job`. Its whole output is a file in this start's own hidden folder; 
 line numbers and can read any part. A job in the background lives over answers. It ends on the owner's word, with its project or
 its chat, or with the server; the next message then says so.
 
-What asks him first (fixer_hands puts the question together): a folder of his that a command names or works in, once a job; the
+What asks him first (fixer_hands puts the question together): a folder of his that a command names or works in, once a job and for
+the one program it names (a folder that is not there is made for the run and taken away if it stays empty); the
 first run after this chat read outside things (Ask After Web), once a job. Installs from the official indexes do not.
 What is refused outright is in REFUSED: a pattern catches mistakes, the wall is what holds."""
 from __future__ import annotations
@@ -87,6 +88,7 @@ class Job:
         self.did: dict | None = None                     # the states of the project before and after it, when it changed files
         self.run = self.inw = self.ear = None
         self.grants, self.leave, self.done, self.lock = [], [], threading.Event(), threading.RLock()
+        self.made, self.appeared = [], []                # folders of his made for it; ones that run by themselves and are there since
 
     @property
     def file(self) -> Path:
@@ -108,6 +110,9 @@ class Job:
 
     def first(self) -> str:
         """The computer's own line about it."""
+        return self._how() + (f" {new_there(self.appeared)}" if self.appeared else "")
+
+    def _how(self) -> str:
         return {"": f"Running for {time.time() - self.at:.0f} s.",
                 "exit": f"Exit code {_code(self.code)} after {self.secs:.1f} s.",
                 "time": f"Stopped after {self.secs / 60:.1f} minutes, still running.",
@@ -154,10 +159,31 @@ class Job:
         for g in self.grants:
             try:
                 g.end()
+                self.appeared += getattr(g, "appeared", [])
             except wall.Off as e:
                 fu._log(f"a folder stays open to programs until the next start: {e}")
+        if self.made:
+            made, self.made = self.made, []
+            try:
+                _carry({"do": "unmkdir", "made": made})
+            except Trouble as e:
+                fu._log(f"an empty folder stays: {e}")
         for p in self.leave:
             p.unlink(missing_ok=True)
+
+
+def new_there(folders: list[str]) -> str:
+    return "New since it ran: " + ", ".join(f"`{x}`" for x in folders[:4]) + (f" and {len(folders) - 4} more" if len(folders) > 4 else "") + \
+        ". What lies there starts or signs in by itself."
+
+
+def _carry(job: dict) -> list:
+    """A job for the program that reaches his folders (fixer_courier.py)."""
+    import fixer_place                                   # (it leans on the project tools: so not at the top)
+    try:
+        return fixer_place._courier(job)
+    except fixer_place.Trouble as e:
+        raise Trouble(str(e)) from None
 
 
 def _code(c) -> str:
@@ -196,28 +222,48 @@ def python_for(top: Path) -> str:
     return str(mine if mine.is_file() else Path(sys.base_prefix) / "python.exe")
 
 
-_HOME_NAMED = re.compile(r"userprofile|homepath|\$\{?home\b|(?<![\w/\\.~-])~(?=[\\/\s\"';|&)]|$)", re.I)
 _LOOKED_UP = {"GIT_CONFIG_GLOBAL": ".gitconfig", "RUSTUP_HOME": ".rustup"}     # what git and cargo read in his folder: his name, his compilers
+# ---- the names of his folders in a command
+# A program's home is inside (12-27). His own words would lead elsewhere then, so the names for his folders in the command itself are
+# led to his: the shell gets FIXER_HIS_HOME, and what is asked about (places) reads them the same way (_spelled). Its children don't.
+_END_NAME = r"(?![\w])"
+_TILDE = r"(?<![\w/\\.~\-])~(?=[\\/])"
+_CMD_HIS = re.compile(r"%(?:userprofile|home)%|%homedrive%%homepath%", re.I)
+_PS_HIS = re.compile(r"\$(\{?)env:homedrive\}?\$\{?env:homepath(\}?)|\$(\{?)env:(?:userprofile|home)" + _END_NAME + r"(\}?)", re.I)
+_SH_HIS = re.compile(r"\$(\{?)(?:home|userprofile)" + _END_NAME + r"(\}?)", re.I)
+_SH_TILDE = re.compile(r"(?<![\w/\\.~\-\"'])~(?=[/\s;|&)]|$)")
+_ARG_HIS = re.compile(_CMD_HIS.pattern + r"|\$\{?env:(?:userprofile|home)" + _END_NAME + r"\}?|\$\{home\}|\$home\b|" + _TILDE, re.I)
 
 
-def names_home(command: str) -> bool:
-    """Does it use one of the names of his user folder? Then they must lead there (_spelled reads them so, too)."""
-    return bool(_HOME_NAMED.search(command))
+def for_shell(command: str, shell: str) -> str:
+    """The command as the shell gets it. `shell`: powershell (whose own $HOME and ~ are set in front of it), cmd or bash."""
+    command = _CMD_HIS.sub("%FIXER_HIS_HOME%", command)
+    if shell == "powershell":
+        return _PS_HIS.sub(lambda m: "$" + (m[1] or m[3] or "") + "env:FIXER_HIS_HOME" + (m[2] or m[4] or ""), command)
+    if shell == "bash":
+        return _SH_TILDE.sub("$FIXER_HIS_HOME", _SH_HIS.sub(lambda m: "$" + m[1] + "FIXER_HIS_HOME" + m[2], command))
+    return command
 
 
-def environment(top: Path, job: str = "", his_home: bool = False, **more: str) -> dict[str, str]:
+def his_named(word: str) -> str:
+    """An argument of a program that no shell reads (fixer_links.py): the names of his user folder, written out."""
+    his = os.environ.get("USERPROFILE", "")
+    return _ARG_HIS.sub(lambda _: his, word) if his else word
+
+
+def environment(top: Path, job: str = "", **more: str) -> dict[str, str]:
     tools_, own = fu.ROOT / "tools", os.path.normcase(str(fu.ROOT))
     cache, win = tools_ / "cache", os.environ.get("SystemRoot", r"C:\Windows")
     dirs = [str(p) for p in (top / ".venv" / "Scripts", top / "node_modules" / ".bin") if p.is_dir()]
     dirs += [*tool_dirs(), str(tools_ / "npm"), sys.base_prefix, f"{win}\\System32", win, f"{win}\\System32\\WindowsPowerShell\\v1.0"]
     dirs += [d for d in os.environ.get("PATH", "").replace('"', "").split(os.pathsep) if d and not os.path.normcase(d).startswith(own)]
-    env = wall.environment(os.pathsep.join(dict.fromkeys(dirs)), his_home)
+    # a sealed mode's project has its home in its own hidden folder: nothing of its chat stays in the one the others share
+    sealed = _under(str(top), box.place())
+    env = wall.environment(os.pathsep.join(dict.fromkeys(dirs)), top / ".home" if sealed else None)
     his = os.environ.get("USERPROFILE", "")
-    if his and not his_home:
+    if his:
         env.update({k: p for k, x in _LOOKED_UP.items() if os.path.exists(p := os.path.join(his, x))})
     env.update({
-        # programs keep their things here, not in his profile: they can't write there, and his settings in it may hold tokens
-        "APPDATA": str(cache / "appdata" / "Roaming"), "LOCALAPPDATA": str(cache / "appdata" / "Local"),
         "npm_config_userconfig": str(cache / "npmrc"), "npm_config_prefix": str(tools_ / "npm"),
         "HF_HOME": str(cache / "hf"), "GH_CONFIG_DIR": str(cache / "gh"),
         "DOTNET_CLI_HOME": str(cache / "dotnet"), "GOPATH": str(cache / "go"), "GOCACHE": str(cache / "gobuild"),
@@ -227,8 +273,6 @@ def environment(top: Path, job: str = "", his_home: bool = False, **more: str) -
         "PIP_REQUIRE_VIRTUALENV": "1", "NO_COLOR": "1", "FIXER_JOB": job or "1"})
     if (top / ".venv").is_dir():
         env["VIRTUAL_ENV"] = str(top / ".venv")
-    for k in ("APPDATA", "LOCALAPPDATA"):
-        Path(env[k]).mkdir(parents=True, exist_ok=True)
     return {**env, **more}
 
 
@@ -238,20 +282,22 @@ def bash() -> str:
 
 
 def _shell(command: str, shell: str, ident: str, env: dict) -> tuple[list[str] | str, list[Path]]:
-    """(what is started, files to clear away after it)."""
+    """(what is started, files to clear away after it). `env` gets the name that leads to his user folder."""
     pwsh = shutil.which("pwsh", path=env["PATH"])
+    env["FIXER_HIS_HOME"] = os.environ.get("USERPROFILE") or env["USERPROFILE"]
     if shell == "bash":
         if not (exe := bash()):
             raise Trouble("bash is not here; use powershell or cmd")
-        return [exe, "-lc", command], []
+        return [exe, "-lc", for_shell(command, "bash")], []
     if shell == "cmd" or (not shell and not pwsh and "&&" in command):       # (the older PowerShell doesn't know &&)
-        one = " & ".join(x for x in command.splitlines() if x.strip())
+        one = " & ".join(x for x in for_shell(command, "cmd").splitlines() if x.strip())
         return f'"{env.get("ComSpec", "cmd.exe")}" /d /s /c "chcp 65001>nul & {one}"', []
     if shell not in ("", "powershell"):
         raise Trouble("shell is powershell, cmd or bash")
     f = fu.ROOT / "tmp" / f"job-{ident}.ps1"
     # in front on the first line, so that the line numbers in its errors are those of the command
-    f.write_text("$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=$OutputEncoding=[Text.UTF8Encoding]::new($false);" + command
+    f.write_text("$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=$OutputEncoding=[Text.UTF8Encoding]::new($false);"
+                 "Set-Variable -Name HOME -Value $env:FIXER_HIS_HOME -Force;(Get-PSProvider FileSystem).Home=$env:FIXER_HIS_HOME;" + for_shell(command, "powershell")
                  + "\n$fxok=$?;if($fxok){exit 0};if($LASTEXITCODE){exit $LASTEXITCODE};exit 1\n", encoding="utf-8-sig")
     return [pwsh or "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(f)], [f]
 
@@ -284,9 +330,10 @@ def held(lock, name: str, cancel=None):
 
 
 def start(argv, label: str, *, slot: str, mode: str, pid: str, cwd: Path, env: dict, minutes: float | None, feed: bytes | None = None,
-          background: bool = False, folders=(), leave=(), ident: str = "", cancel=None, window: bool = False) -> Job:
+          background: bool = False, folders=(), leave=(), ident: str = "", cancel=None, window: bool = False, make=()) -> Job:
     """Starts it behind the wall. `minutes` None: no limit. `folders`: those of the project and of his that it may write.
-    `window`: its windows open on his screen; otherwise nobody sees them.
+    `window`: its windows open on his screen; otherwise nobody sees them. `make`: folders of his that he said yes to and that are
+    not there yet: made now, and taken away afterwards if they stayed empty.
     `cancel`: once it is set, what has not begun never does; nor while everything is erased. The job is in JOBS from the first, so that
     whoever ends jobs finds it."""
     job = Job(label, slot, mode, pid, cwd, background, ident)
@@ -319,8 +366,11 @@ def start(argv, label: str, *, slot: str, mode: str, pid: str, cwd: Path, env: d
             raise Trouble("stopped")
         if why := wall.ready():
             raise Trouble(why)
-        for d in folders:                                # (opening one can take long: nobody waits for a lock of ours meanwhile)
-            job.grants.append(wall.Grant(d, cancel))
+        run_name = f"{os.getpid()}:{job.id}"             # (a folder of his is open to one run at a time)
+        for d in make:
+            job.made += _carry({"do": "mkdir", "folder": d})
+        for d in (*folders, *make):                      # (opening one can take long: nobody waits for a lock of ours meanwhile)
+            job.grants.append(wall.Grant(d, cancel, run=run_name))
         out_r, out_w = os.pipe()
         if background or feed is not None:
             in_r, in_w = os.pipe()
@@ -328,7 +378,7 @@ def start(argv, label: str, *, slot: str, mode: str, pid: str, cwd: Path, env: d
         if stopped():
             raise Trouble("stopped")
         job.at = time.time()
-        run = wall.start(argv, cwd, env, stdin=in_r, stdout=out_w, shown=window)
+        run = wall.start(argv, cwd, env, stdin=in_r, stdout=out_w, shown=window, run=run_name)
         with job.lock:
             if not stopped():
                 job.ear = threading.Thread(target=listen, daemon=True)
@@ -593,12 +643,35 @@ def _under(p: str, top) -> bool:
     return p == top or p.startswith(top + "\\")
 
 
-def _spelled(command: str) -> str:
-    """The command with the names Windows has for his folders written out."""
+_KNOWN = {"mydocuments": "documents", "personal": "documents", "documents": "documents", "desktop": "desktop", "desktopdirectory": "desktop",
+          "downloads": "downloads", "userprofile": "", "profile": "", "mypictures": "Pictures", "my pictures": "Pictures",
+          "startup": r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"}
+_FOLDER_CALL = re.compile(r"\[(?:System\.)?Environment\]::GetFolderPath\(\s*(?:\[(?:System\.)?Environment\+SpecialFolder\]::|[\"'])(\w+)[\"']?\s*(?:,[^)]*)?\)"
+                          r"|\bshell:(Personal|Documents|Desktop|Downloads|Profile|My Pictures|Startup)\b", re.I)
+
+
+def _spelled(command: str, known=None) -> str:
+    """The command with the names Windows has for his folders written out, read as for_shell leads them. `known(name)`: desktop,
+    documents or downloads where Windows has them. Names that lead a program to its own folders inside (APPDATA, TEMP) stay."""
     home = os.environ.get("USERPROFILE", "")
-    text = re.sub(r"\$(?:env:(\w+)|\{env:(\w+)\})", lambda m: os.environ.get(m[1] or m[2], m[0]), command, flags=re.I)
-    text = re.sub(r"%(\w+)%", lambda m: os.environ.get(m[1], m[0]), text)
-    return re.sub(r"(?<![\w$])\$home\b|(?<![\w/\\.~-])~(?=[\\/])", lambda _: home, text, flags=re.I)
+    own = {"userprofile": home, "home": home, "fixer_his_home": home}
+    inside = ("appdata", "localappdata", "temp", "tmp", "homepath", "homedrive")
+
+    def name(m):
+        k = next(x for x in m.groups() if x)
+        return own.get(k.lower()) or (m[0] if k.lower() in inside else os.environ.get(k, m[0]))
+
+    def folder(m):
+        k = _KNOWN.get((m[1] or m[2]).lower())
+        if k is None:
+            return m[0]
+        if k in ("desktop", "documents", "downloads"):
+            return "'" + str((known and known(k)) or os.path.join(home, k.capitalize())) + "'"
+        return "'" + (os.path.join(home, k) if k else home) + "'"
+    text = re.sub(r"%homedrive%%homepath%|\$env:homedrive\$env:homepath", lambda _: home, command, flags=re.I)
+    text = re.sub(r"\$(?:env:(\w+)|\{env:(\w+)\})", name, _FOLDER_CALL.sub(folder, text), flags=re.I)
+    text = re.sub(r"%(\w+)%", name, text)
+    return re.sub(r"(?<![\w$])(?:\$home\b|\$\{home\})|(?<![\w/\\.~-])~(?=[\\/\s\"';|&)]|$)", lambda _: home, text, flags=re.I)
 
 
 def _open(p: str) -> bool:
@@ -615,26 +688,64 @@ def hand_out(slot: str, paths) -> None:
         had += [str(p) for p in paths if str(p) not in had]
 
 
-def places(command: str, top: Path, cwd: Path, given=()) -> list[str]:
-    """Folders outside the project that the command names. Programs it starts there, and Windows' own, don't count, nor does a model
-    in `given` (hand_out)."""
-    text, out = _spelled(command), []
-    found = [m[1] or m[2] for m in re.finditer(r"[\"']([A-Za-z]:[\\/][^\"'\n|<>*?]*)|(?<![\w\"'])([A-Za-z]:[\\/][^\s\"'|<>*?;,)\]}]*)", text)]
-    found += [os.path.join(cwd, m[0]) for m in re.finditer(r"(?<![\w.:\\/])\.\.(?:[\\/][^\s\"'|<>*?;,)\]}]*|(?=[\s\"';]|$))", text)]
+_FILE_NAME = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")
+
+
+def places(command: str, top: Path, cwd: Path, given=(), known=None, files: set | None = None) -> list[str]:
+    """Folders outside the project that the command names, each as it is named: it need not be there yet. A file that is named stands
+    for the folder it is in, which is then in `files`. Programs it starts there, and Windows' own, don't count, nor does a model in
+    `given` (hand_out)."""
+    text, out = _spelled(command, known), []
+    hits = re.finditer(r"[\"']([A-Za-z]:[\\/][^\"'\n|<>*?]*)|(?<![\w\"'])([A-Za-z]:[\\/][^\s\"'|<>*?;,)\]}]*)", text)
+    found = [(m[1] or m[2], text[m.end():m.end() + 1] in ("*", "?")) for m in hits]
+    found += [(os.path.join(cwd, m[0]), False) for m in re.finditer(r"(?<![\w.:\\/])\.\.(?:[\\/][^\s\"'|<>*?;,)\]}]*|(?=[\s\"';]|$))", text)]
     system = [os.environ[k] for k in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData") if os.environ.get(k)]
-    for p in map(os.path.abspath, found):
-        if any(_under(p, s) for s in system) or (p.lower().endswith((".exe", ".cmd")) and os.path.isfile(p)) or _under(p, top) or _open(p):
-            continue
-        if any(_under(p, g) for g in given):
+
+    def covered(p):
+        return any(_under(p, s) for s in (*system, *given)) or _under(p, top) or _open(p)
+
+    for said, wild in found:
+        if wild and not said.endswith(("\\", "/")):     # "report*.txt": what is in front of the * is only the start of a name
+            said = os.path.dirname(said)
+        if len(cut := re.split(r"(?<=[\\/])[^\\/]*[$%`{]", said, maxsplit=1)) > 1:        # a part that is only known when it runs
+            said = cut[0]
+        p = os.path.abspath(said)
+        if covered(p) or (p.lower().endswith((".exe", ".cmd")) and os.path.isfile(p)):
             continue
         if _under(p, fu.ROOT):
             raise Trouble("that names a part of Fixer itself, which programs can't change. Its own code goes through my_code and change_code; "
                           "models with open gives a run the folder of one model to read")
-        while not os.path.isdir(p) and os.path.dirname(p) != p:
+        named_file = os.path.isfile(p) or (not os.path.isdir(p) and not said.endswith(("\\", "/")) and bool(_FILE_NAME.search(os.path.basename(p))))
+        if named_file:
             p = os.path.dirname(p)
-        if os.path.isdir(p) and p.lower() not in [x.lower() for x in out]:
+        if covered(p) or not os.path.isdir(os.path.splitdrive(p)[0] + "\\"):
+            continue
+        if p.lower() not in [x.lower() for x in out]:
             out.append(p)
+        if named_file and files is not None:
+            files.add(p)
     return out
+
+
+_RUNS_ANYTHING = {"python", "python3", "pythonw", "py", "node", "deno", "bun", "npx", "npm", "pnpm", "yarn", "pip", "pip3", "uv", "uvx", "powershell", "pwsh",
+                  "cmd", "bash", "sh", "wsl", "ruby", "perl", "java", "cscript", "wscript", "mshta", "rundll32", "regsvr32", "msiexec", "start", "call",
+                  "iex", "dotnet", "cargo", "go", "make", "git", "curl", "wget", "tar", "7z", "ls", "dir", "cp", "copy", "mv", "move", "rm", "del", "erase",
+                  "rd", "rmdir", "md", "mkdir", "cat", "type", "echo", "cd", "set", "sc", "ac", "ni", "ri", "ren", "xcopy", "robocopy", "where", "if",
+                  "for", "foreach", "icacls", "attrib", "findstr", "more", "tee", "gci", "gc", "sl", "pushd", "popd", "mklink"}
+_CMDLET = re.compile(r"(?:add|clear|compare|compress|convert\w*|copy|disable|enable|expand|export|find|for|format|get|group|import|install|invoke|join|measure|move|"
+                     r"new|out|read|register|remove|rename|resolve|save|select|send|set|show|sort|split|start|stop|tee|test|update|use|wait|where|write)-\w+")
+
+
+def who_writes(command: str, top: Path, cwd: Path, pid: str, slot: str) -> str:
+    """What a yes to write in a folder is for: the program, when the command is one program called by its name, else the project
+    (or the chat without one), so that a corrected script of it is not asked again."""
+    line = command.strip()
+    first = re.match(r"(?:&\s*)?([A-Za-z0-9][\w.+-]*)(?=\s|$)", line)
+    name = re.sub(r"\.(?:exe|cmd|bat)$", "", first[1].lower()) if first else ""
+    if name and name not in _RUNS_ANYTHING and not _CMDLET.fullmatch(name) and not re.search(r"[;&|\n`<>]|\$\(", line[first.end():]) \
+            and not any((d / (name + e)).is_file() for d in (cwd, top) for e in ("", ".exe", ".cmd", ".bat", ".ps1", ".py")):
+        return name
+    return f"project:{pid}" if pid else slot.lower()
 
 
 def _scratch(slot: str) -> Path:
@@ -715,9 +826,18 @@ def call(name: str, args: dict, ctx) -> tuple[str, bool]:
     if why := wall.ready():                              # (the open folders are made there too)
         raise Trouble(why)
     pid = _project(ctx)
-    top, cwd, his = _place(ctx.work, pid, ctx.slot, str(args.get("where") or ""))
-    his += [p for p in places(command, top, cwd, _HANDED.get(ctx.slot, ())) if not any(_under(p, h) for h in his)]
-    part = {"do": "terminal", "path": pid or "chat", "folders": his,
+    top, cwd, there = _place(ctx.work, pid, ctx.slot, str(args.get("where") or ""))
+    files: set = set()
+    named = places(command, top, cwd, _HANDED.get(ctx.slot, ()), getattr(ctx.env, "known_folder", None), files)
+    named = there + [p for p in named if not any(_under(p, h) for h in there)]
+    # his yes is asked only for what it could open; the rest is read, and said so afterwards (a folder on another computer is asked
+    # about as before: the wall can't hold a program there either way)
+    shut = {p: why for p in named if (why := wall.why_not(p)) and not wall.another_computer(p)}
+    appdata = os.path.join(os.environ.get("USERPROFILE") or str(Path.home()), "AppData")
+    shut.update({p: "new folders are not made in AppData" for p in named if not os.path.isdir(p) and _under(p, appdata)})
+    his = [p for p in named if p not in shut]
+    part = {"do": "terminal", "path": pid or "chat", "folders": his, "who": who_writes(command, top, cwd, pid, ctx.slot),
+            "files": [p for p in his if p in files], "where": there, "shut": [[p, why] for p, why in shut.items() if os.path.isdir(p)],
             "args": {k: args[k] for k in ("command", "where", "shell", "minutes", "background", "input", "window") if args.get(k) not in (None, "")}}
     if asks(part, ctx):
         return WAITS, False
@@ -739,28 +859,69 @@ def _project(ctx) -> str:
     return work.turn.pid
 
 
+def _allowed_before(who: str, folder: str, ctx) -> bool:
+    """Did he say yes to this program writing in this very folder? (An answer given before 12-27 counts for the folder it names.)"""
+    key = f"{who}|{folder}"
+    return fixer_yes.always("writes", key) or fixer_yes.agreed(ctx.slot, "write:" + key, ctx.pid) \
+        or fixer_yes.always("run_folder", folder) or fixer_yes.agreed(ctx.slot, "run:" + folder, ctx.pid)
+
+
 def asks(part: dict, ctx) -> bool:
     """Notes down what of this needs his yes first. True: it waits."""
     for x in ctx.grant["no"]:
         d = x if ":" in x else ctx.env.known_folder(x)
-        if d and any(_under(f, d) for f in part.get("folders") or []):
+        if d and any(_under(f, d) for f in [*(part.get("folders") or []), *(p for p, _ in part.get("shut") or [])]):
             raise Trouble("my message says to leave that folder alone")
-    new = [f for f in part.get("folders") or [] if not (fixer_yes.always("run_folder", f) or fixer_yes.agreed(ctx.slot, "run:" + f, ctx.pid))]
+    who = part.get("who") or ""
+    new = [f for f in part.get("folders") or [] if not _allowed_before(who, f, ctx)]
     if new:
-        ctx.need(part, "folder", saves=[["run_folder", f] for f in new], ok=["run:" + f for f in new])
+        ctx.need(part, "folder", saves=[["writes", f"{who}|{f}"] for f in new], ok=[f"write:{who}|{f}" for f in new])
     if ctx.web():
         ctx.need(part, "web", saves=[["after_web", ""]])
     return any(n["part"] is part for n in ctx.needs)
 
 
+def _short(folder: str) -> str:
+    home = os.environ.get("USERPROFILE", "")
+    return os.path.relpath(folder, home) if home and _under(folder, home) and not _under(home, folder) else folder
+
+
+def head(parts: list[dict]) -> str:
+    """The first line of a question about folders of his, "" = none is in it."""
+    mine = [p for p in parts if p.get("do") == "terminal" and p.get("folders")]
+    if not mine:
+        return ""
+    folders = list(dict.fromkeys(f for p in mine for f in p["folders"]))
+    whos = {p.get("who") or ":" for p in mine}
+    who = whos.pop() if len(whos) == 1 else ""
+    who = who if who and ":" not in who else "a command"         # (a program's name; else it is for a project or a chat)
+    if len(folders) > 1:
+        return f"Let {who[:30]} write in {len(folders)} of your folders?"
+    got = f"Let {who} write in {_short(folders[0])}?"
+    return got if len(got) <= 80 else f"Let {who[:30]} write in a folder of yours?"
+
+
+def _write_lines(part: dict, ctx) -> list[str]:
+    """What, Where and Why, for a run that may write in a folder of his."""
+    what = " ".join(part["args"]["command"].replace("`", "'").split())
+    out = ["**What:** runs `" + what[:300] + "`" + (f" (and {len(what) - 300:,} more characters)" if len(what) > 300 else "")]
+    tags = [f"`{f}`" + (" (new folder)" if not os.path.isdir(f) else " (everything in it)" if f in (part.get("files") or []) else "")
+            for f in part["folders"]]
+    far = ". It is on another computer, where a program can't be held to one folder" if any(wall.another_computer(f) for f in part["folders"]) else ""
+    may = f"It can change and delete anything {'in it' if len(tags) == 1 else 'there'}, with no undo{far}"
+    out += [f"**Where:** {tags[0]}. {may}"] if len(tags) == 1 else ["**Where:**", *tags, may]
+    why = "it runs there" if part.get("where") else "the command names " + ("it" if len(tags) == 1 else "them")
+    return out + ["**Why:** " + why + (". Programs can read your files and go online" if ctx.web() else "")]
+
+
 def describe(part: dict, ctx) -> list[str]:
     """The computer's lines about it in a question."""
+    if part.get("folders"):
+        return _write_lines(part, ctx)
     a = part["args"]
     what = a.get("command") or ("the project's own code" if part.get("kind") == "code" else "pip install " + " ".join(map(str, a.get("packages") or [])))
     what = " ".join(what.replace("`", "'").split())
     out = ["Runs: `" + what[:1500] + "`" + (f" (and {len(what) - 1500:,} more characters)" if len(what) > 1500 else "")]
-    if part.get("folders"):
-        out.append("In: " + ", ".join(f"`{f}`" for f in part["folders"]) + ". It can change and delete files there, and that can't be undone.")
     return [*out, "Programs run as you: they can read your files and use the internet."]
 
 
@@ -791,18 +952,21 @@ def _go(part: dict, ctx) -> tuple[str, bool]:
         if re.search(r"\bpip3?\b[^;&|\n]*\binstall\b", command, re.I) and "venv" not in command:
             said = venv(work, ctx.emit, ctx.cancel, ctx.me)
             before = _look(pid)                          # (making it can take minutes)
-    given, cant = [fw._at(pid)] if pid else [], []
+    given, make, cant = [fw._at(pid)] if pid else [], [], [f"{p} ({why})" for p, why in part.get("shut") or []]
     for f in part.get("folders") or []:
+        if not os.path.isdir(f) and not wall.why_not(f):
+            make.append(f)
+            continue
         try:
             given.append(wall._allowed(f))
-        except wall.Off:
-            cant.append(f)                               # (his whole user folder, say: programs can read there and no more)
+        except wall.Off as e:
+            cant.append(f"{f} ({e})")                    # (programs can read there and no more)
     feed = (str(a["input"]).rstrip("\n") + "\n").encode("utf-8") if a.get("input") else None
     ident = os.urandom(3).hex()
-    env = environment(top, ident, his_home=bool(part.get("folders")) or names_home(command))
+    env = environment(top, ident)
     argv, leave = _shell(command, str(a.get("shell") or ""), ident, env)
     job = start(argv, words(command), slot=ctx.slot, mode=ctx.mode, pid=pid, cwd=cwd, env=env, feed=feed, background=back, folders=given, leave=leave,
-                minutes=None if back else min(float(LONG), max(0.02, float(minutes))), ident=ident, cancel=ctx.cancel, window=a.get("window") is True)
+                minutes=None if back else min(float(LONG), max(0.02, float(minutes))), ident=ident, cancel=ctx.cancel, window=a.get("window") is True, make=make)
     if back:
         ctx.emit({"t": "status", "v": "Running: " + brain_agent._plain(job.label, 60)})
         job.done.wait(4)                                 # one that can't start says so here
@@ -824,6 +988,10 @@ def _go(part: dict, ctx) -> tuple[str, bool]:
         lines.append("Changed: " + ", ".join(made[:20]) + (f" and {len(made) - 20} more" if len(made) > 20 else "") + ".")
     if job.ended and job.code and re.search(r"is denied|permissionerror|eperm|eacces", out, re.I):
         lines.append("Programs write in the project, tools and temp only. place puts a file in a folder of mine.")
+    if m := re.search(r"(?:cache[\\/]+home|\.home)[\\/]+(Documents|Desktop|Downloads|Pictures)\b", _near(out, pid, top), re.I):
+        lines.append(f"This {m[1].capitalize()} is Fixer's own, in {_near(env['USERPROFILE'], pid, top)}: not mine.")
+    if job.appeared and hasattr(ctx, "lines"):
+        ctx.lines.append(new_there(job.appeared))         # said by the computer itself
     return "\n".join(lines) + "\n\n" + shown(_near(out, pid, top), job.id), job.outside or bool(pid and work.turn.outside)
 
 

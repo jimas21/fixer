@@ -1378,6 +1378,16 @@ def case_cache_flags():
         check(a[a.index("--port") + 1] == str(fd.COMFY_PORT) and a[a.index("--listen") + 1] == "127.0.0.1"
               and "--offline" in a, "the flags are unchanged (--listen 127.0.0.1, --port, --offline)")
         check(proofs == [fd.COMFY_PORT] and fd.COMFY.guard_state() is True, "the guard is proven once; state true")
+        # 12-27: the installed engine version keeps its database in memory: no file of it is left on the disk
+        version, fd._comfy_version = fd._comfy_version, lambda: (0, 49, 0)
+        try:
+            fd.COMFY.proc = None
+            fd.COMFY.ensure()
+            b = seen["args"]
+            check("--database-url" in b and b[b.index("--database-url") + 1] == "sqlite:///:memory:", "the picture engine's database is in memory")
+        finally:
+            fd._comfy_version = version
+        proofs[:] = proofs[:1]
         fd.COMFY.proc = None
         check(fd.COMFY.guard_state() is None, "not running: comfy_guarded null")
         # a guard that does not refuse a forged Host: ComfyUI is stopped and the start fails closed

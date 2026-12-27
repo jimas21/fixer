@@ -732,6 +732,49 @@ def case_a_leftover():
     check(fw.forget_chats({"chat:7"}) and held not in fw._load()["projects"], "and goes with the next try")
 
 
+def case_no_plain_leftovers():
+    """12-27: the voice engines' folders, the folders of the connections' programs, the kept files and the list of skills."""
+    import _winapi
+
+    def put(*rels: str, at: float = 0) -> list[Path]:
+        made = []
+        for rel in rels:
+            f = ROOT / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("x", encoding="utf-8")
+            if at:
+                os.utime(f, (at, at))
+            made.append(f)
+        return made
+    far = Path(LAB) / "far"
+    far.mkdir(exist_ok=True)
+    (far / "his.txt").write_text("x", encoding="utf-8")
+    os.utime(far / "his.txt", (1000, 1000))
+    stays = put("voice/kokoro/venv/a", "voice/kokoro/model/voices/af.pt", "voice/voxcpm/model/w.bin", "voice/env.ps1", "voice/kokoro_run.py")
+    goes = put("voice/voices/1.voice", "voice/kokoro/tmp/said.wav", "voice/kokoro/home/AppData/a.log", "voice/kokoro/cache/c", "voice/kokoro/notes.txt",
+               "voice/voxcpm/tmp/t", "voice/trials/sample.wav", "voice/setup.log", "self/rooms/one/work/page.html", "self/undo/replaced")
+    cache = put(str((fd.STORE.cache / "catalogue.json").relative_to(ROOT)))
+    _winapi.CreateJunction(str(far), str(ROOT / "self/rooms/one/away"))
+    said, _ = forget()
+    check(said["left"] == [], f"all of it: {said['left']}")
+    check(all(f.is_file() for f in stays), f"the engines' programs and models stay: {[str(f) for f in stays if not f.is_file()]}")
+    check(not any(f.exists() for f in goes), f"what they made and everything else under voice/ goes: {[str(f) for f in goes if f.exists()]}")
+    check(not (ROOT / "self/rooms").exists() and not (ROOT / "self/undo").exists() and not cache[0].exists(), "rooms, kept files and the list of skills")
+    check((far / "his.txt").is_file(), "a link in a room is not followed")
+    # a later try takes what is older, and only that
+    at = time.time() - 60
+    old = put("voice/kokoro/tmp/old", "self/rooms/two/work/old", "self/undo/old", str((fd.STORE.cache / "old.json").relative_to(ROOT)), at=at - 10)
+    new = put("voice/kokoro/tmp/new", "self/rooms/two/work/new", "self/undo/new", str((fd.STORE.cache / "new.json").relative_to(ROOT)), at=at + 10)
+    _winapi.CreateJunction(str(far), str(ROOT / "self/rooms/two/away"))
+    fd.sec.hide_names(ROOT / "self/undo")
+    now = fd._erase_new(at=at, slots=set(), pids=set())
+    check(all([fd.ERASE_STEPS[n][0](now, 5.0, True) for n in ("voices", "fetched")]), "the later try is done")
+    check(not any(f.exists() for f in old) and all(f.is_file() for f in new), f"older only: {[str(f) for f in old if f.exists()]}")
+    check((far / "his.txt").is_file(), "nor then")
+    fd.sec.show_names(ROOT / "self/undo")
+    os.rmdir(ROOT / "self/rooms/two/away")
+
+
 def main() -> int:
     for d in ("run", "self", "tools", "tmp", "Projects"):
         (ROOT / d).mkdir(parents=True, exist_ok=True)

@@ -345,6 +345,36 @@ shutil.rmtree(a)
 check(not a.exists(), "and is deleted as usual")
 sec.show_names(h / "run")
 
+# ---- 12-27: what jobs had goes when nothing runs any more; the two folders stay, and nothing outside them is touched
+import _winapi  # noqa: E402
+
+h = home("wipe")
+far = Path(TMP) / "far"
+far.mkdir()
+(far / "his.txt").write_text(WORD, encoding="utf-8")
+(h / "run").mkdir()
+(h / "tmp").mkdir()
+sec.open_run(h)
+(h / "run" / "a1" / "pictures").mkdir(parents=True)
+(h / "run" / "a1" / "pictures" / "p.png").write_text(WORD, encoding="utf-8")
+(h / "run" / "a1" / "read-only").write_text("x")
+os.chmod(h / "run" / "a1" / "read-only", 0o400)
+sec.hide_names(h / "run" / "a1" / "pictures")
+(h / "tmp" / "job-1.ps1").write_text(WORD, encoding="utf-8")
+_winapi.CreateJunction(str(far), str(h / "run" / "a1" / "away"))
+_winapi.CreateJunction(str(far), str(h / "tmp" / "away"))
+(h / "keep.json").write_text("x")
+check(sec.wipe_work(h) is True, "wiped")
+check((h / "run").is_dir() and (h / "tmp").is_dir() and os.listdir(h / "tmp") == [] and not seen(h / "run").strip(), "both stay, run/ still hidden")
+sec.show_names(h / "run")
+check(os.listdir(h / "run") == [], "and both are empty")
+check((far / "his.txt").read_text(encoding="utf-8") == WORD and (h / "keep.json").is_file(), "no link is followed, nothing beside them goes")
+(h / "tmp").rmdir()
+_winapi.CreateJunction(str(far), str(h / "tmp"))
+check(sec.wipe_work(h) is True and not os.path.lexists(h / "tmp") and (far / "his.txt").is_file(), "run/ or tmp/ that is a link: the link goes, not what it leads to")
+none = home("wipe-none")
+check(sec.wipe_work(none) is True and not (none / "run").exists() and not (none / "tmp").exists(), "nothing there: nothing is made")
+
 # ---- one key for this PC's own pages, whoever asks first
 keys: list = []
 ts = [threading.Thread(target=lambda: keys.append(sec.local_key(h))) for _ in range(6)]

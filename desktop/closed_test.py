@@ -282,9 +282,16 @@ def boot(lock: str | None) -> None:
         check(st is not None and st.get("closed") is bool(lock), f"the real server, setting {lock}: {st}")
         if st:
             check(opens(st["pid"], READ) is not bool(lock), f"setting {lock}: its memory is {'closed' if lock else 'as before'}")
+            # 12-27: Windows' search leaves the folder out, and what jobs had is gone once it has quit
+            check(all((home / rel).stat().st_file_attributes & 0x2000 for rel in (".", "tmp", "run")), f"setting {lock}: not indexed")
+            left = [home / "run" / "photo.jpg", home / "tmp" / "job-left.ps1"]
+            for f in left:
+                f.write_bytes(b"x")
             check(ask("/local/quit", b"") == {"quitting": True}, f"setting {lock}: it quits when asked")
             p.wait(25)
             check(not fx.pid_alive(st["pid"]) and not fx.port_open(port), f"setting {lock}: and is gone")
+            check(not any(f.exists() for f in left) and (home / "run").is_dir() and (home / "tmp").is_dir(),
+                  f"setting {lock}: run/ and tmp/ are empty after it: {[f.name for f in left if f.exists()]}")
     finally:
         p.kill()
         for rel in ("run", *sec.HIDDEN):

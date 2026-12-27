@@ -43,6 +43,7 @@ ENDED_KEPT = 40                                          # finished jobs whose o
 BOOT = os.urandom(6).hex()                               # this start of the server
 JOBS: dict[str, "Job"] = {}
 _LOCK = threading.RLock()                                # held for no longer than a look at JOBS takes
+_LEAVING = threading.Event()                             # the server is ending (end_all)
 wall.LOG[:] = [lambda line: fu._log(line)]
 _SCRATCH: dict[str, Path] = {}                           # a chat without a project runs its commands in a folder of its own
 
@@ -435,6 +436,8 @@ def _list_file() -> Path:
 
 def _note_down() -> None:
     """What runs in the background now, sealed, so that the next start can say what ended with this one."""
+    if _LEAVING.is_set():                                # (what ends because the server ends stays on the list)
+        return
     try:
         now = [{"boot": BOOT, "id": j.id, "slot": j.slot, "label": j.label[:200]} for j in list(JOBS.values()) if j.background and not j.ended]
         if now or _list_file().exists():
@@ -481,6 +484,18 @@ def kill(jobs: list[Job] | None = None) -> int:
     for run in on:
         threading.Thread(target=run.stop, daemon=True).start()
     return len(on)
+
+
+def end_all(seconds: float = 5) -> None:
+    """The server ends: every program ends and is waited for a moment, so that its files can go. The list of what ran in the
+    background stays as it is, so that the next start can say what ended with this one."""
+    jobs = [j for j in list(JOBS.values()) if not j.ended and j.run is not None]
+    if jobs:
+        _LEAVING.set()
+    kill(jobs)
+    until = time.monotonic() + seconds
+    for j in jobs:
+        j.run.wait(max(0.0, until - time.monotonic()))
 
 
 def forget(slots: set[str] | None, seconds: float | None = None) -> bool:

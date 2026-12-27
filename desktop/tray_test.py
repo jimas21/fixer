@@ -329,6 +329,24 @@ if fx.find_trays((), [tray_row]):
     check(rc == 0 and "everything is stopped" in out and n == 2, f"cmd_stop: after ending a tray, a good re-listing ({rc}, {n})")
 
 
+# 12-27: what jobs had (run/, tmp/) goes once everything is stopped, and not before
+def left_behind(root: Path) -> list[Path]:
+    made = [root / "run" / "a" / "photo.jpg", root / "tmp" / "job-1.ps1"]
+    for f in made:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("x", encoding="utf-8")
+    return made
+
+
+check(fx.ROOT == Path(TMP), f"the throwaway install {fx.ROOT}")
+if fx.ROOT == Path(TMP):
+    left = left_behind(fx.ROOT)
+    run_cmd_stop([None])
+    check(all(f.exists() for f in left), "cmd_stop: not everything stopped, so nothing is wiped")
+    rc, out, n = run_cmd_stop([[]])
+    check(rc == 0 and not any(f.exists() for f in left), f"cmd_stop: everything stopped, run/ and tmp/ are emptied ({out!r})")
+
+
 # process_rows: a failed PowerShell call is None; a successful empty listing is []
 def ps_run(rc, out):
     return lambda *a, **k: types.SimpleNamespace(returncode=rc, stdout=out)
@@ -379,7 +397,10 @@ with w.install():
 check(rep["unkilled"] == [4242] and not rep["ok"] and rep["killed"] == [4242], f"an unkillable pid is recorded {rep}")
 
 # deploy: the previous files are put back after ANY failure once files were swapped (temp folders only, nothing live)
-def deploy_case(restart_rcs, state_after):
+KEPT_BAKS: list = []                                     # the .bak files in the install when the last deploy_case ended
+
+
+def deploy_case(restart_rcs, state_after, was_up=True):
     """restart_rcs: the codes cmd_restart gives in turn. state_after: what /local/state says after the first restart.
     Returns (rc, the deployed file's text, the restart calls)."""
     base = Path(tempfile.mkdtemp(prefix="fixer_deploy_test_"))
@@ -389,6 +410,7 @@ def deploy_case(restart_rcs, state_after):
     here.mkdir()
     (root / "tool.txt").write_text("old")
     (here / "tool.txt").write_text("new")
+    (root / "older.py.bak").write_text("from before")     # one that was there already
     rcs, calls = list(restart_rcs), []
 
     def restart(args):
@@ -397,15 +419,21 @@ def deploy_case(restart_rcs, state_after):
 
     clock = [0.0]
     with mock.patch.multiple(fx, ROOT=root, HERE=here, DEPLOY_FILES=("tool.txt",), cmd_restart=restart,
-                             state=lambda port=0: ({"busy": False} if (calls and state_after) or not calls else None),
+                             state=lambda port=0: ({"busy": False} if (calls and state_after) or (not calls and was_up) else None),
                              _autostarts=lambda: True, _sleep=lambda s: clock.__setitem__(0, clock[0] + s),
                              _mono=lambda: clock[0]):
         rc = fx.cmd_deploy([])
+    KEPT_BAKS[:] = sorted(p.name for p in root.glob("*.bak*"))
     return rc, (root / "tool.txt").read_text(), calls
 
 
 rc, text, calls = deploy_case([0], True)
 check(rc == 0 and text == "new", f"deploy: a server that comes back keeps the new file ({rc}, {text})")
+check(KEPT_BAKS == ["older.py.bak"], f"12-27: once it answers, the copies of the old code this deploy made are gone, older ones stay ({KEPT_BAKS})")
+rc, text, calls = deploy_case([0], True, was_up=False)
+check(rc == 0 and text == "new" and KEPT_BAKS == ["older.py.bak"], f"also when it was off before ({rc}, {KEPT_BAKS})")
+rc, text, calls = deploy_case([0], False, was_up=False)
+check(rc == 0 and text == "new" and KEPT_BAKS == ["older.py.bak", "tool.txt.bak"], f"off before and silent after: nothing is put back, the copy stays ({rc}, {KEPT_BAKS})")
 rc, text, calls = deploy_case([1, 0], True)
 check(rc == 1 and text == "old" and calls == ["new", "old"], f"deploy: a failed restart puts the old file back ({rc}, {text}, {calls})")
 rc, text, calls = deploy_case([0, 0], False)
@@ -860,6 +888,25 @@ with mock.patch.multiple(tray, ROOT=own, SELF=own / "self"):
         check(t9.may_self_update() is not was and sec.is_sealed(own / "self" / "settings.json") is closed, f"STYLE {style}: switched and read back, sealed: {closed}")
 
 check(tray.icon_image("stopping") is not None, "icon_image accepts the 'stopping' state")
+
+# 12-27: the tray empties run/ and tmp/ after a stop, and as it starts, before anything else, when no server answers
+wiped = Path(TMP) / "wiped"
+with mock.patch.object(tray, "ROOT", wiped):
+    t10 = tray.Tray()
+    t10.icon.stop = t10.icon.run = lambda: None
+    for ok in (False, True):
+        left = left_behind(wiped)
+        with mock.patch.object(fx, "stop_everything", lambda *a, ok=ok, **k: dict(fake_rep, ok=ok)):
+            t10.turn_off()
+            t10.stop_thread.join(10)
+        check([f.exists() for f in left] == [not ok] * 2, f"a stop that reports ok={ok}: {[f.exists() for f in left]}")
+    for listens in (False, True):
+        left, at_start = left_behind(wiped), []
+        with mock.patch.object(fx, "port_open", lambda p, listens=listens: listens), mock.patch.object(t10, "watch", lambda: None), \
+                mock.patch.object(t10, "turn_on", lambda: at_start.append([f.exists() for f in left])), \
+                mock.patch.object(t10, "conf", {"on_at_login": True}), mock.patch.object(tray.sys, "argv", ["tray.py"]):
+            t10.run()
+        check(at_start == [[listens] * 2], f"at the tray's start (a server on the port: {listens}), before it turns the server on: {at_start}")
 
 sec.remove_tree(TMP)
 print(f"{CHECKS} checks, {len(FAILS)} failed")

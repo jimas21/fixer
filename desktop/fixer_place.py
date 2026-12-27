@@ -1070,6 +1070,11 @@ def forget(slots: set[str] | None, kept: bool = False) -> bool:
 def tidy() -> None:
     """At the start of the server: replaced files kept longer than a month go, and what is left of old versions of tools."""
     ft.tidy()
+    prune_kept()
+
+
+def prune_kept() -> None:
+    """Replaced files kept longer than a month go: at the start, and while the server runs by its sweep."""
     d = fu.SELF / "undo"
     if not d.is_dir():
         return

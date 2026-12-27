@@ -782,22 +782,56 @@ class Store:
 
     def _saved(self, name: str) -> dict:
         if name not in self._lists:
-            try:
-                d = json.loads((self.cache / f"{name}.json").read_text(encoding="utf-8"))
-                self._lists[name] = d if isinstance(d, dict) and isinstance(d.get("rows"), list) else {}
-            except (OSError, ValueError):
-                self._lists[name] = {}
+            d = self._read_cache(f"{name}.json")
+            self._lists[name] = d if isinstance(d, dict) and isinstance(d.get("rows"), list) else {}
         return self._lists[name]
 
-    def _write_cache(self, rel: str, value) -> None:
+    def _read_cache(self, rel: str):
+        """What was kept, or None. It is sealed; one that an earlier version wrote in the open is sealed as it is read."""
         path = self.cache / rel
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            new = path.with_name(path.name + ".new")
-            new.write_text(json.dumps(value), encoding="utf-8")
-            os.replace(new, path)
-        except OSError:
+            text = sec.read_text(path)
+            if text is None:
+                return None
+            if not sec.is_sealed(path):
+                self._seal(path, text)
+            return json.loads(text)
+        except (OSError, ValueError, RuntimeError, RecursionError):
+            return None
+
+    def _seal(self, path: Path, text: str) -> None:
+        try:
+            sec.write_text(path, text)                   # takes the plain one's place
+        except (OSError, RuntimeError):
+            path.unlink(missing_ok=True)                 # it is only kept to save a download
+
+    def _write_cache(self, rel: str, value) -> None:
+        try:
+            sec.write_text(self.cache / rel, json.dumps(value))
+        except (OSError, RuntimeError):
             pass                                         # kept in memory all the same
+
+    def seal_cache(self) -> None:
+        """At the start: what earlier versions kept in the open is sealed, and what a cut-off write left goes."""
+        for path in [*self.cache.glob("*"), *self.cache.glob("repos/*")]:
+            try:
+                if path.name.endswith((".new", ".tmp")):
+                    path.unlink()
+                elif path.suffix == ".json" and path.is_file() and not sec.is_sealed(path):
+                    self._seal(path, path.read_bytes().decode("utf-8", "replace"))
+            except OSError:
+                pass
+
+    def clear_cache(self, seconds: float = 10) -> bool:
+        """Clear Everything: the list and what GitHub said, on the disk and in memory. True = nothing of it is left."""
+        if not self.net.acquire(timeout=seconds):         # (a download of the list writes it when it is done)
+            return False
+        try:
+            for held in (self._lists, self._failed, self._repos, self._previews, self._lacks):
+                held.clear()
+            return not os.path.lexists(self.cache) or sec.remove_tree(self.cache)
+        finally:
+            self.net.release()
 
     def _list(self, name: str, url: str, limit: int, rows_of, max_age: float, refresh: bool, status=None) -> dict:
         """The saved list, fetched again when it is older than `max_age`. A failure keeps what there was."""
@@ -871,10 +905,7 @@ class Store:
 
     def _repo(self, repo: str) -> dict:
         if repo not in self._repos:
-            try:
-                d = json.loads((self.cache / self._repo_file(repo)).read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                d = {}
+            d = self._read_cache(self._repo_file(repo))
             self._repos[repo] = d if isinstance(d, dict) else {}
         return self._repos[repo]
 

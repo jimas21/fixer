@@ -831,6 +831,69 @@ def remove_tree(folder: str | os.PathLike) -> bool:
     return not os.path.lexists(top)
 
 
+def remove_any(path: str | os.PathLike) -> bool:
+    """Deletes what stands under this name: a file, a folder with all in it, or a link (the link only: what it leads to stays).
+    True = it is gone."""
+    p = str(path)
+    try:
+        if os.path.isjunction(p):
+            os.rmdir(p)
+        elif os.path.isdir(p) and not os.path.islink(p):
+            remove_tree(p)
+        elif os.path.lexists(p):
+            try:
+                os.unlink(p)
+            except PermissionError:                      # a read-only file
+                if not os.path.islink(p):
+                    os.chmod(p, 0o700)
+                os.unlink(p)
+    except OSError:
+        pass
+    return not os.path.lexists(p)
+
+
+def wipe_work(root: str | os.PathLike) -> bool:
+    """When nothing runs any more (the server ends, or the tray finds none): what jobs had while they ran goes, all that is
+    in `root`/run and `root`/tmp. The two folders stay as they were, hidden or marked; nothing outside them is touched and
+    no link is followed. True = both are empty."""
+    fine = True
+    for name in ("run", "tmp"):
+        d = Path(root) / name
+        if os.path.islink(d) or os.path.isjunction(d):   # not a folder of ours: the link goes
+            fine = remove_any(d) and fine
+            continue
+        if not d.is_dir():
+            continue
+        hidden = False
+        try:
+            try:
+                entries = os.listdir(d)
+            except PermissionError:
+                hidden = True
+                show_names(d)
+                entries = os.listdir(d)
+            for entry in entries:
+                fine = remove_any(d / entry) and fine
+        except OSError:
+            fine = False
+        if hidden:
+            hide_names(d)
+    return fine
+
+
+def no_index(folder: str | os.PathLike) -> bool:
+    """Windows' search leaves this folder out: it gets the not-content-indexed mark, which what is made in it from now on
+    takes over. Nothing else of Windows is changed. False = the mark could not be set."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    k = ctypes.windll.kernel32
+    now = k.GetFileAttributesW(str(folder))
+    if now == -1:
+        return False
+    return bool(now & 0x2000) or bool(k.SetFileAttributesW(str(folder), now | 0x2000))
+
+
 def open_run(root: str | os.PathLike) -> bool:
     """At the server's start: what an earlier run left is wiped, and `root`/run refuses to be listed. False = it could not
     be hidden (Fixer still works; the files are only in the encrypted install, as before)."""

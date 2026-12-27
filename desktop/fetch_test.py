@@ -1149,6 +1149,12 @@ def case_his_folders():
     os.utime(fu.SELF / "undo" / "older", (time.time() - 40 * 86400,) * 2)
     fp.tidy()
     check(old.is_file() and not (fu.SELF / "undo" / "older").exists() and _refuses(fu.SELF / "undo"), "after a month they go, the others stay; and it is closed again")
+    # 12-27: and while the server runs, by its sweep
+    (fu.SELF / "undo" / "older").write_bytes(b"x")
+    os.utime(fu.SELF / "undo" / "older", (time.time() - 40 * 86400,) * 2)
+    fd._FETCHED_LOOKED[0] = -1e9
+    fd._sweep()
+    check(old.is_file() and not (fu.SELF / "undo" / "older").exists() and _refuses(fu.SELF / "undo"), "the sweep lets go of them too")
     check("taken back" in use(h2, "place", **{"as": "undo"}) and (DESK / "notes.pdf").read_bytes() == b"%PDF one", "undo brings the old one back")
     check(ff.load(j)["state"] == "ready" and ff.held_file(ff.load(j)).read_bytes() == b"%PDF two", "and what was fetched waits here again")
     use(h2, "place", item=j, to="desktop", name="new.pdf", **{"as": "pc_folder"})

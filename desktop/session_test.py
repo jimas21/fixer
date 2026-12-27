@@ -667,6 +667,39 @@ def case_shutdown_cleanup_survives_failures():
     check(calls == ["llama", "worker", "comfy"], f"one failing stop never skips the next {calls}")
 
 
+def case_shutdown_cleanup_wipes_last():
+    """12-27: the terminal's programs are ended and waited for, then run/ and tmp/ are emptied."""
+    import threading
+    import types
+    files = [fd.ROOT / "run" / "a" / "photo.jpg", fd.ROOT / "tmp" / "job-left.ps1"]
+    for f in files:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("x", encoding="utf-8")
+    stopped, seen = threading.Event(), []
+
+    class Run:
+        def stop(self):
+            stopped.set()
+
+        def wait(self, seconds):
+            stopped.wait(seconds)
+            seen.append([f.exists() for f in files])
+            return 1
+    fd.fixer_term.JOBS["left"] = types.SimpleNamespace(run=Run(), ended="")
+    saved = (fd.LLAMA.stop_for_good, fd.WORKER.stop, fd.COMFY.stop)
+    fd.LLAMA.stop_for_good = fd.WORKER.stop = fd.COMFY.stop = lambda: None
+    try:
+        fd._shutdown_cleanup()
+    finally:
+        fd.LLAMA.stop_for_good, fd.WORKER.stop, fd.COMFY.stop = saved
+        fd.fixer_term.JOBS.pop("left", None)
+        leaving = fd.fixer_term._LEAVING.is_set()
+        fd.fixer_term._LEAVING.clear()
+    check(leaving, "the list of what ran in the background is left as it is for the next start")
+    check(stopped.is_set() and seen == [[True, True]], f"a program still running is ended and waited for before the wipe {seen}")
+    check(not any(f.exists() for f in files), "nothing it had is left")
+
+
 # ------------------------------------------------------------------ real processes
 
 PARENT = textwrap.dedent(r'''

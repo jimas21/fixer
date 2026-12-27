@@ -647,6 +647,12 @@ def cmd_stop(args) -> int:
     if rep.get("unlisted") or unlisted:
         print("could not list the running programs, so a leftover cannot be ruled out")
     ok = rep["ok"] and not left_trays and not unlisted
+    if ok:                                              # nothing runs now: what jobs had while they ran goes
+        try:
+            if not _sec().wipe_work(ROOT):
+                print("some temporary files could not be deleted; the next start tries again")
+        except Exception as ex:                         # noqa: BLE001
+            print(f"temporary files not deleted: {type(ex).__name__}")
     print("everything is stopped" if ok else "NOT everything stopped")
     return 0 if ok else 1
 
@@ -1051,14 +1057,21 @@ def _deploy_files(args) -> int:
         return rc
     if rc:
         print(f"the restart failed (code {rc}) after the new files were copied; putting the previous ones back")
-    elif not st or not _autostarts():
-        return 0                                         # only check the server when it was up and starts by itself
+    elif not _autostarts():
+        return 0                                         # no server to wait for: the .bak files stay
     else:
         end = _mono() + 90
         while _mono() < end:
-            if state(PORT) is not None:
+            if state(PORT) is not None:                  # the new server answers: its plain copies of the old code go
+                for n in backed:
+                    try:
+                        (ROOT / (n + ".bak")).unlink()
+                    except OSError:
+                        print(f"could not delete {n}.bak")
                 return 0
             _sleep(1)
+        if not st:
+            return 0                                     # it was off before: nothing says the new files are at fault
         print("the server did not come back within 90 s with the new files; putting the previous ones back")
     if not put_back():
         print("some previous files could not be put back; check the .bak files in the install folder")

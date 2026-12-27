@@ -2601,7 +2601,7 @@ class LlamaBrain:
                         env = _basalt_env(self.spec)
                         self.shut_in = env.get("HTTPS_PROXY") == fixer_update.DEAD_PROXY
                         proc = self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                                            stderr=subprocess.STDOUT, env=env, cwd=str(exe.parents[1]),
+                                                            stderr=subprocess.STDOUT, env=env, cwd=str(BASALT_PRIVATE),   # what it writes beside itself is wiped
                                                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                     except OSError as e:                     # Windows can't run that file at all
                         log.warning("the chat engine %s can't be run (%s)", exe.parents[1].name, type(e).__name__)
@@ -8360,8 +8360,22 @@ def _forget_voices() -> bool:
     VOICE_ASKED.clear()
     with VOICE_LOCK:
         VOICE_SEEN.clear()
-        shutil.rmtree(VOICES, ignore_errors=True)
-        return not VOICES.exists()
+        return all([sec.remove_any(p) for p in _voice_leftovers()])
+
+
+def _voice_leftovers() -> list[Path]:
+    """What is under voice/ besides the engines' own programs and models: the made voices with their recordings, the engines'
+    temporary files, homes and caches, and anything else that came to lie there."""
+    out = []
+    for p in VOICE_DIR.iterdir() if VOICE_DIR.is_dir() else ():
+        if p.name == "env.ps1" or p.name.endswith("_run.py"):
+            continue                                     # how the engines are run
+        if (p / "venv").is_dir() or (p / "model").is_dir():          # an engine's folder
+            if not (os.path.isjunction(p) or p.is_symlink()):
+                out += [x for x in p.iterdir() if x.name.lower() not in ("venv", "model")]
+        else:
+            out.append(p)
+    return out
 
 
 def _speech() -> dict:
@@ -11769,6 +11783,7 @@ class Comfy:
             if _comfy_version() >= (0, 49, 0):
                 # 12-25: a RAM copy of every weight used, also of what is on the card: what unload_card keeps
                 args.append("--disable-fast-disk")
+                args += ["--database-url", "sqlite:///:memory:"]     # its database is kept in memory, never in a file
             reserve = _tune("comfy_reserve_gb", 1.5)
             if reserve > 0 and _is_moe(LAST_BRAIN):
                 # 12-23: a spare for the chat model's photo reader. The rest of what the chat holds is already taken when
@@ -16098,14 +16113,18 @@ def _erase_held() -> bool:
 
 
 def _erase_old(folder: Path | None, at: float) -> bool:
-    """What is in this folder since before `at` goes. True: nothing of that is left."""
+    """What is in this folder (or this file) since before `at` goes. True: nothing of that is left. No link is followed."""
     fine = True
-    for f in [f for f in folder.rglob("*") if f.is_file()] if folder and folder.exists() else []:
-        try:
-            if f.stat().st_mtime <= at:
-                f.unlink()
-        except OSError:
-            fine = fine and not f.exists()
+    if not folder or not folder.exists() or os.path.isjunction(folder) or folder.is_symlink():
+        return fine
+    for top, dirs, files in os.walk(folder) if folder.is_dir() else [(folder.parent, [], [folder.name])]:
+        dirs[:] = [d for d in dirs if not os.path.isjunction(os.path.join(top, d))]
+        for f in (Path(top, n) for n in files):
+            try:
+                if f.stat().st_mtime <= at:
+                    f.unlink()
+            except OSError:
+                fine = fine and not f.exists()
     return fine
 
 
@@ -16115,7 +16134,7 @@ def _erase_voices(now: dict, seconds: float, again: bool) -> bool:
     if not VOICE_LOCK.acquire(timeout=max(0.0, seconds)):
         return False
     try:
-        return _erase_old(VOICES, now["at"])
+        return all([_erase_old(p, now["at"]) for p in _voice_leftovers()])
     finally:
         VOICE_LOCK.release()
 
@@ -16131,10 +16150,19 @@ def _erase_projects(now: dict, seconds: float, again: bool) -> bool:
 
 
 def _erase_fetched(now: dict, again: bool) -> bool:
-    """Files from the web that were not put anywhere, open questions."""
+    """Files from the web that were not put anywhere, open questions, what was kept to take a change back, the folders of the
+    connections' programs and the kept list of skills."""
     slots = now["slots"] if again else None
     fine = fixer_links.forget(slots) & fixer_fetch.forget(slots) & fixer_place.forget(slots) & fixer_yes.forget(slots)
-    return (not again or _erase_old(fixer_update.SELF / "undo", now["at"])) and fine
+    if not again:
+        return STORE.clear_cache() and fine              # (all of undo/ and rooms/ went just now, with the two above)
+    undo = fixer_update.SELF / "undo"
+    sec.show_names(undo)                                 # what can't be listed can't be looked through
+    for d in (undo, fixer_update.SELF / "rooms", STORE.cache):
+        fine = _erase_old(d, now["at"]) and fine
+    if undo.is_dir():
+        sec.hide_names(undo)
+    return fine
 
 
 def _erase_answers(now: dict, seconds: float) -> bool:
@@ -20031,6 +20059,7 @@ def _sweep() -> None:
         if time.monotonic() - _FETCHED_LOOKED[0] > FETCHED_LOOK_S:
             _FETCHED_LOOKED[0] = time.monotonic()
             fixer_fetch.age(_tune("fetch_media_hours", 24) * 3600, _chat_works, _tune("fetch_keep_days", 30))
+            fixer_place.prune_kept()                     # a server that runs for months lets go of them too
         BLIND.sweep()                                    # 12-26: a blind test untouched for a week
     except Exception as e:                               # noqa: BLE001
         log.warning("sweep: %s", e.__class__.__name__)
@@ -20515,14 +20544,16 @@ _QUITTING = threading.Event()
 def _shutdown_cleanup():
     """What main()'s finally and /local/quit both run: the chat model, the helper, ComfyUI and the browser (these two also empty
     their private folders). 11-18: their processes are killed first without waiting for their locks (a start in progress
-    holds one for minutes), then each normal stop runs; one failing never skips the next."""
+    holds one for minutes), then each normal stop runs; one failing never skips the next. Last, once nothing runs any more,
+    run/ and tmp/ are emptied."""
     for proc in (getattr(LLAMA, "proc", None), getattr(COMFY, "proc", None)):
         try:
             if proc is not None and proc.poll() is None:
                 proc.kill()
         except Exception:                              # noqa: BLE001
             pass
-    for step in (LLAMA.stop_for_good, MEMORY.empty, WORKER.stop, COMFY.stop, SPEAKER.stop, BROWSER.stop, TUNNEL.stop):
+    for step in (fixer_term.end_all, LLAMA.stop_for_good, MEMORY.empty, WORKER.stop, COMFY.stop, SPEAKER.stop, BROWSER.stop, TUNNEL.stop,
+                 lambda: sec.wipe_work(ROOT)):
         try:
             step()
         except Exception:                              # noqa: BLE001
@@ -20670,6 +20701,10 @@ def _seal_configs_at_rest() -> None:
                 log.warning("sealed %s at rest", path.name)
         except Exception as e:                         # noqa: BLE001
             log.warning("could not seal %s (left as-is): %s", path.name, e.__class__.__name__)
+    try:
+        STORE.seal_cache()                             # 12-27: the list of skills and what GitHub said
+    except Exception as e:                             # noqa: BLE001
+        log.warning("could not seal the list of skills: %s", e.__class__.__name__)
     for name in sec.shut_proof(ROOT):                  # 12-26: and nothing behind the wall reads what stands for the owner
         log.warning("%s can still be read by programs behind the wall", name)
     if sec.recovery_knows(ROOT):                       # 12-24: and the settings, once going back can open them again
@@ -20698,6 +20733,8 @@ def main():
         log.warning("this process could not be closed to the programs of projects; none will run")
     if plain := sec.encrypt_folders(ROOT):             # 12-26: first, so that what is made below inherits it
         log.warning("Windows does not encrypt new files in: %s", ", ".join(plain))
+    if sys.platform == "win32" and not sec.no_index(ROOT):   # before what is made below, so that it takes the mark over
+        log.warning("Windows' search could not be told to leave Fixer's folder out")
     hidden = sec.open_run(ROOT)                        # 12-24: photos, videos, the browser's files: wiped, and not listable
     sec.temp_inside(ROOT, empty=True)                  # what versions before this one left in ROOT/tmp
     sec.temp_inside(ROOT, folder=sec.run_folder(ROOT) / "tmp")   # before anything can write: temp files inside, and

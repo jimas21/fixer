@@ -777,6 +777,25 @@ STORE._lists.pop("revoked", None)
 
 check("skill_store.py" in fu.PROTECTED, "a change to its own check always asks")
 
+# 12-27: what is kept of the list and of GitHub's answers is sealed, also what an earlier version wrote in the open
+STORE._lists.clear()
+STORE._repos.clear()
+STORE.catalogue()
+kept = [p for p in STORE.cache.rglob("*") if p.is_file()]
+check(kept and all(fd.sec.is_sealed(p) for p in kept), f"the cache is sealed: {[p.name for p in kept if not fd.sec.is_sealed(p)]}")
+old = STORE.cache / "catalogue.json"
+old.write_text(json.dumps({"at": 1, "date": "", "rows": [{"id": "old-one"}]}), encoding="utf-8")
+STORE._lists.clear()
+check(STORE._saved("catalogue").get("rows") == [{"id": "old-one"}] and fd.sec.is_sealed(old) and b"old-one" not in old.read_bytes(),
+      "an old plain list is read, and sealed where it lay")
+(STORE.cache / "repos").mkdir(exist_ok=True)
+(STORE.cache / "repos" / "plain.json").write_text('{"head": "old-repo"}', encoding="utf-8")
+(STORE.cache / "repos" / "plain.json.new").write_text('{"head": "old-repo"}', encoding="utf-8")
+STORE.seal_cache()
+check(fd.sec.is_sealed(STORE.cache / "repos" / "plain.json") and not (STORE.cache / "repos" / "plain.json.new").exists(),
+      "at the start: the plain ones nobody asked for are sealed too, and a half-written one goes")
+check(STORE.clear_cache() is True and not STORE.cache.exists() and not STORE._lists and not STORE._repos, "Clear Everything empties it")
+
 print(f"{checks} checks, {failed} failed", flush=True)
 shutil.rmtree(HOME, ignore_errors=True)
 os._exit(1 if failed else 0)

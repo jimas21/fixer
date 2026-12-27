@@ -1200,12 +1200,14 @@ def _with(c: dict, ctx, do):
 
 
 def forget(slots: set[str] | None) -> bool:
-    """Deleted chats (lower case; None: every chat): their results; with None the servers stop too. The connections stay."""
+    """Deleted chats (lower case; None: every chat): their results; with None the servers stop too, and what their programs
+    kept in their folders goes. The connections stay."""
     with _LOCK:
         for k in [k for k in _RESULTS if slots is None or k[0].casefold() in slots]:
             del _RESULTS[k]
     if slots is None:
         _stop()
+        return not os.path.lexists(_rooms()) or sec.remove_tree(_rooms())
     return True
 
 

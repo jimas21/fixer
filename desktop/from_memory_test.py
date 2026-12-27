@@ -118,6 +118,9 @@ def fake_ubuntu(script, *args, inside=None):
     return stand_in("run", args[args.index("--port") + 1], args[args.index("--spec") + 1] if "--spec" in args else "-")
 
 
+WORKS_IN: list = []
+
+
 class Windows(real_popen):
     """basalt.exe is a stand-in too; everything else starts as it is."""
 
@@ -125,7 +128,7 @@ class Windows(real_popen):
         if isinstance(args, list) and str(args[0]).endswith("basalt.exe"):
             args = stand_in("win", args[args.index("--port") + 1], args[args.index("--spec") + 1] if "--spec" in args else "-",
                             args[args.index("--api-key-file") + 1])
-            kw.pop("cwd", None)
+            WORKS_IN.append(kw.get("cwd"))               # the stand-in starts in the folder the engine would
             kw.pop("env", None)
         super().__init__(args, *a, **kw)
         if str(CHILD) in [str(x) for x in (args if isinstance(args, list) else [])]:
@@ -223,6 +226,7 @@ fd._change_settings(packs[SMALL], None)
 fd._change_settings(packs[BIG], None)
 start(SMALL)
 check(not asked and L.running() and not L.linux, "without the setting nothing goes to Ubuntu")
+check(WORKS_IN == [str(fd.BASALT_PRIVATE)], f"12-27: the Windows engine works in its private folder under run/, where what it writes is wiped: {WORKS_IN}")
 for i in (SMALL, BIG):
     a = fd._basalt_args(exe, packs[i], 1, Path("k"))
     check("from_memory" not in " ".join(a) and str(packs[i]) in a, "the Windows flags are what they were")

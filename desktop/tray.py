@@ -268,10 +268,20 @@ class Tray:
             log(f"stopped: polite={rep['polite']} forced={rep['forced']} swept={rep['swept']} "
                 f"port_closed={rep['port_closed']} remaining={rep['remaining']} unkilled={rep.get('unkilled', [])} "
                 f"ok={rep['ok']}")
-            return bool(rep.get("ok"))
         except Exception as ex:                         # noqa: BLE001
             log(f"stop failed: {type(ex).__name__}: {ex}")
             return False
+        if rep.get("ok"):                               # nothing runs now; a server that was forced or had crashed wiped nothing
+            self.wipe_work()
+        return bool(rep.get("ok"))
+
+    def wipe_work(self):
+        """What jobs had while they ran goes (run/ and tmp/: photos, recordings, outputs, command scripts)."""
+        try:
+            if not sec.wipe_work(ROOT):
+                log("some temporary files could not be deleted; the next start tries again")
+        except Exception as ex:                         # noqa: BLE001
+            log(f"temporary files not deleted: {type(ex).__name__}")
 
     def turn_off(self, *_):
         self.stop_all(False)
@@ -448,6 +458,9 @@ class Tray:
         )
 
     def run(self):
+        # first of all: what a run that was stopped, crashed or killed left behind goes, when no server is there to own it
+        if not fx.port_open(PORT):                      # (one that listens but does not answer may still hold them)
+            self.wipe_work()
         # 12-23: --on (the updater, restarting what was running) turns the server on whatever the saved choice
         if "--on" in sys.argv or (self.conf.get("on_at_login", True) and "--no-autostart" not in sys.argv):
             self.turn_on()

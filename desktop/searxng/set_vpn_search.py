@@ -59,11 +59,12 @@ def main() -> None:
         sys.exit("The NAS's settings.yml is not as expected (no outgoing part, or it has a proxy already); nothing changed.")
     there = shlex.quote(base + "/vpn")
     nas(f"mkdir -p {there}")
-    # The door's key stands in it: written for its owner only, then handed to the search server's own user.
+    # The door's key stands in it: written for its owner only, then handed to the user the search server runs as in this
+    # image (root, with no right to read another user's file).
     nas(f"rm -f {there}/settings.yml && umask 077 && cat > {there}/settings.yml && chmod 600 {there}/settings.yml",
         re.sub(r"(?m)^outgoing:\n", lambda _: way, conf, count=1))
     image = re.search(r"(?m)^\s+image:\s*(\S+)", (HERE / "vpn" / "docker-compose.yml").read_text(encoding="utf-8"))[1]
-    nas(f"sudo -n /usr/local/bin/docker run --rm --network none --user 0:0 --entrypoint chown -v {there}:/v {image} searxng:searxng /v/settings.yml")
+    nas(f"sudo -n /usr/local/bin/docker run --rm --network none --user 0:0 --entrypoint chown -v {there}:/v {image} 0:0 /v/settings.yml")
     for name in ("docker-compose.yml", "relay.py"):
         nas(f"cat > {there}/{name}", (HERE / "vpn" / name).read_text(encoding="utf-8"))
     nas(f"cat > {there}/.env", f"DOOR={home}:{port}\n")

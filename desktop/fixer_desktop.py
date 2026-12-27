@@ -11077,6 +11077,13 @@ def _ask_writer(port: int, system: str, text: str, cancel, image_b64: str | None
     msg = {"role": "user", "text": text[:12000]}
     if image_b64:
         msg["image"] = image_b64
+        try:                                             # 12-27: a plain copy: the engine refused some photos as they came
+            shot, buf = _image_in(image_b64), io.BytesIO()
+            shot.thumbnail((1536, 1536))
+            shot.save(buf, format="JPEG", quality=92)
+            msg["image"] = base64.b64encode(buf.getvalue()).decode()
+        except (OSError, ValueError):
+            pass                                         # not readable here: as it came
     out: list[str] = []
     _chat_llama({"instructions": system, "messages": [msg], "think": False, "temperature": temperature,
                  "presence_penalty": 0.0, "max_tokens": max_tokens, "_slot": PROMPT_SLOT},

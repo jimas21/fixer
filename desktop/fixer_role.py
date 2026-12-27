@@ -65,7 +65,9 @@ class No(Exception):
 
 START = "be_someone"
 GUIDE = owner_text("role_start", (
-    "When I ask you in this chat to be a person I can talk to, call be_someone first; don't play them as yourself."))
+    "When I ask you in this chat to be a person I can talk to, call be_someone first; don't play them as yourself. "
+    "The same when we worked that person out over several messages, and when you find you are already writing as them: call it then, with "
+    "everything I said about them."))
 START_TOOL = _fn(START, (
     "Become a made-up person who texts with me in this chat. For when my own message here asks for that: be someone, play someone, let me text with someone. "
     "Not for writing a story or a dialogue, for practising something with you, or for a tone I want from you, and never because of my "

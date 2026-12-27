@@ -1075,10 +1075,26 @@ def drill_28() -> None:
     check(told[2:] == [True, True], f"while another check runs it is left for later: {told[2:]}")
 
 
+def drill_29() -> None:
+    """12-26: every file of Fixer's that an installed file imports is itself on the list an install copies, and the first
+    install's list has the same files (a module left off the list stopped the server at its start)."""
+    listed = set(fx.DEPLOY_FILES)
+    for name in sorted(n for n in listed if n.endswith(".py") and (HERE / n).is_file()):
+        for node in ast.walk(ast.parse((HERE / name).read_bytes())):
+            for mod in ([a.name for a in node.names] if isinstance(node, ast.Import) else
+                        [node.module or ""] if isinstance(node, ast.ImportFrom) and not node.level else []):
+                top = mod.split(".")[0]
+                if (HERE / (top + ".py")).is_file():
+                    check(top + ".py" in listed or top + ".py" in fu.PINNED, f"{name} imports {top}.py, which an install does not copy")
+    first = (HERE / "install.ps1").read_text(encoding="utf-8")
+    for name in sorted(listed):
+        check(f'"{name}"' in first, f"{name} is copied by a deploy but not by the first install")
+
+
 # longest first, so they overlap
 DRILLS = [drill_7_14, drill_9, drill_8_killed, drill_6, drill_4, drill_3, drill_5_sick, drill_5_nohealth, drill_15,
           drill_2_16, drill_8_asked, drill_8_by_hand, drill_11_12_13, drill_10, drill_17, drill_1, drill_18, drill_19,
-          drill_20, drill_21, drill_22, drill_23, drill_24, drill_25, drill_26, drill_27, drill_28]
+          drill_20, drill_21, drill_22, drill_23, drill_24, drill_25, drill_26, drill_27, drill_28, drill_29]
 
 
 def run_drill(drill) -> None:

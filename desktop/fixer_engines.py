@@ -459,6 +459,20 @@ def _how(words: str, source: Path, out: Path) -> list[str]:
     raise Bad("the engine's converter is used in another way than is known here")
 
 
+def _ended(code: int | None, words: str) -> str:
+    """How a converter that made nothing ended. Only "gave up" is about the file: it said an error of its own. It can also have been ended,
+    or have run out of what this PC has (fixer_place.PASSES)."""
+    if code is None:
+        return "the engine's converter did not end in six hours"
+    last = words[-3000:].lower() if len(words.encode("utf-8", "replace")) < 65000 else ""      # (the end of more than that is not here)
+    if any(x in last for x in ("memoryerror", "out of memory", "enough memory", "insufficient memory", "unable to allocate", "cannot allocate", "bad_alloc", "bad allocation",
+                               "paging file", "system resources", "no space left", "enough space", "errno 28", "errno 12]", "winerror 1455", "winerror 112]")):
+        return "the engine's converter ran out of memory or disk room"
+    if not 0 <= code < 2 ** 31 or any(x in last for x in ("oserror", "permissionerror", "keyboardinterrupt")):
+        return "the engine's converter was cut off"
+    return "the engine's converter gave up" + ("" if any(x in last for x in ("error", "exception", "support", "unknown", "invalid", "missing")) else " without a reason")
+
+
 def convert(script: Path, source: Path, out: Path, room: Path, run, look=None) -> None:
     """`source` (a GGUF file or a folder of raw weights) into `out`. `run` is fixer_tools.behind: behind the wall, able to write only in
     `room`. The graphics card is hidden from it, so it never takes it from a chat."""
@@ -475,6 +489,6 @@ def convert(script: Path, source: Path, out: Path, room: Path, run, look=None) -
     code, words = run([*argv, *_how(words, source, out)], room, grant=room, seconds=6 * 3600, look=look, **env)
     if code != 0 or not out.is_file():
         log.warning("the converter ended with %s. Its last words: %s", code, " | ".join(x.strip() for x in words.splitlines()[-6:] if x.strip())[:900])
-        raise Bad("the engine's converter gave up" if code is not None else "the engine's converter did not end in six hours")
+        raise Bad(_ended(code, words))
     if look:                                             # (one that ended at once was never asked about)
         look()

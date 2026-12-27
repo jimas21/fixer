@@ -489,13 +489,32 @@ def case_what_a_late_answer_saves():
     check(seen == [False, True, None], f"a chat's job carries it: {seen}")
 
 
+def case_a_late_answer_asks_for_a_voice():
+    lined = []
+    p = {"slot": "chat:late", "_phone": "one", "_loop": None}
+    with swapped((fd, "_maker_missing", lambda: ""), (fd.QUEUE, "submit", lambda job, loop: lined.append(job))):
+        late = fd.sec.marked(fd._voices_tool)
+        fd.sec.erase_begins()
+        try:
+            late({"action": "design", "description": "a pirate"}, p, lined.append)
+            check(False, "it is refused")
+        except fd.UserFacing:
+            check(not lined, "nothing is lined up")
+    # one that was lined up as the erase began
+    check(fd.sec.marked(fd.job_voice, fd.sec.mark() - 1)({"slot": "chat:late", "description": "a pirate"}, lined.append, threading.Event()) is None and not lined, "nor does it start")
+
+
 def case_what_a_late_answer_replaced():
-    """A file of his that a late answer replaced is kept for taking back: of an erased chat that goes too."""
-    kept = [fd.fixer_place._kept() / n for n in ("a", "b")]
-    for p, slot in zip(kept, ("chat:late", "chat:new")):
+    """A file of his that a late answer replaced is kept for taking back: of an erased chat that goes too. What a newer answer replaced
+    stays, in the same chat too. The mark is the answer's, also in a thread that carries out his yes."""
+    kept = [fd.fixer_place._kept() / n for n in ("a", "b", "c", "d")]
+    env = fd._HandsEnv()
+    fd.sec.erase_begins()
+    for p, slot, before, his in zip(kept, ("chat:late", "chat:new", "chat:late", "chat:late"), (True, False, False, False), (None, None, None, env)):
         p.write_text("x", encoding="utf-8")
-        fd.fixer_place._note(slot, "", "n", {"files": [[str(ROOT / "x"), 1, 1, str(p)]]})
-    check(fd.fixer_place.forget({"chat:late"}, kept=True) and [p.exists() for p in kept] == [False, True], "only that one")
+        note = lambda p=p, slot=slot, his=his: fd.fixer_place._note(slot, "", "n", {"files": [[str(ROOT / "x"), 1, 1, str(p)]]}, his)  # noqa: E731
+        fd.sec.marked(note, fd.sec.mark() - before)()
+    check(fd.fixer_place.forget({"chat:late"}, kept=True) and [p.exists() for p in kept] == [False, True, True, False], f"only those: {[p.exists() for p in kept]}")
     check(fd.fixer_place.forget({"chat:new"}) and kept[1].exists(), "deleting a chat leaves his file for its month")
     fd.fixer_place.forget(None)
 

@@ -976,8 +976,9 @@ def case_pictures_and_add_ons():
     ff.forget(None)
     h = chat("get https://p.example/other.safetensors", env=env)
     i = got_in(h, site, "https://p.example/other.safetensors", weights("transformer_blocks.0.lora_A.weight", "transformer_blocks.0.lora_B.weight"))
-    said, there = use(h, "place", item=i, to="nothing", **{"as": "add_on"}), ff.held_file(ff.load(i)).is_file()
-    check("to is one of" in said and there, f"a family that does not exist: nothing was tried, so it is still here: {said}")
+    said, c = use(h, "place", item=i, to="nothing", **{"as": "add_on"}), ff.load(i)
+    check("to is one of" in said and c["state"] == "failed" and [p.name for p in ff._dir(i).iterdir()] == ["card.json"], f"a family that does not exist: told, and the file is gone: {said} {c['state']}")
+    use(h, "fetch", action="get", item=i)
     real, fd._stream_lora = fd._stream_lora, lambda *a, **k: (_ for _ in ()).throw(fd.UserFacing("no room"))
     said = use(h, "place", item=i, to="qwen21", **{"as": "add_on"})
     fd._stream_lora = real
@@ -1136,6 +1137,25 @@ def case_what_nobody_placed():
         ff.held_file(c).write_bytes(head + b"\0" * 100)
         ff._part(c).unlink()
         check(ff.is_media(c) is media and look() == ([] if media else [name]), f"{name} ({kind or 'no kind'}): {'media' if media else 'none'}")
+    # a text is no film because of a few letters, and no file makes the look at it long
+    import wave
+    import io
+    mp3 = (b"\xff\xfb\x90\x00" + b"\0" * 413) * 2
+    aac = (b"\xff\xf1\x50\x80" + bytes([20 >> 3, (20 & 7) << 5, 0]) + b"\1" * 13) * 2
+    wave.open(wav := io.BytesIO(), "wb").setparams((1, 2, 8000, 0, "NONE", ""))
+    many = (b"<!--c-->\n" * 5000, b"<!--" * 5000, b" " * 9000, b"<?" * 5000, b"<!DOCTYPE svg" * 900, b"<!---->" * 5000 + b"<svg>", b"")
+    for head in (mp3, aac, b"ID3\x03\0\0\0\0\0\0", b"GIF89a\x10\0\x10\0\x80\0\0", b"\0\0\0\x08wide\0\0\1\0mdat", b"\0\0\1\0moov", b"\0\0\0\1mdat", b"\xff\xd8\xff\xe0",
+                 b"RIFF\x24\0\0\0WAVE", b"fLaC\0\0\0\x22", b"OggS\0\2", (b"G\x40\0\x10" + b"\xff" * 184) * 3, b"II*\0\x08\0\0\0", b"<!-- a -->\n" * 5 + b'<svg xmlns="x">'):
+        check(ff._media_head(head), f"media: {head[:12]}")
+    for head in (b"The wide road", b"The moov", b"The ftyp", b"\nA mdat", b"ID3 tags are", b"GIF89a is a format", b"BM is a shop", b"FORM and AIFF", b"RIFF", b"OggS is", b"fLaC is",
+                 (b"G" + b"a" * 187) * 4, b"\xff\xfb\x90\x00" + b"a" * 900, b"\xff\xf1" + b"a" * 50, b"II*\0\0\0\0\0{", b"<svg> is a tag", b"<svgs xmlns", *many):
+        t = time.perf_counter()
+        check(not ff._media_head(head) and time.perf_counter() - t < 0.2, f"none: {head[:20]} {time.perf_counter() - t:.3f}")
+    fresh()
+    item("page.html", kind="text/html")
+    ff.held_file(ff.load(ff.cards(CHAT)[0]["id"])).write_bytes(b"<!--c-->\n" * 40 + b"<!DOCTYPE html><html></html>")
+    t = time.monotonic()
+    check(look() == ["page.html"] and time.monotonic() - t < 5, "a page that opens with many comments holds nothing up")
     fresh()
     c = ff.load(item("half-of-it", "stopped"))
     ff.held_file(c).unlink()

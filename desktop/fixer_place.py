@@ -195,13 +195,13 @@ def _chat_model(src: Path, part: dict, env) -> tuple[str, dict]:
     except Trouble as e:
         if not _at(e) or not part.get("use"):
             raise
-        return _again(part, _at(e), env)
+        return _again(part, _at(e), env, getattr(e, "said", ""))
 
 
-def _again(part: dict, at: Path, env) -> tuple[str, dict]:
+def _again(part: dict, at: Path, env, why: str = "") -> tuple[str, dict]:
     """An unchanged model that is here is put in use, and nothing else. `pack`: taking this back leaves the model where it is."""
     undo = {"pack": str(at)}
-    return f"`{at.name}` is in the chat models already." + _used(part, at, env, undo), undo
+    return f"{why}`{at.name}` is in the chat models already." + _used(part, at, env, undo), undo
 
 
 def _new_model(src: Path, part: dict, env) -> tuple[str, dict]:
@@ -234,7 +234,8 @@ def _used(part: dict, pack: Path, env, undo: dict) -> str:
 # ---- GGUF files and raw weights (12-26)
 
 _PLACING = threading.RLock()                             # the parts of one model can finish at the same moment
-PASSES = ("does not start here", "did not end in six hours")      # what fixer_engines.convert says when it was not the file
+PASSES = ("does not start here", "did not end in six hours", "ran out of memory or disk room", "was cut off", "gave up without a reason")
+# (what fixer_engines.convert says when it was not the file, or can't be told)
 TOKENS = ("tokenizer.json", "tokenizer.model", "tekken.json")
 NO_ENGINE = ("a GGUF model runs on a second chat engine, llama.cpp, which is not here: fetch get with item llama.cpp (no link) and place it as engine, "
              "then place this again")
@@ -316,7 +317,7 @@ def _gguf(part: dict, env) -> tuple[str, dict]:
             try:
                 to = [_beside(to[0], files[0], part["from"])]
             except Trouble as e:                         # (tried again, and it could not be converted this time either)
-                raise _marked(said + str(e), at=_at(e)) from None
+                raise _marked(said + str(e), at=_at(e), said=said) from None
             stem = to[0].stem
         if there := next((p for p in to if p.exists()), None):
             raise Trouble(f"there is a {there.name} already; give another name")
@@ -910,7 +911,7 @@ def _do(part: dict, card, taken, ctx) -> str:
     if len(taken) == 1 and "/" not in taken[0][0]:
         taken = [(part["name"], taken[0][1])]
     said, back = _pc_folder(taken, part, ctx.env)
-    _note(ctx.slot, "", part["name"], back)
+    _note(ctx.slot, "", part["name"], back, ctx.env)
     return said
 
 
@@ -919,7 +920,7 @@ def put(card: dict, part: dict, env, work=None) -> str:
     src = ff.held_file(card)
     if part["as"] == "chat_model" and part.get("use") and card["state"] == "placed" and not src.is_file() and (at := _there(card, env)):
         said, back = _again(part, at, env)
-        _note(card["slot"], card["id"], part["name"], back)
+        _note(card["slot"], card["id"], part["name"], back, env)
         return said
     if card["state"] != "ready" and not (card["state"] == "placed" and src.is_file()) and not card.get("convert"):
         raise Trouble("it is not here yet")
@@ -937,7 +938,7 @@ def put(card: dict, part: dict, env, work=None) -> str:
     if card.get("made") and card["url"]:                 # a folder of the project: its copies have done their work
         for c in _repo(card).values():
             ff.held_file(c).unlink(missing_ok=True) if c["id"] == card["id"] else ff.remove(c["id"])
-    _note(card["slot"], back.pop("item", card["id"]), part["name"], back)
+    _note(card["slot"], back.pop("item", card["id"]), part["name"], back, env)
     return said
 
 
@@ -947,10 +948,12 @@ def _notes_file() -> Path:
     return fu.SELF / "placed.json"
 
 
-def _note(slot: str, item: str, name: str, back: dict) -> None:
+def _note(slot: str, item: str, name: str, back: dict, env=None) -> None:
+    """`late` in it: an answer from before an erase put it there (told under the lock of the notes, which that erase takes too)."""
+    late = sec.marked(sec.before_erase, getattr(env, "mark", None))
     if back:
         sec.update_json(_notes_file(), lambda d: d.update(placed=[x for x in d.get("placed") or [] if time.time() - x["at"] < UNDO_DAYS * 86400][-200:]
-                        + [{"slot": slot, "item": item, "name": name, "at": time.time(), **back}]), indent=None)
+                        + [{"slot": slot, "item": item, "name": name, "at": time.time(), **({"late": True} if late() else {}), **back}]), indent=None)
 
 
 def _notes() -> list[dict]:
@@ -1020,10 +1023,10 @@ def _files_back(x: dict) -> None:
 
 def forget(slots: set[str] | None, kept: bool = False) -> bool:
     """Deleted chats: the notes of what they put where. The files stay: they are his now. `kept`: what was there before and was kept
-    for taking back goes too (a late answer of chats that an erase emptied)."""
+    for taking back goes too, where an answer from before an erase put something in its place."""
     try:
         for x in _notes() if kept else ():
-            for row in x.get("files") or [] if x["slot"].casefold() in slots else ():
+            for row in x.get("files") or [] if x.get("late") and x["slot"].casefold() in slots else ():
                 if len(row) > 3 and row[3]:
                     Path(row[3]).unlink(missing_ok=True)
         if _notes_file().exists():

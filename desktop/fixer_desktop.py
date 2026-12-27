@@ -5160,9 +5160,16 @@ def job_chat(p: dict, emit, cancel):
         _filing_stop()
         keys = _take_keys(p)                         # 12-25: first of all
         _older_ends(_chat_of(p.get("slot")).casefold(), emit, cancel)
-        if cancel.is_set():
-            _note_end(p, shown, keys)
-            return None                              # stopped or replaced before it began
+        if cancel.is_set():                          # stopped or replaced before it began
+            chat = _chat_of(p.get("slot")).casefold()
+            if chat.startswith("chat:") and not brain_memory.RECORDS.deleted(chat):
+                entry = _answer_begins(chat, cancel, _phone_of(p))      # (deleting and erasing wait for the note as for any)
+                try:
+                    _note_end(p, shown, keys)
+                    _keep_record(chat)
+                finally:
+                    _answer_ends(chat, entry)
+            return None
         _enter_room(p, keys)                         # 12-25: before anything reads the chat
         if keys:                                     # what chats that are gone, or went up, left in a sealed mode's casebook
             brain_memory.RECORDS.settle(keys)
@@ -6627,7 +6634,10 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         me.saw(url)                                      # named in the question before an install
         return text
 
-    begun = sec.mark()                                   # (tools run in threads of their own)
+    begun = sec.mark()                                   # tools run in threads of their own: they carry this answer's mark
+    for x in (desk, ctx.get("work_on"), ctx.get("hands")):
+        if x:
+            x.call = sec.marked(x.call, begun)
 
     def able(name, args):
         if name == "voices":
@@ -6645,7 +6655,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
         while True:
             more = brain_agent.run(msgs, tools, turn, search, read,
                                    lambda what: LOOKED + lookup_facts(_lookup_topics(what), p), told, cancel, room,
-                                   open_photo, me.tool, several, desk,
+                                   open_photo, sec.marked(me.tool, begun), several, desk,
                                    caps=able,
                                    cap_names=frozenset(capabilities.tool_names(cap_on) | {"voices"}),
                                    cap_web=frozenset(capabilities.web_names(cap_on)),
@@ -6826,6 +6836,7 @@ class _HandsEnv:
 
     def __init__(self, p: dict | None = None, emit=None):
         self.p, self.emit = p or {}, emit
+        self.mark = sec.mark()                           # of the answer: what his yes starts runs in a thread of its own
 
     tune = staticmethod(lambda name, default: _tune(name, default))
     open = staticmethod(lambda link, headers: _open_checked(link, headers=headers))
@@ -6965,8 +6976,6 @@ class _HandsEnv:
         host = urllib.parse.urlsplit(card["link"]).hostname or ""
         civitai = host.removeprefix("www.") in ("civitai.com", "civitai.red")
         family = part.get("to") or ""
-        if family and family not in LORA_FAMILIES:
-            raise UserFacing("to is one of " + ", ".join(LORA_FAMILIES))
         if card.get("made") and any(e.get("sha256") == card["got"] and family in ("", e.get("family")) for e in _lora_lib().values()):
             raise UserFacing("it is in place already")    # (added anew, it would lose what he set for it)
         plan = {"source": "civitai" if civitai else "link", "source_id": "" if civitai else card["url"], "base": "", "triggers": [],
@@ -6974,6 +6983,8 @@ class _HandsEnv:
                 "files": [{"name": re.sub(r"(\.safetensors)?$", ".safetensors", part["name"], count=1, flags=re.I), "url": card["url"], "size": card["size"], "sha256": card["got"],
                            "pickle": None, "virus": None}]}
         try:
+            if family and family not in LORA_FAMILIES:
+                raise UserFacing("to is one of " + ", ".join(LORA_FAMILIES))
             job_lora_add({"family": family}, out.append, threading.Event(), plan, lambda _: _Local(src))
         except BaseException:                            # 12-26: it stood there in the clear, its maker's notes in it, until the chat went
             try:
@@ -8370,6 +8381,8 @@ def _maker_missing() -> str:
 def job_voice(p: dict, emit, cancel):
     """An invented voice ("description"): VoxCPM2 makes a few short takes on the card, each becomes a voice the speaker can
     read with, and the phone gets the same line read in each: he judges what he will really hear."""
+    if sec.before_erase():
+        return
     status = lambda s: emit({"t": "status", "v": s})  # noqa: E731
     what = " ".join(re.sub(r"[()（）]", " ", str(p.get("description") or "")).split())
     if not what:
@@ -8563,7 +8576,10 @@ def _record_voice(args: dict, p: dict) -> str:
 
 def _start_voice(p: dict, what: str, emit) -> None:
     """From a chat reply's thread: lines the job up and tells the phone which one to follow."""
+    if sec.before_erase():
+        raise UserFacing("Stopped.")
     job = Job("voice", {"slot": str(p.get("slot") or "chat") + ":voice", "description": what, "ack": True, "mode": _mode_of(p)}, p["_phone"])
+    job.begun = sec.mark()                               # (an erase can begin while it is lined up)
 
     async def line_up():
         QUEUE.submit(job, p["_loop"])
@@ -17835,7 +17851,7 @@ async def queue_runner(app):
                             _TL.rec = None
                             _TL.safe = False
                     try:
-                        await loop.run_in_executor(None, sec.marked(timed), payload, job.emit, job.cancel)
+                        await loop.run_in_executor(None, sec.marked(timed, getattr(job, "begun", None)), payload, job.emit, job.cancel)
                     except Exception as e:                   # noqa: BLE001
                         log.warning("%s job failed: %s", job.op, e.__class__.__name__)   # never the content
                         err = e

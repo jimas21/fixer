@@ -704,11 +704,54 @@ def unfinished(days: float = KEEP_DAYS) -> list[dict]:
     return out
 
 
-# how pictures, videos and sounds begin; what a site calls a file whose kind it doesn't know (and .ts code: "video/mp2t")
-_MEDIA_HEAD = re.compile(
-    rb"\xff\xd8\xff|\x89PNG\r\n\x1a\n|GIF8[79]a|BM.{4}\0\0\0\0|II[*+]\0|MM\0[*+]|\xff\x0a|\0\0\0\x0c(?:JXL |jP  )|RIFF.{4}(?:WEBP|WAVE|AVI )|.{4}(?:ftyp|moov|mdat|wide)|"
-    rb"\x1aE\xdf\xa3|OggS|fLaC|ID3|\xff[\xe2\xe3\xf2-\xf5\xfa-\xfd]|\xff[\xf1\xf9]|FORM.{4}AIF|caff|FLV\x01|\x30\x26\xb2\x75\x8e\x66\xcf\x11|"
-    rb"\0\0\x01[\xba\xb3]|G.{187}G|MThd|#!AMR|(?:\xef\xbb\xbf)?\s*(?:<\?xml[^>]*>\s*|<!--.*?-->\s*|<!DOCTYPE svg[^>]*>\s*)*<svg[\s>]", re.S)
+# How pictures, videos and sounds begin. The file is from the web: a fixed piece of it is compared at fixed places, no pattern runs over it.
+_HEAD = 4096
+_MAGIC = (b"\x89PNG\r\n\x1a\n", b"\0\0\0\x0cJXL ", b"\0\0\0\x0cjP  ", b"\x1aE\xdf\xa3", b"\x30\x26\xb2\x75\x8e\x66\xcf\x11", b"\0\0\x01\xba",
+          b"\0\0\x01\xb3", b"OggS\0", b"fLaC\0\0\0\x22", b"fLaC\x80\0\0\x22", b"ID3\x02", b"ID3\x03", b"ID3\x04", b"FLV\x01", b"caff\0\x01", b"MThd\0\0\0\x06", b"#!AMR\n", b"#!AMR-WB\n")
+_RATES = ((8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160), (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320))      # MP3: the lower sampling rates, the others
+
+
+def _frames(b: bytes) -> bool:
+    """Two frames of MP3 or AAC, the second where the first one ends."""
+    if len(b) < 8 or b[0] != 0xff:
+        return False
+    if b[1] & 0xf6 == 0xf0:
+        n = (b[3] & 3) << 11 | b[4] << 3 | b[5] >> 5
+    elif b[1] & 0xe6 == 0xe2 and b[1] & 0x18 != 8 and 0 < b[2] >> 4 < 15 and b[2] >> 2 & 3 < 3:
+        full = b[1] & 0x18 == 0x18
+        rate = (44100, 48000, 32000)[b[2] >> 2 & 3] >> (0 if full else 1 if b[1] & 0x10 else 2)
+        n = (144000 if full else 72000) * _RATES[full][(b[2] >> 4) - 1] // rate + (b[2] >> 1 & 1)
+    else:
+        return False
+    return n > 7 and b[n:n + 2] == b[:2]
+
+
+def _svg(b: bytes) -> bool:
+    """An SVG drawing: what may stand before its first tag is skipped, a few pieces at most."""
+    at = 3 if b.startswith(b"\xef\xbb\xbf") else 0
+    for _ in range(16):
+        while b[at:at + 1].isspace():
+            at += 1
+        end = next((e for x, e in ((b"<?", b"?>"), (b"<!--", b"-->"), (b"<!DOCTYPE svg", b">")) if b.startswith(x, at)), None)
+        if end is None:
+            return b.startswith(b"<svg", at) and b[at + 4:at + 5] in (b" ", b"\t", b"\r", b"\n", b">") and b"xmlns" in b
+        if (at := b.find(end, at + 2) + len(end)) < len(end):
+            return False
+    return False
+
+
+def _media_head(b: bytes) -> bool:
+    """Is this the beginning of a picture, a video or a sound? Letters that a text can begin with too are not enough by themselves."""
+    b = b[:_HEAD]
+    size, box = int.from_bytes(b[:4], "big"), b[4:8]
+    return (b.startswith(_MAGIC) or b[:4] in (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+") and b[4:8] > b"\0\0\0\0" or b[:3] == b"\xff\xd8\xff" and b[3:4] >= b"\xc0" or
+            b[:6] in (b"GIF87a", b"GIF89a") and b"\0" in b[6:13] or
+            b[:2] == b"BM" and b[6:10] == b"\0\0\0\0" or b[:4] == b"RIFF" and b[8:12] in (b"WEBP", b"WAVE", b"AVI ") or b[:4] == b"FORM" and b[8:12] in (b"AIFF", b"AIFC") or
+            box == b"ftyp" and 8 <= size <= 4096 or box == b"wide" and size == 8 or box in (b"moov", b"mdat") and (size == 1 or 8 <= size < 2 ** 27) or
+            len(b) > 376 and b[0] == b[188] == b[376] == 0x47 and b"\0" in b[:188] or _frames(b) or _svg(b))
+
+
+# what a site calls a file whose kind it doesn't know (and .ts code: "video/mp2t")
 _NO_KIND = ("", "application/octet-stream", "binary/octet-stream", "application/x-download", "application/force-download", "text/plain", "video/mp2t")
 
 
@@ -717,7 +760,7 @@ def is_media(card: dict) -> bool:
     for p in (held_file(card), _part(card)):
         try:
             with open(p, "rb") as f:
-                if _MEDIA_HEAD.match(f.read(4096)):
+                if _media_head(f.read(_HEAD)):
                     return True
         except OSError:
             continue

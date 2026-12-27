@@ -578,10 +578,31 @@ def case_converted_once():
         put("odd-bad.gguf")
         pack, count = real_pack, len(ran)
         check("odd-bad.gguf" in there() and "in place already" in put("odd-bad.gguf") and len(ran) == count, "one that comes out broken is not made again")
+        ended = place.fe._ended
+        for code, words, final in ((1, "ValueError: this architecture is not supported", True), (2, "error: no such layer", True),
+                                   (1, "Traceback\nMemoryError", False), (1, "numpy ArrayMemoryError: Unable to allocate 9 GiB", False),
+                                   (1, "OSError: [WinError 1455] The paging file is too small", False), (1, "OSError: [Errno 28] No space left on device", False),
+                                   (1, "layer 12 of 48", False), (1, "", False), (0, "done", False), (0xC0000017, "error", False), (0xC000013A, "error", False),
+                                   (-1, "error", False), (1, "PermissionError: [WinError 32]", False), (1, "error\n" + "\u2588" * 21900, False), (None, "error", False)):
+            check((not ended(code, words).endswith(place.PASSES)) is final, f"{code} {words[:50]!r}: {ended(code, words)}")
+        # with "use", and it could not be converted this time either: the reason is said
+        (top / "odd-why.gguf").write_bytes(b"GGUF" + b"7" * 40)
+        breaks[:] = [place.fe.Bad("the engine's converter was cut off")]
+        put("odd-why.gguf")
+        told = []
+        Env.use_model = staticmethod(lambda slot, pack: ("Open", "before"))
+        Env.start = lambda self, card: bool(told.append(place.put(card, card["then"], self))) or True
+        put("odd-why.gguf", use=True)
+        if c.hands.needs:
+            place.approved(c.hands.needs[0]["part"], c.hands)
+            c.hands.needs.clear()
+        Env.start, got = job, "".join(told)
+        check("It was not converted" in got and "was cut off" in got and "uses it" in got, f"in use, and why it is as it was: {got}")
+        breaks.clear()
         for words in ("the engine's converter gave up", "the engine's converter does not say how it is used"):
             check(not words.endswith(place.PASSES), f"final: {words}")
         source = Path(place.fe.__file__).read_text(encoding="utf-8")
-        check(all(f"the engine's converter {x}" in source for x in place.PASSES), "the words are the converter's own")
+        check(all(f"the engine's converter {x.partition(' without')[0]}" in source and x.partition("gave up")[2] in source for x in place.PASSES), "the words are the converter's own")
 
         # unchanged and with use: it is put in use, not made again
         used, back = [], []

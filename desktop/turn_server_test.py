@@ -500,6 +500,33 @@ def case_an_early_end_is_noted_once():
     check("chat:noted-gone" not in bm.RECORDS.chats, "a chat that was deleted gets no record")
 
 
+def case_an_early_end_is_on_the_disk():
+    """The note is written at once, not with the next answer; a chat that is deleted meanwhile, or erased, gets none."""
+    saved, real = [], bm.RECORDS.save
+    more = lambda cancel, does=lambda: None: ((fd, "_older_ends", lambda *x: (does(), cancel.set())), (bm.RECORDS, "save", lambda rec: (saved.append((rec.chat, json.dumps(rec.work), list(fd.ANSWERS))), real(rec))))  # noqa: E731
+    cancel = threading.Event()
+    chat_job("chat:early-disk", lambda *_: "ok", cancel, more=more(cancel))
+    check(len(saved) == 1 and fd.ENDED_EARLY in saved[0][1] and "chat:early-disk" in saved[0][2] and "chat:early-disk" not in fd.ANSWERS, f"written, as an answer that others wait for: {saved}")
+    saved.clear()
+    cancel = threading.Event()
+    chat_job("chat:early-dead", lambda *_: "ok", cancel, more=more(cancel, lambda: bm.RECORDS.kill("chat:early-dead")))
+    check(not saved and "chat:early-dead" not in fd.ANSWERS, f"none of a deleted chat: {saved}")
+
+
+def case_a_tool_carries_the_mark():
+    """A tool runs in a thread of its own: after an erase it is still known as one of the answer from before."""
+    saw = []
+
+    def call(self, name, args, *_):
+        saw.append((threading.current_thread() is not main, fd.sec.before_erase()))
+        fd.sec.erase_begins()
+        saw.append(fd.sec.before_erase())
+        return "Nothing.", False
+    main = threading.current_thread()
+    fd.sec.marked(chat_job)("chat:marked", lambda k, *_: "ok" if k else ("fetch", {"action": "list"}), more=((fd.fixer_hands.Hands, "call", call),))
+    check(saw == [(True, False), True], f"the thread has the answer's mark: {saw}")
+
+
 def case_stop_while_his_yes_is_carried_out():
     """Stop during what his yes started: one closing line, one line in the log, and the next answer knows of it."""
     for why, says in (("cancelled", "Stopped."), ("replaced", "Stopped for a newer message.")):
@@ -645,7 +672,7 @@ def case_his_yes():
 async def main():
     for case in (case_refusals, case_pictures_wait_for_the_card, case_how_a_reply_ends, case_a_failed_round, case_cut_for_size, case_stopped,
                  case_only_asked, case_the_thinking_is_found_again, case_stopped_before_the_model,
-                 case_an_early_end_is_noted_once, case_stop_while_his_yes_is_carried_out,
+                 case_an_early_end_is_noted_once, case_an_early_end_is_on_the_disk, case_a_tool_carries_the_mark, case_stop_while_his_yes_is_carried_out,
                  case_his_yes, case_one_after_the_other):
         try:
             if asyncio.iscoroutinefunction(case):

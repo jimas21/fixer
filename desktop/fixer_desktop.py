@@ -17426,6 +17426,9 @@ class _BlindHost:
         return (TRIAL_RECIPES.get(rid) or {}).get("name") or rid
 
     def editor_ready(self, editor: str) -> bool:
+        only = _local_config().get("blind_editors")        # a round may name its editors too; unset: all that are here
+        if isinstance(only, list) and editor not in only:
+            return False
         return COMFY.available() and (_moss_edit_ready() if editor == "moss" else _qwen_edit_ready(editor == "qwen-explicit"))
 
     def edit_recipe(self) -> str | None:

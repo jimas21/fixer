@@ -162,7 +162,7 @@ private struct ChatVideo: View {
 
 /// A picture in the chat, at the size it is shown. Its place has the right shape at once; the picture is read and decoded
 /// off the main thread. Copy and Share take the full picture.
-private struct ChatPicture: View {
+struct ChatPicture: View {
     let name: String
     let conversation: UUID
     let aspect: Double?
@@ -263,7 +263,7 @@ struct QuietInfo: Equatable {
 }
 
 /// Speak or Stop, in a message's menu. Nothing when the computer can't speak.
-private struct SpeakItem: View {
+struct SpeakItem: View {
     let message: UUID
     let words: String
     let speak: (String) -> Void

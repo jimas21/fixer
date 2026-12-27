@@ -222,7 +222,10 @@ struct QuietComposer: View {
 
     // MARK: words and buttons
 
-    private var prompt: String { chat.goesNow ? "Ask Fixer anything" : "Queue a message" }
+    private var prompt: String {
+        if chat.inRole { return "Message" }
+        return chat.goesNow ? "Ask Fixer anything" : "Queue a message"
+    }
 
     private var field: some View {
         TextField(prompt, text: $input, prompt: Text(prompt).foregroundStyle(Fx.text4), axis: .vertical)

@@ -241,6 +241,11 @@ final class Desktop: ObservableObject {
         get { UserDefaults.standard.bool(forKey: "pc.storage") }
         set { UserDefaults.standard.set(newValue, forKey: "pc.storage") }
     }
+    /// The computer has roleplay (info.config.role).
+    nonisolated static var keepsRoles: Bool {
+        get { UserDefaults.standard.bool(forKey: "pc.role") }
+        set { UserDefaults.standard.set(newValue, forKey: "pc.role") }
+    }
     /// The computer can run my saved workflows (info.config.workflows, there whether its switch is on or off).
     nonisolated static var keepsWorkflows: Bool {
         get { UserDefaults.standard.bool(forKey: "pc.workflows") }
@@ -256,6 +261,7 @@ final class Desktop: ObservableObject {
         workflowsOn = (config["workflows"] as? NSNumber)?.intValue == 1
         keepsRecords = (config["record"] as? NSNumber)?.intValue == 1
         keepsCasebook = (config["casebook"] as? NSNumber)?.intValue == 1
+        keepsRoles = (config["role"] as? NSNumber)?.intValue == 1
         keepsCompare = (config["compare"] as? NSNumber)?.intValue == 1
         keepsStorage = (config["storage"] as? NSNumber)?.intValue == 1
         knowsModes = (config["modes"] as? NSNumber)?.intValue == 1
@@ -274,6 +280,8 @@ final class Desktop: ObservableObject {
         Self.keepsCasebook = false
         Self.keepsCompare = false
         Self.keepsStorage = false
+    }
+        Self.keepsRoles = false
         Self.keepsWorkflows = false
         Self.workflowsOn = false
         unreached = false
@@ -292,6 +300,8 @@ final class Desktop: ObservableObject {
         Self.keepsCasebook = false
         Self.keepsCompare = false
         Self.keepsStorage = false
+    }
+        Self.keepsRoles = false
         Self.keepsWorkflows = false
         Self.workflowsOn = false
         try? FileManager.default.removeItem(at: Self.recipeFile)      // 11-19: that computer's recipe list
@@ -488,6 +498,7 @@ final class Desktop: ObservableObject {
               files: [(name: String, data: Data)] = [], others: [CGImage] = [],
               own: Bool? = nil, original: (name: String, chat: UUID)? = nil,
               carry: [String: Any]? = nil,
+              role: String? = nil,
               hold: ReplyHold? = nil,
               status: @escaping (String) -> Void,
               thought: @escaping (String) -> Void = { _ in },
@@ -499,7 +510,8 @@ final class Desktop: ObservableObject {
               started: @escaping (_ id: String, _ kind: String, _ label: String) -> Void = { _, _, _ in },
               memory: @escaping ([String: Any]) -> Void = { _ in },
               file: @escaping (Handed) -> Void = { _ in },
-              skill: @escaping ([String: Any]) -> Void = { _ in }) async throws -> AsyncThrowingStream<String, Error> {
+              skill: @escaping ([String: Any]) -> Void = { _ in },
+              cast: @escaping ([String: Any]) -> Void = { _ in }) async throws -> AsyncThrowingStream<String, Error> {
         guard let link else { throw PCError.notPaired }
         let rules = Rules.shared
         let keeps = Self.keepsRecords
@@ -509,6 +521,7 @@ final class Desktop: ObservableObject {
             if let did = m.did { one["did"] = did }
             if let change = m.change { one["change"] = change }
             if let origin = m.origin { one["origin"] = origin }
+            if Self.keepsRoles, let photo = m.photo { one["photo"] = photo }
             messages.append(one)
         }
         var turn: [String: Any] = ["role": "user", "text": text]
@@ -572,6 +585,8 @@ final class Desktop: ObservableObject {
         payload["caps"] = ["queue", "agent", "files", "pick", "original", "work", "steps", "workflows"]
             + (rules.lookAtResults ? ["carry"] : [])
             + (Voices.shared.here ? ["voices"] : [])
+            + (Self.keepsRoles ? ["role"] : [])
+        if Self.keepsRoles, let role { payload["role"] = role }        // whose chat the phone believes this is
         if let carry { payload["carry"] = carry }
         payload["mode"] = mode.room
         payload["mode_level"] = mode.level
@@ -633,6 +648,11 @@ final class Desktop: ObservableObject {
                                         link: f["url"] as? String ?? "", n: (f["n"] as? NSNumber)?.intValue ?? 0))
                         }
                         if f["t"] as? String == "skill_request" { skill(f) }
+                        // A character speaks from here on, or no longer does: what the answer showed so far goes.
+                        if f["t"] as? String == "role", let v = f["v"] as? [String: Any] {
+                            cast(v)
+                            continuation.yield(Self.startOver)
+                        }
                         // The plan it settled on, whole: `Plan.parse` reads it from the end of the reply.
                         if f["t"] as? String == "plan", let v = f["v"] as? [String: Any],
                            let d = try? JSONSerialization.data(withJSONObject: v), let s = String(data: d, encoding: .utf8) {
@@ -651,6 +671,9 @@ final class Desktop: ObservableObject {
             }
         }
     }
+
+    /// In an answer's stream: the words before it no longer count.
+    nonisolated static let startOver = "\u{1}start-over"
 
     /// The frames of a request that carried only the end of the chat. When the computer asks for all of it, the whole
     /// request goes, once, and its frames follow on.
@@ -772,6 +795,7 @@ final class Desktop: ObservableObject {
     /// whether the request is nude or sexual (nil = it didn't say); `enhance` asks the computer to enrich the prompt.
     func image(prompt: String, start: CGImage?, mode: AppMode, slot: String? = nil, explicit: Bool? = nil, enhance: Bool = false,
                change: PCChange? = nil, vary: Double? = nil, others: [CGImage] = [], mask: CGImage? = nil,
+               photo: String? = nil,
                queued: @escaping @Sendable (String) -> Void = { _ in },
                status: @escaping @Sendable (String) -> Void,
                progress: @escaping @Sendable (Double) -> Void,
@@ -796,6 +820,7 @@ final class Desktop: ObservableObject {
         payload["mode_level"] = mode.level
         payload["safe"] = !mode.adult
         if enhance { payload["enhance"] = true }
+        if let photo { payload["photo"] = photo }
         if start == nil {
             // 12-17: the same two saved switches as Make's tiles (the chat's + menu shows them too).
             if UserDefaults.standard.bool(forKey: "make.check") { payload["check"] = true }
@@ -2309,6 +2334,7 @@ struct PastMessage: Sendable {
     var did: String? = nil        // how a picture or clip of Fixer's came about
     var change: String? = nil     // the words of that change
     var origin: String? = nil     // the computer's own word for it, as it sent it
+    var photo: String? = nil      // the id of a photo a character sent
 }
 
 final class JobIDBox: @unchecked Sendable {

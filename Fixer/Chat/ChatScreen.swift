@@ -65,6 +65,7 @@ struct ChatScreen: View {
     @State private var scanJump = 0         // 12-20: bumped by the composer's scan pill: scroll to the scan's card
     @State private var screenBottom: CGFloat = 0            // the screen's lower safe edge, for the + menu's place
     @State private var modeOpen = false
+    @State private var roleOpen: RoleTag?   // the character whose page is open
     @State private var plusOpen = false
     @State private var showScanner = false
     @State private var showDrawing = false
@@ -124,6 +125,7 @@ struct ChatScreen: View {
     private var sheets: some View {
         screen
             .sheet(isPresented: $showQueue) { FxSheetStack { QueueScreen(inSheet: true, chat: chat) } }
+            .sheet(item: $roleOpen) { tag in FxSheetStack { RolePage(chat: chat, id: tag.id) } }
             .sheet(isPresented: $showMemory) { FxSheetStack { MemoryScreen(leading: .close) } }
             .sheet(isPresented: $showScanVideo) { ScanVideoSheet { words in deliver(words) } }
             .sheet(isPresented: $showOptions, onDismiss: openAfterOptions) {
@@ -173,7 +175,7 @@ struct ChatScreen: View {
                 drafts = [:]; shutDraft = nil; below = nil
             }
             .onChange(of: hidden) { _, now in
-                if now { viewer = nil; plusOpen = false; showOptions = false; showVoice = false; typing = false }
+                if now { viewer = nil; plusOpen = false; showOptions = false; showVoice = false; typing = false; roleOpen = nil }
             }
             .sensoryFeedback(.success, trigger: chat.doneCount)
             .sensoryFeedback(.error, trigger: chat.errorCount)
@@ -216,6 +218,7 @@ struct ChatScreen: View {
                 viewer = nil
                 plusOpen = false
                 showOptions = false
+                roleOpen = nil
             }
             .onChange(of: chat.sentBack) { _, _ in giveBack() }        // the shown chat was left without a mode change
             .onChange(of: router.tab) { _, tab in Speaker.shared.chatOnScreen = tab == .chat }
@@ -286,11 +289,12 @@ struct ChatScreen: View {
 
     private var header: some View {
         let switched = modes.switched
-        return ModeHeader(subtitle: subtitle, menuOpen: $modeOpen) {
-            FxCircleButton("clock.arrow.circlepath", label: "History") { typing = false; showHistory = true }
-            FxCircleButton("square.and.pencil", label: "New Chat") { chat.newChat() }
-            FxCircleButton("ellipsis", label: "Options", changed: ChatOptions.anyChanged) { typing = false; showOptions = true }
-                .disabled(hidden)
+        return Group {
+            if !hidden, Desktop.keepsRoles, let tag = chat.conversation.role {
+                RoleHeader(tag: tag, away: desktop.linkState != .on, onOpen: { roleOpen = tag }) { headerButtons }
+            } else {
+                ModeHeader(subtitle: subtitle, menuOpen: $modeOpen) { headerButtons }
+            }
         }
         .onReceive(Desktop.notesRemoved) { n in chat.notice = n == 1 ? "1 Note Removed" : "\(n) Notes Removed" }
         .fxToast(noticeToast)
@@ -299,6 +303,13 @@ struct ChatScreen: View {
             if let switched { modes.switched = switched }
             modes.undoSwitch()
         })
+    }
+
+    @ViewBuilder private var headerButtons: some View {
+        FxCircleButton("clock.arrow.circlepath", label: "History") { typing = false; showHistory = true }
+        FxCircleButton("square.and.pencil", label: "New Chat") { chat.newChat() }
+        FxCircleButton("ellipsis", label: "Options", changed: ChatOptions.anyChanged) { typing = false; showOptions = true }
+            .disabled(hidden)
     }
 
     /// A short line that hides itself (saved to Photos, can't save, and so on).
@@ -358,7 +369,7 @@ struct ChatScreen: View {
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    if chat.messages.isEmpty {
+                    if chat.messages.isEmpty, chat.conversation.role == nil {
                         emptyState
                     }
                     ForEach(chat.messages.prefix(turnStart)) { row($0, marks) }
@@ -421,7 +432,11 @@ struct ChatScreen: View {
                     .id("working")
             }
             ForEach(chat.jobs.filter { $0.conversation == chat.conversation.id }) { job in
-                if job.kind == "work" {
+                if job.photo != nil {
+                    if chat.pace == nil {               // after the words it was sent with
+                        RolePhotoPlace(stop: { chat.cancelJob(job.id) }).id(job.id)
+                    }
+                } else if job.kind == "work" {
                     WorkJobCard(job: job, pause: { chat.pauseWork(job.id, $0) }, stop: { chat.cancelJob(job.id) },
                                 showLine: { showQueue = true })
                         .id(job.id)
@@ -486,7 +501,7 @@ struct ChatScreen: View {
             group = []
         }
         for m in chat.messages {
-            if m.role == .fixer, m.error != true { group.append(m) } else { close() }
+            if m.role == .fixer, m.error != true, m.person != true { group.append(m) } else { close() }
         }
         close()
         marks.skill = chat.messages.last(where: { $0.skill != nil })?.id
@@ -512,6 +527,21 @@ struct ChatScreen: View {
     }
 
     @ViewBuilder private func row(_ m: Message, _ marks: Marks) -> some View {
+        if m.role == .fixer, m.person == true, m.error != true {
+            RoleMessage(message: m, conversation: chat.conversation.id,
+                        shown: chat.pace?.message == m.id ? chat.pace?.shown : nil,
+                        writing: chat.live?.message == m.id,
+                        onOpenPhoto: { viewer = ChatViewerStart(id: m.id) },
+                        onSpeak: { words in
+                            Speaker.shared.say(words, message: m.id) { line in chat.notice = line }
+                        })
+                .id(m.id)
+        } else {
+            plainRow(m, marks)
+        }
+    }
+
+    @ViewBuilder private func plainRow(_ m: Message, _ marks: Marks) -> some View {
         let now: LiveWork? = chat.live?.message == m.id ? chat.live : nil
         let job: Chat.Job? = chat.jobs.first { $0.answer == m.id }
         let working = now != nil || job != nil
@@ -707,7 +737,7 @@ struct ChatMediaViewer: View {
         return chat.messages.compactMap { m -> MediaItem? in
             if let file = m.image {
                 return MediaItem(id: m.id, kind: .picture, source: .chat(conv: conv, file: file), libraryID: m.libraryID,
-                                 note: Made.line(m.origin, m.tool), enhanced: m.enhanced)
+                                 note: Made.line(m.origin, m.tool), enhanced: m.photo == nil ? m.enhanced : nil)
             }
             if let video = m.video {
                 // The viewer makes the playable copy itself when the page appears (and again after the app was away).

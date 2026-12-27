@@ -78,6 +78,8 @@ struct Message: Identifiable, Codable, Equatable {
     var origin: String? = nil           // made, redrawn or edited: the computer's word, kept as it came
     var tool: String? = nil             // what did it, by the computer's name for it
     var work: WorkCard? = nil           // a question or the report of work that goes on by itself
+    var person: Bool? = nil             // a character of the chat says it, not Fixer
+    var photo: String? = nil            // the id of a photo that character sent
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -91,6 +93,7 @@ struct Conversation: Identifiable, Codable, Equatable {
     var named: Bool? = nil              // renamed by hand: `save` leaves the title alone
     var mode: String? = nil             // the key of the mode it belongs to; nil = older than that: Default's
     var rooms: [String]? = nil          // the modes it was in before it went up; nil = only the present one
+    var role: RoleTag? = nil            // the character whose chat it is
 }
 
 /// A message sent while Fixer was busy. Kept in memory only, like the words in the bar.
@@ -115,9 +118,11 @@ struct ChatSummary: Identifiable, Equatable, Sendable {
     let asked: Date?            // a skill question still without an answer
     let words: String
     let mode: String?
+    let role: RoleTag?
 
     init(_ c: Conversation) {
         id = c.id
+        role = c.role
         mode = c.mode
         title = c.title
         updated = c.updated
@@ -140,9 +145,12 @@ struct ChatSummary: Identifiable, Equatable, Sendable {
 struct ChatWords: Transferable {
     let id: UUID
     var text: String {
-        (History.peek(id)?.messages ?? []).filter { !$0.text.isEmpty && $0.error != true }
-            .map { ($0.role == .me ? "Me: " : "Fixer: ") + ($0.role == .me ? $0.text : ReplyText.plain($0.text)) }
-            .joined(separator: "\n\n")
+        guard let chat = History.peek(id) else { return "" }
+        let name = chat.role?.name ?? "Fixer"
+        return chat.messages.filter { !$0.text.isEmpty && $0.error != true }.map { m -> String in
+            if m.role == .me { return "Me: " + m.text }
+            return m.person == true ? name + ": " + m.text : "Fixer: " + ReplyText.plain(m.text)
+        }.joined(separator: "\n\n")
     }
     static var transferRepresentation: some TransferRepresentation {
         ProxyRepresentation(exporting: { (item: ChatWords) -> String in item.text })
@@ -609,6 +617,14 @@ private final class PacedText {
         }
     }
 
+    /// What came so far no longer counts.
+    func startOver() {
+        later?.cancel()
+        later = nil
+        text = ""
+        undrawn = false
+    }
+
     /// The stream is over: what has not been drawn is drawn now, and nothing comes after it.
     func finish() {
         later?.cancel()
@@ -724,8 +740,10 @@ final class Chat: ObservableObject {
         var sound = false                   // it makes a voice: its card has no place for a picture
         var kind = ""                       // "work": it goes on by itself and has a card of its own
         var work: WorkCard? = nil           // how that work stands
+        var photo: String? = nil            // a character's photo: a quiet place in the chat, no card
     }
     @Published private(set) var jobs: [Job] = []
+    @Published private(set) var pace: RolePace?          // a character's answer that comes part by part
     @Published private(set) var phoneWork = false {     // the phone itself is drawing (computer unreachable)
         didSet { if oldValue, !phoneWork { scheduleNext() } }
     }
@@ -1041,7 +1059,7 @@ final class Chat: ObservableObject {
         otherPhotos = []
         undoStack = []
         clearMask()
-        let last = c.messages.last(where: { $0.image != nil && $0.scan != true })
+        let last = c.messages.last(where: { $0.image != nil && $0.scan != true && $0.photo == nil })
         let unwritten = last?.image.map { History.isArriving($0, in: c.id) } ?? false
         let raw: UIImage? = last?.image.flatMap { History.image($0, in: c.id) }
         let huge = raw.map { max($0.size.width, $0.size.height) > 4096 } ?? false
@@ -1058,7 +1076,7 @@ final class Chat: ObservableObject {
                 self.photoFile = file
             }
         }
-        photoLibraryID = c.messages.last(where: { $0.image != nil })?.libraryID
+        photoLibraryID = c.messages.last(where: { $0.image != nil && $0.photo == nil })?.libraryID
         rememberOpen()
         for r in following { showFollowed(r) }
     }
@@ -1380,7 +1398,7 @@ final class Chat: ObservableObject {
         if let i = conversation.messages.firstIndex(where: { $0.id == id }),
            conversation.messages[i].text.isEmpty || conversation.messages[i].text == "…" {
             // a stopped one stays, for its "Stopped after" line
-            if conversation.messages[i].stopped == true { conversation.messages[i].text = "" }
+            if conversation.messages[i].stopped == true, conversation.messages[i].person != true { conversation.messages[i].text = "" }
             else { conversation.messages.remove(at: i) }
         }
     }
@@ -1429,14 +1447,14 @@ final class Chat: ObservableObject {
             } else if let media { t = t.isEmpty ? "(\(media))" : "(\(media)) \(t)" }
             if let mine = m.sent, !mine.isEmpty { t += "\n(With files: \(mine.map(\.name).joined(separator: ", ")))" }
             // 12-23: what it was drawn from, so "again" or "the same but at night" has something to go on
-            if m.role == .fixer, media != nil, let drawn = m.enhanced, !drawn.isEmpty { t += "\nDrawn from: " + String(drawn.prefix(1500)) }
+            if m.role == .fixer, media != nil, m.photo == nil, let drawn = m.enhanced, !drawn.isEmpty { t += "\nDrawn from: " + String(drawn.prefix(1500)) }
             if t.isEmpty { continue }
             if t.count > budget { break }
             budget -= t.count
             let shown = m.role == .fixer && media != nil
             out.append(PastMessage(id: m.id, role: m.role == .me ? "user" : "assistant", text: t,
                                 did: shown ? m.did : nil, change: shown && m.did != nil ? m.change : nil,
-                                origin: shown ? m.origin : nil))
+                                origin: shown ? m.origin : nil, photo: m.photo))
         }
         return out.reversed()
     }
@@ -2005,6 +2023,7 @@ final class Chat: ObservableObject {
         var status: String?
         var running: Bool?              // the computer is still writing it; nil = not said yet
         var stopped = false             // Stop was pressed on it here
+        var person: Bool?               // a character says it; nil = the computer said nothing about it
         var ready = false               // it may be shown: one that was stopped has said so by then
         var paint: PacedText?
 
@@ -2023,6 +2042,7 @@ final class Chat: ObservableObject {
         var writer: String?
         var read: String?
         var cut: Bool                   // stopped before its end
+        var person: Bool?
 
         var isEmpty: Bool { words.isEmpty && steps.isEmpty && ask == nil }
 
@@ -2033,6 +2053,7 @@ final class Chat: ObservableObject {
             if let writer { m.writer = writer }
             if let read { m.read = read }
             if cut { m.stopped = true }
+            if let person { m.person = person ? true : nil }
         }
     }
 
@@ -2082,7 +2103,9 @@ final class Chat: ObservableObject {
         guard let r = followed, let i = conversation.messages.firstIndex(where: { $0.id == r.place }) else { return }
         if !r.steps.isEmpty, conversation.messages[i].steps != r.steps { conversation.messages[i].steps = r.steps }
         let text = Self.visible(r.full, agent: r.isAgent)
-        if !text.isEmpty, conversation.messages[i].text != text { conversation.messages[i].text = text }
+        if !text.isEmpty, conversation.messages[i].person != true, conversation.messages[i].text != text {
+            conversation.messages[i].text = text
+        }
     }
 
     /// Ends the showing only: the reply is collected on, into its chat.
@@ -2183,6 +2206,12 @@ final class Chat: ObservableObject {
                     case "read":
                         if let v = f["v"] as? String, !v.isEmpty { read = v }
                     case "skill_request": ask = SkillAsk(frame: f)
+                    case "role":
+                        guard let v = f["v"] as? [String: Any] else { break }
+                        r.full = ""
+                        r.steps = []
+                        r.person = Self.speaks(v)
+                        noteRole(v, in: conv, reply: r.place)
                     case "plan":
                         if let v = f["v"] as? [String: Any], let d = try? JSONSerialization.data(withJSONObject: v),
                            let s = String(data: d, encoding: .utf8) { r.full += Plan.mark + s }
@@ -2233,9 +2262,15 @@ final class Chat: ObservableObject {
             WorkStep.close(&r.steps)
             let plan = r.isAgent ? Plan.parseAgent(r.full) : Plan.parse(r.full)
             let wants = trouble == nil && !cut && (!plan.actions.isEmpty || plan.original || plan.videoScan != nil)
-            let nothing = carried || !wants
+            let sends = plan.sends
+            var person = r.person == true
+            if r.person == nil, let place = r.place {          // the line broke before the computer said who answers
+                let known: [Message] = conv == conversation.id ? conversation.messages : History.peek(conv)?.messages ?? []
+                person = known.first(where: { $0.id == place })?.person == true
+            }
+            let nothing = carried || !wants || person
             let got = Collected(words: plan.say.isEmpty ? (nothing ? "" : "On it.") : plan.say, steps: r.steps, ask: ask,
-                                writer: writer, read: read, cut: cut)
+                                writer: writer, read: read, cut: cut, person: r.person)
             let failed = trouble != nil
             if !failed, !cut, !wants, !carried, !gave, ask == nil, got.words.isEmpty {
                 trouble = PCError.server("No answer came back.")
@@ -2291,7 +2326,9 @@ final class Chat: ObservableObject {
                 fail(trouble, retry: mine.isEmpty ? nil : mine, in: conv, partial: left)
                 if open { save() }
             }
-            if !carried, wants, !mine.isEmpty {
+            if wants, !sends.isEmpty {
+                sendPhotos(sends, back: plan.back, in: conv)
+            } else if !carried, wants, !mine.isEmpty {
                 var m = Message(role: .fixer, text: "Not started.")
                 m.error = true
                 m.retry = mine
@@ -2325,6 +2362,11 @@ final class Chat: ObservableObject {
             switch f["t"] as? String {
             case "image":
                 guard let cg = UIImage(data: data)?.cgImage, !Detector.blocks(cg, filter) else { continue }
+                if let photo = f["photo"] as? String {
+                    takePhoto(cg, photo, words: f["words"] as? String, seed: (f["seed"] as? NSNumber)?.intValue,
+                              recipe: f["recipe"] as? String, in: conv, mode: mine)
+                    continue
+                }
                 let action = (kind == "edit" || kind == "change") ? "edit" : kind == "upscale" ? "upscale" : "make"
                 let how = f["how"] as? String ?? ""
                 var made = Made(action: action, words: note)
@@ -2401,17 +2443,21 @@ final class Chat: ObservableObject {
         }
         if !isRetry { append(msg) }
         guard !text.isEmpty else { save(); return }
-        if ["undo", "undo that", "undo it", "go back"].contains(text.lowercased()) { undo(); return }
+        let person = inRole
+        if !person, ["undo", "undo that", "undo it", "go back"].contains(text.lowercased()) { undo(); return }
 
         let painted = mask != nil
         let ownOpen = ownPhotoOpen
         // A Retry of a message whose photo is still the open one is that same message: its photo came with it.
         let again = isRetry && photoFile != nil
             && conversation.messages.first(where: { $0.id == retryOf })?.image == photoFile
-        // The PC keeps nothing between turns, so it gets the conversation and the current photo every time.
-        let image = cgImage
+        // The PC keeps nothing between turns, so it gets the conversation and the current photo every time. A character is
+        // shown only what came with this message.
+        let image = !person || attachment != nil || painted || again ? cgImage : nil
         let history = pcHistory(without: isRetry ? retryOf : msg.id)
-        let firstReplyID = append(Message(role: .fixer, text: ""))
+        var first = Message(role: .fixer, text: "")
+        first.person = person ? true : nil
+        let firstReplyID = append(first)
         busy = working
         beginWork(firstReplyID)
         save()                          // iOS may close Fixer during a long answer: the message and its bubble are kept
@@ -2426,18 +2472,18 @@ final class Chat: ObservableObject {
                 await MemoryStore.shared.ready()
                 try Task.checkCancellation()
                 // A normal assistant by default; the photo tools ride along only on photo messages.
-                let photoTurn = attachment != nil || painted || Plan.asksForPicture(text)
-                    || Plan.asksForAnother(text, after: conversation.messages)
+                let photoTurn = !person && (attachment != nil || painted || Plan.asksForPicture(text)
+                    || Plan.asksForAnother(text, after: conversation.messages))
                 var words = (photoTurn ? ChatTexts.photoTools + "\n\nMy message: " : "") + text
-                if painted { words += "\n(I painted an area of the photo.)" }
-                if image != nil { words += "\n(This is the current photo.)" }
-                if let note = scanNote() { words += "\n\n" + note }     // 12-20: a scan is running: the brain may steer it
+                if !person, painted { words += "\n(I painted an area of the photo.)" }
+                if !person, image != nil { words += "\n(This is the current photo.)" }
+                if !person, let note = scanNote() { words += "\n\n" + note }     // 12-20: a scan is running: the brain may steer it
                 let prompt = words
                 // 12-23: for the computer's agent, my words without the tool text above. It has real tools and chooses.
                 var own = text
-                if painted { own += "\n(I painted an area of the photo.)" }
-                if image != nil { own += "\n(This is the current photo.)" }
-                if let note = scanNote() { own += "\n\n" + note }
+                if !person, painted { own += "\n(I painted an area of the photo.)" }
+                if !person, image != nil { own += "\n(This is the current photo.)" }
+                if !person, let note = scanNote() { own += "\n\n" + note }
                 plainPrompt = own
                 photoAdded = attachment != nil || painted || again
                 photoOwn = ownOpen
@@ -2565,7 +2611,12 @@ final class Chat: ObservableObject {
                     throw PCError.server("No answer came back.")
                 }
                 let nothing = plan.actions.isEmpty && !plan.original
-                update(replyID, text: plan.say.isEmpty ? (nothing ? "…" : "On it.") : plan.say)
+                if isPerson(replyID) {
+                    sayInParts(plan.say, into: replyID)
+                    if plan.say.isEmpty { dropIfEmpty(replyID) }        // only a photo came
+                } else {
+                    update(replyID, text: plan.say.isEmpty ? (nothing ? "…" : "On it.") : plan.say)
+                }
                 answered = true
                 // 11-17: managing the computer's line (stop, move, free memory) runs at once, before any picture work.
                 let control = plan.actions.filter { $0.isQueueControl }
@@ -2573,7 +2624,9 @@ final class Chat: ObservableObject {
                 work.actions.removeAll { $0.isQueueControl }
                 if !control.isEmpty { await Agent.control(control, chat: self, said: !plan.say.isEmpty) }
                 try Task.checkCancellation()
-                if !work.actions.isEmpty || work.original {
+                if !plan.sends.isEmpty {
+                    sendPhotos(plan.sends, back: plan.back, in: conversation.id)
+                } else if !work.actions.isEmpty || work.original {
                     // Photo changes just run. Only a video (minutes of the computer's time) asks first.
                     let hasVideo = work.actions.contains { if case .video = $0 { return true } else { return false } }
                     if Rules.shared.askBeforeVideo, hasVideo {
@@ -2593,6 +2646,218 @@ final class Chat: ObservableObject {
             }
             finishWork(replyID)
             // A stopped send must not clear the busy state of a newer one that is already running.
+            if gen == sendGen {
+                busy = nil
+                progress = nil
+                agentTurn = false
+            }
+            save()
+        }
+    }
+
+    // MARK: roleplay
+
+    /// The open chat is a character's, and the computer plays it.
+    var inRole: Bool { conversation.role != nil && Desktop.keepsRoles }
+
+    private func isPerson(_ id: UUID) -> Bool { conversation.messages.first { $0.id == id }?.person == true }
+
+    /// The character speaks in this answer: not after its end, and not in an answer Fixer gives in between.
+    private static func speaks(_ v: [String: Any]) -> Bool {
+        v["on"] as? Bool == true && v["aside"] as? Bool != true
+    }
+
+    /// The computer said whose chat this is, and who gives the answer being written. What the answer showed so far goes.
+    private func noteRole(_ v: [String: Any], in conv: UUID, reply: UUID?) {
+        var tag: RoleTag?
+        if v["on"] as? Bool == true {
+            tag = RoleTag(v)
+            if tag == nil { return }
+        }
+        guard conv == conversation.id else {
+            if let known = History.peek(conv), known.role != tag { change(conv) { $0.role = tag } }
+            return
+        }
+        if conversation.role != tag { conversation.role = tag }
+        guard let i = conversation.messages.firstIndex(where: { $0.id == reply }) else { return }
+        conversation.messages[i].person = Self.speaks(v) ? true : nil
+        conversation.messages[i].text = ""
+        conversation.messages[i].steps = nil
+        conversation.messages[i].thought = nil
+        conversation.messages[i].thoughtSeconds = nil
+        if live?.message == reply { live?.step = nil }
+    }
+
+    /// A character's whole answer: its parts come one after the other, with time to write each.
+    private func sayInParts(_ text: String, into id: UUID) {
+        let parts = RoleText.parts(text)
+        if parts.count > 1 {
+            pace = RolePace(message: id, shown: 1)
+            Task {
+                for i in 1..<parts.count {
+                    try? await Task.sleep(for: .seconds(RoleText.seconds(parts[i])))
+                    guard pace?.message == id else { return }       // a newer answer: this one is shown whole
+                    pace?.shown = i + 1
+                }
+                pace = nil
+            }
+        }
+        update(id, text: text)
+    }
+
+    /// Opens the character's chat: the saved one, or a new one with its first message.
+    func openRole(_ c: RoleCharacter, chat id: UUID) {
+        if id == conversation.id {
+            conversation.role = c.row.tag
+            save()
+            return
+        }
+        if History.isLocked(id) { return }
+        if var saved = History.load(id) {
+            guard Modes.belongs(saved.mode, to: room) else { return }
+            saved.role = c.row.tag
+            open(saved)
+            return
+        }
+        var new = fresh()
+        new.id = id
+        new.title = c.row.name
+        new.role = c.row.tag
+        if !c.opening.isEmpty {
+            var m = Message(role: .fixer, text: c.opening)
+            m.person = true
+            new.messages = [m]
+        }
+        open(new)
+        save()
+    }
+
+    /// The photos of one answer, until the last of them has ended.
+    @MainActor
+    private final class PhotoRound {
+        var left: Int
+        var missing: [String] = []
+        var outcome = "failed"
+        var why = ""
+        init(_ count: Int) { left = count }
+    }
+
+    /// Each photo is a job of its own. What didn't arrive is told to the computer once, and the character says something about it.
+    private func sendPhotos(_ photos: [RolePhoto], back: String?, in conv: UUID) {
+        let round = PhotoRound(photos.count)
+        let sent = sendCount
+        let home = Modes.shared.mode(in: roomOf(conv))
+        for p in photos {
+            var job = Job(conversation: conv, slot: "chat:\(conv.uuidString):\(UUID().uuidString.prefix(8))", mode: home.room,
+                          title: "Photo")
+            job.photo = p.id
+            let ctx = JobContext(id: job.id, conversation: conv, slot: job.slot, mask: nil, mode: home)
+            jobs.append(job)
+            jobTasks[job.id] = Task {
+                do {
+                    try await drawPhoto(p, ctx)
+                } catch is CancellationError {
+                } catch PCError.stopped(_) {
+                } catch ToolError.blocked {
+                    round.missing.append(p.id)
+                    round.outcome = "blocked"
+                } catch {
+                    // a lost line is no failure: the computer goes on, and the inbox brings the photo
+                    if !Task.isCancelled, !Desktop.isDrop(error) {
+                        round.missing.append(p.id)
+                        round.why = error.localizedDescription
+                    }
+                }
+                round.left -= 1
+                let stopped = Task.isCancelled
+                endJob(ctx.id)
+                if !stopped, round.left == 0, !round.missing.isEmpty, let back {
+                    await tellMissing(round, turn: back, in: conv, sent: sent)
+                }
+            }
+        }
+    }
+
+    private func drawPhoto(_ p: RolePhoto, _ job: JobContext) async throws {
+        let info = PhotoInfo()
+        let jobID = job.id
+        let cg = try await Desktop.shared.image(
+            prompt: p.prompt, start: nil, mode: home(of: job), slot: job.slot, explicit: p.explicit, photo: p.id,
+            queued: { [weak self] id in Task { @MainActor in self?.updateJob(jobID, pcID: id) } },
+            status: { _ in }, progress: { _ in },
+            produced: { got in info.set(got) })
+        try Task.checkCancellation()
+        if await ContentGate.blocks(cg, Rules.shared.newFilter) { throw ToolError.blocked }
+        try Task.checkCancellation()
+        let got = info.value
+        takePhoto(cg, p.id, words: got?.words ?? p.prompt, seed: got?.seed, recipe: got?.recipe, in: job.conversation,
+                  mode: roomOf(job.conversation))
+    }
+
+    private final class PhotoInfo: @unchecked Sendable {
+        private let lock = NSLock()
+        private var got: PCImageInfo?
+        var value: PCImageInfo? { lock.withLock { got } }
+        func set(_ info: PCImageInfo) { lock.withLock { got = info } }
+    }
+
+    /// A character's photo into its chat. It never becomes the photo being worked on.
+    private func takePhoto(_ cg: CGImage, _ photo: String, words: String?, seed: Int?, recipe: String?, in conv: UUID,
+                           mode: String) {
+        guard exists(conv) else { return }
+        let known = conv == conversation.id ? conversation.messages : History.peek(conv)?.messages ?? []
+        guard !known.contains(where: { $0.photo == photo }) else { return }
+        let ui = UIImage(cgImage: cg)
+        var made = Made(action: "make", words: nil)
+        made.enhanced = words
+        made.fromPhoto = false
+        made.seed = seed
+        made.recipeID = recipe
+        made.origin = "made"
+        var m = Message(role: .fixer, text: "", image: History.store(ui, in: conv))
+        m.person = true
+        m.photo = photo
+        m.enhanced = words
+        m.fromPhoto = false
+        m.did = "make"
+        m.maker = recipe
+        m.origin = "made"
+        m.libraryID = LibraryStore.shared.add(picture: ui, meta: made.meta(kind: .picture, conversation: conv, mode: mode))
+        post(m, to: conv)
+        doneCount += 1
+    }
+
+    /// Photos that didn't arrive: the character says something about it. Not when I have written meanwhile.
+    private func tellMissing(_ round: PhotoRound, turn: String, in conv: UUID, sent: Int) async {
+        carryPending += 1
+        defer { carryPending -= 1; scheduleNext() }
+        while busy != nil || phoneWork || pace != nil {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if Task.isCancelled { return }
+        }
+        guard Desktop.shared.isOn, inRole, conversation.id == conv, sendCount == sent else { return }
+        var carry: [String: Any] = ["turn": turn, "outcome": round.outcome, "video": false, "photos": round.missing]
+        if round.outcome == "failed" { carry["why"] = String(round.why.prefix(300)) }
+        var m = Message(role: .fixer, text: "")
+        m.person = true
+        let id = append(m)
+        busy = working
+        agentTurn = true
+        beginWork(id)
+        sendGen += 1
+        let gen = sendGen
+        task = Task {
+            do {
+                let full = try await streamTurn("", image: nil, history: [], into: id, carry: carry)
+                try Task.checkCancellation()
+                let plan = Plan.parseAgent(full)
+                sayInParts(plan.say, into: id)
+                if plan.say.isEmpty { dropIfEmpty(id) }
+                if !plan.sends.isEmpty { sendPhotos(plan.sends, back: plan.back, in: conv) }
+            } catch {
+                dropIfEmpty(id)
+            }
+            finishWork(id)
             if gen == sendGen {
                 busy = nil
                 progress = nil
@@ -2999,7 +3264,7 @@ final class Chat: ObservableObject {
             self?.setThought(replyID, t, seconds: Date().timeIntervalSince(started))
         }
         let answer = PacedText { [weak self] t in
-            guard let self else { return }
+            guard let self, !self.isPerson(replyID) else { return }       // a character's words come whole
             self.update(replyID, text: Self.visible(t, agent: self.agentTurn))
         }
         let ear = StepEar()
@@ -3022,6 +3287,7 @@ final class Chat: ObservableObject {
                                          others: image == nil ? [] : otherPhotos.compactMap { ImageKit.cgImage($0) },
                                          own: image == nil ? nil : photoOwn, original: original,
                                          carry: carry,
+                                         role: conversation.role?.id,
                                          hold: hold,
                                          status: { [weak self] s in
                                              self?.busy = s
@@ -3071,9 +3337,19 @@ final class Chat: ObservableObject {
                                              }
                                              if let id = running.id { Got.set(id, handed.n) }
                                          },
-                                         skill: { [weak self] f in self?.setSkill(replyID, f) })
+                                         skill: { [weak self] f in self?.setSkill(replyID, f) },
+                                         cast: { [weak self] v in
+                                             ear.mind?.startOver()
+                                             ear.mind = nil
+                                             thinking.startOver()
+                                             self?.noteRole(v, in: conv, reply: replyID)
+                                         })
         do {
             for try await chunk in stream {
+                if chunk == Desktop.startOver {
+                    answer.startOver()
+                    continue
+                }
                 // An older computer's "Searching…" line stays until its next words arrive; a newer one says "Writing…" itself.
                 if !ear.told, busy != working, busy != "Writing…",
                    !agentTurn || !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

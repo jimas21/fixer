@@ -45,6 +45,8 @@ struct Plan {
     /// 12-23: for each edit in order, which of the photos added beside the first it takes something from (2, 3…); empty =
     /// it didn't say.
     var photos: [[Int]] = []
+    /// The photos a character sends with this answer.
+    var sends: [RolePhoto] = []
     /// "explicit": the brain's own call on whether the request is nude or sexual (the first action that says), which
     /// switches the explicit add-on on the computer. nil = it didn't say (old behaviour).
     var explicit: Bool? = nil
@@ -270,6 +272,7 @@ struct Plan {
         plan.videoScan = scan
         plan.scanControl = control
         plan.back = obj["back"] as? String
+        plan.sends = Array(list.compactMap { RolePhoto($0) }.prefix(3))
         plan.original = list.contains { $0["tool"] as? String == "original" }
         plan.lineUp = list.contains { $0["line_up"] as? Bool == true }
         plan.explicit = list.compactMap { $0["explicit"] as? Bool }.first

@@ -65,6 +65,7 @@ struct ChatModelPage: View {
                 if s.efforts.count > 1 { effortSection(s) }
                 numbers("Thinking", "thinking", Self.sampling, s)
                 if s.current.notThinking != nil { numbers("Not Thinking", "not_thinking", Self.sampling, s) }
+                if s.current.roleplay != nil { numbers("Roleplay", "roleplay", Self.sampling, s) }
                 numbers("Memory", "start", [Self.memory], s)
                 if !s.startRows.isEmpty { startSection(s) }
             } else {
@@ -160,6 +161,7 @@ struct ChatModelPage: View {
         switch block {
         case "thinking": return v.thinking[key]
         case "not_thinking": return v.notThinking?[key]
+        case "roleplay": return v.roleplay?[key]
         default: return v.context > 0 ? v.context : nil
         }
     }

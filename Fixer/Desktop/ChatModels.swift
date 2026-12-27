@@ -12,6 +12,7 @@ struct ModelValues {
     let effort: String
     let thinking: [String: Double]
     let notThinking: [String: Double]?    // only for a model whose thinking can be off
+    let roleplay: [String: Double]?       // only from a computer that has roleplay
     let context: Double
 
     init(_ d: [String: Any]) {
@@ -21,6 +22,7 @@ struct ModelValues {
         effort = d["effort"] as? String ?? ""
         thinking = numbers(d["thinking"]) ?? [:]
         notThinking = numbers(d["not_thinking"])
+        roleplay = numbers(d["roleplay"])
         context = numbers(d["start"])?["context"] ?? 0
     }
 }

@@ -346,11 +346,11 @@ check(bm.RECORDS.disk.forget_all() and characters()[0]["list"] == [], "Erase Eve
 
 # ---- the settings
 cfg = fd._developer(None)
-check(cfg["roleplay"] == {"temperature": 0.75, "top_p": 0.95, "top_k": 40, "min_p": 0.05, "presence_penalty": 0.0}, "a block of its own")
+check(cfg["roleplay"] == {"temperature": 0.95, "top_p": 1.0, "top_k": 0, "min_p": 0.06, "repetition_penalty": 1.07, "penalty_last_n": 1024, "frequency_penalty": 0.1, "presence_penalty": 0.0}, "a block of its own")
 real = fd._model_settings
 fd._model_settings = lambda *a, **k: {**cfg, "efforts": ["off", "low", "high"], "effort": "high", "thinking": {"temperature": 1.0}, "owner": {}}
 body = fd._chat_body({"_role": True, "_raw": [{"role": "user", "content": "x"}], "effort": "high", "temperature": 1.4}, 1)
-check(body[0]["temperature"] == 0.75 and body[0]["reasoning_effort"] == "low" and not body[3], "it is what a role chat is sent, thinking low and hidden")
+check(body[0]["temperature"] == 0.95 and body[0]["repetition_penalty"] == 1.07 and body[0]["penalty_last_n"] == 1024 and body[0]["reasoning_effort"] == "low" and not body[3], "it is what a role chat is sent, thinking low and hidden")
 check(fd._chat_body({"_raw": [{"role": "user", "content": "x"}], "effort": "high"}, 1)[0]["temperature"] == 1.0, "and never an ordinary one")
 fd._model_settings = real
 

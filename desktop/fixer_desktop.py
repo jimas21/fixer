@@ -1148,7 +1148,11 @@ FAMILIES = {
 DATED = {"museglimmer"}
 NO_DATE: set = set()                                     # ...whose installed pack turned out not to say it
 DATE_SEEN: set = set()                                   # engine starts whose written-out prompt has been looked at
-ROLEPLAY = {"temperature": 0.75, "top_p": 0.95, "top_k": 40, "min_p": 0.05, "presence_penalty": 0.0}      # where a role chat starts, any family
+ROLEPLAY = {"temperature": 0.95, "top_p": 1.0, "top_k": 0, "min_p": 0.06, "repetition_penalty": 1.07,     # where a role chat starts, any family: the
+            "penalty_last_n": 1024, "frequency_penalty": 0.1, "presence_penalty": 0.0}                    # roleplay preset the community/devs settle on —
+# warmer (0.95), top_p/top_k neutralised so min_p alone filters, and a light repetition penalty over a wide window so a character stops re-using the
+# same phrases and locking onto one topic out of context (Basalt has no DRY; repetition_penalty + penalty_last_n + a touch of frequency is its stand-in).
+# Every knob is in RANGES, so each is still tunable from the phone's Roleplay settings.
 RANGES = {"temperature": (0, 2, float), "top_p": (0.01, 1, float), "top_k": (0, 200, int), "min_p": (0, 1, float),
           "presence_penalty": (-2, 2, float), "frequency_penalty": (-2, 2, float), "repetition_penalty": (0.5, 2, float),
           "penalty_last_n": (0, 4096, int), "context": (16384, 131072, int)}

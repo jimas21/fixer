@@ -277,6 +277,7 @@ final class Desktop: ObservableObject {
     }
     func unpair() {
         PCLink.forget(); link = nil; Rules.shared.usePC = false
+        RemoteConfig.forgetVPN()
         Self.knowsModes = false
         Self.takesModeUp = false
         Voices.shared.heard(nil)
@@ -1962,7 +1963,7 @@ final class Desktop: ObservableObject {
         let first = resume.map { call("queue", ["action": "watch", "id": $0.id, "after": $0.after], link: link) }
             ?? call(op, p, link: link)
         let mark = payload["mode"] as? String
-        let single = op != "chat" && op != "hunt" && op != "voice" && op != "work" && op != "comfy_run" && op != "album" && op != "song" && op != "video_scan" && op != "workflow"   // an album sends one song per track; a song may send its artwork after it
+        let single = !["chat", "hunt", "voice", "work", "comfy_run", "album", "song", "video_scan", "workflow"].contains(op)   // an album sends one song per track; a song may send its artwork after it
         return AsyncThrowingStream { continuation in
             let task = Task {
                 var jobID: String? = resume?.id

@@ -24,14 +24,19 @@ enum RemoteConfig {
     private static let started = UUID().uuidString
     private static let heard = "remote.vpnHeard"
 
-    /// The VPN switch as the computer last said it. While on, this iPhone looks nothing up on the web by itself. A paired
-    /// computer that has not said yet counts as on.
-    nonisolated static var vpnOn: Bool { string("vpn") == "on" || (!vpnKnown && PCLink.load() != nil) }
+    /// The VPN switch as the computer last said it. While on, this iPhone looks nothing up on the web by itself. Before a
+    /// lookup the computer is asked first (Desktop.askVPN); one that can't be reached leaves what it last said.
+    nonisolated static var vpnOn: Bool { string("vpn") == "on" }
 
     nonisolated static var vpnKnown: Bool { UserDefaults.standard.string(forKey: heard) == started }
 
-    /// A new pairing: this computer has not said yet.
-    nonisolated static func forgetVPN() { UserDefaults.standard.removeObject(forKey: heard) }
+    /// A new pairing, or none any more: this computer has not said yet, and what the last one said is gone.
+    nonisolated static func forgetVPN() {
+        UserDefaults.standard.removeObject(forKey: heard)
+        var kept = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        kept.removeValue(forKey: "vpn")
+        UserDefaults.standard.set(kept, forKey: key)
+    }
 
     /// What any reply says of the VPN is kept at once: a config, the switch's own answer, or a "vpn" beside them.
     nonisolated static func hear(_ frame: [String: Any]) {

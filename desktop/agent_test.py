@@ -1058,7 +1058,9 @@ def case_parts_end():
               f"parts that read nothing new end: {len(parts_of(saw))} {len(saw)}")
     with big(code_parts=1):
         frames, saw, _ = talk(reader("One part."), "all of it", slot="chat:1")
-        check(not parts_of(saw) and "is read up to line" in results(saw) and text_of(frames).startswith("One part.\n\nStopped with "),
+        # the last read says where it stopped — capped by the part ("is read up to line") or by room ("read again from line")
+        check(not parts_of(saw) and ("is read up to line" in results(saw) or "read again from line" in results(saw))
+              and text_of(frames).startswith("One part.\n\nStopped with "),
               "with one part there is no fresh one, and the last read says where it stopped")
 
 
@@ -1319,9 +1321,19 @@ def case_proof():
     turn = lambda: fixer_self.Turn("chat:proof", "", lambda f: None)  # noqa: E731
     claim = f"Read {BIG}, all 1,767 lines"
     with big():
-        frames, _, _ = talk([[("my_code", {"action": "read", "path": BIG, "line": 1, "to": 100}),
-                              ("my_code", {"action": "read", "path": BIG, "line": 201, "to": 250})], claim], slot="chat:proof")
-        check(line(frames) == [f"Read {BIG}, 150 of 1,767 lines (1 to 100, 201 to 250)"] and text_of(frames) == claim,
+        frames, saw, _ = talk([[("my_code", {"action": "read", "path": BIG, "line": 1, "to": 100}),
+                                ("my_code", {"action": "read", "path": BIG, "line": 201, "to": 250})], claim], slot="chat:proof")
+        got = sorted(set(read_lines(saw)))               # what the reads actually returned (room may cap the first read)
+        span, run = [], None
+        for n in got:
+            if run and n == run[1] + 1:
+                run[1] = n
+            else:
+                run = [n, n]
+                span.append(run)
+        where = ", ".join(f"{a} to {b}" for a, b in span)
+        # the line reports exactly what was read (grouped), once, and never as the answer's text, whatever it claims
+        check(line(frames) == [f"Read {BIG}, {len(got)} of {LINES:,} lines ({where})"] and text_of(frames) == claim,
               f"what was read, once, never as text, whatever the answer claims: {line(frames)}")
         frames, _, _ = talk([claim], slot="chat:proof")
         check(line(frames) == [], "an answer that read nothing has no line, though the chat read before")

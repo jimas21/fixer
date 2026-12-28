@@ -220,6 +220,23 @@ MAKE = [
         "from_photo": {"type": "boolean", "description": "true to bring the current photo to life"},
         "explicit": _EXPLICIT, "instead": _INSTEAD}, ["prompt", "explicit"]),
 ]
+# 12-28: the chat's window onto picture add-ons (LoRAs). Read-only: it never installs, applies or removes anything;
+# it lets you SEE what I have and RESEARCH how best to use them before you draw with add-ons or save a combination.
+ADDONS_NAME = "add_ons"
+ADDONS = [_fn(ADDONS_NAME,
+    "See the picture add-ons (LoRAs) on my computer and work out how best to use them. "
+    "'installed' lists the add-ons I have, with the model each fits, its trigger words, its recommended strength and whether it is always on. "
+    "'find' searches a catalog (Civitai or Hugging Face) for more; say what kind in 'query'. "
+    "'look_up' reads one add-on's page — the creator's recommended strength and settings, its trigger words and what it is for — for one I already have or one a 'find' returned. "
+    "Use it to know what I have and to settle on the best strength and settings before you draw with add-ons (make_image/make_video/edit_photo) or save a combination; add a web search when a page is thin. It only reads: installing is my call from the Make screen.",
+    {"action": {"type": "string", "enum": ["installed", "find", "look_up"],
+                "description": "installed = my library; find = search a catalog; look_up = one add-on's recommended settings"},
+     "family": {"type": "string", "enum": ["moss", "krea2", "qwen21", "qwen-edit", "wan22"],
+                "description": "limit to one picture model (leave out for all): moss, krea2, qwen21, qwen-edit or wan22"},
+     "query": _s("find: what kind of add-on to look for, in a few words (e.g. 'film grain', 'detailed skin', 'anime style')"),
+     "source": {"type": "string", "enum": ["civitai", "hf"], "description": "find: where to search; civitai by default"},
+     "which": _s("look_up: the add-on — a ref id a 'find' returned, an installed add-on's file id, or a Civitai/Hugging Face link")},
+    ["action"])]
 LOOK = [_fn("look_at_photo", "See the picture that is open in this chat. Use it when my message is about what is in that "
             "picture, or before boxing things in it.")]
 # 12-25: a change written without having looked put things in the wrong place. While the open photo has not been shown in
@@ -296,9 +313,10 @@ CANT_SCANNING = "A video scan is already running: change it with scan_control."
 CANT_PICTURES = "This chat holds no pictures yet."
 CANT_FOUND = "No scan has found anything in this chat."
 CANT_FILE = "No file was attached in this chat."
-# What a result brings into the chat from outside (for the record's own mark).
+# What a result brings into the chat from outside (for the record's own mark). add_ons 'find'/'look_up' carry a
+# creator's untrusted catalog text, so it counts here too (it is not in cap_web: its args are never a model-named URL).
 FROM_OUTSIDE = frozenset(("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video",
-                          "read_file", "look_again", "scan_pictures", "work_on_picture"))
+                          "read_file", "look_again", "scan_pictures", "work_on_picture", ADDONS_NAME))
 # results that can hold the model's own words from before: no link in them becomes one that may be opened
 OWN_WORDS_BACK = frozenset((LOOK_BACK, "my_code", "change_code", "update_myself", "change_file", "project_files", "run_code", "casebook", "fetch", "place", "models", "settings", "terminal", "terminal_jobs", "keep_skill", "connections",
                             "projects", "start_work", "work"))        # (12-26: names it gave files, a step of work by itself, its report)
@@ -1836,7 +1854,7 @@ def run(messages: list[dict], tools: list[dict], turn, search, read, lookup, emi
                     brought.discard(w[0])
                 seen_outside = seen_outside or w[1] in ("read_file", "look_again", "scan_pictures", "work_on_picture")
                 read_web = read_web or bool(_linked(w[1], w[2]))
-                read_web = read_web or w[1] in ("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video") or w[1] in cap_web
+                read_web = read_web or w[1] in ("web_search", "read_page", "find_pictures", "hunt_pictures", "send_to_me", "get_from_video", ADDONS_NAME) or w[1] in cap_web
             record_them({w[0] for w in work})
             told |= {w[0] for w in work}
             if desk and desk.fresh and "edit_photo" not in names:       # it just gave me a picture: that one can be edited now

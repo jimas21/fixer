@@ -5562,15 +5562,21 @@ def _role_photo(job, p):
             return p
         job.of_them = rec, card
         p = {**p, "seed": fixer_role.seed_of(card)}
-        # Once a photo of the character is kept, every later one is drawn FROM that face so the face holds and does not
-        # drift. The edit goes through the one editor the 12-25 "one editor for everything" finding settled on (Rapid-AIO,
-        # whatever maker made them) — not a per-model editor: that was a wrong guess, corrected 12-27. `role_edit_face` 0
-        # drops the lock and pins the create recipe instead (more drift, the create model's look on every shot).
-        if _tune("role_edit_face", 1) >= 1 and (face := fixer_role.face_from(card)) and COMFY.available() and _comfy_edits_ready():
+        # Once a photo of the character is kept, every later one locks their face so it does not drift. Best way: draw it
+        # fresh on their pinned create recipe (full quality, any maker) and SWAP their one stored reference face onto it
+        # afterward (fixer_face, InsightFace in _say_how) — base-agnostic, and it drops the old 4-step editor's softness.
+        # Until the swap is installed we fall back to the editor (img2img from the face, the one editor the 12-25 "one
+        # editor for everything" finding settled on) so the face still holds. `role_face_swap` 0 skips the swap;
+        # `role_edit_face` 0 the editor. The first photo (no face yet) is a plain create and becomes the reference.
+        face = fixer_role.face_from(card)
+        swap = bool(face) and _tune("role_face_swap", 1) >= 1 and _faceswap_ready()
+        if not swap and _tune("role_edit_face", 1) >= 1 and face and COMFY.available() and _comfy_edits_ready():
             n = int(p["photo"][1:]) if p["photo"][1:].isdigit() else 0
             return {**p, "image": face, "prompt": fixer_role.SAME + str(p.get("prompt") or ""), "seed": (p["seed"] + n) % 2 ** 32 or 1}
         if p.get("model_choice") in (None, "", "auto") and card.get("maker") in CREATE_RECIPES and _recipe_ready(CREATE_RECIPES[card["maker"]]):
             p["model_choice"] = card["maker"]
+        if swap:
+            job.face_swap = face                         # read in _say_how after the draw (the job runs on a copy of the payload, so this rides the job, like job.of_them)
     except Exception as e:                               # noqa: BLE001 - it is drawn from its words then
         log.warning("a character's photo is drawn without the face: %s", e.__class__.__name__)
     return p
@@ -5587,6 +5593,19 @@ def _role_drawn(job, f: dict) -> None:
         fixer_role.drawn(PEOPLE, rec.key, card, rec.chat, job.payload["photo"], f["v"], maker)
     except Exception as e:                               # noqa: BLE001 - the photo itself goes out all the same
         log.warning("a character's face was not kept: %s", e.__class__.__name__)
+
+
+def _role_face_swap(reference: str, f: dict) -> dict:
+    """Lock the face: swap the character's stored reference face onto the freshly drawn photo f["v"], so their face is
+    the same in every photo. Keeps the drawn photo unchanged if the swap can't be done (no face found, model not ready) —
+    a character photo is never lost to a swap failure. `reference` and f["v"] are both base64 images."""
+    try:
+        import fixer_face
+        got = fixer_face.swap(f["v"], reference)
+    except Exception as e:                               # noqa: BLE001
+        log.warning("a character's face was not swapped: %s", e.__class__.__name__)
+        got = None
+    return {**f, "v": got} if got else f
 
 
 def _role_chat(p: dict, rec, card: dict, emit, cancel) -> str:
@@ -6434,6 +6453,8 @@ def _say_how(job, emit):
             f = {**f, "origin": f.get("origin") or ORIGINS.get(how) or ("edited" if photo else "made"),
                  "tool": f.get("tool") or _ran()}
             if p.get("photo"):                           # a character's: no maker's name inline, but the owner can read it on a long press
+                if f["t"] == "image" and getattr(job, "face_swap", None):
+                    f = _role_face_swap(job.face_swap, f)    # lock the face: swap the stored reference onto the fresh photo
                 about = _role_about(job, f) if f["t"] == "image" else None
                 if f["t"] == "image":
                     _role_drawn(job, f)
@@ -16584,6 +16605,16 @@ def job_comfy_edit(p: dict, emit, cancel):
 
 def _comfy_edits_ready() -> bool:
     return COMFY.available() and (_qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready() or _moss_edit_ready())
+
+
+def _faceswap_ready() -> bool:
+    """The roleplay face-lock swap can run on this computer: fixer_face's deps and swap model are present. The
+    `role_face_swap` setting gates whether it is used; this only says it is possible (no ComfyUI needed)."""
+    try:
+        import fixer_face
+    except Exception:
+        return False
+    return fixer_face.ready()
 
 
 def _warmup_workflow(recipe: str) -> dict:

@@ -56,9 +56,7 @@ def model(p, emit, cancel, port):
     if p.get("instructions") == fr.MEMORY_SYSTEM:
         TOLD.append(p["messages"][0]["text"])
         return FACTS.pop(0) if FACTS else '{"facts": []}', []
-    if not p.get("_raw"):                                # the card's writer and its judge
-        if p["instructions"] == fr.JUDGE_SYSTEM:
-            return ("minor" if "schoolgirl" in p["messages"][0]["text"] else "adult"), []
+    if not p.get("_raw"):                                # the card's writer (the age judge moved to the app's safeguard)
         return json.dumps({"who": "You make bowls.", "texts_like": "Short, dry.", "look": "Red hair, freckles."}), []
     SAW.append((json.loads(json.dumps(p["_raw"])), [t["function"]["name"] for t in p["_tools"]], p))
     step = SCRIPT.pop(0) if SCRIPT else "ok"
@@ -242,6 +240,35 @@ try:
 finally:
     fd._tune = real_tune
 check("image" not in unlocked and unlocked.get("model_choice") == maker and fr.SAME not in (unlocked.get("prompt") or ""), "role_edit_face 0 drops the lock and pins the create recipe instead")
+# with the face-swap installed, a kept character's photo is a fresh pinned-recipe create (no editor) and the stored face
+# is swapped onto it afterward in _say_how, so the face holds without the 4-step editor's softness.
+real_fsr, fd._faceswap_ready = fd._faceswap_ready, lambda: True
+try:
+    card_i = characters("get", id=i)[0]["one"]
+    js = fd.Job("image", {"slot": f"chat:{e.id}", "prompt": a3["prompt"], "photo": a3["photo"], "mode": "open", "model_choice": "auto", "explicit": False}, "")
+    ps = fd._role_photo(js, dict(js.payload))
+    check("image" not in ps and ps.get("model_choice") == maker and fr.SAME not in (ps.get("prompt") or "")
+          and getattr(js, "face_swap", None) == fr.face_from(card_i) and fd._target("image", ps) is not fd.job_comfy_edit,
+          "face-swap on: a fresh pinned-recipe create, the stored face carried on the job to swap in (not the editor)")
+    import fixer_face as ff
+    real_ready, real_swap = ff.ready, ff.swap
+    ff.ready, ff.swap = (lambda: True), (lambda target, source: png("blue"))
+    try:
+        seen_s = []
+        fd._say_how(js, seen_s.append)({"t": "image", "v": png("green"), "recipe": maker, "tool": "x"})
+        check(seen_s[-1]["v"] == png("blue"), "the drawn photo is replaced by the face-swapped one before it goes out")
+        ff.swap = lambda target, source: None
+        seen_s2 = []
+        fd._say_how(js, seen_s2.append)({"t": "image", "v": png("green"), "recipe": maker, "tool": "x"})
+        check(seen_s2[-1]["v"] == png("green"), "a swap that finds no face keeps the drawn photo, never loses it")
+    finally:
+        ff.ready, ff.swap = real_ready, real_swap
+finally:
+    fd._faceswap_ready = real_fsr
+import fixer_face as _ff
+check(_ff.have_deps() is False and _ff.ready() is False and _ff.swap(png("green"), png("blue")) is None,
+      "fixer_face is inert until its deps and model are installed: ready False, swap keeps nothing (no crash)")
+check(fd._faceswap_ready() is False, "so the face-swap path is off until it is installed, and the editor still locks the face")
 seen = []
 jb = fd.Job("image", {"slot": f"chat:{e.id}", "prompt": a3["prompt"], "photo": a3["photo"], "mode": "open", "model_choice": "auto", "explicit": False}, "")
 fd._role_photo(jb, dict(jb.payload))

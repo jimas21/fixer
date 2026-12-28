@@ -22,6 +22,16 @@ struct Plan {
         var prompt: String
         var run: [String: Any]
     }
+    /// 12-28: an add-on stack and settings the chat chose for a make_image, carried beside the .make action (a single
+    /// make per plan, so a Plan field is simpler than threading it through every switch over Action). `loras` is
+    /// [{file, strength}]; `model` is a model family (moss/krea2/qwen21/qwen-edit/wan22) so the add-ons are drawn with.
+    struct MakeStack {
+        var model: String?
+        var loras: [[String: Any]]
+        var cfg: Double?
+        var steps: Int?
+        var shift: Double?
+    }
     enum Action {
         case remove([Target]), cutout([Target]), redraw(String, [Target]), upscale, make(String), search(String)
         case video(String, fromPhoto: Bool)
@@ -56,6 +66,8 @@ struct Plan {
     var scanControl: [String: Any]? = nil
     /// 12-24: the computer is waiting to see what this plan makes; sent back with the finished picture (`Chat.carryOn`).
     var back: String? = nil
+    /// 12-28: the add-on stack / settings / model family for the make_image in this plan, when the chat chose any.
+    var makeStack: MakeStack? = nil
 
     /// "Use my words for pictures" for an older computer, which can't follow the switch itself. The computer's agent is
     /// told about the switch ("exact_words") and builds the description from the whole conversation, so its prompts stand.
@@ -183,6 +195,7 @@ struct Plan {
         var actions: [Action] = []
         var scan: [String: Any]? = nil
         var control: [String: Any]? = nil
+        var stack: MakeStack? = nil
         // The brain sometimes sends one bare action ({"tool": "make", ...}) instead of {"say", "actions": [...]}.
         let list = obj["actions"] as? [[String: Any]] ?? (obj["tool"] != nil ? [obj] : [])
         for a in list {
@@ -195,7 +208,11 @@ struct Plan {
             case "upscale", "enhance": actions.append(.upscale)
             case "more", "more_like_this", "variation", "variations":
                 actions.append(.redraw((a["strong"] as? Bool ?? false) ? Plan.moreStrong : Plan.moreSubtle, []))
-            case "make", "generate": if !prompt.isEmpty { actions.append(.make(prompt)) }
+            case "make", "generate":
+                if !prompt.isEmpty {
+                    actions.append(.make(prompt))
+                    if stack == nil { stack = parseMakeStack(a) }       // 12-28: the add-ons / settings / model it chose
+                }
             case "video", "animate", "make_video":
                 let fromPhoto = a["from_photo"] as? Bool ?? (a["tool"] as? String == "animate")
                 if !prompt.isEmpty || fromPhoto { actions.append(.video(prompt, fromPhoto: fromPhoto)) }
@@ -271,6 +288,7 @@ struct Plan {
         var plan = Plan(say: say, actions: actions)
         plan.videoScan = scan
         plan.scanControl = control
+        plan.makeStack = stack
         plan.back = obj["back"] as? String
         plan.sends = Array(list.compactMap { RolePhoto($0) }.prefix(3))
         plan.original = list.contains { $0["tool"] as? String == "original" }
@@ -280,6 +298,25 @@ struct Plan {
         plan.photos = list.filter { ["redraw", "edit", "inpaint", "more", "more_like_this", "variation", "variations"].contains(($0["tool"] as? String ?? "").lowercased()) }
             .map { ($0["photos"] as? [Any] ?? []).compactMap { ($0 as? NSNumber)?.intValue } }
         return plan
+    }
+
+    /// 12-28: the add-on stack / settings / model family from a make_image action, or nil when it chose none. A strength
+    /// is kept as given (the computer clamps and balances); a file with no id is skipped.
+    private static func parseMakeStack(_ a: [String: Any]) -> MakeStack? {
+        var loras: [[String: Any]] = []
+        for it in (a["add_ons"] as? [[String: Any]] ?? []) {
+            guard let file = (it["file"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !file.isEmpty else { continue }
+            var d: [String: Any] = ["file": file]
+            if let s = (it["strength"] as? NSNumber)?.doubleValue { d["strength"] = s }
+            loras.append(d)
+        }
+        let model = (a["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let s = a["settings"] as? [String: Any] ?? [:]
+        let cfg = (s["cfg"] as? NSNumber)?.doubleValue
+        let steps = (s["steps"] as? NSNumber)?.intValue
+        let shift = (s["shift"] as? NSNumber)?.doubleValue
+        if loras.isEmpty, (model ?? "").isEmpty, cfg == nil, steps == nil, shift == nil { return nil }
+        return MakeStack(model: (model ?? "").isEmpty ? nil : model, loras: loras, cfg: cfg, steps: steps, shift: shift)
     }
 
     private static func target(_ t: [String: Any]) -> Target {

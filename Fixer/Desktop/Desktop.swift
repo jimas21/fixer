@@ -796,6 +796,8 @@ final class Desktop: ObservableObject {
     func image(prompt: String, start: CGImage?, mode: AppMode, slot: String? = nil, explicit: Bool? = nil, enhance: Bool = false,
                change: PCChange? = nil, vary: Double? = nil, others: [CGImage] = [], mask: CGImage? = nil,
                photo: String? = nil,
+               addOns: [Generator.AddOn] = [], modelFamily: String? = nil,
+               cfg: Double? = nil, steps: Int? = nil, shift: Double? = nil,
                queued: @escaping @Sendable (String) -> Void = { _ in },
                status: @escaping @Sendable (String) -> Void,
                progress: @escaping @Sendable (Double) -> Void,
@@ -825,6 +827,14 @@ final class Desktop: ObservableObject {
             // 12-17: the same two saved switches as Make's tiles (the chat's + menu shows them too).
             if UserDefaults.standard.bool(forKey: "make.check") { payload["check"] = true }
             if UserDefaults.standard.bool(forKey: "make.faces") { payload["faces"] = true }
+            // 12-28: the add-on stack / settings / model family the chat chose for this picture. The computer family-
+            // filters, caps and balances the add-ons and 18+-gates them; a safe session can pass none.
+            let stack = addOns.filter { !$0.file.isEmpty }
+            if !stack.isEmpty { payload["loras"] = stack.map { ["file": $0.file, "strength": $0.strength] as [String: Any] } }
+            if let modelFamily, !modelFamily.isEmpty { payload["model_family"] = modelFamily }
+            if let cfg { payload["cfg"] = cfg }
+            if let steps { payload["steps"] = steps }
+            if let shift { payload["shift"] = shift }
         } else if let mask {
             // 12-24: a painted spot: the whole photo, the paint and the picture's description. Never merged or rewritten
             // on the way: the computer works out the spot's own instruction.

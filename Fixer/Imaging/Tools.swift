@@ -158,12 +158,20 @@ actor Generator {
 
     func unload() { pipeline = nil; loadedFor = nil }
 
+    /// 12-28: one add-on (LoRA) the chat chose for a made picture.
+    struct AddOn: Sendable { var file: String; var strength: Double }
+
     struct Settings: Sendable {
         var prompt: String
         var negative: String = "blurry, deformed, disfigured, bad anatomy, extra fingers, watermark, text"
         var steps: Int
         var guidance: Double
         var strength: Double
+        var addOns: [AddOn] = []                             // 12-28: add-ons the chat chose for this picture (PC make only)
+        var modelFamily: String? = nil                       // 12-28: the model family to draw with (the chat's choice)
+        var cfgOverride: Double? = nil                       // 12-28: cfg/steps/shift the chat set (nil = the model's own)
+        var stepsOverride: Int? = nil
+        var shiftOverride: Double? = nil
         var remote = false                                   // run on the owner's PC (Fixer Desktop)
         var status: @Sendable (String) -> Void = { _ in }
         var slot: String? = nil                              // 11-17: the place this comes from (a new one replaces it)
@@ -188,6 +196,9 @@ actor Generator {
                                                   enhance: s.enhance, change: start == nil ? nil : s.change,
                                                   vary: start == nil ? nil : s.vary,
                                                   others: start == nil ? [] : s.others, mask: start == nil ? nil : s.mask,
+                                                  addOns: start == nil ? s.addOns : [], modelFamily: start == nil ? s.modelFamily : nil,
+                                                  cfg: start == nil ? s.cfgOverride : nil, steps: start == nil ? s.stepsOverride : nil,
+                                                  shift: start == nil ? s.shiftOverride : nil,
                                                   queued: s.queued, status: s.status, progress: progress,
                                                   preview: s.preview, produced: s.produced)
         }

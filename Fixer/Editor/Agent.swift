@@ -339,9 +339,23 @@ enum Agent {
 
             case .make(let prompt):
                 let got = Produced()
+                // 12-28: the add-on stack / settings / model family the chat chose, as Sendable pieces (built here, not
+                // captured from the plan inside the closure). Applied only on the computer; this iPhone has no add-ons.
+                let stackLoras: [Generator.AddOn] = (plan.makeStack?.loras ?? []).compactMap { d in
+                    (d["file"] as? String).map { Generator.AddOn(file: $0, strength: (d["strength"] as? Double) ?? 1.0) }
+                }
+                let stackModel = plan.makeStack?.model
+                let stackCfg = plan.makeStack?.cfg, stackSteps = plan.makeStack?.steps, stackShift = plan.makeStack?.shift
                 let out = try await generate(chat, job: job, r: r, pc: pc, label: "Creating image…") { remote in
-                    try await Generator.shared.make(track(settings(prompt, remote, true, flag("chat.enhance", true)), got),
-                                                    filter: rules.newFilter, progress: r.progress)
+                    var s = settings(prompt, remote, true, flag("chat.enhance", true))
+                    if remote {
+                        s.addOns = stackLoras
+                        s.modelFamily = stackModel
+                        s.cfgOverride = stackCfg
+                        s.stepsOverride = stackSteps
+                        s.shiftOverride = stackShift
+                    }
+                    return try await Generator.shared.make(track(s, got), filter: rules.newFilter, progress: r.progress)
                 }
                 // No caption of its own: the words it was made from are kept in the picture's details (Library / viewer).
                 var drawn = made("make", words: prompt, pc: got.info != nil, info: got.info, rules: rules)

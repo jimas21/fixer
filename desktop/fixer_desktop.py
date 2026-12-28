@@ -7086,8 +7086,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> str | None:
     tools = tools + capabilities.extra_tools(cap_on) + ([VOICE_TOOL] if _voices_on(p) else []) + _project_tools() \
         + (fixer_hands.tools(str(turn_.get("text") or ""), p.get("slot")) if _hands_on(p) else []) + notes.tools() + skills.tools() \
         + brain_agent._with_back(flows, back)
-    if not in_code:                                      # 12-28: the add-ons tool rides with the picture tools, not in the
-        tools = tools + brain_agent.ADDONS               # dedicated Code tab (where it is irrelevant and only eats room)
+    if not in_code:                                      # 12-28: the add-ons and combinations tools ride with the picture
+        tools = tools + brain_agent.ADDONS + brain_agent.COMBOS   # tools, not the Code tab (irrelevant there, only eats room)
     if in_code:
         tools = fixer_code.tools(tools)
     if plays:
@@ -7522,6 +7522,8 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             return sec.marked(_voices_tool, begun)(args, p, emit)
         if name == brain_agent.ADDONS_NAME:
             return sec.marked(_addons_tool, begun)(args, p, cancel)
+        if name == brain_agent.COMBOS_NAME:
+            return sec.marked(_combos_tool, begun)(args, p, cancel)
         if name == fixer_role.START:
             no = sec.marked(_role_begin, begun)(p, kept_with.record, kept_with.n, args, port, cancel)
             ctx["became"] = not no
@@ -7547,7 +7549,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                    lambda what: LOOKED + lookup_facts(_lookup_topics(what), p), told, cancel, room,
                                    open_photo, sec.marked(me.tool, begun), several, desk,
                                    caps=able,
-                                   cap_names=frozenset(capabilities.tool_names(cap_on) | {"voices", fixer_role.START, brain_agent.ADDONS_NAME}),
+                                   cap_names=frozenset(capabilities.tool_names(cap_on) | {"voices", fixer_role.START, brain_agent.ADDONS_NAME, brain_agent.COMBOS_NAME}),
                                    cap_web=frozenset(capabilities.web_names(cap_on)),
                                    # (making a voice brings no words in; a project from outside marks the chat itself)
                                    used=lambda name: None if name in ("voices", fixer_role.START) or name in fixer_work.NAMES or name in fixer_hands.NAMES else me.used(name),
@@ -18609,6 +18611,103 @@ def _addons_tool(args: dict, p: dict, cancel) -> str:
     return "Unknown action. Use 'installed', 'find' or 'look_up'."
 
 
+def _combos_tool(args: dict, p: dict, cancel) -> str:
+    """The chat's handle on reusable combinations (macros): list what is saved, or save/change one (brain_agent COMBOS).
+    'save' routes a chat-proposed stack through the same _sanitize_macro / _fit_loras machinery the Make screen uses, so
+    the add-ons are balanced to the strength budget, trimmed to the add-on cap, and 18+-gated in a safe session exactly
+    as everywhere else; a saved combination appears in Make through _macros_for_phone. It never draws a picture."""
+    safe = p.get("safe") is True
+    action = str(args.get("action") or "list").strip().lower()
+    doc = _macros()
+    lib = _lora_lib() or {}
+
+    def _ref_name(it: dict) -> str:
+        if it.get("role"):
+            return f"{it['role']} (role)"
+        fn = str(it.get("file") or "")
+        nm = (lib.get(fn) or {}).get("name") or re.sub(r"\.safetensors$", "", fn)
+        return f"{nm} @ {float(it.get('strength', 1.0)):.2f}"
+
+    def _describe(m: dict) -> list[str]:
+        bits = []
+        if m.get("loras"):
+            bits.append("add-ons: " + ", ".join(_ref_name(it) for it in m["loras"] if isinstance(it, dict)))
+        s = m.get("settings") or {}
+        sbits = [f"{k} {s[k]:g}" for k in ("cfg", "steps", "shift") if k in s]
+        if sbits:
+            bits.append("settings: " + ", ".join(sbits))
+        if m.get("prompt_add"):
+            bits.append(f"prompt+: \u201c{m['prompt_add'][:140]}\u201d")
+        if m.get("negative_add"):
+            bits.append(f"negative+: \u201c{m['negative_add'][:100]}\u201d")
+        return bits
+
+    if action == "list":
+        rows = [m for m in _macros_for_phone()["macros"] if not (safe and m.get("adult"))]
+        if not rows:
+            return ("No saved combinations yet. Work out a good add-on stack with the add_ons tool, then action 'save' "
+                    "to keep it.")
+        out = [f"Saved combinations ({len(rows)}):"]
+        for m in rows:
+            tags = ([*(["pinned"] if m.get("pinned") else []), *(["18+"] if m.get("adult") else [])])
+            head = (m.get("name") or m.get("id")) + (f" [{', '.join(tags)}]" if tags else "")
+            out.append("\n" + head)
+            for b in _describe(m) or ["(empty)"]:
+                out.append("  " + b)
+        out.append("\nSave a new one or change one with action 'save' — the same name updates it. They show up in Make.")
+        return "\n".join(out)
+
+    if action == "save":
+        name = str(args.get("name") or "").strip()
+        if not name:
+            return ("Give the combination a short name in 'name' (e.g. 'Film look', 'Crisp portrait'). The same name "
+                    "updates one saved before.")
+        existing = next((m for m in doc["macros"] if str(m.get("name") or "").strip().lower() == name.lower()), None)
+        raw = dict(existing) if existing else {}
+        raw["name"] = existing.get("name") or name if existing else name   # updating keeps the saved name, never renames on a case/typo variant
+        if existing:
+            raw["id"] = existing.get("id")
+        for key in ("prompt_add", "negative_add"):
+            if key in args:
+                raw[key] = str(args.get(key) or "")
+        if isinstance(args.get("settings"), dict):
+            raw["settings"] = args["settings"]
+        if "explicit" in args:
+            raw["explicit"] = bool(args["explicit"])
+        asked_files = None
+        if isinstance(args.get("loras"), list):
+            asked_files = [str(it["file"]) for it in args["loras"] if isinstance(it, dict) and it.get("file")]
+            raw["loras"] = [{"file": str(it["file"]), "strength": it.get("strength", 1.0)}
+                            for it in args["loras"] if isinstance(it, dict) and it.get("file")]
+        macro = _sanitize_macro(raw, safe)
+        if macro is None:
+            return ("Nothing to save yet — a combination needs at least a prompt addition or one installed add-on. "
+                    "Check the add-on file ids with the add_ons tool ('installed').")
+        macro["pinned"] = bool(args["pinned"]) if "pinned" in args else bool((existing or {}).get("pinned"))
+        kept_files = [str(it["file"]) for it in (macro.get("loras") or []) if isinstance(it, dict) and it.get("file")]
+        dropped = [f for f in (asked_files or []) if f not in kept_files]
+        macros = [m for m in doc["macros"] if str(m.get("id")) != macro["id"]]
+        macros.append(macro)
+        _macros_write({"roles": doc.get("roles") or {}, "macros": macros})
+
+        out = [f"{'Updated' if existing else 'Saved'} the combination \u201c{macro['name']}\u201d."]
+        out += ["  " + b for b in _describe(macro)]
+        req = sum(float(it.get("strength", 1.0)) for it in (raw.get("loras") or [])
+                  if isinstance(it, dict) and it.get("file"))
+        budget = float(_tune("macro_strength_budget", 1.6))
+        if raw.get("loras") and 0 < budget < req:
+            out.append(f"  (I balanced the add-on strengths so the stack stays near {budget:g} total and won't over-cook.)")
+        if dropped:
+            out.append("  Left out — not an installed add-on: " + ", ".join(dropped)
+                       + " (check the file id with add_ons 'installed').")
+        if macro.get("pinned"):
+            out.append("  Pinned as a one-tap favourite in Make.")
+        out.append("It's in Make now, ready to use on a picture.")
+        return "\n".join(out)
+
+    return "Unknown action. Use 'list' or 'save'."
+
+
 def _addons_covered() -> bool:
     """May add-ons have random file names? Only when going back to an older version can undo it."""
     return sec._AVAILABLE and sec.recovery_knows(ROOT, 4)
@@ -20044,7 +20143,7 @@ def instruction_sections() -> list[dict]:
     import video_scan as vs
     cfg = _phone_cfg()
     every: dict[str, dict] = {}
-    for t in (brain_agent.toolbox(True, False, True, True, original=True) + brain_agent.toolbox(True, True, True, True) + brain_agent.ADDONS + brain_files.TOOLS + brain_memory.TOOLS
+    for t in (brain_agent.toolbox(True, False, True, True, original=True) + brain_agent.toolbox(True, True, True, True) + brain_agent.ADDONS + brain_agent.COMBOS + brain_files.TOOLS + brain_memory.TOOLS
               + brain_agent.RECORD + brain_memory.CASEBOOK + brain_skills.TOOLS + skill_store.TOOLS + capabilities.extra_tools({"browser"}) + [VOICE_TOOL] + fixer_hands.tools() + fixer_work.tools()
               + fixer_work._start_tools() + [fixer_flows.tool([], "", brain_agent._INSTEAD, whole=True)]):
         every.setdefault(t["function"]["name"], t)

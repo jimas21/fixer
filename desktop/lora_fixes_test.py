@@ -280,6 +280,52 @@ try:
     check(ms["keep"].get("cfg_drop") == 3, "a key the phone does not edit is carried through")
     check([x["file"] for x in ms["other"]["loras"]] == ["real.safetensors"], "a newly added uninstalled add-on is dropped")
 
+    # 12-28: the chat's combinations tool (brain_agent COMBOS / _combos_tool). Save routes through the shared
+    # _sanitize_macro machinery, so the add-on cap, strength budget and 18+ gate all hold; list reads them back.
+    lib_with({"plain.safetensors": {"family": "sdxl", "nsfw": False, "name": "Plain style"},
+              "grain.safetensors": {"family": "sdxl", "nsfw": False, "name": "Film grain"},
+              "sharp.safetensors": {"family": "sdxl", "nsfw": False, "name": "Sharp"},
+              "spicy.safetensors": {"family": "sdxl", "explicit": True, "name": "Spicy"}})
+    fd._macros_write({"roles": {}, "macros": []})
+    say = lambda a, pp=None: fd._combos_tool(a, pp or {}, threading.Event())  # noqa: E731
+    check("No saved combinations" in say({"action": "list"}), "list is empty before anything is saved")
+    check("short name" in say({"action": "save"}), "save with no name asks for one")
+    check("needs at least" in say({"action": "save", "name": "Empty"}), "save with nothing usable is refused")
+    r = say({"action": "save", "name": "Film look", "loras": [{"file": "grain.safetensors", "strength": 0.6}],
+             "prompt_add": "grainy, filmic", "negative_add": "blurry", "settings": {"cfg": 3, "steps": 30}})
+    check("Saved the combination" in r and "Film look" in r, f"a new combination is saved: {r!r}")
+    ms = fd._macros()["macros"]
+    check(len(ms) == 1 and ms[0]["name"] == "Film look", "it is on disk")
+    first = ms[0]
+    check([x["file"] for x in first["loras"]] == ["grain.safetensors"] and first["prompt_add"] == "grainy, filmic"
+          and first["negative_add"] == "blurry" and first["settings"] == {"cfg": 3.0, "steps": 30.0},
+          f"its fields are stored: {first}")
+    r = say({"action": "save", "name": "film look", "prompt_add": "warm tone", "pinned": True})
+    ms = fd._macros()["macros"]
+    check(len(ms) == 1 and ms[0]["id"] == first["id"], "the same name (any case) updates in place, not a second row")
+    check(ms[0]["prompt_add"] == "warm tone" and ms[0]["loras"][0]["file"] == "grain.safetensors" and ms[0]["pinned"],
+          "update replaces the fields given, keeps the rest, and sets pinned")
+    check("Updated the combination" in r, "the reply says it was updated")
+    r = say({"action": "save", "name": "Mixed", "loras": [{"file": "grain.safetensors"}, {"file": "ghost.safetensors"}]})
+    mixed = next(x for x in fd._macros()["macros"] if x["name"] == "Mixed")
+    check([x["file"] for x in mixed["loras"]] == ["grain.safetensors"] and "ghost.safetensors" in r,
+          "an add-on that is not installed is left out and named in the reply")
+    say({"action": "save", "name": "Heavy", "loras": [{"file": "plain.safetensors", "strength": 1.0},
+         {"file": "grain.safetensors", "strength": 1.0}, {"file": "sharp.safetensors", "strength": 1.0}]})
+    heavy = next(x for x in fd._macros()["macros"] if x["name"] == "Heavy")
+    budget = float(fd._tune("macro_strength_budget", 1.6))
+    check(sum(x["strength"] for x in heavy["loras"]) <= budget + 0.02 and all(x["strength"] < 1.0 for x in heavy["loras"]),
+          f"an over-budget stack is balanced down together: {heavy['loras']}")
+    r = say({"action": "save", "name": "Safe one", "explicit": True,
+             "loras": [{"file": "plain.safetensors"}, {"file": "spicy.safetensors"}]}, {"safe": True})
+    safe_m = next(x for x in fd._macros()["macros"] if x["name"] == "Safe one")
+    check([x["file"] for x in safe_m["loras"]] == ["plain.safetensors"] and not safe_m["explicit"],
+          "safe session: the explicit add-on is dropped and the 18+ flag forced off")
+    say({"action": "save", "name": "Adult", "loras": [{"file": "spicy.safetensors"}], "explicit": True})
+    check("Film look" in say({"action": "list"}) and "Heavy" in say({"action": "list"}), "list shows the saved combinations")
+    check("Adult" in say({"action": "list"}) and "Adult" not in say({"action": "list"}, {"safe": True}),
+          "a safe list hides an 18+ combination")
+
     # 30 / 36: a cut-off download and a non-object header are refused; a whole file is accepted
     class FakeResp:
         def __init__(self, body, length):

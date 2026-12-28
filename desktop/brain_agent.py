@@ -237,6 +237,32 @@ ADDONS = [_fn(ADDONS_NAME,
      "source": {"type": "string", "enum": ["civitai", "hf"], "description": "find: where to search; civitai by default"},
      "which": _s("look_up: the add-on — a ref id a 'find' returned, an installed add-on's file id, or a Civitai/Hugging Face link")},
     ["action"])]
+# 12-28: remember combinations. The chat can save a researched add-on stack (plus a prompt/settings tweak) as a reusable
+# combination and change one it saved before. A saved combination shows up in Make, ready to use on a picture.
+COMBOS_NAME = "combos"
+COMBOS = [_fn(COMBOS_NAME,
+    "Save and change reusable picture combinations — an add-on (LoRA) stack with a prompt tweak and settings, kept so I "
+    "can use it again from Make. "
+    "'list' shows the combinations I have saved, with their add-ons, settings and prompt additions. "
+    "'save' keeps a new combination or changes one (the same 'name' updates it): set its add-ons in 'loras' (by file id, "
+    "with a strength each), a short 'prompt_add' / 'negative_add' to add, and 'settings' like cfg/steps. "
+    "Work out the best add-ons and strengths with the add_ons tool first, then save them here. I balance the stack so it "
+    "won't over-cook, drop any add-on that isn't installed, and keep it to the add-on cap. It only changes combinations, "
+    "never a picture: to draw with a combination, use it from Make or draw with make_image.",
+    {"action": {"type": "string", "enum": ["list", "save"],
+                "description": "list = my saved combinations; save = keep a new one or change one (same name updates it)"},
+     "name": _s("save: a short name for the combination (e.g. 'Film look', 'Crisp portrait'); the same name updates the one saved under it"),
+     "loras": {"type": "array", "description": "save: the add-ons in the combination, by installed file id",
+               "items": {"type": "object", "required": ["file"], "properties": {
+                   "file": _s("an installed add-on's file id (from add_ons 'installed')"),
+                   "strength": {"type": "number", "description": "how strongly to apply it (a style ~0.6-0.8, a character ~0.7-1.0, detail ~0.3-0.5); 1.0 by default"}}}},
+     "prompt_add": _s("save: a short phrase to ADD to the prompt (e.g. trigger words), not a whole prompt"),
+     "negative_add": _s("save: a short phrase to ADD to the negative prompt"),
+     "settings": {"type": "object", "description": "save: picture settings for the combination",
+                  "properties": {"cfg": {"type": "number"}, "steps": {"type": "number"}, "shift": {"type": "number"}}},
+     "pinned": {"type": "boolean", "description": "save: pin it as a one-tap favourite in Make"},
+     "explicit": {"type": "boolean", "description": "save: mark the combination 18+"}},
+    ["action"])]
 LOOK = [_fn("look_at_photo", "See the picture that is open in this chat. Use it when my message is about what is in that "
             "picture, or before boxing things in it.")]
 # 12-25: a change written without having looked put things in the wrong place. While the open photo has not been shown in

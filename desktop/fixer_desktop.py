@@ -13979,6 +13979,24 @@ def _first_ready(ids: list) -> dict | None:
     return None
 
 
+def _recipe_for_family(fam, safe: bool) -> dict | None:
+    """12-28: a ready chat-picture recipe whose add-on family is `fam`, so a chat-chosen add-on stack of that family is
+    actually drawn with (its add-ons would otherwise be dropped on a model of another family). Honours 18+ off (an
+    adult-only recipe is never chosen then). None when none is ready; the caller keeps its usual pick."""
+    fam = str(fam or "")
+    if not fam:
+        return None
+    a = _auto_models()
+    order = list(a.get("picture_safe") or []) if safe else list(a.get("picture") or []) + list(a.get("picture_explicit") or [])
+    for rid in order:
+        if safe and rid in _adult_models():
+            continue
+        r = CREATE_RECIPES.get(rid)
+        if r and _recipe_ready(r) and str(r.get("lora_family") or "") == fam:
+            return r
+    return None
+
+
 def _picture_recipe(p: dict) -> dict | None:
     """The recipe for a chat picture: the phone's explicit choice (newer builds send "model_choice"), otherwise
     chosen from the brain's "explicit" flag (or, on old phones, the words): explicit -> the explicit model, anything
@@ -13995,11 +14013,17 @@ def _picture_recipe(p: dict) -> dict | None:
             r = CREATE_RECIPES.get(choice)
             if r and _recipe_ready(r):
                 return r
+        fr = _recipe_for_family(p.get("model_family"), True)   # 12-28: the chat chose a model family for its add-ons
+        if fr:
+            return fr
         return _first_ready([x for x in a.get("picture_safe") or [] if x not in _adult_models()])
     if choice and choice != "auto":
         r = CREATE_RECIPES.get(choice) or _chat_recipe(choice)
         if r and _recipe_ready(r):
             return r
+    fr = _recipe_for_family(p.get("model_family"), False)      # 12-28: the chat chose a model family for its add-ons
+    if fr:
+        return fr
     flag = p.get("explicit")                           # 11-17: the brain's own call (newer phones); old ones: the words
     # 12-23: its call stands both ways; the word list only when it didn't say
     explicit = flag if isinstance(flag, bool) else _is_explicit(p.get("prompt") or "")
@@ -16523,9 +16547,13 @@ def job_comfy_image(p: dict, emit, cancel):
     seed = int(0 if r.get("trial") and p.get("seed") == 0 else          # a test's seed is the one drawn, 0 too
                p.get("seed") or int.from_bytes(os.urandom(4), "big")) % (2 ** 32)
     rid = _recipe_id(r)
-    aloras, atrig = _job_loras(None, r.get("lora_family"))     # chat pictures: only the family's always-on LoRAs
+    # 12-28: the chat's chosen add-on stack rides along ([{file, strength}]); None -> only the family's always-on LoRAs,
+    # as before. 18+ add-ons are dropped in a safe session by _job_loras (_TL.safe), the add-on cap and strength budget
+    # still apply, and add-ons of the wrong family are filtered out (so set a matching 'model' family in the chat call).
+    aloras, atrig = _job_loras(p.get("loras"), r.get("lora_family"))
     flag = p.get("explicit") if isinstance(p.get("explicit"), bool) else None     # the brain's own call (new phones)
-    v = {**r["defaults"], "prompt": _with_triggers(p.get("prompt"), atrig), "detail": "Off", "brain_explicit": flag,
+    extra = _allowed_settings(r, {k: p[k] for k in ("cfg", "steps", "shift") if k in p})   # 12-28: settings the chat set (recipe-validated)
+    v = {**r["defaults"], **extra, "prompt": _with_triggers(p.get("prompt"), atrig), "detail": "Off", "brain_explicit": flag,
          "words": str(p.get("prompt") or ""),           # 12-17: sent back with the picture: its running description
          "check": p.get("check") is True, "faces": p.get("faces") is True}
     v = _apply_left_out(r, v)                           # "no cars" also goes to 'Leave out' where the model has one

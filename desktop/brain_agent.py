@@ -206,11 +206,25 @@ RESEARCH.append(_fn(
         "packages": {"type": "array", "items": {"type": "string"}, "description": "add_packages: names on the Python package "
                      "index, with ==version only if a certain one is needed"},
         }, ["action"]))
+_ADDON_STACK = {"type": "array",
+    "description": "add-ons (LoRAs) to apply to this picture, by installed file id. Work out the best ones and their "
+                   "strengths with the add_ons tool first. They must fit the picture model's family, so set 'model' to "
+                   "that family too. Leave out to draw with no add-ons (just the model's always-on ones).",
+    "items": {"type": "object", "required": ["file"], "properties": {
+        "file": _s("an installed add-on's file id (from add_ons 'installed')"),
+        "strength": {"type": "number", "description": "how strongly to apply it (a style ~0.6-0.8, a character ~0.7-1.0, detail ~0.3-0.5); 1.0 by default"}}}}
+_PIC_SETTINGS = {"type": "object", "description": "picture settings to draw at; leave out for the model's own",
+                 "properties": {"cfg": {"type": "number"}, "steps": {"type": "number"}, "shift": {"type": "number"}}}
+_PIC_MODEL = {"type": "string", "enum": ["moss", "krea2", "qwen21", "qwen-edit", "wan22"],
+              "description": "the picture model family to draw with — match your add-ons' family; leave out for the one set in Make"}
 MAKE = [
     _fn("make_image", "Draw a new picture: it starts at once. For when I want to see the picture itself. It is drawn from "
         "words alone and never sees a photo: to change a picture we have, use edit_photo. If we have been "
-        "working on a prompt together, pass its latest version in full.",
-        {"prompt": _s(PROMPT_CRAFT), "explicit": _EXPLICIT, "instead": _INSTEAD}, ["prompt", "explicit"]),
+        "working on a prompt together, pass its latest version in full. "
+        "Pass 'add_ons' to draw with picture add-ons (settle on them and their strengths with the add_ons tool first), "
+        "with 'model' set to the family they fit; 'settings' tunes cfg/steps.",
+        {"prompt": _s(PROMPT_CRAFT), "add_ons": _ADDON_STACK, "model": _PIC_MODEL, "settings": _PIC_SETTINGS,
+         "explicit": _EXPLICIT, "instead": _INSTEAD}, ["prompt", "explicit"]),
     _fn(SHOW, "Write or change the wording of a picture or video prompt and show it to me, without making anything. For when "
         "we are working on the words: I want to see the prompt, have one written, or have it changed. I see it word for word, "
         "so don't repeat it in your reply.",

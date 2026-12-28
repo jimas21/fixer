@@ -326,6 +326,41 @@ try:
     check("Adult" in say({"action": "list"}) and "Adult" not in say({"action": "list"}, {"safe": True}),
           "a safe list hides an 18+ combination")
 
+    # 12-28: a chat picture can target a model family so its chosen add-ons of that family are actually used
+    # (_recipe_for_family / _picture_recipe). An explicit model_choice still wins; a safe session never picks an adult one.
+    saved = {k: getattr(fd, k) for k in ("CREATE_RECIPES", "_auto_models", "_adult_models", "_recipe_ready",
+                                         "_added_choice", "_trial_choice")}
+    try:
+        fd.CREATE_RECIPES = {"mossx": {"name": "Moss", "lora_family": "moss"},
+                             "kreax": {"name": "Krea", "lora_family": "krea2"},
+                             "hotx": {"name": "Hot", "lora_family": "moss"}}
+        fd._adult_models = lambda: {"hotx"}
+        fd._recipe_ready = lambda r: True
+        fd._added_choice = lambda p: None
+        fd._trial_choice = lambda p: False
+        fd._auto_models = lambda: {"picture": ["kreax", "mossx"], "picture_explicit": ["hotx"],
+                                   "picture_safe": ["kreax", "mossx"]}
+        check(fd._recipe_for_family("moss", False) is fd.CREATE_RECIPES["mossx"], "a ready recipe of the family is chosen")
+        check(fd._recipe_for_family("krea2", False) is fd.CREATE_RECIPES["kreax"], "each family picks its own recipe")
+        check(fd._recipe_for_family("", False) is None and fd._recipe_for_family(None, False) is None, "no family -> no pick")
+        check(fd._recipe_for_family("wan22", False) is None, "a family with no ready recipe -> None (caller keeps its pick)")
+        fd._auto_models = lambda: {"picture": ["hotx", "mossx"], "picture_explicit": ["hotx"], "picture_safe": ["mossx"]}
+        check(fd._recipe_for_family("moss", True) is fd.CREATE_RECIPES["mossx"], "safe: a non-adult recipe of the family is chosen")
+        fd._auto_models = lambda: {"picture": ["hotx"], "picture_explicit": ["hotx"], "picture_safe": []}
+        check(fd._recipe_for_family("moss", True) is None, "safe: an adult-only recipe of the family is never chosen")
+        check(fd._recipe_for_family("moss", False) is fd.CREATE_RECIPES["hotx"], "not safe: the adult recipe of the family is allowed")
+        # _picture_recipe uses the family only when the model choice is auto/unset; an explicit pick wins
+        fd._auto_models = lambda: {"picture": ["kreax", "mossx"], "picture_explicit": [], "picture_safe": ["kreax", "mossx"]}
+        check(fd._picture_recipe({"model_choice": "auto", "model_family": "moss"}) is fd.CREATE_RECIPES["mossx"],
+              "auto model choice + a family draws with that family's recipe")
+        check(fd._picture_recipe({"model_choice": "kreax", "model_family": "moss"}) is fd.CREATE_RECIPES["kreax"],
+              "an explicit model choice wins over the family hint")
+        check(fd._picture_recipe({"model_choice": "auto"}) is fd.CREATE_RECIPES["kreax"],
+              "no family: the usual first-ready pick is unchanged")
+    finally:
+        for k, val in saved.items():
+            setattr(fd, k, val)
+
     # 30 / 36: a cut-off download and a non-object header are refused; a whole file is accepted
     class FakeResp:
         def __init__(self, body, length):

@@ -10,6 +10,7 @@ import logging
 import os
 import socket
 import ssl
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -635,10 +636,46 @@ def case_cut() -> None:
         turn(False)
 
 
+def case_reused_handle() -> None:
+    """12-27, 21:50: the number of a connection closed long ago had gone to the pipe an engine is read by, and asking Windows whether
+    that is a socket froze the whole server. In a process of its own, as nothing in a frozen one can say so."""
+    code = """
+import _winapi, faulthandler, msvcrt, os, socket, sys, threading, time
+sys.path.insert(0, sys.argv[1])
+import fixer_secure as sec, fixer_tunnel as ft
+faulthandler.dump_traceback_later(15, exit=True)
+ft.install(sys.argv[2])
+listener = socket.create_server(("127.0.0.1", 0))
+sec.stays_direct = lambda host: False
+old = [socket.socket() for _ in range(20)]
+for s in old:
+    ft._direct(s, listener.getsockname(), ft._REAL["connect"]); listener.accept()[0].close()
+numbers = {s.fileno() for s in old}
+for s in old:
+    s.close()
+reused = 0
+for _ in range(40):
+    r, w = _winapi.CreatePipe(None, 0)
+    reused += r in numbers
+    f = msvcrt.open_osfhandle(r, os.O_RDONLY)
+    threading.Thread(target=os.read, args=(f, 1), daemon=True).start()
+time.sleep(0.5)
+mine = socket.socket(); ft._direct(mine, listener.getsockname(), ft._REAL["connect"]); other = listener.accept()[0]
+cut = ft.cut_direct(left=lambda: [])
+other.settimeout(5)
+print("reused" if reused else "none reused", "cut" if cut and other.recv(1) == b"" else "open", flush=True)
+os._exit(0)
+"""
+    with tempfile.TemporaryDirectory(prefix="fixer-freeze-") as home:
+        said = subprocess.run([sys.executable, "-B", "-c", code, str(Path(ft.__file__).parent), home], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "FIXER_HOME": home}, creationflags=0x08000000).stdout.strip()
+    check(said == "reused cut", f"a number that is a pipe by now is not touched, and what is open is shut: {said!r}")
+
+
 def main() -> int:
     for case in (case_switch, case_account_sealed, case_list, case_certificate, case_program, case_up, case_failures, case_one_sign_in,
                  case_many_and_again, case_rest_and_stale, case_off_during_and_states, case_property, case_secrets, case_guards, why_cases,
-                 names, case_cut):
+                 names, case_cut, case_reused_handle):
         try:
             case()
         except Exception as e:                           # noqa: BLE001

@@ -24,6 +24,7 @@ import base64
 import collections
 import contextlib
 import errno
+import gc
 import hashlib
 import hmac
 import http.client
@@ -45,6 +46,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import _socket
 from pathlib import Path
 
 import fixer_secure as sec
@@ -92,7 +94,7 @@ def why(e: BaseException) -> str:
 _REAL: dict = {}                       # Windows' functions (or what stood there before the hook)
 _ROOT: list = []
 _CARRIER: list = [None]                # what has need() and look_up(); None: refused
-_NOTED: dict[int, tuple] = {}          # handle -> peer of the public connections made direct, for the switch turned on
+_NOTED: set[tuple] = set()             # the peers of the public connections made direct, for the switch turned on
 _NOTED_LOCK = threading.Lock()
 
 
@@ -143,10 +145,23 @@ def _public(ip) -> bool:
 
 
 def _note(sock, peer) -> None:
-    with _NOTED_LOCK:
-        fd = sock.fileno()
-        if fd >= 0:
-            _NOTED[fd] = (str(peer[0]), peer[1])
+    if sock.fileno() >= 0:
+        with _NOTED_LOCK:
+            _NOTED.add((str(peer[0]), peer[1]))
+
+
+def _open_sockets() -> list[tuple]:
+    """[(socket, its peer)] of what is connected at this moment, from Python's own list of its objects. Never by a handle kept from
+    before: Windows gives the number of a closed one to anything, and asking whether a pipe that is being read is a socket waits for
+    that read with every thread of this process standing still (12-27: the server froze as the VPN was switched on)."""
+    out = []
+    for o in gc.get_objects():
+        if issubclass(type(o), _socket.socket):
+            with contextlib.suppress(OSError):
+                peer = o.getpeername()
+                if isinstance(peer, tuple):
+                    out.append((o, (str(peer[0]), peer[1])))
+    return out
 
 
 def _direct(sock, address, real):
@@ -1250,28 +1265,20 @@ def _connections() -> list:
 
 
 def cut_direct(restart=None, wait: float = 5.0, left=_connections) -> int:
-    """At switch-on: shuts every public connection this process made direct, found by its handle and checked by its peer (ssl moves
-    a handle into a new object, so no object is remembered). What is left after `wait` seconds, `restart` deals with. How many."""
+    """At switch-on: shuts every public connection this process made direct, found among the sockets that are open now by its peer
+    (ssl moves a handle into a new object, so no object is remembered). What is left after `wait` seconds, `restart` deals with.
+    How many."""
     cut = 0
 
     def shut() -> int:
         n = 0
         with _NOTED_LOCK:
-            noted = list(_NOTED.items())
-        for fd, peer in noted:
-            try:
-                s = socket.socket(fileno=fd)
-            except OSError:
-                continue
-            try:
-                got = s.getpeername()
-                if str(got[0]) == peer[0] and got[1] == peer[1] and not sec.stays_direct(peer[0]):
-                    s.shutdown(socket.SHUT_RDWR)
+            noted = set(_NOTED)
+        for sock, peer in _open_sockets():
+            if peer in noted and not sec.stays_direct(peer[0]):
+                with contextlib.suppress(OSError):
+                    socket.socket.shutdown(sock, socket.SHUT_RDWR)       # (an ssl one's own would only forget its ssl part first)
                     n += 1
-            except OSError:
-                pass
-            finally:
-                s.detach()                               # the handle is its owner's to close
         return n
     cut += shut()
     end = time.monotonic() + wait

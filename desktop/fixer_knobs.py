@@ -131,7 +131,7 @@ _TABLE = {
         Row("look_legs", "Auto-Fix Tries", 3, I, 0, 10, "looks at a finished picture for one message"),
         Row("angle_strength", "Camera Angle Strength", 1.0, N, 0, 1.5),
         Row("auto_order_picks", "Order Picked Words", 1, S, what="picked styles are put in the order the model reads best"),
-        Row("lora_cap", "Add-Ons per Picture", 4, I, 0, 12, "at most"),
+        Row("lora_cap", "Add-Ons per Picture", 10, I, 0, 12, "at most"),
         Row("macro_strength_budget", "Add-On Strength Together", 1.6, N, 0, 10, "0 is no limit"),
         Row("qwen21_edit_resolution", "Edit Size", 1024, I, 512, 2048, "Qwen-Image 2.1, in pixels"),
         Row("qwen21_explicit_strength", "18+ Add-On Strength", 1.0, N, 0, 2, adult=True),

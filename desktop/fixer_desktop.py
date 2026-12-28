@@ -11721,7 +11721,7 @@ def _macro_vocab(safe: bool) -> str:
     lines = [f"Model ids you may use, each with the add-on FAMILY it takes: {', '.join(models) or 'none'}."]
     cat = _lora_catalog_for_ai(safe, int(_tune("macro_lora_cap", 64))) if int(_tune("macro_lora_catalog", 1)) else []
     if cat:
-        cap = int(_tune("lora_cap", 4))
+        cap = int(_tune("lora_cap", 10))
         lines.append(f"The owner's INSTALLED add-ons (LoRAs). Reference each by its exact file id; '[family]' must "
                      f"match the chosen model's family; 'rec ~N' is the creator's recommended strength when known. You "
                      f"may stack up to {cap}, but 2 to 4 is usually best:")
@@ -11754,7 +11754,7 @@ def _fit_loras(loras: list, fam: str) -> list:
     if fam:
         lib = _lora_lib() or {}
         loras = [it for it in loras if _lora_fits(it, fam, lib)]
-    cap = int(_tune("lora_cap", 4))
+    cap = int(_tune("lora_cap", 10))
     if len(loras) > cap:
         loras = loras[:cap]
     files = [it for it in loras if it.get("file")]
@@ -15901,7 +15901,7 @@ def _make_catalog() -> dict:
         recipes.append(item)
     qs = data.get("quickselect") or {}
     return {"recipes": recipes, "quickselect": {"groups": qs.get("groups") or []},
-            "lora_cap": int(_tune("lora_cap", 4))}
+            "lora_cap": int(_tune("lora_cap", 10))}
 
 
 def job_make_recipes(p: dict, emit, cancel):
@@ -17641,7 +17641,7 @@ def _family_model_name(family: str) -> str:
     return {"qwen-edit": "Qwen photo edits", "wan22": "Wan 2.2 video"}.get(family, family)
 
 
-def _cap_pairs(picked: list, limit: int = 4) -> list:
+def _cap_pairs(picked: list, limit: int = 10) -> list:
     """Keep add-ons in order while they fit `limit`: a video pair (both files) weighs 2 and is never split, anything
     else weighs 1. One that does not fit is left out and the walk goes on. `picked` is [(file, strength, entry)]."""
     kept, total, done = [], 0, set()
@@ -17664,7 +17664,7 @@ def _cap_pairs(picked: list, limit: int = 4) -> list:
 def _job_loras(requested, family, extra_always_on: bool = True, allow_explicit: bool | None = None):
     """The LoRAs to use for a job of `family`, plus their trigger words. `requested` is the phone's list
     ([{name, strength}] or file names). Keeps installed LoRAs of the right family (plus 'unknown' ones the user
-    chose), adds the family's always-on LoRAs, caps a job at 4 and strength at 0-2. Returns (loras, triggers):
+    chose), adds the family's always-on LoRAs, caps a job at the add-on cap (lora_cap, 10 by default) and strength at 0-2. Returns (loras, triggers):
     loras is [(file, strength)] for a picture/edit, or [(high, low, strength)] pairs for wan22 video."""
     if not family:
         return ([], [])
@@ -17712,7 +17712,7 @@ def _job_loras(requested, family, extra_always_on: bool = True, allow_explicit: 
         for fn, e in lib.items():
             if e.get("always_on") and e.get("family") == family:
                 add(fn)
-    picked = _cap_pairs(picked, int(_tune("lora_cap", 4)))
+    picked = _cap_pairs(picked, int(_tune("lora_cap", 10)))
     triggers: list[str] = []
     for fn, _, e in picked:
         for t in (trig_over[fn] if fn in trig_over else (e.get("triggers") or [])):

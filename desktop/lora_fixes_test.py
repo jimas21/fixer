@@ -1,4 +1,4 @@
-"""Checks for the add-on fixes: Qwen 2.1 filing and the re-sort, the pair-safe cap of 4, and refusing Wan 2.2 5B.
+"""Checks for the add-on fixes: Qwen 2.1 filing and the re-sort, the pair-safe add-on cap, and refusing Wan 2.2 5B.
 Fakes only: no network, no ComfyUI, add-ons live in a throwaway folder.
 
     set FIXER_COMFY=0 && python desktop/lora_fixes_test.py
@@ -117,30 +117,29 @@ try:
     except fd.UserFacing:
         check(not called, "5B refused before any download")
 
-    # fix 6: cap
-    ent = {}
-    for i in range(3):
-        ent[f"s{i}.safetensors"] = {"family": "wan22"}
+    # fix 6: the add-on cap (relative to the live knob, so it holds at any cap)
+    cap = int(fd._tune("lora_cap", 10))
+    ent = {f"s{i}.safetensors": {"family": "wan22"} for i in range(cap)}
     ent["p1h.safetensors"] = {"family": "wan22", "pair": "P", "role": "high"}
     ent["p1l.safetensors"] = {"family": "wan22", "pair": "P", "role": "low"}
-    ent["s9.safetensors"] = {"family": "wan22"}
     lib_with(ent)
-    # s0, s1, pair (weight 2) -> 4 total; s2 and s9 left out
-    loras, _ = fd._job_loras(["s0.safetensors", "s1.safetensors", "p1h.safetensors", "s2.safetensors"], "wan22")
+    # (cap-2) singles + the pair (weight 2) -> cap total; the next single is left out
+    req = [f"s{i}.safetensors" for i in range(cap - 2)] + ["p1h.safetensors", f"s{cap - 2}.safetensors"]
+    loras, _ = fd._job_loras(req, "wan22")
     files = [x for t in loras for x in t[:2]]
-    check(len(loras) == 3, f"three items kept: {loras}")
+    check(len(loras) == cap - 1, f"kept to the cap ({cap}): {loras}")   # (cap-2) singles + one pair entry
     check(files.count("p1h.safetensors") == 1 and files.count("p1l.safetensors") == 1, "pair kept whole")
-    check(not any("s2" in f for f in files), "fifth weight left out")
+    check(f"s{cap - 2}.safetensors" not in files, "the weight over the cap is left out")
     # a pair that does not fit is left out whole, and a later single still gets in
-    loras, _ = fd._job_loras(["s0.safetensors", "s1.safetensors", "s2.safetensors", "p1h.safetensors", "s9.safetensors"],
-                             "wan22")
+    req = [f"s{i}.safetensors" for i in range(cap - 1)] + ["p1h.safetensors", f"s{cap - 1}.safetensors"]
+    loras, _ = fd._job_loras(req, "wan22")
     files = [x for t in loras for x in t[:2]]
     check("p1h.safetensors" not in files and "p1l.safetensors" not in files, "pair never split")
-    check("s9.safetensors" in files, "walk carries on after a skip")
-    # non-pair cap of 4 for a picture family
-    lib_with({f"f{i}.safetensors": {"family": "sdxl"} for i in range(6)})
-    loras, _ = fd._job_loras([f"f{i}.safetensors" for i in range(6)], "sdxl")
-    check([f for f, _ in loras] == [f"f{i}.safetensors" for i in range(4)], "singles capped at 4 in order")
+    check(f"s{cap - 1}.safetensors" in files, "walk carries on after a skip")
+    # non-pair singles capped in order for a picture family
+    lib_with({f"f{i}.safetensors": {"family": "sdxl"} for i in range(cap + 2)})
+    loras, _ = fd._job_loras([f"f{i}.safetensors" for i in range(cap + 2)], "sdxl")
+    check([f for f, _ in loras] == [f"f{i}.safetensors" for i in range(cap)], f"singles capped at {cap} in order")
 
     # 11-22: the macro AI's patches. Empty results are left out (the phone's merge overwrites any key that is present),
     # a bad strength does not abort, and a safe session uses the app's own 18+ test (owner's mark, role names)
@@ -199,7 +198,7 @@ try:
     _real_ready = fd._recipe_ready
     fd._recipe_ready = lambda r: True
     try:
-        lib_with({**{f"s{i}.safetensors": {"family": "moss"} for i in range(1, 7)},
+        lib_with({**{f"s{i}.safetensors": {"family": "moss"} for i in range(1, 13)},
                   "c1.safetensors": {"family": "krea2"}, "u1.safetensors": {"family": "unknown"}})
         files = lambda ap: [x.get("file") or x.get("role") for x in ap.get("loras", [])]  # noqa: E731
         patch = {"loras": [{"file": "s1.safetensors"}, {"file": "c1.safetensors"}, {"file": "u1.safetensors"}]}
@@ -215,10 +214,11 @@ try:
                                     {"model": "kromoss"})) == ["realism"], "a role add-on always fits")
         check(files(fd._clean_patch(patch, False, {"model": "not-a-model"})) == files(fd._clean_patch(patch, False)),
               "a macro with no known model filters nothing by family")
-        cap = int(fd._tune("lora_cap", 4))
-        many = {"loras": [{"file": f"s{i}.safetensors", "strength": 0.2} for i in range(1, 7)]}
+        cap = int(fd._tune("lora_cap", 10))
+        n_many = cap + 2
+        many = {"loras": [{"file": f"s{i}.safetensors", "strength": 0.2} for i in range(1, n_many + 1)]}
         check(len(fd._clean_patch(many, False, {"model": "kromoss"})["loras"]) == cap, f"more than the cap ({cap}) is trimmed")
-        check(len(fd._clean_patch(many, False)["loras"]) == 6, "no context: no cap applied")
+        check(len(fd._clean_patch(many, False)["loras"]) == n_many, "no context: no cap applied")
         hot = {"loras": [{"file": f"s{i}.safetensors", "strength": 1.0} for i in range(1, 4)]}
         got_s = [x["strength"] for x in fd._clean_patch(hot, False, {"model": "kromoss"})["loras"]]
         check(all(s < 1.0 for s in got_s) and sum(got_s) <= float(fd._tune("macro_strength_budget", 1.6)) + 0.02,

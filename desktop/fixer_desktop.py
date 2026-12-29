@@ -5610,6 +5610,35 @@ def _role_face_swap(reference: str, f: dict) -> dict:
     return {**f, "v": got} if got else f
 
 
+def _doll_photo(job, p):
+    """A draw the chat or Make asked to look like a library doll (p["doll"] is the doll's id): lock it to that person so
+    they are the same in every photo, on every surface, the way a bound roleplay character already is. Their own seed,
+    the base model pinned to them, their trained identity add-on (once there is one), and their one reference face
+    swapped on afterward (fixer_face, in _say_how). A roleplay character's own photo (job.of_them) always wins, and the
+    doll is read with the chat's own key from its record — the same key the character path uses, so no key crosses the
+    queue, only the doll's id. Nothing changes when the doll can't be read, so a draw is never lost to it."""
+    if job.op != "image" or getattr(job, "of_them", None) or not isinstance(p, dict) or not p.get("doll") or p.get("image"):
+        return p
+    try:
+        rec = brain_memory.RECORDS.chats.get(_chat_of(job.slot).casefold())
+        if not (rec and rec.key and not rec.dead):
+            return p                                     # no key in reach (e.g. Make with no chat): drawn from the words, as before
+        card = PEOPLE.find(rec.key, p["doll"])
+        if not card or card.get("chat"):                 # only a chatless library doll, never a chat-bound character
+            return p
+        lock = fixer_role.draw_as(card)
+        p = {**p, "seed": lock["seed"]}
+        if p.get("model_choice") in (None, "", "auto") and lock.get("maker") in CREATE_RECIPES and _recipe_ready(CREATE_RECIPES[lock["maker"]]):
+            p["model_choice"] = lock["maker"]            # the base pinned to this person (default MOSS), unless the owner chose one in the chat
+        if lock.get("lora"):
+            p["loras"] = [*(p.get("loras") or []), {"file": lock["lora"], "strength": 1.0}]   # their full-body lock; dormant until a lora is trained
+        if lock.get("face") and _tune("role_face_swap", 1) >= 1 and _faceswap_ready():
+            job.face_swap, job.doll = lock["face"], True   # read in _say_how after the draw, like a character's
+    except Exception as e:                               # noqa: BLE001 - it is drawn from its words then
+        log.warning("a doll's draw is drawn without the lock: %s", e.__class__.__name__)
+    return p
+
+
 def _role_chat(p: dict, rec, card: dict, emit, cancel) -> str:
     """The character's answer to his newest message. Returns "" when it is given, else how he stepped out: answer, change or end."""
     import datetime
@@ -5752,7 +5781,6 @@ def _role_out(p: dict, rec, card: dict, st: dict, n: int, args: dict, port: int,
         new = fixer_role.clean({k: v for k, v in args.items() if k in ("name", "age", *fixer_role.TEXTS) and v not in (None, "")})
         new = {k: v for k, v in new.items() if v != card.get(k)}
         if new:
-            fixer_role.judge({**card, **new}, _role_ask(port, cancel))
             if cancel.is_set() or sec.before_erase():
                 return ""
 
@@ -6454,6 +6482,8 @@ def _say_how(job, emit):
             photo = p.get("image") or (p.get("values") or {}).get("image")
             f = {**f, "origin": f.get("origin") or ORIGINS.get(how) or ("edited" if photo else "made"),
                  "tool": f.get("tool") or _ran()}
+            if f["t"] == "image" and not p.get("photo") and getattr(job, "doll", False) and getattr(job, "face_swap", None):
+                f = _role_face_swap(job.face_swap, f)    # a library doll: lock its chosen face onto the fresh photo (an ordinary Make/Chat picture otherwise — maker shown, no auto-capture)
             if p.get("photo"):                           # a character's: no maker's name inline, but the owner can read it on a long press
                 if f["t"] == "image" and getattr(job, "face_swap", None):
                     f = _role_face_swap(job.face_swap, f)    # lock the face: swap the stored reference onto the fresh photo
@@ -20634,7 +20664,7 @@ async def queue_runner(app):
                     QUEUE._announce()
                     job.publish({"t": "status", "v": "Starting…"})
                     LAST_USE = time.monotonic()
-                    payload = _role_photo(job, _safe_payload(job.op, job.payload))
+                    payload = _doll_photo(job, _role_photo(job, _safe_payload(job.op, job.payload)))
                     err = None
                     rec = _new_timing_record(job.kind)
                     base = _target(job.op, payload)

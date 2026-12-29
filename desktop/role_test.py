@@ -238,8 +238,9 @@ try:
     card_i = characters("get", id=i)[0]["one"]
     js = fd.Job("image", {"slot": f"chat:{e.id}", "prompt": a3["prompt"], "photo": a3["photo"], "mode": "open", "model_choice": "auto", "explicit": False}, "")
     ps = fd._role_photo(js, dict(js.payload))
+    row_i = fd.PEOPLE.find(base64.urlsafe_b64decode(KEY["open"] + "="), i)   # the stored row keeps the face bytes; the phone card (whole) does not
     check("image" not in ps and ps.get("model_choice") == maker and fr.SAME not in (ps.get("prompt") or "")
-          and getattr(js, "face_swap", None) == fr.face_from(card_i) and fd._target("image", ps) is not fd.job_comfy_edit,
+          and getattr(js, "face_swap", None) == fr.face_from(row_i) and fd._target("image", ps) is not fd.job_comfy_edit,
           "face-swap on: a fresh pinned-recipe create, the stored face carried on the job to swap in (not the editor)")
     import fixer_face as ff
     real_ready, real_swap = ff.ready, ff.swap
@@ -257,8 +258,10 @@ try:
 finally:
     fd._faceswap_ready = real_fsr
 import fixer_face as _ff
-check(_ff.have_deps() is False and _ff.ready() is False and _ff.swap(png("green"), png("blue")) is None,
-      "fixer_face is inert until its deps and model are installed: ready False, swap keeps nothing (no crash)")
+# inert until BOTH deps and the swap model are present. The model isn't in this fresh FIXER_HOME, so ready() is False
+# and swap() keeps nothing — true whether or not the deps happen to be importable in the venv running the suite.
+check(_ff.ready() is False and _ff.swap(png("green"), png("blue")) is None,
+      "fixer_face is inert until its model is installed: ready False, swap keeps nothing (no crash)")
 check(fd._faceswap_ready() is False, "so the face-swap path is off until it is installed, and the editor still locks the face")
 seen = []
 jb = fd.Job("image", {"slot": f"chat:{e.id}", "prompt": a3["prompt"], "photo": a3["photo"], "mode": "open", "model_choice": "auto", "explicit": False}, "")
@@ -293,6 +296,45 @@ plain = characters("make", id=str(uuid.uuid4()).upper(), fields={"name": "Ria", 
 check(plain["maker"] is None and plain["lora"] is None, "a character made with no maker leaves it for Auto, unchanged")
 check(characters("make", id=str(uuid.uuid4()).upper(), fields={"name": "Bad", "age": 24, "who": "x"}, maker="not-a-model")
       == (None, "That isn't a picture model on this computer."), "an unknown maker is refused before anything is made")
+
+# ---- the doll's lock: draw_as carries it, set_face pins a chosen reference, and _doll_photo locks any surface to it
+check(fr.draw_as({"id": d, "maker": "moss"}) == {"seed": fr.seed_of({"id": d}), "maker": "moss"},
+      "draw_as of a faceless doll pins only its seed and base: no face, no untrained lora")
+pola2 = characters("set_face", id=d, image=png("red"))[0]["one"]
+check(len(pola2["face"]) == 12 and characters("get", id=d)[0]["one"]["face"] == pola2["face"], "set_face pins a chosen photo as the doll's reference face, at once")
+check(fr.seed_of(fd.PEOPLE.find(open_key, d)) == fr.seed_of({"id": d}), "the seed is left as it was: only the face changed")
+check(characters("set_face", id=d)[1] == fr.NOT_DONE, "set_face with no picture is refused")
+lock = fr.draw_as(fd.PEOPLE.find(open_key, d))
+check(lock["seed"] == fr.seed_of({"id": d}) and lock["maker"] == "moss" and lock.get("face") and "lora" not in lock,
+      "with a face set, draw_as carries seed + base + the reference face to swap (still no trained lora)")
+
+real_fsr2, fd._faceswap_ready = fd._faceswap_ready, lambda: True
+real_rr2, fd._recipe_ready = fd._recipe_ready, lambda r: True
+try:
+    jd = fd.Job("image", {"slot": f"chat:{e.id}", "prompt": "at the beach", "mode": "open", "model_choice": "auto", "doll": d}, "")
+    pd = fd._doll_photo(jd, fd._role_photo(jd, dict(jd.payload)))
+    check(pd.get("seed") == fr.seed_of({"id": d}) and pd.get("model_choice") == "moss" and getattr(jd, "doll", False)
+          and getattr(jd, "face_swap", None) == fr.face_from(fd.PEOPLE.find(open_key, d)),
+          "a plain Make/Chat draw that names a doll is locked to its seed, pinned base and reference face")
+    import fixer_face as ff2
+    r_ready2, r_swap2 = ff2.ready, ff2.swap
+    ff2.ready, ff2.swap = (lambda: True), (lambda target, source: png("blue"))
+    try:
+        seen_d = []
+        fd._say_how(jd, seen_d.append)({"t": "image", "v": png("green"), "recipe": "moss", "tool": "x"})
+        check(seen_d[-1]["v"] == png("blue") and seen_d[-1].get("tool") == "x",
+              "the doll's chosen face is swapped onto the fresh photo, and it stays an ordinary picture (maker still readable, no auto-capture)")
+    finally:
+        ff2.ready, ff2.swap = r_ready2, r_swap2
+    jc = fd.Job("image", {"slot": f"chat:{e.id}", "prompt": "x", "mode": "open", "model_choice": "auto", "doll": d}, "")
+    jc.of_them = ("rec", "card")                          # a bound roleplay character photo is in flight
+    pc = fd._doll_photo(jc, dict(jc.payload))
+    check("seed" not in pc and not getattr(jc, "doll", False), "a bound roleplay character wins: the doll id is ignored while one is in flight")
+    ju = fd.Job("image", {"slot": f"chat:{e.id}", "prompt": "x", "mode": "open", "model_choice": "auto", "doll": "NO-SUCH-DOLL"}, "")
+    pu = fd._doll_photo(ju, dict(ju.payload))
+    check("seed" not in pu and not getattr(ju, "doll", False), "an unknown doll id changes nothing: the draw is drawn as it was")
+finally:
+    fd._faceswap_ready, fd._recipe_ready = real_fsr2, real_rr2
 
 # ---- a long chat: the card stays whole, and what no longer fits is remembered
 m = Chat()

@@ -636,7 +636,7 @@ def _uuid(said, why: str = UNKNOWN) -> str:
 def requests(p: dict, people: People, key: bytes | None, mode: str, room_of, model, status, cancel) -> dict | None:
     """One request. `room_of` as in People.follow; `model()` -> ask(system, text), with the mode's model loaded. None: stopped."""
     action = p.get("action") or "list"
-    if action not in ("list", "get", "make", "import", "save", "open", "face", "new_face", "delete", "texts"):
+    if action not in ("list", "get", "make", "import", "save", "open", "face", "new_face", "set_face", "delete", "texts"):
         raise No(UNKNOWN)
     out = {"mode": mode, "state": "open" if key else "locked", "list": [],
            "limits": {**LIMITS, "file_mb": FILE_MB, "characters": MOST}}
@@ -730,6 +730,11 @@ def requests(p: dict, people: People, key: bytes | None, mode: str, room_of, mod
             drop_face(now)
             return now
         out["one"] = whole(people.change(key, drop))
+    elif action == "set_face":
+        x, pic = one(p.get("id")), p.get("image")         # a chosen photo becomes the person's reference face, at once
+        if not (isinstance(pic, str) and pic.strip()):
+            raise No(NOT_DONE)
+        out["one"] = whole(set_face(people, key, x, pic.strip()))
     elif action == "delete":
         ids = [i for i in (p.get("ids") if isinstance(p.get("ids"), list) else [])[:MOST] if isinstance(i, str)]
 
@@ -822,6 +827,41 @@ def settle(people: People, key: bytes, card: dict, chat: str, arrived: set[str],
             del now["coming"]
         return now
     return dict(people.change(key, put))
+
+
+def set_face(people: People, key: bytes, card: dict, picture: str) -> dict:
+    """Pin a chosen photo as the person's reference face, at once: the deliberate version of settle, for a library doll
+    whose look the owner sets from a picture they picked (a Make hero shot, a photo they like), not from the first photo
+    that happened to arrive in a chat. `picture` is a base64 image. The seed is left as it is, so only the face changes
+    and the rest of their draws stay where they were. Raises No when the picture can't be made into a reference."""
+    sizes = _sizes(picture)
+    if not sizes.get("square"):
+        raise No(NOT_DONE)
+
+    def put(rows):
+        if not (now := _by_id(rows, card["id"])):
+            raise No(NOT_HERE)
+        now["kept"] = sizes
+        now["face"] = hashlib.sha256(sizes["square"].encode()).hexdigest()[:12]
+        now.pop("coming", None)
+        return now
+    return dict(people.change(key, put))
+
+
+def draw_as(card: dict) -> dict:
+    """What a draw that must look like this person carries, so they hold the same across Make, Chat and Roleplay: their
+    own seed, the base model pinned to them (a doll's `maker`), their trained identity add-on (`lora`, their full-body
+    lock, once Fixer has trained one), and the one reference face to swap on after the draw. A field is left out when the
+    person has none yet, so a doll with no face pins only the seed and base. The face swap holds the face exactly; the
+    seed and base hold the build and overall likeness until the trained lora takes that over."""
+    out: dict = {"seed": seed_of(card)}
+    if card.get("maker"):
+        out["maker"] = card["maker"]
+    if card.get("lora"):
+        out["lora"] = card["lora"]
+    if face := face_from(card):
+        out["face"] = face
+    return out
 
 
 # ---------------------------------------------------------------- what the model reads in a role chat

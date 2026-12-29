@@ -1790,8 +1790,11 @@ final class Desktop: ObservableObject {
                 onEvent: @escaping (CreateEvent) -> Void) async throws {
         guard let link else { throw PCError.notPaired }
         var enhanced: String?                       // 11-17: sent once, before drawing; goes with every picture of this run
-        let payload: [String: Any] = ["recipe": recipe, "values": values, "mode": mode.room, "mode_level": mode.level,
+        var payload: [String: Any] = ["recipe": recipe, "values": values, "mode": mode.room, "mode_level": mode.level,
                                       "safe": !mode.adult]          // 11-19: see image()
+        // 12-29: drawing as a saved person needs that mode's key so the computer can read the doll; it is read and dropped
+        // before the draw is queued, never stored. Only sent when a person is picked.
+        if (values["doll"] as? String)?.isEmpty == false, let vault = RoomKeys.vault(for: [mode.room]) { payload["vault"] = vault }
         for try await f in jobStream("comfy_run", payload, slot: slot, link: link, queued: queued) {
             switch f["t"] as? String {
             case "status": onEvent(.status(f["v"] as? String ?? ""))

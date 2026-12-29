@@ -3,8 +3,8 @@ import SwiftUI
 /// The pages Make's rows, chips and Options circle open, each in the screen's one sheet. Only one sheet can be up per
 /// presenter, so whatever a page opens (a list of every pick, the macro alerts, the Queue) is attached inside it.
 enum MakePage: String, Identifiable {
-    case quickPicks, adultPicks, adultStyles, macros, adultMacros, photo, startPhoto, addons, body, modelSettings,
-         promptUsed, options
+    case quickPicks, adultPicks, adultStyles, macros, adultMacros, photo, startPhoto, addons, body, people,
+         modelSettings, promptUsed, options
     var id: String { rawValue }
 }
 
@@ -21,6 +21,7 @@ extension CreateScreen {
         case .startPhoto: return AnyView(FxSheet("Start Photo") { videoPhotoPage })
         case .addons: return AnyView(FxSheet("Add-ons") { loraSection })
         case .body: return AnyView(FxSheet("Body") { bodyPanel })
+        case .people: return AnyView(peopleSheetPage)
         case .modelSettings: return AnyView(modelSettingsSheetPage)
         case .promptUsed: return AnyView(promptUsedSheetPage)
         case .options: return AnyView(optionsSheetPage)

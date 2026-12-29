@@ -118,6 +118,20 @@ final class RoleStore: ObservableObject {
         try one(try await run("make", ["id": id, "fields": fields], making: true, status: status))
     }
 
+    /// Make a library "doll": a chatless person pinned to a base model that every mode sees. Make uses this so a person
+    /// can be drawn and, later, roleplayed as. The details beyond a name are filled in later in Roleplay.
+    func makeDoll(_ id: String, name: String, age: Int = 25, maker: String = "moss",
+                  status: @escaping (String) -> Void = { _ in }) async throws -> RoleCharacter {
+        try one(try await run("make", ["id": id, "fields": ["name": name, "age": age, "who": "a made person"],
+                                       "maker": maker], making: true, status: status))
+    }
+
+    /// Pin a chosen picture as this person's one reference face, at once (the deliberate version of the first-photo lock).
+    func setFace(_ id: String, image: UIImage) async throws {
+        guard let jpeg = image.jpegData(compressionQuality: 0.92) else { throw PCError.bad }
+        _ = try await run("set_face", ["id": id, "image": jpeg.base64EncodedString()], making: true)
+    }
+
     func save(_ id: String, fields: [String: Any] = [:], forget: [Int] = [],
               status: @escaping (String) -> Void = { _ in }) async throws -> RoleCharacter {
         var more: [String: Any] = ["id": id, "fields": fields]

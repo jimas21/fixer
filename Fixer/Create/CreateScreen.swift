@@ -623,6 +623,10 @@ struct CreateScreen: View {
     @State var macroName = "My macro"
     @State var macroResult: String?                    // its outcome: "Saved as a macro" or why not
     @State var offTriggersRaw = SecretPrefs.string("make.offTriggers") ?? ""   // trigger words switched off (one per line, lowercased)
+    @State var doll: String?                           // 12-29: the saved person (a library doll) this make draws as, or nil for anyone
+    @State var dollName: String?                       // their name, shown on the Person row
+    @State var dollFaceless = false                    // the picked person has no face yet: the first picture sets it
+    @State var dollCapturePending = false              // set when a make of a faceless person starts; the first picture is kept as their face
 
     @ObservedObject var modes = Modes.shared
     @ObservedObject var lock = AppLock.shared
@@ -1120,6 +1124,7 @@ struct CreateScreen: View {
         if photo == nil {
             if checkOn { values["check"] = true }
             if facesOn { values["faces"] = true }
+            if let doll { values["doll"] = doll }      // 12-29: draw as this saved person (the computer locks it from the key the request carries)
         }
         if let photo, let cg = ImageKit.cgImage(photo), let jpeg = Desktop.jpeg(cg, longest: 1536, quality: 0.92) {
             values["image"] = jpeg
@@ -1167,6 +1172,8 @@ struct CreateScreen: View {
         running?.cancel()                                  // 11-17: a new Create replaces the one in progress
         let mine = UUID()
         runToken = mine
+        dollCapturePending = doll != nil && dollFaceless   // 12-29: the first picture of a faceless person is kept as their face
+        let dollID = doll
         running = Task {
             do {
                 try await Desktop.shared.create(recipe: r.id, values: values, mode: home, slot: MakeSlot.of("create", home.room)) { event in
@@ -1204,6 +1211,7 @@ struct CreateScreen: View {
                                                               words: formMode == "edit" || formMode == "reference"
                                                                   ? nil : (sentWords.isEmpty ? enhanced : sentWords),
                                                               fromPhoto: hasPhoto, mode: home.room))
+                            if let dollID { captureDollFace(dollID, ui) }   // 12-29: first picture of a faceless person -> their face
                         }
                     }
                 }

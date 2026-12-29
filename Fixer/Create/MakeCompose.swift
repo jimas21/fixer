@@ -150,6 +150,7 @@ extension CreateScreen {
             photoRow
             addonsRow
             bodyRow
+            peopleRow
             modelSettingsRow
             updateMacroRow
             promptUsedRow

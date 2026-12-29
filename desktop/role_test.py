@@ -465,5 +465,15 @@ check(body[0]["temperature"] == 0.95 and body[0]["repetition_penalty"] == 1.07 a
 check(fd._chat_body({"_raw": [{"role": "user", "content": "x"}], "effort": "high"}, 1)[0]["temperature"] == 1.0, "and never an ordinary one")
 fd._model_settings = real
 
+# ---- set_lora: a library doll pointed at its trained identity add-on, and cleared (12-29)
+_pl = fr.People(bm.RECORDS)
+_lk = base64.urlsafe_b64decode(KEY["open"] + "=")
+_pl.add(_lk, {"name": "Lora Doll", "who": "x", "texts_like": "x", "look": "x", "face": "", "maker": "moss"}, i="DOLLLORA1")
+fr.set_lora(_pl, _lk, _pl.find(_lk, "DOLLLORA1"), "trained_abc.safetensors")
+check(_pl.find(_lk, "DOLLLORA1").get("lora") == "trained_abc.safetensors", "set_lora points a doll at its add-on")
+check(fr.draw_as(_pl.find(_lk, "DOLLLORA1")).get("lora") == "trained_abc.safetensors", "draw_as carries the doll's lora")
+fr.set_lora(_pl, _lk, _pl.find(_lk, "DOLLLORA1"), "")
+check("lora" not in _pl.find(_lk, "DOLLLORA1"), "set_lora clears the add-on when given an empty name")
+
 print(f"{checks - failed} of {checks} checks passed")
 sys.exit(1 if failed else 0)

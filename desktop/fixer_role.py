@@ -848,6 +848,21 @@ def set_face(people: People, key: bytes, card: dict, picture: str) -> dict:
     return dict(people.change(key, put))
 
 
+def set_lora(people: People, key: bytes, card: dict, lora: str) -> dict:
+    """Point a library doll at its trained identity add-on, so every later draw of them carries it (draw_as -> the
+    maker's add-on path -> the full-body lock). `lora` is the add-on's name in the store, what `_job_loras` keys on;
+    "" clears it. The seed, face and maker are left as they are. Raises No when the doll is gone."""
+    def put(rows):
+        if not (now := _by_id(rows, card["id"])):
+            raise No(NOT_HERE)
+        if lora:
+            now["lora"] = lora
+        else:
+            now.pop("lora", None)
+        return now
+    return dict(people.change(key, put))
+
+
 def draw_as(card: dict) -> dict:
     """What a draw that must look like this person carries, so they hold the same across Make, Chat and Roleplay: their
     own seed, the base model pinned to them (a doll's `maker`), their trained identity add-on (`lora`, their full-body

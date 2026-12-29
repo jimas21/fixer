@@ -169,6 +169,7 @@ actor Generator {
         var strength: Double
         var addOns: [AddOn] = []                             // 12-28: add-ons the chat chose for this picture (PC make only)
         var modelFamily: String? = nil                       // 12-28: the model family to draw with (the chat's choice)
+        var doll: String? = nil                              // 12-29: draw as this saved person (PC make only); locks face + build
         var cfgOverride: Double? = nil                       // 12-28: cfg/steps/shift the chat set (nil = the model's own)
         var stepsOverride: Int? = nil
         var shiftOverride: Double? = nil
@@ -197,6 +198,7 @@ actor Generator {
                                                   vary: start == nil ? nil : s.vary,
                                                   others: start == nil ? [] : s.others, mask: start == nil ? nil : s.mask,
                                                   addOns: start == nil ? s.addOns : [], modelFamily: start == nil ? s.modelFamily : nil,
+                                                  doll: start == nil ? s.doll : nil,
                                                   cfg: start == nil ? s.cfgOverride : nil, steps: start == nil ? s.stepsOverride : nil,
                                                   shift: start == nil ? s.shiftOverride : nil,
                                                   queued: s.queued, status: s.status, progress: progress,

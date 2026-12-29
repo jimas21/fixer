@@ -796,7 +796,7 @@ final class Desktop: ObservableObject {
     func image(prompt: String, start: CGImage?, mode: AppMode, slot: String? = nil, explicit: Bool? = nil, enhance: Bool = false,
                change: PCChange? = nil, vary: Double? = nil, others: [CGImage] = [], mask: CGImage? = nil,
                photo: String? = nil,
-               addOns: [Generator.AddOn] = [], modelFamily: String? = nil,
+               addOns: [Generator.AddOn] = [], modelFamily: String? = nil, doll: String? = nil,
                cfg: Double? = nil, steps: Int? = nil, shift: Double? = nil,
                queued: @escaping @Sendable (String) -> Void = { _ in },
                status: @escaping @Sendable (String) -> Void,
@@ -832,6 +832,9 @@ final class Desktop: ObservableObject {
             let stack = addOns.filter { !$0.file.isEmpty }
             if !stack.isEmpty { payload["loras"] = stack.map { ["file": $0.file, "strength": $0.strength] as [String: Any] } }
             if let modelFamily, !modelFamily.isEmpty { payload["model_family"] = modelFamily }
+            // 12-29: draw this picture as a saved person (a doll). The computer locks it to their seed, pinned base and
+            // reference face; an id the computer doesn't know is ignored, so a plain picture is never lost to it.
+            if let doll, !doll.isEmpty { payload["doll"] = doll }
             if let cfg { payload["cfg"] = cfg }
             if let steps { payload["steps"] = steps }
             if let shift { payload["shift"] = shift }

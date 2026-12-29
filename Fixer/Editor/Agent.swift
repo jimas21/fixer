@@ -345,12 +345,14 @@ enum Agent {
                     (d["file"] as? String).map { Generator.AddOn(file: $0, strength: (d["strength"] as? Double) ?? 1.0) }
                 }
                 let stackModel = plan.makeStack?.model
+                let stackDoll = plan.makeStack?.doll
                 let stackCfg = plan.makeStack?.cfg, stackSteps = plan.makeStack?.steps, stackShift = plan.makeStack?.shift
                 let out = try await generate(chat, job: job, r: r, pc: pc, label: "Creating image…") { remote in
                     var s = settings(prompt, remote, true, flag("chat.enhance", true))
                     if remote {
                         s.addOns = stackLoras
                         s.modelFamily = stackModel
+                        s.doll = stackDoll
                         s.cfgOverride = stackCfg
                         s.stepsOverride = stackSteps
                         s.shiftOverride = stackShift

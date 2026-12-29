@@ -31,6 +31,7 @@ struct Plan {
         var cfg: Double?
         var steps: Int?
         var shift: Double?
+        var doll: String?       // 12-29: draw the make as this saved person (a doll id from the dolls tool)
     }
     enum Action {
         case remove([Target]), cutout([Target]), redraw(String, [Target]), upscale, make(String), search(String)
@@ -311,12 +312,14 @@ struct Plan {
             loras.append(d)
         }
         let model = (a["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let doll = (a["doll"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let s = a["settings"] as? [String: Any] ?? [:]
         let cfg = (s["cfg"] as? NSNumber)?.doubleValue
         let steps = (s["steps"] as? NSNumber)?.intValue
         let shift = (s["shift"] as? NSNumber)?.doubleValue
-        if loras.isEmpty, (model ?? "").isEmpty, cfg == nil, steps == nil, shift == nil { return nil }
-        return MakeStack(model: (model ?? "").isEmpty ? nil : model, loras: loras, cfg: cfg, steps: steps, shift: shift)
+        if loras.isEmpty, (model ?? "").isEmpty, (doll ?? "").isEmpty, cfg == nil, steps == nil, shift == nil { return nil }
+        return MakeStack(model: (model ?? "").isEmpty ? nil : model, loras: loras, cfg: cfg, steps: steps, shift: shift,
+                         doll: (doll ?? "").isEmpty ? nil : doll)
     }
 
     private static func target(_ t: [String: Any]) -> Target {

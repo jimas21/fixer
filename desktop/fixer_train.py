@@ -179,9 +179,9 @@ def ready() -> bool:
 
 
 def start(*, name: str, maker: str, dataset_dir: str | os.PathLike, trigger: str,
-          steps: int = DEFAULT_STEPS, rank: int = DEFAULT_RANK, sample: bool = False) -> int:
-    """Write the config and launch ai-toolkit detached. Returns the child pid. Raises if the trainer isn't installed
-    or the maker can't be trained. The caller follows it with read_progress and installs the LoRA when it lands."""
+          steps: int = DEFAULT_STEPS, rank: int = DEFAULT_RANK, sample: bool = False) -> subprocess.Popen:
+    """Write the config and launch ai-toolkit. Returns the Popen so the caller can wait on it and poll progress.
+    Raises if the trainer isn't installed or the maker can't be trained. The caller installs the LoRA when it lands."""
     if not ready():
         raise RuntimeError("trainer not installed")
     cfg = build_config(name=name, maker=maker, dataset_dir=dataset_dir, trigger=trigger,
@@ -195,5 +195,5 @@ def start(*, name: str, maker: str, dataset_dir: str | os.PathLike, trigger: str
                              creationflags=NO_WINDOW if sys.platform == "win32" else 0)
     finally:
         log.close()
-    write_status(name, state="running", pid=p.pid, step=0, total=int(steps), maker=maker, trigger=trigger, error=None)
-    return p.pid
+    write_status(name, state="training", pid=p.pid, step=0, total=int(steps), maker=maker, trigger=trigger, error=None)
+    return p

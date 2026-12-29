@@ -260,6 +260,7 @@ import fixer_term  # noqa: E402
 import fixer_code  # noqa: E402
 import fixer_flows  # noqa: E402
 import fixer_role  # noqa: E402
+import fixer_train  # noqa: E402  (the LoRA trainer driver; standard library only)
 import fixer_place  # noqa: E402
 brain_memory.RECORDS.disk = brain_memory.Disk(ROOT / "self" / "memory")   # 12-25: chats, sealed under the phone's key
 fixer_self.BOOKS = brain_memory.RECORDS
@@ -5436,6 +5437,10 @@ def job_characters(p: dict, emit, cancel):
     keys, mode = _take_keys(p), _room_named(p["mode"]) if _says_mode(p) else brain_memory.DEFAULT
     if p.get("action") in ("make", "import") and p.get("maker") is not None and not (isinstance(p.get("maker"), str) and p["maker"] in CREATE_RECIPES):
         raise UserFacing("That isn't a picture model on this computer.")
+    if p.get("action") == "train":                       # 12-29: train a doll's full-body lock (GPU; needs fixer_desktop)
+        return _train_action(p, keys, mode, emit)
+    if p.get("action") == "train_status":
+        return _train_status(p, keys, mode, emit)
     over = _Over(cancel)
 
     def model():
@@ -5687,6 +5692,187 @@ def _doll_make(payload):
     if lock.get("lora"):
         v["loras"] = [*(v.get("loras") or []), {"file": lock["lora"], "strength": 1.0}]   # their full-body lock; dormant until trained
     return card, lock
+
+
+# ---------------------------------------------------------------- training a doll's full-body lock (12-29, Slice 3)
+# A doll's FACE is already locked by the swap. Its whole FIGURE is locked by a per-person LoRA trained on this PC,
+# through the sandboxed ai-toolkit (fixer_train). This orchestrates it: draw a set of varied pictures of the person on
+# their own maker and swap their one reference face onto each (so the set is one identity), train, then install the
+# result as a family-matched add-on and point the doll at it. The owner's mode key is used only to READ the doll (and,
+# at the very end, to set its add-on) — never held across the long run. The run itself is keyless: it needs only the
+# hero picture, taken when the owner asks; set_lora happens on a later keyed status poll once the LoRA is on disk.
+
+_TRAIN_POSES = (
+    "full body, standing, relaxed, plain studio background, soft light",
+    "full body, walking outdoors on a city street, daylight",
+    "sitting on a chair, three-quarter view, indoors by a window",
+    "full body, side view, standing, plain background",
+    "waist up, facing the camera, casual clothes, neutral background",
+    "full body, standing, arms crossed, plain grey background",
+    "full body, leaning against a wall outdoors, overcast",
+    "sitting on steps outdoors, full body, afternoon light",
+    "full body, back three-quarter view, looking over the shoulder, plain background",
+    "waist up, slight smile, soft indoor light, plain background",
+    "full body, standing in a park, trees behind, daylight",
+    "full body, casual pose, hands in pockets, plain background",
+    "full body, standing by a window indoors, daylight",
+    "waist up, side profile, plain background, studio light",
+    "full body, standing on a path, nature behind, golden hour",
+    "full body, relaxed stance, plain white background, even light",
+)
+
+
+def _train_name(doll_id: str) -> str:
+    """The ai-toolkit run name for a doll: stable, from its id."""
+    return "doll_" + re.sub(r"[^a-z0-9]", "", str(doll_id).lower())[:12]
+
+
+def _train_lora_name(doll_id: str) -> str:
+    """The add-on file name a doll's trained LoRA is stored under."""
+    return _train_name(doll_id) + ".safetensors"
+
+
+def _doll_caption(trigger: str, pose: str) -> str:
+    """One training picture's caption: the trigger (so the LoRA learns the person as the constant) then the scene that
+    varies — nothing describing the face, so the identity is not tied to any one pose."""
+    return f"{trigger}, {pose}"
+
+
+def _install_trained_lora(src, *, family: str, triggers: list, display: str, name: str) -> str:
+    """Place a freshly trained .safetensors into the sealed add-on store under `name`, and record it in the library so
+    the draw path treats it as a family-matched add-on. Returns the add-on name."""
+    import hashlib as _hl
+    _ensure_lora_store()
+    data = Path(src).read_bytes()
+    dest = sec.addon_new(COMFY_LORAS, name)              # a random on-disk file, mapped to this name
+    dest.write_bytes(data)
+    with LIB_LOCK:
+        lib = _lora_lib_for_update()
+        lib[name] = {"name": display, "family": family, "triggers": [str(t) for t in triggers if str(t).strip()],
+                     "strength": 1.0, "always_on": False, "source": "trained",
+                     "sha256": _hl.sha256(data).hexdigest(), "size": len(data)}
+        _lora_lib_write(lib)
+    return name
+
+
+def _build_doll_dataset(hero: str, maker: str, trigger: str, out_dir: Path, cancel, status) -> int:
+    """Draw a set of varied pictures of the person on their own maker and swap their reference face onto each, so the
+    set is one identity, writing each with the caption ai-toolkit reads. Returns how many were made. GPU work."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    r = _recipes().get(maker)
+    if not r:
+        raise UserFacing("That person's picture model isn't on this computer.")
+    COMFY.ensure_current(status)
+    _room_for_pictures()
+    if _worker_alive():
+        WORKER.stop()
+    shapes = {**SHAPES, **r.get("shapes", {})}
+    w, h = shapes.get("portrait", shapes["square"])
+    made = 0
+    for i, pose in enumerate(_TRAIN_POSES):
+        if cancel.is_set():
+            break
+        status(f"Making training picture {i + 1} of {len(_TRAIN_POSES)}…")
+        got: list = []
+        _create_pictures(r, {"prompt": f"a photo of a person, {pose}", "shape": "portrait"}, w, h, 1,
+                         int.from_bytes(os.urandom(4), "big"), [], None, None, "start",
+                         lambda e: got.append(e["v"]) if e.get("t") == "image" and e.get("v") else None,
+                         cancel, lambda s: None, recipe_id=maker)
+        if not got:
+            continue
+        swapped = _role_face_swap(hero, {"v": got[0]}).get("v") or got[0]   # lock the identity onto the drawn pose
+        _image_in(swapped).save(out_dir / f"img_{i:02d}.png", format="PNG")
+        (out_dir / f"img_{i:02d}.txt").write_text(_doll_caption(trigger, pose), encoding="utf-8")
+        made += 1
+    return made
+
+
+def _train_doll(doll_id: str, maker: str, trigger: str, hero: str) -> None:
+    """The keyless run, on its own thread: build the training set, train, install the LoRA. Pointing the doll at it
+    (set_lora) is left to a later keyed status poll. Every end-state is written to the run's status file to follow."""
+    import shutil
+    name, cancel = _train_name(doll_id), threading.Event()
+    data_dir = fixer_train.DATA / name
+    try:
+        fixer_train.write_status(name, state="dataset", step=0, total=0, doll=doll_id, maker=maker, error=None)
+        n = _build_doll_dataset(hero, maker, trigger, data_dir, cancel,
+                                lambda s: fixer_train.write_status(name, note=s))
+        if n < 4:
+            raise RuntimeError("could not make enough training pictures")
+        proc = fixer_train.start(name=name, maker=maker, dataset_dir=data_dir, trigger=trigger)
+        while proc.poll() is None:
+            time.sleep(15)
+            pr = fixer_train.read_progress(name)
+            fixer_train.write_status(name, step=pr["step"], total=pr["total"])
+        lp = fixer_train.lora_path(name)
+        if proc.returncode or not lp:
+            raise RuntimeError("the trainer finished without a LoRA")
+        fixer_train.write_status(name, state="installing")
+        _install_trained_lora(lp, family=fixer_train.family_of(maker), triggers=[trigger],
+                              display=f"{doll_id[:8]} full-body lock", name=_train_lora_name(doll_id))
+        fixer_train.write_status(name, state="ready", lora=_train_lora_name(doll_id))
+    except Exception as e:                               # noqa: BLE001
+        log.warning("a doll's training stopped: %s", e.__class__.__name__)
+        fixer_train.write_status(name, state="error", error=str(e)[:200])
+    finally:
+        shutil.rmtree(data_dir, ignore_errors=True)       # the drawn training pictures are temporary
+
+
+def _train_info(doll_id: str, st: dict) -> dict:
+    """The run state as the phone reads it: no file paths, just where it is."""
+    return {"doll": doll_id, "state": st.get("state", "none"), "step": int(st.get("step", 0) or 0),
+            "total": int(st.get("total", 0) or 0), "error": st.get("error"), "ready": bool(st.get("lora"))}
+
+
+def _train_action(p: dict, keys: dict, mode: str, emit) -> None:
+    """Start training a doll's full-body lock. Validates with the mode key, takes the hero picture, and launches the
+    keyless run on a thread. Refuses a person with no look yet, an untrainable maker, or a trainer that isn't here."""
+    doll = str(p.get("doll") or p.get("id") or "")
+    key = keys.get(mode)
+    if not (doll and key):
+        raise UserFacing("No person to train.")
+    card = PEOPLE.find(key, doll)
+    if not card or card.get("chat"):
+        raise UserFacing("That isn't a saved person.")
+    maker = card.get("maker") or DOLL_DEFAULT_MAKER
+    if not fixer_train.supported(maker):
+        raise UserFacing("That person's picture model can't be trained on this computer.")
+    if not fixer_train.ready():
+        raise UserFacing("The full-body trainer isn't installed on this computer yet.")
+    hero = fixer_role.face_from(card)
+    if not hero:
+        raise UserFacing("Make a picture of this person first, so there is a look to train from.")
+    name = _train_name(doll)
+    st = fixer_train.read_status(name)
+    if st.get("state") not in ("dataset", "training", "installing"):
+        fixer_train.write_status(name, state="dataset", step=0, total=0, doll=doll, maker=maker,
+                                 trigger=fixer_train.trigger_for(doll), error=None, lora=None)
+        threading.Thread(target=_train_doll, args=(doll, maker, fixer_train.trigger_for(doll), hero),
+                         daemon=True).start()
+    emit({"t": "info", "train": {**_train_info(doll, fixer_train.read_status(name)),
+                                 "slow": fixer_train.is_slow(maker)}})
+
+
+def _train_status(p: dict, keys: dict, mode: str, emit) -> None:
+    """Report a doll's training, and finish it: once the LoRA is on disk ("ready"), point the doll at it with the mode
+    key this request carries (the one keyed step), then report it "done"."""
+    doll = str(p.get("doll") or p.get("id") or "")
+    if not doll:
+        raise UserFacing("No person named.")
+    name, key = _train_name(doll), keys.get(mode)
+    st = fixer_train.read_status(name)
+    if st.get("state") == "ready" and key:
+        try:
+            card = PEOPLE.find(key, doll)
+            lname = _train_lora_name(doll)
+            if card and lname in (_lora_lib() or {}):
+                if card.get("lora") != lname:
+                    fixer_role.set_lora(PEOPLE, key, card, lname)
+                fixer_train.write_status(name, state="done")
+                st = fixer_train.read_status(name)
+        except Exception as e:                           # noqa: BLE001
+            log.warning("a doll's trained lock was not set: %s", e.__class__.__name__)
+    emit({"t": "info", "train": {**_train_info(doll, st), "slow": fixer_train.is_slow(st.get("maker") or "")}})
 
 
 def _role_chat(p: dict, rec, card: dict, emit, cancel) -> str:

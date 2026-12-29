@@ -475,5 +475,66 @@ check(fr.draw_as(_pl.find(_lk, "DOLLLORA1")).get("lora") == "trained_abc.safeten
 fr.set_lora(_pl, _lk, _pl.find(_lk, "DOLLLORA1"), "")
 check("lora" not in _pl.find(_lk, "DOLLLORA1"), "set_lora clears the add-on when given an empty name")
 
+# ---- the doll full-body-lock trainer (12-29, Slice 3): name helpers, install, the train action and its finalise
+import io as _io  # noqa: E402
+from PIL import Image as _Image  # noqa: E402
+check(fd._train_name("AB-12 x") == "doll_ab12x" and fd._train_lora_name("AB-12 x") == "doll_ab12x.safetensors", "a run and lora name come from the id")
+check(fd._doll_caption("p3rs0nx", "full body, standing") == "p3rs0nx, full body, standing", "a caption is the trigger then the varying scene")
+
+# _install_trained_lora: a trained file becomes a family-matched add-on carrying its trigger
+_fake = Path(os.environ["FIXER_HOME"]) / "fake.safetensors"
+_fake.write_bytes(b"LORA-BYTES")
+fd._install_trained_lora(_fake, family="moss", triggers=["p3rs0nx"], display="x lock", name="doll_inst.safetensors")
+_ent = {e["file"]: e for e in fd._lora_entries()}
+check("doll_inst.safetensors" in _ent, "a trained lora is listed as an add-on")
+check(_ent["doll_inst.safetensors"]["family"] == "moss" and _ent["doll_inst.safetensors"]["triggers"] == ["p3rs0nx"], "with its family and trigger")
+
+
+def _png():
+    b = _io.BytesIO()
+    _Image.new("RGB", (600, 800), (120, 120, 120)).save(b, "PNG")
+    return base64.b64encode(b.getvalue()).decode()
+
+
+_tp = fr.People(bm.RECORDS)
+_tk = base64.urlsafe_b64decode(KEY["open"] + "=")
+_emit: list = []
+_real_ready, _real_train = fd.fixer_train.ready, fd._train_doll
+fd.fixer_train.ready = lambda: True
+fd._train_doll = lambda *a, **k: None                    # don't run the real GPU thread in the test
+
+_tp.add(_tk, {"name": "No Look", "who": "x", "texts_like": "x", "look": "x", "face": "", "maker": "moss"}, i="TRAINNOLOOK")
+try:
+    fd._train_action({"doll": "TRAINNOLOOK"}, {"open": _tk}, "open", _emit.append)
+    _no = False
+except fd.UserFacing:
+    _no = True
+check(_no, "training is refused until the person has a look")
+
+_tp.add(_tk, {"name": "Bad Maker", "who": "x", "texts_like": "x", "look": "x", "face": "", "maker": "wan22"}, i="TRAINBADMK")
+try:
+    fd._train_action({"doll": "TRAINBADMK"}, {"open": _tk}, "open", _emit.append)
+    _bad = False
+except fd.UserFacing:
+    _bad = True
+check(_bad, "training is refused for a maker that can't be trained")
+
+_tp.add(_tk, {"name": "Trainee", "who": "x", "texts_like": "x", "look": "x", "face": "", "maker": "moss"}, i="TRAINEE1")
+fr.set_face(_tp, _tk, _tp.find(_tk, "TRAINEE1"), _png())
+_emit.clear()
+fd._train_action({"doll": "TRAINEE1"}, {"open": _tk}, "open", _emit.append)
+check(any(e.get("train", {}).get("state") == "dataset" for e in _emit), "a valid train starts and reports the dataset step")
+check(fd.fixer_train.read_status(fd._train_name("TRAINEE1"))["state"] == "dataset", "the run's status is recorded")
+
+# train_status finalises: once the lora is ready on disk, it points the doll at it with the key, and reports done
+fd._install_trained_lora(_fake, family="moss", triggers=["x"], display="x", name=fd._train_lora_name("TRAINEE1"))
+fd.fixer_train.write_status(fd._train_name("TRAINEE1"), state="ready", lora=fd._train_lora_name("TRAINEE1"), maker="moss")
+_emit.clear()
+fd._train_status({"doll": "TRAINEE1"}, {"open": _tk}, "open", _emit.append)
+check(_tp.find(_tk, "TRAINEE1").get("lora") == fd._train_lora_name("TRAINEE1"), "train_status points the doll at its trained add-on")
+check(any(e.get("train", {}).get("state") == "done" for e in _emit), "and reports it done")
+
+fd.fixer_train.ready, fd._train_doll = _real_ready, _real_train
+
 print(f"{checks - failed} of {checks} checks passed")
 sys.exit(1 if failed else 0)

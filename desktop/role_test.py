@@ -336,6 +336,30 @@ try:
 finally:
     fd._faceswap_ready, fd._recipe_ready = real_fsr2, real_rr2
 
+# ---- a faceless doll auto-captures its first drawn photo as its locked face, in chat, the way a bound character's first does
+real_rr3, fd._recipe_ready = fd._recipe_ready, lambda r: True
+try:
+    d2 = str(uuid.uuid4()).upper()
+    characters("make", id=d2, fields={"name": "Nel", "age": 24, "who": "a made person"}, maker="moss")
+    check(not fr.face_from(fd.PEOPLE.find(open_key, d2)), "a fresh doll has no face yet")
+    jf = fd.Job("image", {"slot": f"chat:{e.id}", "prompt": "at a cafe", "mode": "open", "model_choice": "auto", "doll": d2}, "")
+    fd._doll_photo(jf, dict(jf.payload))
+    check(not getattr(jf, "face_swap", None) and getattr(jf, "of_doll", None),
+          "a faceless doll's draw is marked to keep its first photo, with no face to swap yet")
+    fd._say_how(jf, [].append)({"t": "image", "v": png("green"), "recipe": "moss", "tool": "x"})
+    kept = fr.face_from(fd.PEOPLE.find(open_key, d2))
+    check(kept and not getattr(jf, "of_doll", None), "its first drawn photo is kept as its face, once, so every later draw locks to it")
+    jf2 = fd.Job("image", {"slot": f"chat:{e.id}", "prompt": "elsewhere", "mode": "open", "model_choice": "auto", "doll": d2}, "")
+    real_fsr3, fd._faceswap_ready = fd._faceswap_ready, lambda: True
+    try:
+        fd._doll_photo(jf2, dict(jf2.payload))
+        check(getattr(jf2, "face_swap", None) == kept and getattr(jf2, "doll", False) and not getattr(jf2, "of_doll", None),
+              "the next draw swaps that kept face instead of capturing again")
+    finally:
+        fd._faceswap_ready = real_fsr3
+finally:
+    fd._recipe_ready = real_rr3
+
 # ---- the chat can see the people and draw as one: a read-only dolls tool, and a doll id on make_image
 check("doll" in ba.MAKE[0]["function"]["parameters"]["properties"] and ba.DOLLS[0]["function"]["name"] == "dolls",
       "make_image takes a doll id, and there is a read-only dolls tool to find it")

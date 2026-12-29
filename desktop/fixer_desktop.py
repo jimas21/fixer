@@ -5633,10 +5633,30 @@ def _doll_photo(job, p):
         if lock.get("lora"):
             p["loras"] = [*(p.get("loras") or []), {"file": lock["lora"], "strength": 1.0}]   # their full-body lock; dormant until a lora is trained
         if lock.get("face") and _tune("role_face_swap", 1) >= 1 and _faceswap_ready():
-            job.face_swap, job.doll = lock["face"], True   # read in _say_how after the draw, like a character's
+            job.face_swap, job.doll = lock["face"], True   # has a face: swap it on after the draw (read in _say_how), like a character's
+        elif not lock.get("face"):
+            job.of_doll = (rec, card)                      # no face yet: keep this first drawn photo as the lock, like a character's first
     except Exception as e:                               # noqa: BLE001 - it is drawn from its words then
         log.warning("a doll's draw is drawn without the lock: %s", e.__class__.__name__)
     return p
+
+
+def _doll_drawn(job, f: dict) -> None:
+    """The first photo of a library doll that had no face yet becomes its one reference face, there and then — so every
+    later draw of them, in Chat, Make or Roleplay, is swapped to it and holds. Stored on the chatless row with the chat's
+    own key (never across the queue), so it persists between chats the way a bound character's first photo does for its
+    chat. Captured once; a failure just leaves the doll faceless, so the draw is never lost to it."""
+    pair = getattr(job, "of_doll", None)
+    if not pair:
+        return
+    job.of_doll = None
+    rec, card = pair
+    if not (rec and rec.key and not rec.dead):
+        return
+    try:
+        fixer_role.set_face(PEOPLE, rec.key, card, f["v"])
+    except Exception as e:                               # noqa: BLE001
+        log.warning("a doll's first photo was not kept as its face: %s", e.__class__.__name__)
 
 
 def _role_chat(p: dict, rec, card: dict, emit, cancel) -> str:
@@ -6483,7 +6503,9 @@ def _say_how(job, emit):
             f = {**f, "origin": f.get("origin") or ORIGINS.get(how) or ("edited" if photo else "made"),
                  "tool": f.get("tool") or _ran()}
             if f["t"] == "image" and not p.get("photo") and getattr(job, "doll", False) and getattr(job, "face_swap", None):
-                f = _role_face_swap(job.face_swap, f)    # a library doll: lock its chosen face onto the fresh photo (an ordinary Make/Chat picture otherwise — maker shown, no auto-capture)
+                f = _role_face_swap(job.face_swap, f)    # a library doll with a face: lock its reference face onto the fresh photo
+            elif f["t"] == "image" and not p.get("photo") and getattr(job, "of_doll", None):
+                _doll_drawn(job, f)                      # a library doll with no face yet: keep this first photo as its lock (cross-chat)
             if p.get("photo"):                           # a character's: no maker's name inline, but the owner can read it on a long press
                 if f["t"] == "image" and getattr(job, "face_swap", None):
                     f = _role_face_swap(job.face_swap, f)    # lock the face: swap the stored reference onto the fresh photo

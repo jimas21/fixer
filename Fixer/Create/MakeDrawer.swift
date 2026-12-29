@@ -448,23 +448,28 @@ extension CreateScreen {
             }
     }
 
+    /// What is switched on comes first, then what else fits the model named at the top. An add-on the computer couldn't
+    /// sort has its own group, so it is never mistaken for one made for this model.
     private var loraList: some View {
         let fitting = fittingLoras
         let leftOut = Set(loraLeftOut)
-        let everyday = fitting.filter { !$0.explicit }
-        let adult = fitting.filter(\.explicit)
+        let q = loraSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let found = q.isEmpty ? fitting : fitting.filter { e in
+            e.name.localizedCaseInsensitiveContains(q) || e.triggers.contains { $0.localizedCaseInsensitiveContains(q) }
+        }
+        let on = found.filter { isLoraOn($0) }
+        let off = found.filter { !isLoraOn($0) }
         return VStack(alignment: .leading, spacing: Space.compact) {
-            if fitting.isEmpty {
+            Text(loraModelName).font(FxFont.sub).foregroundStyle(Fx.text2)
+            if fitting.count > 8 || !q.isEmpty { FxSearch("Search", text: $loraSearch) }
+            if found.isEmpty {
                 Text("No Add-ons").font(FxFont.sub).foregroundStyle(Fx.text3)
-                    .accessibilityHint("None for \(loraModelName) on your computer yet")
+                    .accessibilityHint("None for \(loraModelName)")
             }
-            if !everyday.isEmpty { loraRows(everyday, leftOut: leftOut) }
-            if !adult.isEmpty {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("18+").font(FxFont.sub).foregroundStyle(Fx.adult).accessibilityAddTraits(.isHeader)
-                    loraRows(adult, leftOut: leftOut)
-                }
-            }
+            loraGroup("On", on, leftOut: leftOut)
+            loraGroup("Available", off.filter { $0.family != "unknown" && !$0.explicit }, leftOut: leftOut)
+            loraGroup("18+", off.filter { $0.family != "unknown" && $0.explicit }, leftOut: leftOut, tint: Fx.adult)
+            loraGroup("Not Sorted", off.filter { $0.family == "unknown" }, leftOut: leftOut)
             HStack(spacing: Space.tight) {
                 FxButton("Add", icon: "plus", kind: .small) { showLoraBrowser = true }
                     .accessibilityLabel("Add a LoRA")
@@ -472,13 +477,29 @@ extension CreateScreen {
             }
             .padding(.top, Space.tight)
         }
+        .onChange(of: loraFamily) { _, _ in loraSearch = "" }
     }
 
-    private func loraRows(_ entries: [LoraEntry], leftOut: Set<String>) -> some View {
-        FxSheetRows {
-            ForEach(entries) { e in
-                loraRow(e, leftOut: leftOut.contains(e.name))
-                    .swipeToDelete(e.name) { removingLora = e }
+    @ViewBuilder
+    private func loraGroup(_ title: String, _ entries: [LoraEntry], leftOut: Set<String>, tint: Color = Fx.text2) -> some View {
+        if !entries.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title).font(FxFont.sub).foregroundStyle(tint).accessibilityAddTraits(.isHeader)
+                FxSheetRows {
+                    ForEach(entries) { e in loraRow(e, leftOut: leftOut.contains(e.name)) }
+                }
+            }
+        }
+    }
+
+    /// The model an unsorted add-on was made for, set by hand; kept on the computer.
+    private func setLoraFamily(_ e: LoraEntry, _ family: String) {
+        Task {
+            do {
+                let saved = try await Desktop.shared.loraSet(file: e.file, family: family)
+                if let i = loraLibrary.firstIndex(where: { $0.file == saved.file }) { loraLibrary[i] = saved }
+            } catch {
+                styleNote = error.localizedDescription
             }
         }
     }
@@ -583,6 +604,8 @@ extension CreateScreen {
                     }
             }
             .frame(minHeight: Size.sheetRow)
+            // On the name's line only, and not while open: a sideways drag on the strength slider was read as a delete.
+            .swipeToDelete(e.name, enabled: !expanded) { removingLora = e }
             if expanded { loraOptions(e) }
         }
         .contextMenu {
@@ -596,23 +619,36 @@ extension CreateScreen {
         HStack(spacing: Space.tight) {
             FxIcon(expanded ? "chevron.down" : "chevron.right", .s).foregroundStyle(Fx.offDot)
             VStack(alignment: .leading, spacing: 4) {
-                Text(e.name).font(FxFont.body).foregroundStyle(Fx.text).lineLimit(2)
+                Text(e.name).font(FxFont.body).foregroundStyle(Fx.text).lineLimit(expanded ? nil : 2)
                     .multilineTextAlignment(.leading)
-                if leftOut || !e.triggers.isEmpty {
-                    FlowRows(spacing: 4) {
-                        if leftOut { FxBadge("Not Used", .waiting) }
-                        ForEach(Array(e.triggers.enumerated()), id: \.offset) { _, t in FxBadge(t) }
-                    }
-                }
+                if leftOut { FxBadge("Not Used", .waiting) }
             }
             .padding(.vertical, 6)
             Spacer(minLength: 0)
+            if isLoraOn(e) {
+                Text("\(Int((loraStrengthValue(e) * 100).rounded()))%").font(FxFont.sub).foregroundStyle(Fx.text2)
+            }
         }
         .contentShape(Rectangle())
     }
 
     private func loraOptions(_ e: LoraEntry) -> some View {
         FxDividedRows {
+            if !e.triggers.isEmpty {
+                FlowRows(spacing: 4) {
+                    ForEach(Array(e.triggers.enumerated()), id: \.offset) { _, t in FxBadge(t) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if e.family == "unknown" {
+                Menu {
+                    ForEach(LoraEntry.families, id: \.self) { f in
+                        Button(LoraEntry.familyName(f)) { setLoraFamily(e, f) }
+                    }
+                } label: {
+                    FxRow("Model", value: "Not Set", chevron: true)
+                }
+            }
             if isLoraOn(e) {
                 FxNumberRow("Strength", value: loraStrength(e), in: 0...2, step: 0.05,
                             show: { v in "\(Int((v * 100).rounded()))%" },

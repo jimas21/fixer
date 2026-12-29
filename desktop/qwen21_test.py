@@ -701,20 +701,26 @@ def case_enhance_run():
     try:
         cancel = threading.Event()
         words = "woman in a red coat in the rain"
+        reply["text"] = "A woman in a red coat walks in the rain past lit shop windows, seen at eye level."
         for b in ("qwen21", "chroma"):
             text, note = fd.enhance_prompt(words, False, None, cancel, b)
-            check(text == words + ". " + reply["text"] and note == "", f"{b}: a short prompt is kept word for word, additions after it")
+            check(text == reply["text"] and note == "", f"{b}: the whole prompt is written again, their words worked in")
         p = asked[-1]
         check(p["think"] is False and p["messages"][0]["text"] == words and "image" not in p["messages"][0]
               and fd.ENHANCE_KEEP in p["instructions"] and "did not ask for" in fd.ENHANCE_KEEP,
               "Think off, the owner's words as they are, and the rules")
-        reply["text"] = "wet street, shop lights behind"
+        reply["text"] = "woman, red coat, rain, wet street"
         text, _ = fd.enhance_prompt(words, False, None, cancel, "sdxl")
-        check(text == words + ", wet street, shop lights behind", "SDXL gets phrases")
+        check(text == reply["text"], "SDXL gets phrases")
+        reply["text"] = "A dog in a park."
         n = len(asked)
-        for b in ("qwen21", "chroma", "sdxl", ""):
-            check(fd.enhance_prompt(detailed, False, None, cancel, b) == (None, "") and len(asked) == n,
-                  f"a detailed description is not touched, and costs nothing ({b or 'unknown model'})")
+        check(fd.enhance_prompt(words, False, None, cancel, "qwen21")[0] is None and len(asked) == n + 2,
+              "a rewrite that loses their words is never used")
+        for b in ("qwen21", "chroma"):
+            reply["text"] = "At night, " + detailed
+            n = len(asked)
+            check(fd.enhance_prompt(detailed, False, None, cancel, b)[0] == reply["text"] and len(asked) == n + 1
+                  and asked[-1]["instructions"] == fd.ENHANCE_SENTENCES, f"a detailed description is reorganised ({b})")
         # a comma list becomes sentences for a sentence model, only when everything is still there
         sentences = "Woman with " + tags.replace(", ", " and ") + "."
         reply["text"] = sentences
@@ -732,12 +738,10 @@ def case_enhance_run():
         check(fd.enhance_prompt(long, False, None, cancel, "sdxl")[0] == reply["text"], "SDXL: a long description is tightened")
         reply["text"] = ["woman, red coat", "woman, coat"]
         check(fd.enhance_prompt(long, False, None, cancel, "sdxl") == (None, ""), "SDXL: never at the price of a detail")
-        reply["text"] = "NONE"
-        check(fd.enhance_prompt(words, False, None, cancel, "qwen21") == (None, ""), "nothing missing: the words are used as they are")
-        reply["text"] = "The lamp on the left table is meant."
+        reply["text"] = "Turn on the lamp that stands on the left table."
         text, note = fd.enhance_prompt("turn on the lamp", True, "B64PHOTO", cancel)
-        check(asked[-1]["messages"][0].get("image") == "B64PHOTO" and text == "turn on the lamp. " + reply["text"],
-              "an edit sends the photo and keeps the instruction first")
+        check(asked[-1]["messages"][0].get("image") == "B64PHOTO" and text == reply["text"],
+              "an edit sends the photo and is written as one clear instruction")
         fd._enhance_port = lambda: None
         text, note = fd.enhance_prompt("a cat", False, None, cancel)
         check(text is None and "isn't available" in note and "your own words" in note, "brain off or paused: say so in plain words")
@@ -778,7 +782,7 @@ def case_refine():
               and fd._refine_values("image", payload) is None, "only a Make change that asks for it (old phones keep the old way)")
         reply["text"] = plan
         got, note = fd.refine_plan(vals, "chroma", cancel)
-        check(got == {**plan, "merged": True, "camera": "", "also": ""} and note == "" and base in asked[-1]["messages"][0]["text"]
+        check(got == {**plan, "merged": True, "camera": "", "also": "", "face": "keep"} and note == "" and base in asked[-1]["messages"][0]["text"]
               and "make it night" in asked[-1]["messages"][0]["text"] and asked[-1]["messages"][0]["image"] == "B64",
               "the brain gets the description, the change and the picture")
         v = fd._apply_plan(payload, got)["values"]
@@ -786,6 +790,33 @@ def case_refine():
               and "fountain" not in v["prompt"] and "sunny" not in v["prompt"] and v["description"] == night and v["how"] == "edit"
               and v["toggles"] == [] and "seed" not in v and v["count"] == 1 and "base_prompt" not in v and "refine" not in v,
               "a change in place: only the change and what to keep (the whole description made the editor draw things twice)")
+        mine = {**payload, "values": {**vals, "from_photo": True}}
+        spot = fd._apply_plan(mine, {**got, "scope": "spot"})["values"]
+        check(spot.get("keep_pixels") is True and "keep_face" not in spot and "keep_pixels" not in v,
+              "a small change: the rest of the picture is put back from the original")
+        moved = fd._apply_plan(mine, {**got, "scope": "pose"})["values"]
+        check(moved.get("keep_face") is True and "keep_pixels" not in moved and fd.PHOTO_LOOK in moved["prompt"],
+              "a new pose in my own photo keeps my face and the photo's look")
+        check("keep_face" not in fd._apply_plan(mine, {**got, "scope": "pose", "face": "change"})["values"]
+              and "keep_face" not in fd._apply_plan(mine, {**got, "scope": "pose", "merged": False})["values"],
+              "not when the face is what changes, or nothing was worked out")
+        from PIL import Image, ImageDraw
+        import random
+        rnd = random.Random(1)
+        photo = Image.new("RGB", (160, 120))
+        photo.putdata([(rnd.randrange(256),) * 3 for _ in range(160 * 120)])
+        photo = photo.resize((1600, 1200))
+        drawn = photo.resize((1152, 864))
+        ImageDraw.Draw(drawn).rectangle((100, 100, 300, 300), fill=(255, 0, 0))
+        buf = io.BytesIO()
+        drawn.save(buf, format="PNG")
+        kept = Image.open(io.BytesIO(fd._keep_original(photo, buf.getvalue()))).convert("RGB")
+        check(kept.size == photo.size and kept.getpixel((1400, 1000)) == photo.getpixel((1400, 1000))
+              and kept.getpixel((280, 280))[0] > 200 and kept.getpixel((280, 280))[1] < 60,
+              "the change is taken from the edit; elsewhere the original's own pixels, at its size")
+        buf = io.BytesIO()
+        Image.new("RGB", (1152, 864), (0, 0, 40)).save(buf, format="PNG")
+        check(fd._keep_original(photo, buf.getvalue()) == buf.getvalue(), "a change everywhere is left as edited")
         scene = {**got, "scope": "camera", "avoid": "fountain"}
         v = fd._apply_plan(payload, scene)["values"]
         check(v["how"] == "fresh" and "image" not in v and "image_mode" not in v and v["seed"] == 7 and v["prompt"] == night
@@ -1470,7 +1501,7 @@ def case_enhance_job():
     check(inp("image", {"prompt": "a", "enhance": "yes"}) is None, "only a real true switches it on")
     saved = (fd._enhance_port, fd._chat_llama)
     fd._enhance_port = lambda: 1
-    fd._chat_llama = lambda p, emit, cancel, port: emit({"t": "text", "v": "It sits on a wooden step in daylight."})
+    fd._chat_llama = lambda p, emit, cancel, port: emit({"t": "text", "v": "A cat sits on a wooden step in daylight."})
     try:
         payload = {"slot": "s", "values": {"prompt": "a cat", "enhance": True, "shape": "square"}}
         job = fd.Job("comfy_run", payload, "p")

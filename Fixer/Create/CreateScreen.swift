@@ -553,6 +553,7 @@ struct CreateScreen: View {
     @State var loraLibrary: [LoraEntry] = []        // every LoRA on the computer, with the model family each fits
     @State var videoLoraFamily = "wan22"
     @State var showLoraBrowser = false
+    @State var loraSearch = ""                          // the Add-ons page's search box
     @State var showLoraManager = false                 // 12-19: Manage add-ons (remove many at once)
     @AppStorage("make.useOriginalLoras") var useOriginalLoras = true   // a redraw reuses the picture's own add-ons
     @State var loading = true

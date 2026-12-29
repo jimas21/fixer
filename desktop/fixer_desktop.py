@@ -11022,32 +11022,30 @@ ENHANCE_KEEP = (
     "\"masterpiece\" or \"highly detailed\".\n"
     "- Write in English. Reply with the text only: no quotes around it, no labels, no notes.")
 ENHANCE_FILL = (
-    "Someone typed a short description of a picture. It will be drawn from their words, which are kept exactly as they "
-    "are. You write ONLY what is added after them: the rest of the picture, planned the way a good photographer would. "
-    "Choose what makes THIS idea distinctive: the setting and specific things in it, foreground and background, the "
-    "subject's pose and expression, the time of day, where the light comes from and its colour, materials and textures, "
-    "the colours, how close the camera is, its angle and lens.\n"
+    "Someone typed a short description of a picture, in whatever order it came to mind. Write the whole prompt again, "
+    "properly organised: the main subject and what they are doing first, then how they look, then the place, the camera "
+    "(distance, angle, lens) and the light. Work their words into those places; don't paste their text in front and add "
+    "to it. Fill in only what is missing, the way a good photographer would plan it. Leave out talk that isn't part of "
+    "the picture (\"I want to see\", \"can you make\").\n"
     "Rules:\n"
-    "- Never repeat or rephrase what they wrote, and never contradict it. If they already said the place, the light or "
-    "the camera, leave that one out.\n"
-    "- {form}\n"
-    "- If nothing useful is missing, reply with the single word NONE.\n" + ENHANCE_KEEP)
-ENHANCE_FILL_FORM = {"sentences": "Three to six concrete sentences, 60 to 110 words.",
-                     "phrases": "Six to ten short phrases separated by commas, 35 words at most."}
+    "- Every detail they gave must be in your text, in their words. Never contradict one.\n"
+    "- {form}\n" + ENHANCE_KEEP)
+ENHANCE_FILL_FORM = {"sentences": "Three to six concrete sentences, 60 to 110 words; longer if their details need it.",
+                     "phrases": "Short phrases separated by commas, about 45 words; longer if their details need it."}
 ENHANCE_FILL_EDIT = (
-    "Someone typed a change they want made to the attached photo. Their words are kept exactly as they are and go to a "
-    "photo editor. You write ONLY one short sentence added after them, 25 words at most, that says which thing in the "
-    "photo is meant and where it is, so the editor changes the right one.\n"
+    "Someone typed a change they want made to the attached photo, in everyday words. Write it again as a clear "
+    "instruction to a photo editor: which thing in the photo is meant and where it is, what it becomes, and how big a "
+    "change it is. Words like \"a little\", \"slightly\" or \"subtle\" matter: keep them and say the change is small.\n"
     "Rules:\n"
-    "- Never repeat or rephrase the change, never widen it, never suggest other changes.\n"
-    "- If it is already clear what is meant, reply with the single word NONE.\n" + ENHANCE_KEEP)
+    "- Every change and detail they gave must be in your text, in their words.\n"
+    "- Never widen the change or suggest others. One to three short sentences.\n" + ENHANCE_KEEP)
 ENHANCE_SENTENCES = (
-    "Someone described a picture as a list of short phrases. The model that draws it reads plain sentences better. "
-    "Turn the list into plain sentences that say exactly the same things.\n"
+    "Someone wrote a description of a picture as it came to mind. The model that draws it reads organised plain "
+    "sentences best. Write it again: the main subject and what they are doing first, then how they look, then the place, "
+    "the camera and the light, with things that belong together in the same sentence.\n"
     "Rules:\n"
-    "- Every phrase on the list must be in your text, in the same words. Join what belongs together (who, doing what, "
-    "wearing what, where, seen from where). Start with the main subject.\n"
-    "- Add nothing that is not on the list.\n" + ENHANCE_KEEP)
+    "- Every detail must be in your text, in the same words. Drop only talk that isn't part of the picture.\n"
+    "- Add nothing that is not there.\n" + ENHANCE_KEEP)
 ENHANCE_TIGHTEN = (
     "Someone wrote a long description of a picture. The model that draws it only reads about 55 words well, and pays "
     "most attention to the first ones. Tighten it into phrases separated by commas.\n"
@@ -11062,7 +11060,7 @@ _STOP_WORDS = frozenset(
     "a an the and or but so of to in on at by for from with into onto over as is are was were be been being am it its "
     "this that these those there their they them he him his she her hers i me my we our you your want wants wanted like "
     "would should could can will just really very some any also then than have has had do does did please make makes made "
-    "making picture image photo show shows showing kind sort maybe need needs look looks looking get got where which who "
+    "making picture image photo show shows showing kind sort maybe need needs look looks looking see get got where which who "
     "what when while her's it's i'd i'm let's lets such thing things bit little".split())
 # Words that carry the meaning alone: losing one is losing the request, however much of the rest survives.
 _HARD_WORDS = frozenset(
@@ -11179,11 +11177,13 @@ def _joined_words(words: str, more: str, form: str = "sentences") -> str:
     return words + (" " if words[-1:] in ".!?" else ". ") + more
 
 
-def _rewrite_checked(port: int, system: str, prompt: str, cancel) -> str | None:
+def _rewrite_checked(port: int, system: str, prompt: str, cancel, image_b64: str | None = None,
+                     temperature: float = 0.2) -> str | None:
     """The same request in another form, or None when details went missing twice."""
     ask = prompt
     for _ in range(2):
-        text = _clean_enhanced(_ask_writer(port, system, ask, cancel, max_tokens=900, temperature=0.2))
+        text = _clean_enhanced(_ask_writer(port, system, ask, cancel, image_b64, max_tokens=900,
+                                           temperature=temperature))
         if cancel.is_set() or not text:
             return None
         lost, kept, hard = _lost_words(prompt, text)
@@ -11206,14 +11206,12 @@ def enhance_prompt(prompt: str, edit: bool, image_b64: str | None, cancel, build
         job = "edit"
     elif form == "phrases" and words > int(_tune("sdxl_prompt_words", 55)):
         job = "tighten"
-    elif form == "sentences" and words >= int(_tune("enhance_list_words", 25)) and _is_phrase_list(prompt):
-        # Emphasis the owner set by hand, (phrase:1.2), would be lost in a rewrite: those lists stay as they are.
-        job = "keep" if weighted else "sentences"
-    elif words >= int(_tune("enhance_detailed_words", 40)):
-        job = "keep"
+    elif words >= int(_tune("enhance_detailed_words", 40)) or (
+            form == "sentences" and words >= int(_tune("enhance_list_words", 25)) and _is_phrase_list(prompt)):
+        job = "organise"                                 # everything is there already: put it in order, add nothing
     else:
         job = "fill"
-    if job == "keep" or (job == "tighten" and weighted):
+    if weighted:                                         # emphasis set by hand, (phrase:1.2), would be lost in a rewrite
         return None, ""
     try:
         port = _enhance_port()
@@ -11222,20 +11220,18 @@ def enhance_prompt(prompt: str, edit: bool, image_b64: str | None, cancel, build
     if port is None:
         return None, NO_BRAIN_NOTE
     try:
-        if job in ("tighten", "sentences"):
+        if job in ("tighten", "organise"):
             return _rewrite_checked(port, ENHANCE_TIGHTEN if job == "tighten" else ENHANCE_SENTENCES, prompt, cancel), ""
         system = ENHANCE_FILL_EDIT if edit else ENHANCE_FILL.format(form=ENHANCE_FILL_FORM[form])
-        more = _clean_enhanced(_ask_writer(port, system, prompt, cancel, image_b64 if edit else None, max_tokens=280,
-                                           temperature=0.3 if edit else 0.7))
+        text = _rewrite_checked(port, system, prompt, cancel, image_b64 if edit else None,
+                                temperature=0.3 if edit else 0.7)
     except Exception:                                    # noqa: BLE001
         return None, NO_ENHANCE_NOTE
-    if not more:
+    if not text:
         return None, NO_ENHANCE_NOTE
-    if more.strip(" .").upper() == "NONE" or len(_plain_words(more)) > 160:    # nothing to add, or it started a story
+    if text.strip(" .").upper() == "NONE" or len(_plain_words(text)) > words + 160:    # or it started a story
         return None, ""
-    if more.lower().startswith(prompt.lower()):          # it repeated the request first: keep only what follows
-        more = more[len(prompt):].lstrip(" .,;")
-    return _joined_words(prompt, more, "phrases" if form == "phrases" and not edit else "sentences"), ""
+    return text, ""
 
 
 # ---- Moving the camera (12-17) -------------------------------------------------------------------------------------
@@ -11279,7 +11275,7 @@ REFINE_SYSTEM = (
     "You keep the description of one picture up to date. You get the description it was drawn from, the change the person "
     "asks for, and the picture itself when there is one. Reply with ONLY one JSON object:\n"
     '{{"description": "...", "scope": "spot" or "look" or "pose" or "camera", "instruction": "...", "avoid": "...", '
-    '"camera": {{"view": "...", "height": "...", "distance": "..."}}, "also": "..."}}\n'
+    '"camera": {{"view": "...", "height": "...", "distance": "..."}}, "also": "...", "face": "keep" or "change"}}\n'
     "- description: the whole picture as it should be AFTER the change. Copy every part the change doesn't touch word for "
     "word. Where the change and the old words disagree, the change wins and the old words go. When something must go, "
     "leave it out; don't write \"no\" or \"without\". When they say a detail is missing or was ignored, put it near the "
@@ -11305,11 +11301,75 @@ REFINE_SYSTEM = (
     "whichever of the three the change doesn't mention as the picture has it now.\n"
     "- also: for scope \"camera\" only: the part of the change that is NOT about the camera, as an instruction for a "
     "photo editor, else an empty string.\n"
+    "- face: \"change\" when what they ask alters a face itself (expression, age, make-up, glasses, beard, who it is) "
+    "or the person is meant to be turned away, else \"keep\".\n"
+    "Read how much they are asking for. \"a bit\", \"slightly\", \"touch up\" and \"subtle\" mean a small change, "
+    "and the instruction must say so.\n"
     "Every part of the change must be in both description and instruction. " + OWN_WORDS)
 REFINE_FORM = {"sentences": "Plain sentences, the main subject first.",
                "phrases": "Short phrases separated by commas, the main subject first, about 55 words if that loses nothing."}
 KEEP_CLAUSE = ("Keep everything this doesn't mention exactly the same: the people, faces, bodies, pose, background, "
                "framing and light. Don't add a second copy of anything.")
+
+
+PHOTO_LOOK = ("It stays an ordinary photograph: the same grain, sharpness, colours and real skin texture, with no "
+              "smoothing or added gloss.")
+
+
+def _keep_original(photo, png: bytes) -> bytes:
+    """A small change to a photo: only what really changed is taken from the editor's picture; every other pixel is the
+    original's, at the original's size. The editor redraws the whole frame at about 1 MP, which softens and glosses all
+    of it. Where most of the frame differs (a change everywhere, or a picture that moved) the editor's picture stays."""
+    import numpy as np
+    from PIL import Image, ImageFilter
+    try:
+        base = photo.convert("RGB")
+        base.thumbnail((int(_tune("keep_longest", 3072)),) * 2, Image.LANCZOS)
+        out = Image.open(io.BytesIO(png)).convert("RGB").resize(base.size, Image.LANCZOS)
+        small = base.copy()
+        small.thumbnail((768, 768), Image.LANCZOS)
+        near = out.resize(small.size, Image.LANCZOS)
+        try:                                             # the editor often shifts or zooms a little: line it up first
+            import cv2
+            grey = lambda im: np.asarray(im.convert("L"), dtype=np.float32)  # noqa: E731
+            warp = np.eye(2, 3, dtype=np.float32)
+            stop = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-5)
+            _, warp = cv2.findTransformECC(grey(small), grey(near), warp, cv2.MOTION_AFFINE, stop, None, 5)
+            big = warp.copy()
+            big[0, 2] *= base.width / small.width
+            big[1, 2] *= base.height / small.height
+            how = {"flags": cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, "borderMode": cv2.BORDER_REPLICATE}
+            out = Image.fromarray(cv2.warpAffine(np.asarray(out), big, base.size, **how))
+            near = out.resize(small.size, Image.LANCZOS)
+        except Exception:                                # noqa: BLE001 - no cv2, or nothing to line up on
+            pass
+        blur = ImageFilter.GaussianBlur(2)
+        diff = np.abs(np.asarray(small.filter(blur), dtype=np.int16)
+                      - np.asarray(near.filter(blur), dtype=np.int16)).max(axis=2)
+        hit = Image.fromarray(((diff > _tune("keep_threshold", 24)) * 255).astype(np.uint8))
+        hit = hit.filter(ImageFilter.MinFilter(5)).filter(ImageFilter.MaxFilter(5))        # specks go
+        share = float((np.asarray(hit) > 0).mean())
+        if not 0.0005 <= share <= _tune("keep_max_share", 0.45):
+            return png
+        soft = hit.filter(ImageFilter.MaxFilter(17)).filter(ImageFilter.GaussianBlur(6))
+        buf = io.BytesIO()
+        Image.composite(out, base, soft.resize(base.size, Image.BILINEAR)).save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception as e:                               # noqa: BLE001
+        log.info("keeping the original pixels was skipped: %s", e.__class__.__name__)
+        return png
+
+
+def _keep_face(photo, png: bytes) -> bytes:
+    """Someone moved in the owner's own photo: their face from the original is put back on the redrawn person. Only
+    with exactly one face in each, so nobody gets another person's face; otherwise the picture stays as drawn."""
+    if _tune("edit_face_swap", 1) < 1 or not _faceswap_ready():
+        return png
+    import fixer_face
+    buf = io.BytesIO()
+    photo.save(buf, format="PNG")
+    got = fixer_face.swap(base64.b64encode(png).decode(), base64.b64encode(buf.getvalue()).decode(), only_one=True)
+    return base64.b64decode(got) if got else png
 
 
 def _refine_values(op: str, payload: dict | None) -> dict | None:
@@ -11368,7 +11428,8 @@ def refine_plan(v: dict, builder: str, cancel) -> tuple[dict, str]:
         return {"description": desc, "scope": scope, "instruction": instr,
                 "avoid": str(d.get("avoid") or "").strip()[:300], "merged": True,
                 "camera": _camera_words(d.get("camera")) if scope == "camera" else "",
-                "also": str(d.get("also") or "").strip()[:1500] if scope == "camera" else ""}, ""
+                "also": str(d.get("also") or "").strip()[:1500] if scope == "camera" else "",
+                "face": "change" if d.get("face") == "change" else "keep"}, ""
     return plain, "Working out the change didn't go well, so your words are used as they are."
 
 
@@ -11502,6 +11563,8 @@ def _apply_plan(payload: dict, plan: dict) -> dict:
     v.pop("base_prompt", None)
     v.pop("enhance", None)
     from_photo = v.pop("from_photo", None) is True
+    v.pop("keep_pixels", None)
+    v.pop("keep_face", None)
     can_edit = _qwen_edit_ready() or _qwen_edit_ready(True) or _qwen21_ready() or _moss_edit_ready()
     v["description"], v["count"] = plan["description"], 1
     for k in ("check", "faces"):                         # those are for a new picture, not for a change to one
@@ -11523,6 +11586,13 @@ def _apply_plan(payload: dict, plan: dict) -> dict:
         if plan.get("area"):                             # (only when the chat model could not write the instruction)
             words = f"{words.rstrip(' .')}: {plan['area']}."
         words = _joined_words(words, KEEP_CLAUSE)
+        if from_photo:
+            words = _joined_words(words, PHOTO_LOOK)
+        # What the editor must not be trusted with is put back afterwards from the picture itself (_keep_original).
+        if plan.get("merged") and scope == "spot":
+            v["keep_pixels"] = True
+        elif plan.get("merged") and from_photo and scope == "pose" and plan.get("face") != "change":
+            v["keep_face"] = True
         # The style tips and the Realism slider already shaped the picture; here they would read as more changes.
         v.update(image_mode="edit", prompt=words, toggles=[], realism=0, how="edit")
         v.pop("seed", None)
@@ -15496,7 +15566,7 @@ def _recipe_controls(r: dict) -> list[dict]:
          "options": _labelled(schedules, SCHEDULE_WORDS, d["scheduler"]),
          "default": _labelled([d["scheduler"]], SCHEDULE_WORDS, d["scheduler"])[0], "advanced": True,
          "help": "Small effect. Leave on the recommended one unless a picture looks too soft or too harsh."},
-        {"key": "shift", "label": "Shift", "kind": "float", "min": 1.0, "max": 10.0, "step": 0.5, "default": d["shift"],
+        {"key": "shift", "label": "Shift", "kind": "float", "min": 1.0, "max": 10.0, "step": 0.5, "default": d.get("shift"),
          "advanced": True, "left": "Finer detail", "right": "Bolder layout",
          "help": "Where the model spends its effort: low favours small detail, high favours the big shapes and "
                  "composition. Leave on the recommended value unless faces or layouts look off."},
@@ -15534,6 +15604,8 @@ def _recipe_controls(r: dict) -> list[dict]:
         c = [x for x in c if x["key"] != "sampler"]
     if not r.get("uses_cfg", True):                    # 12-19: distilled models (Kromoss, Krea 2): no guidance to set
         c = [x for x in c if x["key"] != "cfg"]
+    if "shift" not in d:                               # a recipe without one: asking for it crashed every chat picture
+        c = [x for x in c if x["key"] != "shift"]
     return c
 
 
@@ -16360,6 +16432,11 @@ def _create_pictures(r, v, w, h, count, seed, loras, photo, photo_name, mode, em
         if cancel.is_set() or not png:
             return
         COMFY.last_recipe = None if editing else recipe_id   # an edit ran the editor's models, not the recipe's
+        if editing and mode == "edit" and not extra_names:
+            if v.get("keep_pixels") is True:
+                png = _keep_original(photo, png)
+            elif v.get("keep_face") is True and not explicit:
+                png = _keep_face(photo, png)
         shots = [(png, v.get("how") or "", "")]
         if not photo_name and (v.get("check") is True or v.get("faces") is True):
             shots = _after_draw(r, v, png, s_i, loras, recipe_id, emit, cancel, status)   # 12-17: the look afterwards

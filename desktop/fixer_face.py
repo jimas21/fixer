@@ -94,7 +94,7 @@ def _biggest(faces):
     return max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])) if faces else None
 
 
-def swap(target_b64: str, source_b64: str) -> str | None:
+def swap(target_b64: str, source_b64: str, only_one: bool = False) -> str | None:
     """Put the face from `source_b64` (the character's stored reference photo) onto the person in `target_b64` (the
     freshly drawn photo). Both are base64 PNG/JPEG, as the chat sends and keeps them. Returns a base64 PNG, or None when
     the swap can't be done (deps/model/detector missing, or no face found in either) — the caller then keeps the drawn
@@ -104,8 +104,10 @@ def swap(target_b64: str, source_b64: str) -> str | None:
     try:
         app, swapper = _models()
         tgt, src = _to_bgr(target_b64), _to_bgr(source_b64)
-        src_face = _biggest(app.get(src))
-        tgt_face = _biggest(app.get(tgt))
+        src_faces, tgt_faces = app.get(src), app.get(tgt)
+        if only_one and (len(src_faces) != 1 or len(tgt_faces) != 1):
+            return None
+        src_face, tgt_face = _biggest(src_faces), _biggest(tgt_faces)
         if src_face is None or tgt_face is None:
             return None
         out = swapper.get(tgt, tgt_face, src_face, paste_back=True)

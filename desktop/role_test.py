@@ -367,6 +367,17 @@ listing = fd._dolls_tool({"action": "list"}, {"slot": f"chat:{e.id}"}, threading
 check(d in listing and "Pola" in listing and "face set" in listing, "the dolls tool lists the saved person, its id and that its face is set")
 check("unlocked" in fd._dolls_tool({"action": "list"}, {"slot": "chat:nope"}, threading.Event()), "with no readable key it says so, never invents people")
 
+# ---- a Make create (comfy_run) locks to a doll from the mode key the phone sends, and never queues that key
+mk = {"recipe": "moss", "mode": "open", "values": {"prompt": "x", "doll": d}, "vault": {"open": KEY["open"]}}
+res = fd._doll_make(mk)
+check(res and res[0]["id"] == d and mk["values"].get("seed") == fr.seed_of({"id": d})
+      and "doll" not in mk["values"] and "vault" not in mk and res[1].get("face"),
+      "a Make draw naming a doll gets its seed in the values, drops the id and the key, and carries the face to swap")
+mk2 = {"recipe": "moss", "mode": "open", "values": {"prompt": "x"}, "vault": {"open": KEY["open"]}}
+check(fd._doll_make(mk2) is None and "vault" not in mk2, "a plain Make draw is unchanged and its key is stripped before the queue")
+check(fd._doll_make({"recipe": "moss", "mode": "open", "values": {"prompt": "x", "doll": d}}) is None,
+      "without the mode key the doll can't be read, so the draw is drawn as it was")
+
 # ---- a long chat: the card stays whole, and what no longer fits is remembered
 m = Chat()
 characters("open", id=i, chat=m.id)

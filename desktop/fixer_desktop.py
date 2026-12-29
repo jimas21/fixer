@@ -5659,6 +5659,36 @@ def _doll_drawn(job, f: dict) -> None:
         log.warning("a doll's first photo was not kept as its face: %s", e.__class__.__name__)
 
 
+def _doll_make(payload):
+    """A Make create (op comfy_run) that names a library doll in its values: resolve the doll with the mode key the phone
+    sent in this request, and lock the picture to that person. Their seed and trained add-on go into the values here, so
+    the build holds; the reference face comes back for _say_how to swap on after the draw, exactly as a chat draw's does.
+    The key is read and dropped here — the vault never reaches the queued job, only the finished lock. Make does NOT
+    auto-capture a faceless doll's first photo: that write needs the key, which must not cross the queue, so the phone
+    keeps it as the face itself (set_face) after the draw. Returns (card, lock) or None; the vault is stripped either
+    way, so no key is ever queued, and nothing changes when the doll can't be read."""
+    keys = _take_keys(payload) if isinstance(payload, dict) else {}
+    v = payload.get("values") if isinstance(payload, dict) else None
+    doll = v.pop("doll", None) if isinstance(v, dict) else None
+    if not doll:
+        return None
+    key = keys.get(_room_named(payload.get("mode") or ""))
+    if not key:
+        return None
+    try:
+        card = PEOPLE.find(key, doll)
+    except Exception as e:                               # noqa: BLE001 - drawn from its words then
+        log.warning("a doll's Make draw is drawn without the lock: %s", e.__class__.__name__)
+        return None
+    if not card or card.get("chat"):                     # only a chatless library doll, never a chat-bound character
+        return None
+    lock = fixer_role.draw_as(card)
+    v["seed"] = lock["seed"]
+    if lock.get("lora"):
+        v["loras"] = [*(v.get("loras") or []), {"file": lock["lora"], "strength": 1.0}]   # their full-body lock; dormant until trained
+    return card, lock
+
+
 def _role_chat(p: dict, rec, card: dict, emit, cancel) -> str:
     """The character's answer to his newest message. Returns "" when it is given, else how he stepped out: answer, change or end."""
     import datetime
@@ -21800,8 +21830,11 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 await send({"t": "done"})
                 return resp
             op, payload = _chat_change(op, payload)   # 12-17: a chat change / "More like this" runs as Make's does
+            doll_make = _doll_make(payload) if op == "comfy_run" else None   # 12-29: a Make draw naming a library doll (reads + drops the key)
             job = Job(op, payload, phone)
             payload = None                             # the Job owns it until it runs
+            if doll_make and doll_make[1].get("face") and _tune("role_face_swap", 1) >= 1 and _faceswap_ready():
+                job.face_swap, job.doll = doll_make[1]["face"], True   # lock the doll's face onto the Make photo (swapped in _say_how)
             try:
                 replaced = QUEUE.submit(job, loop)
             except UserFacing as e:

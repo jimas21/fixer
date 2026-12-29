@@ -742,7 +742,8 @@ def requests(p: dict, people: People, key: bytes | None, mode: str, room_of, mod
             rows[:] = [x for x in rows if not any(_same(x["id"], i) for i in ids)]
         people.change(key, take)
         out["deleted"] = ids
-    out["list"] = [{k: x[k] for k in ROW} for x in people.rows(key) if here(x)]
+    out["list"] = [{**{k: x[k] for k in ROW}, "lock": bool(x.get("lora"))}   # 12-29: whether a full-body lock is trained (a bool; never the add-on name)
+                   for x in people.rows(key) if here(x)]
     return out
 
 

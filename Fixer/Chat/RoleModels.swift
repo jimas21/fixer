@@ -44,6 +44,7 @@ struct RoleRow: Identifiable, Equatable {
     let face: String
     let chat: UUID?
     let writesFirst: Bool
+    let lock: Bool                          // 12-29: a trained full-body lock (LoRA) is set for this person
 
     init?(_ d: [String: Any]) {
         guard let id = d["id"] as? String, let name = d["name"] as? String else { return nil }
@@ -53,9 +54,31 @@ struct RoleRow: Identifiable, Equatable {
         face = d["face"] as? String ?? ""
         chat = (d["chat"] as? String).flatMap { UUID(uuidString: $0) }
         writesFirst = d["writes_first"] as? Bool ?? true
+        lock = d["lock"] as? Bool ?? false
     }
 
     var tag: RoleTag { RoleTag(id: id, name: name, face: face) }
+}
+
+/// Where a person's full-body-lock training stands, as the computer reports it (12-29).
+struct TrainInfo {
+    let state: String          // none, dataset, training, installing, ready, done, error
+    let step: Int
+    let total: Int
+    let error: String?
+    let slow: Bool
+
+    init(_ d: [String: Any]) {
+        state = d["state"] as? String ?? "none"
+        step = (d["step"] as? NSNumber)?.intValue ?? 0
+        total = (d["total"] as? NSNumber)?.intValue ?? 0
+        error = d["error"] as? String
+        slow = d["slow"] as? Bool ?? false
+    }
+
+    var training: Bool { state == "dataset" || state == "training" || state == "installing" }
+    var done: Bool { state == "done" || state == "ready" }
+    var percent: Int { total > 0 ? max(1, min(99, step * 100 / total)) : 0 }
 }
 
 /// One thing a character remembers of its chat.

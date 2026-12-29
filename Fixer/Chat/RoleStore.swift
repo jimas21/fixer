@@ -132,6 +132,23 @@ final class RoleStore: ObservableObject {
         _ = try await run("set_face", ["id": id, "image": jpeg.base64EncodedString()], making: true)
     }
 
+    /// Start training this person's full-body lock — a long run on the computer. Returns where it now stands.
+    func train(_ id: String) async throws -> TrainInfo { TrainInfo(try await trainOp("train", id)) }
+
+    /// Where this person's full-body-lock training stands. Once the lock is ready, this is also the step that points
+    /// the person at it (it carries the mode key), so the lock is live on the next draw.
+    func trainStatus(_ id: String) async throws -> TrainInfo { TrainInfo(try await trainOp("train_status", id)) }
+
+    /// The train actions answer with a "train" payload, not "characters", so they don't go through `run`.
+    private func trainOp(_ action: String, _ id: String) async throws -> [String: Any] {
+        let mode = Modes.shared.current, room = Modes.shared.room
+        guard let vault = RoomKeys.vault(for: [room], making: true) else { throw PCError.server("Unlock Fixer and try again.") }
+        let payload: [String: Any] = ["action": action, "mode": room, "mode_level": mode.level, "safe": !mode.adult,
+                                      "vault": vault, "doll": id]
+        let f = try await Desktop.shared.skillOp("characters", payload, status: { _ in })
+        return (f["train"] as? [String: Any]) ?? [:]
+    }
+
     func save(_ id: String, fields: [String: Any] = [:], forget: [Int] = [],
               status: @escaping (String) -> Void = { _ in }) async throws -> RoleCharacter {
         var more: [String: Any] = ["id": id, "fields": fields]

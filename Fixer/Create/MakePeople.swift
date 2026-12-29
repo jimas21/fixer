@@ -74,6 +74,9 @@ struct MakePeoplePicker: View {
 
     @State private var askNew = false
     @State private var newName = ""
+    @State private var trainingId: String? = nil        // the person whose full-body lock is training right now
+    @State private var trainPct = 0
+    @State private var trainErr: String? = nil
 
     private var people: [RoleRow] { store.rows.filter { $0.chat == nil } }
 
@@ -94,11 +97,17 @@ struct MakePeoplePicker: View {
                     note("No people yet. Make one below.")
                 } else {
                     ForEach(people) { row in personRow(row) }
+                    Text("A full-body lock keeps a person's whole figure the same, not just the face. Training one runs on your computer for a while and pauses other pictures.")
+                        .font(FxFont.sub).foregroundStyle(Fx.text3).padding(.top, 2)
+                    if let e = trainErr {
+                        note(e)
+                    }
                 }
             }
             FxButtonRow("New Person", icon: "plus") { newName = ""; askNew = true }
         }
         .task { store.load() }
+        .task(id: trainingId) { await pollTrain() }
         .alert("New Person", isPresented: $askNew) {
             TextField("Name", text: $newName)
             Button("Create") { onNew(newName) }
@@ -115,22 +124,73 @@ struct MakePeoplePicker: View {
     }
 
     private func personRow(_ row: RoleRow) -> some View {
-        Button { onPick(row) } label: {
-            HStack(spacing: Space.compact) {
-                face(row)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(row.name).font(FxFont.body).foregroundStyle(Fx.text).lineLimit(1)
-                    Text(row.face.isEmpty ? "Look set by the first picture" : "Look set")
-                        .font(FxFont.sub).foregroundStyle(Fx.text3)
+        HStack(spacing: Space.compact) {
+            Button { onPick(row) } label: {
+                HStack(spacing: Space.compact) {
+                    face(row)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(row.name).font(FxFont.body).foregroundStyle(Fx.text).lineLimit(1)
+                        Text(row.lock ? "Full-body lock on" : row.face.isEmpty ? "No look yet" : "Look set")
+                            .font(FxFont.sub).foregroundStyle(row.lock ? Fx.accentText : Fx.text3)
+                    }
+                    Spacer(minLength: 0)
+                    if pickedID == row.id { FxIcon("checkmark", .s).foregroundStyle(Fx.accentText) }
                 }
-                Spacer(minLength: 0)
-                if pickedID == row.id { FxIcon("checkmark", .s).foregroundStyle(Fx.accentText) }
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
             }
-            .padding(.vertical, 6)
-            .contentShape(Rectangle())
+            .buttonStyle(FxPressStyle())
+            .accessibilityLabel("\(row.name)\(pickedID == row.id ? ", picked" : "")")
+            lockTrailing(row)
         }
-        .buttonStyle(FxPressStyle())
-        .accessibilityLabel("\(row.name)\(pickedID == row.id ? ", picked" : "")")
+    }
+
+    /// The per-person full-body-lock control: a progress chip while it trains, a seal once it's on, or a Train button.
+    @ViewBuilder private func lockTrailing(_ row: RoleRow) -> some View {
+        if trainingId == row.id {
+            HStack(spacing: 6) {
+                FxSpinner()
+                Text("\(trainPct)%").font(FxFont.sub).foregroundStyle(Fx.text3)
+            }
+        } else if row.lock {
+            FxIcon("checkmark.seal.fill", .s).foregroundStyle(Fx.accentText).accessibilityLabel("Full-body lock on")
+        } else if !row.face.isEmpty && trainingId == nil {
+            Button { startTrain(row) } label: {
+                Text("Train").font(FxFont.sub).foregroundStyle(Fx.accentText)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Fx.tile, in: Capsule())
+            }
+            .buttonStyle(FxPressStyle())
+            .accessibilityLabel("Train \(row.name)'s full-body lock")
+        }
+    }
+
+    private func startTrain(_ row: RoleRow) {
+        trainErr = nil
+        Task {
+            do {
+                let t = try await store.train(row.id)
+                trainPct = t.percent
+                trainingId = row.id                      // triggers the poll task
+            } catch {
+                trainErr = error.localizedDescription
+            }
+        }
+    }
+
+    private func pollTrain() async {
+        guard let id = trainingId else { return }
+        while !Task.isCancelled {
+            guard let t = try? await store.trainStatus(id) else { break }
+            trainPct = t.percent
+            if !t.training {
+                if t.error != nil { trainErr = "Training didn't finish." }
+                store.load()                             // refresh rows so the lock shows
+                trainingId = nil
+                break
+            }
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+        }
     }
 
     @ViewBuilder private func face(_ row: RoleRow) -> some View {

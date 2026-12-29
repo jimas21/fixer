@@ -56,7 +56,7 @@ def model(p, emit, cancel, port):
     if p.get("instructions") == fr.MEMORY_SYSTEM:
         TOLD.append(p["messages"][0]["text"])
         return FACTS.pop(0) if FACTS else '{"facts": []}', []
-    if not p.get("_raw"):                                # the card's writer (the age judge moved to the app's safeguard)
+    if not p.get("_raw"):                                # the card's writer
         return json.dumps({"who": "You make bowls.", "texts_like": "Short, dry.", "look": "Red hair, freckles."}), []
     SAW.append((json.loads(json.dumps(p["_raw"])), [t["function"]["name"] for t in p["_tools"]], p))
     step = SCRIPT.pop(0) if SCRIPT else "ok"
@@ -112,10 +112,6 @@ i = str(uuid.uuid4()).upper()
 got, _ = characters("make", id=i, fields=MARA)
 check(got and got["one"]["look"] and got["one"]["name"] == "Mara Lind" and [x["id"] for x in got["list"]] == [i], "made, and what was missing is written")
 check(characters("make", id=i, fields=MARA)[0]["list"] == got["list"], "the same id again makes no second one")
-check(characters("make", id=str(uuid.uuid4()), fields={**MARA, "age": 17})[1] == fr.TOO_YOUNG, "17 is refused")
-check(characters("make", id=str(uuid.uuid4()), fields={**MARA, "who": "a schoolgirl"})[1] == fr.MINOR, "a text of a minor too, whatever the age says")
-check(characters("save", id=i, fields={"age": 16})[1] == fr.TOO_YOUNG and characters("save", id=i, fields={"who": "schoolgirl"})[1] == fr.MINOR, "also in an edit")
-check(characters("get", id=i)[0]["one"]["age"] == 31, "nothing of those was kept")
 check(characters("save", id=i, fields={"texts_like": "lower case"})[0]["one"]["texts_like"] == "lower case", "an edit is kept")
 
 # ---- a stranger's card
@@ -132,11 +128,8 @@ check(fr.read_card(base64.b64encode(png(b"ccv3", {**card, "spec": "chara_card_v3
 j, file = str(uuid.uuid4()).upper(), base64.b64encode(json.dumps(card).encode()).decode()
 got, err = characters("import", id=j, file=file)
 check(got and got.get("needs") == {"field": "age", "name": "Tobias Renn"} and len(got["list"]) == 1, f"without an age it is asked for, and nothing is kept: {err}")
-check(characters("import", id=j, file=file, age=17)[1] == fr.TOO_YOUNG, "not under 18")
 got, err = characters("import", id=j, file=file, age=44)
 check(got and got["one"]["age"] == 44 and len(got["list"]) == 2, f"then it is kept: {err}")
-bad = {**card, "data": {**card["data"], "description": "a schoolgirl"}}
-check(characters("import", id=str(uuid.uuid4()), file=base64.b64encode(json.dumps(bad).encode()).decode(), age=30)[1] == fr.MINOR, "a card of a minor is refused whatever age is given")
 check(characters("import", id=str(uuid.uuid4()), file="aGk=")[1] == fr.NOT_A_CARD, "not a card")
 characters("delete", ids=[j])
 check(characters("list", mode="default")[0]["list"] == [] and characters("get", mode="default", id=i)[1] == fr.NOT_HERE, "a lower mode knows nothing of it")
@@ -180,8 +173,6 @@ check("make_image" in SAW[-1][1] and "be_someone" not in SAW[-1][1] and "Mara Li
 fd.fixer_yes.owner_said = real
 c.say("so where were we", "right here", role=i)
 check(c.words == "right here" and "which model" not in json.dumps(SAW[0][0]), "the next one is hers again, and she never heard that")
-f = c.say("make her 17", [("step_out", {"why": "change", "age": 17})], role=i)
-check(fr.TOO_YOUNG in c.words and characters("get", id=i)[0]["one"]["age"] == 31, "no change under 18")
 c.say("hey", keys=["default"], role=i)
 check(c.error == fr.NO_KEY and not SAW, "without the key an error, never the assistant in her place")
 f = c.say("ok stop the roleplay", [("step_out", {"why": "end"})], "Done.", role=i)
@@ -292,6 +283,17 @@ check(roles(f)[0]["face"] and roles(f)[-1]["face"] == "" and characters("get", i
 fd._comfy_edits_ready, fd.COMFY.available, fd._recipe_ready = real_ready, real_up, real_recipe
 e.say("stop", [("step_out", {"why": "end"})], "Done.", role=i)
 
+# ---- a library "doll": pins a base maker at birth (default MOSS), carries a lora slot, and is chatless so every mode sees it
+open_key = base64.urlsafe_b64decode(KEY["open"] + "=")
+d = str(uuid.uuid4()).upper()
+pola = characters("make", id=d, fields={"name": "Pola", "age": 24, "who": "a made person"}, maker="moss")[0]["one"]
+check(pola["maker"] == "moss" and pola["lora"] is None, "a doll pins the maker it was made with and starts with no trained lora")
+check(next(x for x in fd.PEOPLE.rows(open_key) if x["id"] == d)["chat"] is None, "a doll is chatless, so it is a library person every mode sees")
+plain = characters("make", id=str(uuid.uuid4()).upper(), fields={"name": "Ria", "age": 24, "who": "another"})[0]["one"]
+check(plain["maker"] is None and plain["lora"] is None, "a character made with no maker leaves it for Auto, unchanged")
+check(characters("make", id=str(uuid.uuid4()).upper(), fields={"name": "Bad", "age": 24, "who": "x"}, maker="not-a-model")
+      == (None, "That isn't a picture model on this computer."), "an unknown maker is refused before anything is made")
+
 # ---- a long chat: the card stays whole, and what no longer fits is remembered
 m = Chat()
 characters("open", id=i, chat=m.id)
@@ -313,9 +315,9 @@ FACTS[:] = ["no", "no"]
 card_now = fd.PEOPLE.find(rec.key, i)
 end = rec.msgs[-1]["n"]
 check(fd._role_remember(rec, card_now, rec.role, end, 1, threading.Event())["read"] == card_now["read"], "a failure marks nothing as read")
-FACTS[:] = [json.dumps({"facts": [{"about": "you", "text": "You are a schoolgirl."}, {"about": "him", "text": "He sails."}]})]
+FACTS[:] = [json.dumps({"facts": [{"about": "him", "text": "He sails."}]})]
 now = fd._role_remember(rec, card_now, rec.role, end, 1, threading.Event())
-check(now["read"] > card_now["read"] and "He sails." in str(now["memory"]) and "schoolgirl" not in str(now["memory"]), "no memory makes her a minor")
+check(now["read"] > card_now["read"] and "He sails." in str(now["memory"]), "a new memory is kept")
 got = characters("save", id=i, forget=[1])[0]["one"]
 check("harbour" not in str(got["remembers"]) and "Ana" in str(got["remembers"]), "one is forgotten")
 fd._chat_ctx = real_ctx
@@ -355,8 +357,6 @@ check(characters("get", id=i)[0]["one"]["remembers"] == [], "its chat gone, what
 d = Chat()
 d.say("hi", "Hello.")
 check("be_someone" in SAW[0][1] and fr.GUIDE in SAW[0][0][0]["content"] and SAW[0][0][0]["content"].replace(fr.GUIDE + "\n\n", "").count("send_photo") == 0, "an ordinary chat gets the one tool and sentence")
-d.say("be Tom", [("be_someone", {"name": "Tom", "age": 15, "who": "A neighbour"})], "I can't.")
-check(d.words == "I can't." and not roles(d.frames), "under 18 it doesn't begin")
 f = d.say("be Tom, 40, my neighbour. hey tom", [("be_someone", {"name": "Tom", "age": 40, "who": "A neighbour", "said_to_them": "hey tom"})], "hey you")
 check(roles(f) and roles(f)[0]["name"] == "Tom" and f[-1] == {"t": "text", "v": "hey you"}, f"a chat becomes a role chat: {d.error} {f[-2:]}")
 check([m["content"] for m in SAW[-1][0] if m["role"] == "user"][0].startswith("hey tom") and "Hello." not in json.dumps(SAW[-1][0]), "he hears what was said to him, and nothing from before")

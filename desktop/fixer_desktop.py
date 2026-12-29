@@ -5434,6 +5434,8 @@ class _Over:
 def job_characters(p: dict, emit, cancel):
     """The characters of the mode the phone is in (lab-role contract, section 3). Only that mode's key is used, and nothing is logged."""
     keys, mode = _take_keys(p), _room_named(p["mode"]) if _says_mode(p) else brain_memory.DEFAULT
+    if p.get("action") in ("make", "import") and p.get("maker") is not None and not (isinstance(p.get("maker"), str) and p["maker"] in CREATE_RECIPES):
+        raise UserFacing("That isn't a picture model on this computer.")
     over = _Over(cancel)
 
     def model():
@@ -13399,6 +13401,12 @@ def _sweep_lora_store() -> None:
             except OSError as e:
                 log.warning("what was left of an add-on's download could not be deleted: %s", e.__class__.__name__)
 
+
+# The base a new "doll" (a reusable person, kept in the People library and locked face + figure) pins unless the owner
+# picks another: MOSS-Image — the easy, fast case to train an identity LoRA for at 16 GB, photo-real, and `both_modes`
+# so one base covers everyday and 18+ dolls. Krea 2 is the SFW-photoreal pick; Qwen the slow reserve. See
+# fixer_role.EXTRA ("maker") and the doll-create path.
+DOLL_DEFAULT_MAKER = "moss"
 
 CREATE_RECIPES = {
     "moss": {

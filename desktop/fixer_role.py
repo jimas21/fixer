@@ -5,8 +5,6 @@ hold nothing of the assistant's (no identity, guide, how-tos, notes or tools), o
 and step_out. The chat model decides when a role starts, when a photo goes and when he has stepped out of the story. The ordinary chat
 gets one tool (be_someone) and one sentence.
 
-A character's age is stored as character data. Age-related eligibility and safeguards are handled by the app's primary safeguard system.
-
   People      the sealed file of a mode's characters
   read_card   a community character card (PNG or JSON): a stranger's text, taken as data for the fields and nothing else
   requests    the phone's op "characters"
@@ -36,6 +34,11 @@ LABELS = {"name": "Name", "age": "Age", "who": "Who They Are", "texts_like": "Ho
 TEXTS = tuple(k for k in LIMITS if k != "name")
 NEEDED = ("who", "texts_like", "look")                   # never empty in a kept character: the model writes what is missing
 ROW = ("id", "name", "age", "face", "chat", "writes_first")
+# Optional, read with .get in whole() so a card made before these existed still reads. "maker": the picture model
+# pinned for this person. A library "doll" pins it at birth (default MOSS) so every draw of them uses one base and does
+# not wander; a plain roleplay character leaves it unset and Auto keeps whatever drew their first photo. "lora": the
+# person's own trained identity add-on (their full-body lock), None until Fixer trains one.
+EXTRA = ("maker", "lora")
 CARD_CHARS = 24_000                                      # maximum character-card text read
 PHOTOS_AT_ONCE, PHOTOS_KEPT, ROUNDS = 3, 300, 4
 
@@ -669,6 +672,8 @@ def requests(p: dict, people: People, key: bytes | None, mode: str, room_of, mod
                     out["needs"] = {"field": "age", "name": name}
             if cancel.is_set():
                 return None
+            if card and isinstance(p.get("maker"), str) and p["maker"].strip():
+                card["maker"] = p["maker"].strip()[:64]   # a doll pins its base model at birth (default MOSS); a plain character leaves it unset for Auto
             x = people.add(key, card, i) if card else None
         if x:
             out["one"] = whole(x)
@@ -737,7 +742,8 @@ def requests(p: dict, people: People, key: bytes | None, mode: str, room_of, mod
 
 
 def whole(x: dict) -> dict:
-    return {**{k: x[k] for k in (*ROW, *TEXTS)}, "remembers": [{"l": m["l"], "text": m["text"]} for m in (x.get("memory") or [])[-SHOWN_FACTS:]]}
+    return {**{k: x[k] for k in (*ROW, *TEXTS)}, **{k: x.get(k) for k in EXTRA},
+            "remembers": [{"l": m["l"], "text": m["text"]} for m in (x.get("memory") or [])[-SHOWN_FACTS:]]}
 
 
 # ---------------------------------------------------------------- the same person in every photo

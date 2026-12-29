@@ -7118,8 +7118,8 @@ def _chat_agent(p: dict, emit, cancel, port: int) -> str | None:
     tools = tools + capabilities.extra_tools(cap_on) + ([VOICE_TOOL] if _voices_on(p) else []) + _project_tools() \
         + (fixer_hands.tools(str(turn_.get("text") or ""), p.get("slot")) if _hands_on(p) else []) + notes.tools() + skills.tools() \
         + brain_agent._with_back(flows, back)
-    if not in_code:                                      # 12-28: the add-ons and combinations tools ride with the picture
-        tools = tools + brain_agent.ADDONS + brain_agent.COMBOS   # tools, not the Code tab (irrelevant there, only eats room)
+    if not in_code:                                      # 12-28: the add-ons, combinations and people tools ride with the picture
+        tools = tools + brain_agent.ADDONS + brain_agent.COMBOS + brain_agent.DOLLS   # tools, not the Code tab (irrelevant there, only eats room)
     if in_code:
         tools = fixer_code.tools(tools)
     if plays:
@@ -7556,6 +7556,8 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
             return sec.marked(_addons_tool, begun)(args, p, cancel)
         if name == brain_agent.COMBOS_NAME:
             return sec.marked(_combos_tool, begun)(args, p, cancel)
+        if name == brain_agent.DOLLS_NAME:
+            return sec.marked(_dolls_tool, begun)(args, p, cancel)
         if name == fixer_role.START:
             no = sec.marked(_role_begin, begun)(p, kept_with.record, kept_with.n, args, port, cancel)
             ctx["became"] = not no
@@ -7581,7 +7583,7 @@ def _agent_run(ctx: dict, emit, cancel, port: int, resume: dict | None = None) -
                                    lambda what: LOOKED + lookup_facts(_lookup_topics(what), p), told, cancel, room,
                                    open_photo, sec.marked(me.tool, begun), several, desk,
                                    caps=able,
-                                   cap_names=frozenset(capabilities.tool_names(cap_on) | {"voices", fixer_role.START, brain_agent.ADDONS_NAME, brain_agent.COMBOS_NAME}),
+                                   cap_names=frozenset(capabilities.tool_names(cap_on) | {"voices", fixer_role.START, brain_agent.ADDONS_NAME, brain_agent.COMBOS_NAME, brain_agent.DOLLS_NAME}),
                                    cap_web=frozenset(capabilities.web_names(cap_on)),
                                    # (making a voice brings no words in; a project from outside marks the chat itself)
                                    used=lambda name: None if name in ("voices", fixer_role.START) or name in fixer_work.NAMES or name in fixer_hands.NAMES else me.used(name),
@@ -18610,6 +18612,33 @@ def job_lora_inspect(p: dict, emit, cancel):
 def _addon_size_text(b) -> str:
     b = float(b or 0)
     return f"{b / 1e9:.1f} GB" if b >= 1e9 else (f"{max(1, b / 1e6):.0f} MB" if b else "size unknown")
+
+
+def _dolls_tool(args: dict, p: dict, cancel) -> str:
+    """The chat's read-only window onto the people (dolls) the owner has saved (brain_agent DOLLS). It lists the chatless
+    library people in the current mode, so the chat can find the id to pass to make_image's 'doll' and draw someone the
+    same every time. It never makes a person or sets a face — that is the owner's own call from Make. The people live in
+    the sealed store, read with the chat's own key from its record (the same key the draw lock uses)."""
+    chat = _chat_of(p.get("slot") or "").casefold()
+    rec = brain_memory.RECORDS.chats.get(chat) if chat.startswith("chat:") else None
+    if not (rec and rec.key and not rec.dead):
+        return "I can't read your saved people just now (the mode isn't unlocked). Try again once it is open."
+    try:
+        rows = PEOPLE.rows(rec.key)
+    except (OSError, ValueError, RuntimeError):
+        return "Your computer couldn't open your saved people just now. Nothing was changed. Try again."
+    dolls = [x for x in rows if not x.get("chat")]        # chatless = a library person every surface can draw
+    if not dolls:
+        return ("You haven't saved any people yet. Make one in Make (a person Fixer keeps so they look the same in every "
+                "picture), then I can draw them in any scene with make_image's 'doll'.")
+    lines = []
+    for x in dolls:
+        bits = [f"id {x['id']}", "face set" if fixer_role.face_from(x) else "no face yet"]
+        if x.get("maker"):
+            bits.append(f"base {x['maker']}")
+        lines.append(f"- {x['name']} ({', '.join(bits)})")
+    return ("The people you've saved — pass the id to make_image's 'doll' to draw that person, locked to their face and "
+            "build in whatever scene:\n" + "\n".join(lines))
 
 
 def _addons_tool(args: dict, p: dict, cancel) -> str:

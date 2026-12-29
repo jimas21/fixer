@@ -336,6 +336,13 @@ try:
 finally:
     fd._faceswap_ready, fd._recipe_ready = real_fsr2, real_rr2
 
+# ---- the chat can see the people and draw as one: a read-only dolls tool, and a doll id on make_image
+check("doll" in ba.MAKE[0]["function"]["parameters"]["properties"] and ba.DOLLS[0]["function"]["name"] == "dolls",
+      "make_image takes a doll id, and there is a read-only dolls tool to find it")
+listing = fd._dolls_tool({"action": "list"}, {"slot": f"chat:{e.id}"}, threading.Event())
+check(d in listing and "Pola" in listing and "face set" in listing, "the dolls tool lists the saved person, its id and that its face is set")
+check("unlocked" in fd._dolls_tool({"action": "list"}, {"slot": "chat:nope"}, threading.Event()), "with no readable key it says so, never invents people")
+
 # ---- a long chat: the card stays whole, and what no longer fits is remembered
 m = Chat()
 characters("open", id=i, chat=m.id)

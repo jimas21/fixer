@@ -217,6 +217,9 @@ _PIC_SETTINGS = {"type": "object", "description": "picture settings to draw at; 
                  "properties": {"cfg": {"type": "number"}, "steps": {"type": "number"}, "shift": {"type": "number"}}}
 _PIC_MODEL = {"type": "string", "enum": ["moss", "krea2", "qwen21", "qwen-edit", "wan22"],
               "description": "the picture model family to draw with — match your add-ons' family; leave out for the one set in Make"}
+_DOLL = _s("draw this picture as one of my saved people — pass the person's id (from the dolls tool). The picture is then "
+           "locked to them: their exact face and their build, the same as in every other picture of them, in whatever "
+           "scene and pose you describe. Leave out when the picture is of no particular saved person.")
 MAKE = [
     _fn("make_image", "Draw a new picture: it starts at once. For when I want to see the picture itself. It is drawn from "
         "words alone and never sees a photo: to change a picture we have, use edit_photo. If we have been "
@@ -224,7 +227,7 @@ MAKE = [
         "Pass 'add_ons' to draw with picture add-ons (settle on them and their strengths with the add_ons tool first), "
         "with 'model' set to the family they fit; 'settings' tunes cfg/steps.",
         {"prompt": _s(PROMPT_CRAFT), "add_ons": _ADDON_STACK, "model": _PIC_MODEL, "settings": _PIC_SETTINGS,
-         "explicit": _EXPLICIT, "instead": _INSTEAD}, ["prompt", "explicit"]),
+         "doll": _DOLL, "explicit": _EXPLICIT, "instead": _INSTEAD}, ["prompt", "explicit"]),
     _fn(SHOW, "Write or change the wording of a picture or video prompt and show it to me, without making anything. For when "
         "we are working on the words: I want to see the prompt, have one written, or have it changed. I see it word for word, "
         "so don't repeat it in your reply.",
@@ -276,6 +279,16 @@ COMBOS = [_fn(COMBOS_NAME,
                   "properties": {"cfg": {"type": "number"}, "steps": {"type": "number"}, "shift": {"type": "number"}}},
      "pinned": {"type": "boolean", "description": "save: pin it as a one-tap favourite in Make"},
      "explicit": {"type": "boolean", "description": "save: mark the combination 18+"}},
+    ["action"])]
+# The people (dolls) I keep so they look the same in every picture. Read-only here: making a person and setting their
+# face is my call from Make; this lets you SEE who I have and find the id to pass to make_image's 'doll'.
+DOLLS_NAME = "dolls"
+DOLLS = [_fn(DOLLS_NAME,
+    "See the people (\"dolls\") I have saved — made-up people I keep so they look the same in every picture, on any "
+    "screen. 'list' shows each one: the id to pass to make_image's 'doll', their name, and whether their face is set "
+    "yet. Use it to find the id of the person I mean before you draw them. It only reads: making a person and setting "
+    "their face is my own call from Make.",
+    {"action": {"type": "string", "enum": ["list"], "description": "list = the people I have saved"}},
     ["action"])]
 LOOK = [_fn("look_at_photo", "See the picture that is open in this chat. Use it when my message is about what is in that "
             "picture, or before boxing things in it.")]

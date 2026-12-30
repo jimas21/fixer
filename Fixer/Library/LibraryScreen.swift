@@ -324,6 +324,13 @@ private struct LibraryMediaViewer: View {
             router.makeAgain = entry.meta
             router.tab = .make
         }
+        a.toMake = { [router] item in                  // 12-29: open the actual picture in Make, to edit or build on
+            Task {
+                guard let ui = await LibraryStore.shared.image(item.id) else { return }
+                router.openInMake = MakeImageOpen(images: [ui])
+                router.tab = .make
+            }
+        }
         return a
     }
 

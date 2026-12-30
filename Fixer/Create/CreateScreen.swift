@@ -645,7 +645,7 @@ struct CreateScreen: View {
     var recipe: CreateRecipe? { recipes.first { $0.id == recipeID } }
 
     /// The photo or photos Make works on, from the picker or pasted: the first is the base, the rest are combined with it.
-    func takePhotos(_ imgs: [UIImage]) {
+    func takePhotos(_ imgs: [UIImage], addToLibrary: Bool = true) {
         if let first = imgs.first {
             photo = first
             morePhotos = Array(imgs.dropFirst().prefix(2))
@@ -658,8 +658,10 @@ struct CreateScreen: View {
                 // hide every chroma/SDXL add-on. An editor is still one tap away in "Model for this photo".
                 photoMode = "start"
             }
-            LibraryStore.shared.add(picture: first, meta: Made(source: .added, action: "added")
-                .meta(kind: .picture, conversation: nil, mode: formRoom))
+            if addToLibrary {       // a picture opened from the Library is already there; don't add a duplicate
+                LibraryStore.shared.add(picture: first, meta: Made(source: .added, action: "added")
+                    .meta(kind: .picture, conversation: nil, mode: formRoom))
+            }
         }
     }
 
@@ -785,6 +787,9 @@ struct CreateScreen: View {
             .onChange(of: router.makeAgain) { _, meta in
                 if meta != nil { applyMakeAgain() }
             }
+            .onChange(of: router.openInMake) { _, open in
+                if open != nil { applyOpenInMake() }
+            }
             .onChange(of: router.useMacro) { _, m in
                 // "Use in Make" closes the page it was tapped in first, then the macro is loaded.
                 if m != nil { showMacroManager = false; makePage = nil; applyPendingMacro() }
@@ -864,6 +869,18 @@ struct CreateScreen: View {
         guard let meta = router.makeAgain, !loading else { return }
         router.makeAgain = nil
         fill(from: meta)
+    }
+
+    /// 12-29: open a picture from the Library in Make, as a photo to edit or build on — the same as picking it from
+    /// the photo library, but it is already in the Library so it isn't added again.
+    func applyOpenInMake() {
+        guard let open = router.openInMake, !loading else { return }
+        router.openInMake = nil
+        guard !open.images.isEmpty else { return }
+        if mode == "video" { mode = "picture" }
+        target = .new
+        makePage = nil
+        takePhotos(open.images, addToLibrary: false)
     }
 
     /// Back into the form exactly as that picture was made, same seed: change words, redo.

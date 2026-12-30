@@ -5432,6 +5432,33 @@ class _Over:
         return self.cancel.is_set() or sec.before_erase()
 
 
+def _remove_trained_locks(names: list[str]) -> None:
+    """Delete trained full-body locks from the sealed add-on store (file, name map, library row), the way
+    job_lora_remove does, so a deleted doll never leaves its lock behind as an orphaned add-on. 12-29."""
+    names = [n for n in dict.fromkeys(n for n in names if n)]
+    if not names:
+        return
+    stopped = False
+    for n in names:
+        f = _lora_path(n)
+        if f is not None and f.is_file():
+            try:
+                f.unlink()
+            except PermissionError:                      # ComfyUI may hold it open on Windows; release it
+                if not stopped:
+                    COMFY.stop()
+                    stopped = True
+                f.unlink(missing_ok=True)
+        sec.addon_gone(COMFY_LORAS, n)
+    with LIB_LOCK:
+        lib = _lora_lib_for_update()
+        for n in names:
+            if _lora_path(n) is None or not _lora_path(n).is_file():
+                lib.pop(n, None)
+        _lora_lib_write(lib)
+    COMFY.warmed.clear()
+
+
 def job_characters(p: dict, emit, cancel):
     """The characters of the mode the phone is in (lab-role contract, section 3). Only that mode's key is used, and nothing is logged."""
     keys, mode = _take_keys(p), _room_named(p["mode"]) if _says_mode(p) else brain_memory.DEFAULT
@@ -5450,8 +5477,15 @@ def job_characters(p: dict, emit, cancel):
         if over.is_set():
             raise fixer_role.No(fixer_role.NOT_DONE)
         return _role_ask(port, over)
+    locks: dict[str, str] = {}                           # 12-29: a deleted doll's trained lock, removed after the delete goes through
     try:
         PEOPLE.follow(keys, _chat_mode)
+        if p.get("action") == "delete" and keys.get(mode):
+            for i in (p.get("ids") if isinstance(p.get("ids"), list) else [])[:64]:
+                if isinstance(i, str):
+                    card = PEOPLE.find(keys.get(mode), i)
+                    if card and card.get("lora"):
+                        locks[i] = card["lora"]
         out = fixer_role.requests(p, PEOPLE, keys.get(mode), mode, _chat_mode, model, lambda s: emit({"t": "status", "v": s}), over)
     except fixer_role.No as e:
         if cancel.is_set():
@@ -5461,6 +5495,8 @@ def job_characters(p: dict, emit, cancel):
         raise
     except (OSError, ValueError, RuntimeError):
         raise UserFacing(fixer_role.NOT_OPENED)
+    if isinstance(out, dict) and locks and out.get("deleted"):
+        _remove_trained_locks([locks[i] for i in out["deleted"] if i in locks])
     if out is not None:
         emit({"t": "info", "characters": out})
 

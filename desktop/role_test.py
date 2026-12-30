@@ -534,6 +534,12 @@ fd._train_status({"doll": "TRAINEE1"}, {"open": _tk}, "open", _emit.append)
 check(_tp.find(_tk, "TRAINEE1").get("lora") == fd._train_lora_name("TRAINEE1"), "train_status points the doll at its trained add-on")
 check(any(e.get("train", {}).get("state") == "done" for e in _emit), "and reports it done")
 
+# a deleted doll's trained lock is removed from the sealed add-on store (job_characters delete -> _remove_trained_locks)
+fd._install_trained_lora(_fake, family="moss", triggers=["x"], display="x", name="doll_del.safetensors")
+check("doll_del.safetensors" in {e["file"] for e in fd._lora_entries()}, "a lock to delete is installed")
+fd._remove_trained_locks(["doll_del.safetensors"])
+check("doll_del.safetensors" not in {e["file"] for e in fd._lora_entries()}, "deleting a doll removes its trained lock")
+
 fd.fixer_train.ready, fd._train_doll = _real_ready, _real_train
 
 print(f"{checks - failed} of {checks} checks passed")

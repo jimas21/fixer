@@ -25,6 +25,8 @@ final class AppRouter: ObservableObject {
     @Published var clearedCount = 0
     /// Set by the Library or the chat to reuse an item's words, model and seed in Make.
     @Published var makeAgain: LibraryMeta?
+    /// Set by the Library ("Open in Make"): an actual picture to load into Make as a photo to edit or build on.
+    @Published var openInMake: MakeImageOpen?
     /// Set by Settings → Macros ("Use in Make"): a saved macro for Make to load into its form, then clear.
     @Published var useMacro: MacroApply?
     /// The page of Settings to show, from anywhere in the app.
@@ -50,6 +52,14 @@ struct MacroApply: Equatable {
     var steps: Double?
     var model: String?
     var explicit: Bool
+}
+
+/// 12-29: an actual picture handed from the Library into Make, to edit or build on (not "make again", which reuses
+/// only the words, model and seed). A fresh id each time so Make's onChange fires even for the same picture twice.
+struct MakeImageOpen: Equatable {
+    let id = UUID()
+    let images: [UIImage]
+    static func == (a: MakeImageOpen, b: MakeImageOpen) -> Bool { a.id == b.id }
 }
 
 /// The chat on screen, and whether it is a character's.

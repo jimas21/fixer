@@ -42,6 +42,7 @@ struct MediaActions {
     var makeAnother: (@MainActor (MediaItem) -> Void)?
     var moreLike: (@MainActor (MediaItem, Bool) -> Void)?   // 12-17: variations of this picture; true = strong
     var toChat: (@MainActor (MediaItem) -> Void)?
+    var toMake: (@MainActor (MediaItem) -> Void)?   // 12-29: open this picture in Make, as a photo to edit or build on
     var delete: (@MainActor (MediaItem) -> Void)?
     var undo: (@MainActor () -> Void)?              // goes back one change (chat only)
     var canUndo = false
@@ -401,6 +402,9 @@ struct MediaViewer: View {
     @ViewBuilder private func sharedChips(_ item: MediaItem) -> some View {
         if let again = actions.makeAnother {
             FxChip("Make Another") { again(item); finish() }
+        }
+        if let toMake = actions.toMake, item.kind == .picture {
+            FxChip("Open in Make") { toMake(item); finish() }
         }
         if let image, item.kind == .picture {
             FxChip("Copy") { Clip.copy(image); localNote = "Copied" }

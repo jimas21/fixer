@@ -82,6 +82,7 @@ struct MakePeoplePicker: View {
     @State private var lookForID: String? = nil          // the person that photo is for
     @State private var showLookPicker = false
     @State private var busyLook: String? = nil           // a look being set right now
+    @State private var toDelete: RoleRow? = nil          // a person awaiting delete confirmation
 
     private var people: [RoleRow] { store.rows.filter { $0.chat == nil } }
 
@@ -123,6 +124,16 @@ struct MakePeoplePicker: View {
         } message: {
             Text("Give them a name. You can fill in who they are, and roleplay as them, in Roleplay.")
         }
+        .confirmationDialog("Delete this person?",
+                            isPresented: Binding(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } }),
+                            presenting: toDelete) { row in
+            Button("Delete \(row.name)", role: .destructive) { doDelete(row) }
+            Button("Cancel", role: .cancel) { toDelete = nil }
+        } message: { row in
+            Text(row.lock
+                 ? "This removes \(row.name) and their trained full-body lock. This can't be undone."
+                 : "This removes \(row.name). This can't be undone.")
+        }
     }
 
     private func note(_ text: String) -> some View {
@@ -148,6 +159,9 @@ struct MakePeoplePicker: View {
             }
             .buttonStyle(FxPressStyle())
             .accessibilityLabel("\(row.name)\(pickedID == row.id ? ", picked" : "")")
+            .contextMenu {
+                Button(role: .destructive) { toDelete = row } label: { Label("Delete", systemImage: "trash") }
+            }
             lockTrailing(row)
         }
     }
@@ -182,6 +196,17 @@ struct MakePeoplePicker: View {
                 .buttonStyle(FxPressStyle())
                 .accessibilityLabel("Set \(row.name)'s look from a photo")
             }
+        }
+    }
+
+    private func doDelete(_ row: RoleRow) {
+        toDelete = nil
+        trainErr = nil
+        Task {
+            do {
+                try await store.delete(row.id)       // run() refreshes the list; the server also clears any trained lock
+                if pickedID == row.id { onClear() }
+            } catch { trainErr = error.localizedDescription }
         }
     }
 

@@ -576,6 +576,7 @@ struct CreateScreen: View {
     @State var morePhotos: [UIImage] = []      // photos 2 and 3 for an edit that combines photos
     @State var morePick: PhotosPickerItem?
     @State var photoPicks: [PhotosPickerItem] = []   // 11-18: pick several at once to combine them into one scene
+    @State var showLibraryPhotos = false             // 12-29: pick source pictures from Fixer's own Library
     @State var photoMode = "edit"              // edit, start, reference
     @State var strength = 0.6                  // "start": how much of the photo gets redrawn
     @State var chosen: Set<String> = []        // the model's style tips switched on
@@ -742,6 +743,9 @@ struct CreateScreen: View {
                     videoPhotoPick = nil
                 }
             }
+            .sheet(isPresented: $showLibraryPhotos) {
+                MakeLibraryPicker(maxCount: 3) { loadLibraryPhotos($0) }
+            }
             .onChange(of: modes.current) { old, now in modeChanged(from: old, to: now) }
             .onChange(of: recipeID) { _, id in
                 store.fallbackRecipeID = id                      // a picture with no recipe of its own is changed with this one
@@ -881,6 +885,20 @@ struct CreateScreen: View {
         target = .new
         makePage = nil
         takePhotos(open.images, addToLibrary: false)
+    }
+
+    /// 12-29: load pictures chosen from Fixer's own Library (by id) and bring them into Make as photos to work on.
+    /// They are already in the Library, so takePhotos must not add them again.
+    func loadLibraryPhotos(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        Task {
+            var imgs: [UIImage] = []
+            for id in ids.prefix(3) {
+                if let ui = await LibraryStore.shared.image(id) { imgs.append(ImageKit.upright(ui)) }
+            }
+            guard !imgs.isEmpty else { return }
+            takePhotos(imgs, addToLibrary: false)
+        }
     }
 
     /// Back into the form exactly as that picture was made, same seed: change words, redo.

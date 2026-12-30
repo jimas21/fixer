@@ -108,6 +108,10 @@ extension CreateScreen {
                     FxButtonLabel("Add Photos", icon: "photo", kind: .primary, wide: true)
                 }
                 .accessibilityHint("Add one to edit it, redraw it, or borrow from it. Add two or three to combine them.")
+                Button { showLibraryPhotos = true } label: {
+                    FxButtonLabel("From Your Library", icon: "photo.on.rectangle", kind: .quiet, wide: true)
+                }
+                .accessibilityHint("Pick pictures Fixer already made, from your Library.")
                 PastePictureButton { takePhotos([ImageKit.upright($0)]) }
             }
         }

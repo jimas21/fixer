@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 
 // 12-29: "Draw as a saved person" in Make. A person is a chatless library character (a "doll") that every mode sees.
 // Pick one here and Make locks the picture to them — their seed, their pinned base, and their one reference face
@@ -77,6 +78,10 @@ struct MakePeoplePicker: View {
     @State private var trainingId: String? = nil        // the person whose full-body lock is training right now
     @State private var trainPct = 0
     @State private var trainErr: String? = nil
+    @State private var lookPick: PhotosPickerItem? = nil // a library photo chosen as a person's look
+    @State private var lookForID: String? = nil          // the person that photo is for
+    @State private var showLookPicker = false
+    @State private var busyLook: String? = nil           // a look being set right now
 
     private var people: [RoleRow] { store.rows.filter { $0.chat == nil } }
 
@@ -97,7 +102,7 @@ struct MakePeoplePicker: View {
                     note("No people yet. Make one below.")
                 } else {
                     ForEach(people) { row in personRow(row) }
-                    Text("A full-body lock keeps a person's whole figure the same, not just the face. Training one runs on your computer for a while and pauses other pictures.")
+                    Text("Set a person's look from a photo in your library, or from the first picture you make of them. A full-body lock then keeps their whole figure the same, not just the face — training it runs on your computer for a while and pauses other pictures.")
                         .font(FxFont.sub).foregroundStyle(Fx.text3).padding(.top, 2)
                     if let e = trainErr {
                         note(e)
@@ -108,6 +113,8 @@ struct MakePeoplePicker: View {
         }
         .task { store.load() }
         .task(id: trainingId) { await pollTrain() }
+        .photosPicker(isPresented: $showLookPicker, selection: $lookPick, matching: .images)
+        .onChange(of: lookPick) { _, item in setLook(item) }
         .alert("New Person", isPresented: $askNew) {
             TextField("Name", text: $newName)
             Button("Create") { onNew(newName) }
@@ -162,6 +169,35 @@ struct MakePeoplePicker: View {
             }
             .buttonStyle(FxPressStyle())
             .accessibilityLabel("Train \(row.name)'s full-body lock")
+        } else if trainingId == nil {
+            // No look yet — set one from a photo in the library, then the Train chip appears.
+            if busyLook == row.id {
+                FxSpinner()
+            } else {
+                Button { lookForID = row.id; showLookPicker = true } label: {
+                    Text("Set look").font(FxFont.sub).foregroundStyle(Fx.accentText)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(Fx.tile, in: Capsule())
+                }
+                .buttonStyle(FxPressStyle())
+                .accessibilityLabel("Set \(row.name)'s look from a photo")
+            }
+        }
+    }
+
+    private func setLook(_ item: PhotosPickerItem?) {
+        guard let item, let id = lookForID else { return }
+        lookPick = nil
+        busyLook = id
+        trainErr = nil
+        Task {
+            defer { busyLook = nil; lookForID = nil }
+            if let data = try? await item.loadTransferable(type: Data.self), let ui = UIImage(data: data) {
+                do { try await store.setFace(id, image: ui); store.load() }
+                catch { trainErr = error.localizedDescription }
+            } else {
+                trainErr = "Couldn't read that photo."
+            }
         }
     }
 
